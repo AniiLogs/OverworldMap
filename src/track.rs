@@ -64,6 +64,10 @@ pub struct Track {
     likely: Option<(Found, Instant)>,
     /// How this screen shows the art's colours.
     tone: Tone,
+    /// Why the last look showed no place (for the log).
+    pub why: &'static str,
+    /// When the game's picture was last seen standing still with the place shown (`near`).
+    still: Option<Instant>,
 }
 
 /// What a search of the whole map came to.
@@ -91,7 +95,7 @@ impl Track {
 
     /// Followed now: read a moment ago, or only just found.
     pub fn going(&self, now: Instant) -> bool {
-        [self.last, self.begun].into_iter().flatten().any(|t| now.saturating_duration_since(t) < LOST)
+        [self.last, self.begun, self.still].into_iter().flatten().any(|t| now.saturating_duration_since(t) < LOST)
     }
 
     /// The minimap shows ground with nothing to tell the place by (the open sea, the sky, one straight edge): what the last
@@ -108,7 +112,8 @@ impl Track {
 
     /// Whether the place may be shown now: read a moment ago and sure. `arrow`: the minimap itself shows.
     pub fn shows(&self, arrow: bool, now: Instant) -> bool {
-        self.shown.is_some_and(|t| {
+        // or seen standing still since (`near`)
+        self.shown.max(self.still).is_some_and(|t| {
             let age = now.saturating_duration_since(t);
             age <= SHOWN || (!arrow && age <= COVERED && self.speed.0.hypot(self.speed.1) < STILL)
         })
@@ -178,6 +183,7 @@ impl Track {
     pub fn step(&mut self, mm: &Mat, ui: f64, cone: Option<f64>, world: &World, when: Instant, now: Instant) -> Option<P2> {
         let look = Look::new(mm, ui, self.zoom, cone, &self.tone);
         if !look.useful() {
+            self.why = "the minimap shows too little";
             return None;
         }
         let mut place = self.near(&look, world, when, now);
@@ -203,7 +209,14 @@ impl Track {
         let (at, last) = (self.at?, self.last?);
         let dt = when.saturating_duration_since(last).as_secs_f64();
         if dt < 0.004 {
-            return None; // the same picture again
+            // the same picture again: the game draws nothing new while nothing on screen moves (aLogs' capture log
+            // counts these "standing still"; 200 to 500 ms when stopping or starting to move). The player is where the
+            // picture showed them: still shown there, not carried on.
+            if self.shown == Some(last) {
+                (self.speed, self.told, self.still) = ((0.0, 0.0), Some(now), Some(now));
+                return self.at;
+            }
+            return None;
         }
         let expected = (at.0 + self.speed.0 * dt.min(0.4), at.1 + self.speed.1 * dt.min(0.4));
         // walking, riding and flying stay well under 250 map pixels a second
@@ -212,6 +225,7 @@ impl Track {
         let fit = look.expected(&world.art, expected, reach);
         (self.off, self.held) = (fit.off, fit.held);
         if !fit.followed() {
+            self.why = "nothing like the minimap near the place";
             return None;
         }
         // pinned down: worse a few pixels away whichever way, and no stretch of road or coast further on fits as well
@@ -232,9 +246,11 @@ impl Track {
             }
             self.told = Some(now);
         } else if self.told.is_none_or(|t| now.saturating_duration_since(t) > BLIND) {
+            self.why = "the ground has not pinned the place for a second";
             return None;
         }
         if self.doubt.is_some_and(|t| now.saturating_duration_since(t) > DOUBT) {
+            self.why = "the whole map did not agree in time";
             return None;
         }
         // the place is sure to a fraction of a pixel and mostly taken as it is, the less the more the ground looks alike;
@@ -250,6 +266,7 @@ impl Track {
         }
         (self.at, self.last) = (Some(now_at), Some(when));
         if !holds || self.doubt.is_some() {
+            self.why = if !holds { if fit.holds() { "a look-alike close by" } else { "the ground does not pin the place" } } else { "waiting for the whole map to agree" };
             return None;
         }
         self.shown = Some(when);
@@ -338,5 +355,44 @@ mod tests {
         assert!(stood.shows(false, now) && !stood.shows(true, now));
         stood.speed = (30.0, 0.0);
         assert!(!stood.shows(false, now));
+    }
+
+    /// Stopping: the game draws no new picture for a while, so the same one comes again. The place stays shown where it
+    /// is, not carried on, and is followed on at once when the player moves again.
+    #[test]
+    fn shown_while_the_picture_stands_still() {
+        let world = coast();
+        let tone = Tone::default();
+        let t0 = Instant::now();
+        let mut track = Track::default();
+        let mut at = (380.0, 300.0);
+        track.set(at, t0, t0, place::DRAWN);
+        let mut when = t0;
+        for k in 1..=30u64 {
+            when = t0 + Duration::from_millis(33 * k);
+            at.0 += 2.0;
+            let mm = minimap(&world.art, at, 2.0, &tone, 30.0);
+            track.step(&mm, 2.0, place::camera(&mm, None), &world, when, when);
+        }
+        assert!(track.shows(true, when));
+        // the same picture for 500 ms
+        let mm = minimap(&world.art, at, 2.0, &tone, 30.0);
+        for k in 1..=15u64 {
+            let now = when + Duration::from_millis(33 * k);
+            let p = track.step(&mm, 2.0, place::camera(&mm, None), &world, when, now);
+            let p = p.unwrap_or_else(|| panic!("{k}: hidden while the picture stood still"));
+            assert!((p.0 - at.0).hypot(p.1 - at.1) < 2.0, "{k}: shown {p:?} at {at:?}");
+            assert!(track.shows(true, now) && track.going(now), "{k}");
+            assert_eq!(track.speed, (0.0, 0.0));
+        }
+        // moving again
+        let restart = when + Duration::from_millis(33 * 16);
+        for k in 1..=10u64 {
+            let now = restart + Duration::from_millis(33 * k);
+            at.0 += 2.0;
+            let mm = minimap(&world.art, at, 2.0, &tone, 30.0);
+            let p = track.step(&mm, 2.0, place::camera(&mm, None), &world, now, now).unwrap_or_else(|| panic!("{k}: hidden after starting again"));
+            assert!((p.0 - at.0).hypot(p.1 - at.1) < 2.0, "{k}: shown {p:?} at {at:?}");
+        }
     }
 }

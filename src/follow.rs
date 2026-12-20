@@ -176,6 +176,8 @@ struct Trace {
     last: Option<(P2, Instant)>,
     told: Option<Instant>,
     unsure: Option<Instant>,
+    /// Since when no place is shown while one was, and why.
+    hidden: Option<(Instant, &'static str)>,
     /// How often the game's map said a place, and how often the place had was further off than APART.
     maps: u32,
     apart: u32,
@@ -215,6 +217,21 @@ impl Trace {
         if self.told.is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(10)) {
             self.told = Some(now);
             Trace::write(format!("place shown {} at {} off {:.2} held {:.2} speed {:.1} m/s", world.region.scene, Trace::at(world, Some(p)), track.off, track.held(), track.speed.0.hypot(track.speed.1) / world.region.metre));
+        }
+    }
+
+    /// The place stops being shown, and why; or shows again, after how long.
+    fn hides(&mut self, world: &World, shown: bool, why: &'static str, track: &Track, now: Instant) {
+        match (shown, self.hidden) {
+            (true, Some((since, first))) => {
+                self.hidden = None;
+                Trace::write(format!("place back {} after {} ms (hidden first: {first}; last: {})", world.region.scene, now.saturating_duration_since(since).as_millis(), track.why));
+            }
+            (false, None) if self.last.is_some_and(|(_, t)| now.saturating_duration_since(t) < Duration::from_secs(2)) => {
+                self.hidden = Some((now, why));
+                Trace::write(format!("place hidden {}: {why}; off {:.2} held {:.2} speed {:.1} m/s", world.region.scene, track.off, track.held(), track.speed.0.hypot(track.speed.1) / world.region.metre));
+            }
+            _ => {}
         }
     }
 
@@ -343,7 +360,9 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
         };
         let world = world.clone();
         let Some((mm, ui, at)) = minimap(&game) else {
-            if !track.shows(false, Instant::now()) {
+            let shown = track.shows(false, Instant::now());
+            trace.hides(&world, shown, "no picture of the game", &track, Instant::now());
+            if !shown {
                 hide(&sh);
                 note(&sh, |r| r.state = "no_picture");
             }
@@ -441,6 +460,8 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
         let shown = track.shows(arrow, t1);
         note(&sh, |r| r.at = track.at.filter(|_| shown).map(|p| metres(&world, p)));
         trace.shown(&world, track.at.filter(|_| shown), &track, t1);
+        let why = if !arrow { "the player's arrow is not seen" } else if !track.going(t1) { "lost: the whole map is searched" } else { track.why };
+        trace.hides(&world, shown, why, &track, t1);
         {
             let mut s = sh.seen.lock().unwrap();
             (s.client, s.screen_copy) = (Some(game.client), shared_capture::screen_copy());
@@ -482,8 +503,10 @@ pub fn minimap(game: &GameWindow) -> Option<(Mat, f64, Instant)> {
     let ic = in_corner(rc, corner);
     let sub = (corner.0 + ic.0 as i32, corner.1 + ic.1 as i32, ic.2 as i32, ic.3 as i32);
     shared_capture::keep_pace();
-    let m = shared_capture::try_grab(game.handle, w, h, sub, false, false)?;
-    let age = shared_capture::LAST_AGE_MS.with(std::cell::Cell::get).clamp(0, 500) as u64;
+    // no new picture: the game draws nothing new while nothing on screen moves, so the last one (up to 1.5 s old) is
+    // still what the screen shows; its own time tells track.rs it is the same picture
+    let m = shared_capture::try_grab(game.handle, w, h, sub, false, false).or_else(|| shared_capture::try_grab(game.handle, w, h, sub, false, true))?;
+    let age = shared_capture::LAST_AGE_MS.with(std::cell::Cell::get).clamp(0, 1500) as u64;
     Some((m, vision::ui_scale(cw, ch), Instant::now() - Duration::from_millis(age)))
 }
 
