@@ -1,4 +1,4 @@
-//! Overworld Map: a live map of Aniimo's open world over the game, an aLogs plug-in (github.com/AniiLogs/aLogs,
+//! Idyll Helper: a live map of Aniimo's open world over the game, an aLogs plug-in (github.com/AniiLogs/aLogs,
 //! docs/plugin-makers.md). It only looks: the minimap from aLogs' shared picture of the game, and the game's own log for
 //! which world you are in. aLogs starts it with the game and says when to quit.
 //!
@@ -8,10 +8,13 @@ mod draw;
 mod follow;
 mod ground;
 mod mapcoord;
+#[cfg(test)]
+mod measure;
 mod place;
 mod route;
 mod settings;
 mod sync;
+mod track;
 mod world;
 
 use serde_json::{Value, json};
@@ -152,7 +155,8 @@ fn status(sh: &follow::Shared, d: &draw::Drawn, s: &settings::Settings) -> Value
         "state": if r.capture || !r.game { r.state } else { "no_capture" },
         "region": r.region,
         "loading": r.loading, "error": r.error,
-        "score": (r.score * 100.0).round() / 100.0,
+        // off by 2 grey levels is as good as it gets, by 12 is nothing alike
+        "score": ((12.0 - r.off) * 10.0).round().clamp(0.0, 100.0) / 100.0,
         "looks": r.looks, "places": r.places, "look_ms": r.look_ms, "place_ms": r.place_ms,
         "said": r.said, "at": r.at,
         "shown": d.shown, "fps": d.fps, "frame_ms": d.ms, "on": s.show,

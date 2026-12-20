@@ -1,7 +1,7 @@
 {
   "id": "overworld-map",
-  "name": "Overworld Map",
-  "version": "0.4.0",
+  "name": "Idyll Helper",
+  "version": "0.5.0",
   "icon": null,
   "page": "page/index.html",
   "settings": null,
