@@ -41,6 +41,10 @@ pub struct Settings {
     pub collect: Vec<String>,
     /// The way through the next few drawn on the map.
     pub way: bool,
+    /// The way to the target over the ground, not as the crow flies (ground.rs).
+    pub walk: bool,
+    /// What is marked here and on the player's checklist on aniilogs.app are one (sync.rs).
+    pub sync: bool,
     /// Windows key codes: this one is collected; not this one now. 0: none. Two keys the game itself doesn't use.
     pub key_done: i32,
     pub key_skip: i32,
@@ -51,7 +55,7 @@ impl Default for Settings {
         Settings {
             show: true, shape: "circle".into(), size: 260.0, x: 90.0, y: 45.0, zoom: 1.0, opacity: 0.95, turn: false, cone: true, fps: 60,
             recordable: false, travel: true, lumin: true, eggs: true, explore: true, items: false, aniimo: false, pin_size: 22.0,
-            collecting: false, collect: vec![], way: true, key_done: 0xDD, key_skip: 0xDB,
+            collecting: false, collect: vec![], way: true, walk: true, sync: true, key_done: 0xDD, key_skip: 0xDB,
         }
     }
 }

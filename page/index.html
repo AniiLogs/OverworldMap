@@ -23,9 +23,11 @@
       <button type="button" id="over" class="quiet">Start over</button>
     </p>
     <p class="note" id="keys"></p>
+    <label class="check"><input type="checkbox" id="sync"> Sync with my checklist on aniilogs.app</label>
+    <p class="note" id="synced"></p>
     <input type="text" id="find" placeholder="Search: chest, amber, egg…" aria-label="Search the kinds">
     <div id="kinds"></div>
-    <p class="note">What you mark is kept on this PC. Plants and the like come back on the route when their respawn time has passed; everything else stays collected until you start over. The distance is a straight line.</p>
+    <p class="note">Plants and the like come back on the route when their respawn time has passed; everything else stays collected until you start over. The way is worked out on this PC from the ground in the game's own files: it prefers easy walking and swims or climbs only where that is much shorter. It doesn't know caves, bridges underneath others, or doors.</p>
   </div>
   <div class="card">
     <h2>Right now</h2>
@@ -39,7 +41,7 @@
   <div class="card">
     <h2>What it does</h2>
     <p>Follows you on the maps of Breezy Plains, Whisperwake Isles and Astra, with the pins of the AniiLogs interactive map. Size, place, zoom and pins are in General Settings › Overworld Map.</p>
-    <p class="note">It only looks at the minimap, in the picture aLogs already takes of the game, and at the game's own log to know when you change worlds. It never reads the game's memory and never presses anything. While you collect, it watches your two collecting keys, only in the game. The maps and pins come from aniilogs.app the first time you visit each world, and are kept on this PC. Nothing about you is sent.</p>
+    <p class="note">It only looks at the minimap, in the picture aLogs already takes of the game, at the game's own log to know when you change worlds, and, for the way to what you collect, at the ground in the game's installed files. It never reads the game's memory and never presses anything. While you collect, it watches your two collecting keys, only in the game. The maps and pins come from aniilogs.app the first time you visit each world, and are kept on this PC. Nothing about you is sent, except, with the sync on, which pins you mark collected: aLogs sends those to your own AniiLogs account.</p>
     <p class="note">Pins show where things can be. The map can't see which of them are there right now.</p>
   </div>
   <script src="alogs.js"></script>
@@ -95,12 +97,22 @@
     $("find").addEventListener("input", list);
     $("collecting").addEventListener("change", () => { const collecting = $("collecting").checked; keep({ collecting }); });
     for (const b of document.querySelectorAll("[data-do]")) b.addEventListener("click", () => alogs.command(b.dataset.do).catch((e) => { $("more").textContent = String(e.message || e); }));
-    let sure = 0;
+    $("sync").addEventListener("change", () => { const sync = $("sync").checked; keep({ sync }); });
+    const SYNC = {
+      ok: "Synced: what you mark here is marked on the site for the character you are playing, and the other way round.", off: "Off: what you mark is kept on this PC only.",
+      none: "Waiting for aLogs. This needs aLogs 0.1.42 or newer; until then what you mark is kept on this PC.", signed_out: "Sign in to your AniiLogs account in aLogs to sync. Until then what you mark is kept on this PC.",
+      no_character: "Starts once aLogs sees which character you are playing.", not_linked: "This character isn't linked to your AniiLogs account yet, so nothing is synced.",
+      offline: "The site can't be reached: what you mark waits here and goes up later.", dev: "Not synced in aLogs' developer mode.",
+    };
+    let sure = 0, synced = false;
     $("over").addEventListener("click", () => {
-      if (Date.now() - sure > 4000) { sure = Date.now(); $("over").textContent = "Sure? Click again"; setTimeout(() => { $("over").textContent = "Start over"; }, 4000); return; }
+      if (Date.now() - sure > 4000) { sure = Date.now(); $("over").textContent = synced ? "Unmark these here and on the site? Click again" : "Sure? Click again"; setTimeout(() => { $("over").textContent = "Start over"; }, 4000); return; }
       sure = 0; $("over").textContent = "Start over"; alogs.command("start-over").catch(() => {});
     });
     function route(s) {
+      synced = s.status?.sync === "ok" || s.status?.sync === "offline";
+      if (Date.now() - saving > 2500) $("sync").checked = s.settings?.sync !== false;
+      $("synced").textContent = s.settings?.sync === false ? SYNC.off : s.status ? SYNC[s.status.sync] || "" : "";
       const r = s.status?.route, on = s.settings?.collecting === true;
       if (Date.now() - saving > 2500) { $("collecting").checked = on; chosen = new Set(Array.isArray(s.settings?.collect) ? s.settings.collect : []); }
       kinds = s.status?.kinds || [];

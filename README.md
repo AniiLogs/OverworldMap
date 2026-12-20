@@ -13,20 +13,24 @@ General Settings › Overworld Map (size, place, zoom, shape, turning, pins, fra
 ## Collecting
 
 Choose what to collect on the plug-in's page (chests, ambers, eggs, a plant, an Aniimo: anything with a pin) and it takes you
-from one to the next: a ring or an arrow on the map, the distance, and the way through the next few. Press `]` in the game when
+from one to the next: a ring or an arrow on the map, the way there around cliffs and water with its length, and the next few after it. Press `]` in the game when
 you have it and `[` to skip it (both can be changed). What you marked stays off the map; things whose respawn time is in the
-game's files come back by themselves when it has passed.
+game's files come back by themselves when it has passed. With **Sync with my checklist on aniilogs.app** on (it is), one-time finds you mark
+here are marked on the site for the character you play, and the other way round (aLogs 0.1.42 or newer).
 
 ## What it reads, writes and sends
 
 - **Reads:** the minimap, in the picture of the game aLogs already takes (its shared capture), and the game's own text log,
   to know when you change worlds. Never the game's memory or network traffic, and it never presses anything. While you are
   collecting, it watches its two keys (only with the map following you in the game).
+- **Reads, while you collect:** the ground in the game's installed files (`AssetsExtra\Voxel`), to lead you around cliffs and
+  water. They are only read.
 - **Writes:** its own data folder (`%LOCALAPPDATA%\aLogs\plugin-data\overworld-map`): settings, status, what you
   marked collected (`done.json`), and the maps it got.
   aLogs' updates don't touch that folder or the installed plug-in.
 - **Gets from the internet:** each world's map and pins from the AniiLogs website, the first time you are there and when the
-  site has a newer one. Nothing about you is sent.
+  site has a newer one. Nothing about you is sent, but for one thing you can switch off: the pins you mark collected go to
+  your own checklist on aniilogs.app. aLogs sends them with your sign-in, which this plug-in never sees.
 
 Pins show where things can be, not which of them are there right now: a picture of the minimap can't tell.
 
@@ -37,6 +41,8 @@ Pins show where things can be, not which of them are there right now: a picture 
 | `follow.rs` | 30 pictures of the minimap a second, the world, the arrow | aLogs' shared capture and log reader; Sanctum Helper's arrow and cone reader |
 | `place.rs` | the place on the map: about 0.6 ms when following, 0.1 to 0.2 s for a search of a whole world | Sanctum Helper's picture library |
 | `route.rs` | collecting: a short way through the nearest (nearest next, then shortened), what is done | |
+| `ground.rs` | the way over the ground to the target: A* on 2 m cells, easy walking first, climbing and swimming at a price | finding the game's folder |
+| `sync.rs` | the marks and the player's checklist as one | aLogs' checklist service |
 | `draw.rs` | the map over the game, up to 60 frames a second (about 1 ms each at 4K), none while nothing moves | aLogs' overlay window |
 | `world.rs` | the maps and pins from the website, kept on the PC | the website's map data |
 

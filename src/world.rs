@@ -5,7 +5,7 @@ use alogs_sanctum::layout_db::{Layout, LayoutDb};
 use alogs_sanctum::cv::Mat;
 use alogs_sanctum::vision::MapArtCache;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -22,12 +22,27 @@ pub struct Region {
     pub art: f64,
     /// Pixels of that art a metre.
     pub metre: f64,
+    /// The game's folder of this world's ground, and where the game's x and z are on the art: (x of 0, pixels a metre,
+    /// y of 0, pixels a metre), from its scene_data.
+    pub ground: &'static str,
+    pub lies: (f64, f64, f64, f64),
+}
+
+impl Region {
+    pub fn to_game(&self, p: (f64, f64)) -> (f64, f64) {
+        ((p.0 - self.lies.0) / self.lies.1, (self.lies.2 - p.1) / self.lies.3)
+    }
+
+    pub fn to_art(&self, (x, z): (f64, f64)) -> (f64, f64) {
+        (self.lies.0 + x * self.lies.1, self.lies.2 - z * self.lies.3)
+    }
 }
 
 pub const REGIONS: [Region; 3] = [
-    Region { scene: 3000, id: "country-of-time", name: "Breezy Plains", art: 1.0, metre: 1.5 },
-    Region { scene: 3003, id: "whisperwake-isles", name: "Whisperwake Isles", art: 1.0, metre: 1.5 },
-    Region { scene: 501, id: "astra", name: "Astra", art: 2.0 / 3.0, metre: 4.985 * 2.0 / 3.0 },
+    Region { scene: 3000, id: "country-of-time", name: "Breezy Plains", art: 1.0, metre: 1.5, ground: "Level_BW_CountryOfTime", lies: (2976.0, 1.5, 3072.0, 1.5) },
+    Region { scene: 3003, id: "whisperwake-isles", name: "Whisperwake Isles", art: 1.0, metre: 1.5, ground: "Level_BW_CountryOfTime_Water", lies: (2560.0, 1.5, 2560.0, 1.5) },
+    Region { scene: 501, id: "astra", name: "Astra", art: 2.0 / 3.0, metre: 4.985 * 2.0 / 3.0, ground: "Level_BW_Ark",
+        lies: ((3840.0 - 49.349 * 4.98514) * 2.0 / 3.0, 4.98514 * 2.0 / 3.0, (665.0 + 1075.455 * 4.89812) * 2.0 / 3.0, 4.89812 * 2.0 / 3.0) },
 ];
 
 pub fn region(scene: i64) -> Option<&'static Region> {
@@ -46,6 +61,10 @@ pub struct Pin {
     pub key: String,
     /// Seconds until it is there again after it was collected, where the game's files say.
     pub respawn: Option<u32>,
+    /// Its id on the player's checklist on the site; none for what comes back or is an Aniimo.
+    pub check: Option<String>,
+    /// How high it lies in the game, in metres, where the site knows.
+    pub height: Option<f32>,
 }
 
 /// A kind of thing with pins: what a player can choose to collect.
@@ -66,18 +85,20 @@ pub struct World {
     pub pins: Vec<Pin>,
     pub icons: Vec<Option<tiny_skia::Pixmap>>,
     pub kinds: Vec<Kind>,
+    /// Checklist ids that are one find (a Lumin puzzle and its Amber): marking one marks the others.
+    pub links: HashMap<String, Vec<String>>,
 }
 
 #[cfg(test)]
 impl World {
     pub fn of(region: &'static Region, pins: Vec<Pin>, kinds: Vec<Kind>) -> World {
         let art = Arc::new(Mat::filled(64, 64, 3, 90));
-        World { region, small: crate::place::Small::new(&art), art, pins, icons: vec![], kinds }
+        World { region, small: crate::place::Small::new(&art), art, pins, icons: vec![], kinds, links: HashMap::new() }
     }
 }
 
 fn get(path: &str, most: u64) -> Result<Vec<u8>, String> {
-    let url = format!("{SITE}{}", path.trim_start_matches("./"));
+    let url = if path.starts_with("https://aniilogs.app/") { path.to_string() } else { format!("{SITE}{}", path.trim_start_matches("./")) };
     let mut last = String::new();
     for wait in [0, 2, 6] {
         std::thread::sleep(Duration::from_secs(wait));
@@ -135,7 +156,7 @@ fn fetch(home: &Path, region: &Region, said: &dyn Fn(String)) -> Result<(), Stri
     let tiles = map["tiles"].as_array().filter(|t| !t.is_empty() && t.len() <= 200).ok_or("the site's map has no tiles")?;
     let data_url = map["data_url"].as_str().ok_or("the site's map has no pins")?;
     let names: Vec<&str> = tiles.iter().filter_map(|t| t["image"].as_str()).collect();
-    let version = key(&format!("2 {} {} {data_url}", region.art, names.join(" ")));
+    let version = key(&format!("5 {} {} {data_url}", region.art, names.join(" ")));
     if std::fs::read_to_string(home.join("version.txt")).is_ok_and(|v| v == version) {
         return Ok(());
     }
@@ -158,8 +179,10 @@ fn fetch(home: &Path, region: &Region, said: &dyn Fn(String)) -> Result<(), Stri
     if (aw, ah) != (w, h) {
         art = image::imageops::resize(&art, aw, ah, image::imageops::FilterType::Triangle);
     }
+    // without this file the pins are all there, a puzzle and its Amber are just marked one by one
+    let lumin = get(LUMIN, 10_000_000).ok().and_then(|b| String::from_utf8(b).ok()).map(|t| Lumin::read(&t)).unwrap_or_default();
     let pins: Value = serde_json::from_slice(&get(data_url, 60_000_000)?).map_err(|e| e.to_string())?;
-    let (pins, icons, kinds) = take_pins(&pins, f64::from(aw), f64::from(ah));
+    let (pins, icons, kinds) = take_pins(&pins, f64::from(aw), f64::from(ah), &lumin.sanctums);
     for (i, icon) in icons.iter().enumerate() {
         let file = home.join("icons").join(format!("{}.png", key(icon)));
         if file.is_file() {
@@ -182,14 +205,69 @@ fn fetch(home: &Path, region: &Region, said: &dyn Fn(String)) -> Result<(), Stri
     art.write_to(&mut out, image::ImageFormat::Png).map_err(|e| e.to_string())?;
     let _ = std::fs::remove_file(home.join("version.txt"));
     whole(&home.join("art.png"), out.get_ref())?;
-    let kept = serde_json::json!({ "pins": pins.iter().map(|p| serde_json::json!([p.x, p.y, p.layer, p.icon, p.kind, p.key, p.respawn])).collect::<Vec<_>>(), "icons": icons.iter().map(|i| key(i)).collect::<Vec<_>>(),
+    let kept = serde_json::json!({ "pins": pins.iter().map(|p| serde_json::json!([p.x, p.y, p.layer, p.icon, p.kind, p.key, p.respawn, p.check, p.height])).collect::<Vec<_>>(), "icons": icons.iter().map(|i| key(i)).collect::<Vec<_>>(),
+        "links": lumin.links.iter().filter(|(id, _)| pins.iter().any(|p| p.check.as_ref() == Some(id))).collect::<HashMap<_, _>>(),
         "kinds": kinds.iter().map(|k| serde_json::json!([k.id, k.name, k.layer])).collect::<Vec<_>>() });
     whole(&home.join("pins.json"), kept.to_string().as_bytes())?;
     whole(&home.join("version.txt"), version.as_bytes())
 }
 
+/// The website's list of Lumin puzzles (its map page's own script, written as data).
+const LUMIN: &str = "https://aniilogs.app/explorer/lumin-routes.js";
+
+#[derive(Default)]
+struct Lumin {
+    links: HashMap<String, Vec<String>>,
+    /// "scene:coordinate key" of the Sanctums whose first clear gives a Lumin Amber.
+    sanctums: HashSet<String>,
+}
+
+impl Lumin {
+    fn read(script: &str) -> Lumin {
+        // `window.NAME = Object.freeze(<data>);`, the data JSON but for lines of comment and a comma after the last entry
+        let part = |name: &str, end: &str| -> Option<Value> {
+            let from = script.split_once(&format!("window.{name} = Object.freeze("))?.1;
+            let data: String = from.split_once(&format!("\n{end});"))?.0.lines().filter(|l| !l.trim_start().starts_with("//")).collect();
+            let data = data.trim_end().trim_end_matches(',');
+            serde_json::from_str(&format!("{data}{end}")).ok()
+        };
+        Lumin {
+            links: part("ANIILOGS_LUMIN_LINKS", "}").and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default(),
+            sanctums: part("ANIILOGS_SANCTUM_LUMIN", "]").and_then(|v| v.as_array().cloned()).unwrap_or_default().iter()
+                .filter_map(|e| Some(format!("{}:{}", e["scene_id"].as_str()?, e["coordinate_key"].as_str()?))).collect(),
+        }
+    }
+}
+
+/// A pin's id on the player's checklist, as the website names it (explorer/app.js, spawnCompletionId): one-time finds
+/// only, not what respawns and not where an Aniimo lives.
+fn check_id(s: &Value, respawn: Option<u32>, sanctums: &HashSet<String>) -> Option<String> {
+    let text = |k: &str| s[k].as_str().map(str::trim).unwrap_or("");
+    let (marker, map, scene, key, item) = (text("marker_type"), text("map_id"), text("scene_id"), text("coordinate_key"), text("item_id"));
+    let sanctum = marker == "teleport" && text("teleport_type") == "sanctum" && (scene == "3000" || sanctums.contains(&format!("{scene}:{key}")));
+    let lumin = match marker {
+        "lumin_amber" => Some("overworld"),
+        "lumin_marking" => Some("lumin_marking"),
+        "teleport_sanctum" => Some("sanctum"),
+        "quest_lumen_seed" => Some("quest"),
+        "lumin_event" => Some("event"),
+        _ if sanctum => Some("sanctum"),
+        _ if item == "current-poi-10402" && scene == "3000" => Some("morphling"),
+        _ => None,
+    };
+    if let Some(kind) = lumin {
+        if !text("completion_id").is_empty() {
+            return Some(text("completion_id").to_string());
+        }
+        if !map.is_empty() && !scene.is_empty() && !key.is_empty() {
+            return Some(format!("amber:{kind}:{map}:{scene}:{key}:collected"));
+        }
+    }
+    (marker != "aniimo_spawn" && respawn.is_none() && !map.is_empty() && !item.is_empty() && !key.is_empty()).then(|| format!("pin:{map}:{item}:{key}:collected"))
+}
+
 /// The site's spawns as pins on art of this size, with the icons and kinds they use (once each).
-fn take_pins(data: &Value, w: f64, h: f64) -> (Vec<Pin>, Vec<String>, Vec<Kind>) {
+fn take_pins(data: &Value, w: f64, h: f64, sanctums: &HashSet<String>) -> (Vec<Pin>, Vec<String>, Vec<Kind>) {
     let of_item: HashMap<&str, &Value> = data["items"].as_array().into_iter().flatten().filter_map(|i| Some((i["item_id"].as_str()?, i))).collect();
     let mut icons: Vec<String> = Vec::new();
     let mut at: HashMap<String, usize> = HashMap::new();
@@ -215,7 +293,7 @@ fn take_pins(data: &Value, w: f64, h: f64) -> (Vec<Pin>, Vec<String>, Vec<Kind>)
         let kind = *kind_at.entry(id.clone()).or_insert_with(|| { kinds.push(Kind { id, name: name.to_string(), layer: layer.to_string() }); kinds.len() - 1 });
         let respawn = s["respawn_seconds"].as_u64().or_else(|| item["respawn_seconds"].as_u64()).filter(|n| *n > 0).and_then(|n| u32::try_from(n).ok());
         let key = format!("{}@{}", s["item_id"].as_str().unwrap_or(""), s["coordinate_key"].as_str().map_or_else(|| format!("{x:.5},{y:.5}"), str::to_string));
-        pins.push(Pin { x: (x * w) as f32, y: (y * h) as f32, layer: layer.to_string(), icon: n, kind, key, respawn });
+        pins.push(Pin { x: (x * w) as f32, y: (y * h) as f32, layer: layer.to_string(), icon: n, kind, key, respawn, check: check_id(s, respawn, sanctums), height: s["height_y"].as_f64().map(|h| h as f32) });
     }
     (pins, icons, kinds)
 }
@@ -231,8 +309,9 @@ fn open(home: &Path, region: &'static Region) -> Result<World, String> {
     let kinds: Vec<Kind> = kept["kinds"].as_array().into_iter().flatten().filter_map(|k| Some(Kind { id: text(&k[0])?, name: text(&k[1])?, layer: text(&k[2])? })).collect();
     let pins = kept["pins"].as_array().into_iter().flatten().filter_map(|p| {
         Some(Pin { x: p[0].as_f64()? as f32, y: p[1].as_f64()? as f32, layer: text(&p[2])?, icon: p[3].as_u64()? as usize,
-            kind: p[4].as_u64().map(|k| k as usize).filter(|k| *k < kinds.len())?, key: text(&p[5])?, respawn: p[6].as_u64().map(|s| s as u32) })
+            kind: p[4].as_u64().map(|k| k as usize).filter(|k| *k < kinds.len())?, key: text(&p[5])?, respawn: p[6].as_u64().map(|s| s as u32), check: text(&p[7]), height: p[8].as_f64().map(|h| h as f32) })
     }).collect();
+    let links = serde_json::from_value(kept["links"].clone()).unwrap_or_default();
     let icons = kept["icons"].as_array().into_iter().flatten().map(|i| pixmap(&home.join("icons").join(format!("{}.png", i.as_str()?)))).collect();
     let layout = Layout { scene: region.scene, number: region.scene, kind: "island".into(), image: "art.png".into(),
         image_size: vec![i64::from(w), i64::from(h)], ..Default::default() };
@@ -240,7 +319,7 @@ fn open(home: &Path, region: &'static Region) -> Result<World, String> {
     let arts = MapArtCache::new(Arc::new(db));
     let art = arts.get(&layout, 0).ok_or("the kept map can't be read")?.bgr();
     let small = crate::place::Small::new(&art);
-    Ok(World { region, art, small, pins, icons, kinds })
+    Ok(World { region, art, small, pins, icons, kinds, links })
 }
 
 #[cfg(test)]
@@ -254,10 +333,31 @@ mod tests {
             { "item_id": "2", "layer_id": "eggs", "display_name": "Old Oak", "display_type_label": "Lumin Marking", "icon": "a.png", "normalized": { "x": 1.0, "y": 1.0 } },
             { "item_id": "1", "layer_id": "items", "normalized": { "x": 1.5, "y": 0.2 } },
             { "item_id": "2", "layer_id": "misc", "icon": "b.png", "event_ends_at": "2026-12-20T00:00:00Z", "normalized": { "x": 0.1, "y": 0.2 } }] });
-        let (pins, icons, kinds) = take_pins(&data, 200.0, 100.0);
+        let (pins, icons, kinds) = take_pins(&data, 200.0, 100.0, &HashSet::new());
         assert_eq!(kinds.iter().map(|k| k.id.as_str()).collect::<Vec<_>>(), ["items|Other", "eggs|Lumin Marking"]);
         assert_eq!((pins[0].key.as_str(), pins[0].respawn, pins[1].respawn), ("1@C1", Some(900), None));
         assert_eq!(icons, ["a.png"]);
         assert_eq!(pins.iter().map(|p| (p.x, p.y, p.layer.as_str(), p.icon)).collect::<Vec<_>>(), [(100.0, 25.0, "items", 0), (200.0, 100.0, "eggs", 0)]);
+    }
+
+    #[test]
+    fn puzzles_are_read_from_the_websites_script() {
+        let l = Lumin::read("window.ANIILOGS_LUMIN_LINKS = Object.freeze({\n  // why\n  \"amber:event:a:collected\": [\"amber:overworld:b:collected\"],\n});\nwindow.ANIILOGS_SANCTUM_LUMIN = Object.freeze([\n  {\"scene_id\":\"3003\",\"coordinate_key\":\"C9\"},\n]);\n");
+        assert_eq!(l.links["amber:event:a:collected"], ["amber:overworld:b:collected"]);
+        assert!(l.sanctums.contains("3003:C9"));
+        assert!(Lumin::read("something else").links.is_empty());
+    }
+
+    /// By hand: the ids of every pin of the kept maps (`OW_DATA`), to set beside the website's own.
+    #[test]
+    #[ignore]
+    fn print_check_ids() {
+        for r in &REGIONS {
+            let w = load(Path::new(&std::env::var("OW_DATA").unwrap()), r, &|_| {}).unwrap();
+            println!("links {} {}", r.id, w.links.len());
+            for p in &w.pins {
+                println!("ID {} {}", p.key, p.check.as_deref().unwrap_or("-"));
+            }
+        }
     }
 }

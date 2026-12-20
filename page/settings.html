@@ -37,6 +37,7 @@
     <h2>Collecting</h2>
     <p class="note">What to collect is chosen on the plug-in's own page (Overworld Map in aLogs' sidebar).</p>
     <label class="check"><input type="checkbox" data-key="way"> Draw the way through the next few on the map</label>
+    <label class="check"><input type="checkbox" data-key="walk"> Lead around cliffs and water <span class="note">(off: a straight line)</span></label>
     <div class="row"><span>Collected</span><button type="button" class="key" data-key="key_done"></button></div>
     <div class="row"><span>Skip this one</span><button type="button" class="key" data-key="key_skip"></button></div>
     <p class="note">Click a key, then press the new one (Esc: no key). The two it starts with, ] and [, aren't used by Aniimo. The keys only count while the map follows you in the game.</p>
@@ -52,7 +53,7 @@
   <script>
     "use strict";
     // the same as Settings::default() in src/settings.rs (a test there compares them)
-    const DEFAULTS = { "show": true, "shape": "circle", "size": 260, "x": 90, "y": 45, "zoom": 1, "opacity": 0.95, "turn": false, "cone": true, "fps": 60, "recordable": false, "travel": true, "lumin": true, "eggs": true, "explore": true, "items": false, "aniimo": false, "pin_size": 22, "collecting": false, "collect": [], "way": true, "key_done": 221, "key_skip": 219 };
+    const DEFAULTS = { "show": true, "shape": "circle", "size": 260, "x": 90, "y": 45, "zoom": 1, "opacity": 0.95, "turn": false, "cone": true, "fps": 60, "recordable": false, "travel": true, "lumin": true, "eggs": true, "explore": true, "items": false, "aniimo": false, "pin_size": 22, "collecting": false, "collect": [], "way": true, "walk": true, "sync": true, "key_done": 221, "key_skip": 219 };
     const fields = [...document.querySelectorAll("[data-key]:not(.key)")];
     const keys = [...document.querySelectorAll(".key")];
     let picking = null;

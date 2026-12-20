@@ -24,6 +24,8 @@ pub fn now() -> u64 {
 pub struct Done {
     file: PathBuf,
     worlds: BTreeMap<String, BTreeMap<String, u64>>,
+    /// With the checklist synced, it is what counts for the pins that are on it (sync.rs).
+    pub site: crate::sync::Site,
 }
 
 impl Done {
@@ -36,7 +38,7 @@ impl Done {
             }),
             Err(_) => BTreeMap::new(),
         };
-        Done { file, worlds }
+        Done { file, worlds, site: crate::sync::Site::default() }
     }
 
     fn save(&self) -> Result<(), String> {
@@ -45,8 +47,17 @@ impl Done {
         std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, &self.file)).map_err(|e| format!("what you collected couldn't be saved: {e}"))
     }
 
+    /// What is marked here of the pins that are on the checklist, by their ids there.
+    pub fn checked(&self, world: &World) -> Vec<String> {
+        let of = self.worlds.get(world.region.id);
+        world.pins.iter().filter(|p| of.is_some_and(|w| w.contains_key(&p.key))).filter_map(|p| p.check.clone()).collect()
+    }
+
     /// Whether this pin is collected and not back yet.
     pub fn is(&self, world: &str, pin: &Pin, now: u64) -> bool {
+        if let Some(marked) = pin.check.as_deref().and_then(|id| self.site.marked(id)) {
+            return marked;
+        }
         self.worlds.get(world).and_then(|w| w.get(&pin.key)).is_some_and(|at| pin.respawn.is_none_or(|s| now < at + u64::from(s)))
     }
 }
@@ -54,9 +65,14 @@ impl Done {
 /// What the drawing and the page show of the route.
 #[derive(Clone, Default, PartialEq)]
 pub struct Shown {
+    /// The way over the ground to the target, the target last (ground.rs); empty: a straight line.
+    pub path: Vec<P2>,
     /// The target first, then the stops after it: places on the art.
     pub stops: Vec<P2>,
     pub name: String,
+    /// How high the target lies, and whether that is below the ground there (ground.rs).
+    pub height: Option<f32>,
+    pub below: bool,
     pub left: usize,
     pub all: usize,
     /// Goes up whenever the pins to draw change.
@@ -74,7 +90,7 @@ pub struct Route {
     stops: Vec<usize>,
     skipped: HashMap<String, Instant>,
     /// The last ones marked, to take back.
-    marked: Vec<(&'static str, String, Option<u64>)>,
+    marked: Vec<(&'static str, Vec<(String, Option<u64>)>, Vec<String>)>,
     hidden: std::sync::Arc<HashSet<usize>>,
     version: u64,
     looked: Option<Instant>,
@@ -127,6 +143,9 @@ impl Route {
             self.version += 1;
         }
         Shown {
+            path: vec![],
+            height: self.target.and_then(|t| world.pins[t].height),
+            below: false,
             stops: if self.target.is_some() { self.stops.iter().take(SHOWN).map(|&i| place(&world.pins[i])).collect() } else { vec![] },
             name: self.target.map_or(String::new(), |t| world.kinds[world.pins[t].kind].name.clone()),
             left: left.len(), all: all.len(), version: self.version, hidden: self.hidden.clone(),
@@ -136,9 +155,13 @@ impl Route {
     /// The target is collected: kept, and on to the next.
     pub fn collect(&mut self, world: &World) {
         let Some(t) = self.target.filter(|_| self.world == world.region.id) else { return };
-        let key = world.pins[t].key.clone();
-        let before = self.done.worlds.entry(self.world.into()).or_default().insert(key.clone(), now());
-        self.marked.push((self.world, key, before));
+        // a Lumin puzzle and its Amber are one find
+        let ids: Vec<String> = world.pins[t].check.iter().flat_map(|id| std::iter::once(id).chain(world.links.get(id).into_iter().flatten())).cloned().collect();
+        let keys: Vec<String> = world.pins.iter().enumerate().filter(|(i, p)| *i == t || p.check.as_ref().is_some_and(|c| ids.contains(c))).map(|(_, p)| p.key.clone()).collect();
+        let of = self.done.worlds.entry(self.world.into()).or_default();
+        let before = keys.into_iter().map(|k| { let was = of.insert(k.clone(), now()); (k, was) }).collect();
+        self.done.site.change(&ids, true);
+        self.marked.push((self.world, before, ids));
         if self.marked.len() > 50 {
             self.marked.remove(0);
         }
@@ -156,27 +179,29 @@ impl Route {
 
     /// The last one marked wasn't: it is the target again (the nearest then, where the player stands).
     pub fn undo(&mut self) {
-        let Some((world, key, before)) = self.marked.pop() else { return };
+        let Some((world, before, ids)) = self.marked.pop() else { return };
         let of = self.done.worlds.entry(world.into()).or_default();
-        match before {
-            Some(t) => of.insert(key, t),
-            None => of.remove(&key),
-        };
+        for (key, was) in before {
+            match was {
+                Some(t) => of.insert(key, t),
+                None => of.remove(&key),
+            };
+        }
+        self.done.site.change(&ids, false);
         self.error = self.done.save().err();
         self.again();
     }
 
     /// Starts over with what is being collected in this world: none of it counts as collected any more.
     pub fn reset(&mut self, world: &World) {
-        if let Some(of) = self.done.worlds.get_mut(world.region.id) {
-            let mut gone = HashSet::new();
-            for p in world.pins.iter().filter(|p| self.kinds.contains(&world.kinds[p.kind].id)) {
-                if of.remove(&p.key).is_some() {
-                    gone.insert(p.key.clone());
-                }
-            }
-            self.marked.retain(|m| !gone.contains(&m.1));
+        let of = self.done.worlds.entry(world.region.id.into()).or_default();
+        let mut ids = vec![];
+        for p in world.pins.iter().filter(|p| self.kinds.contains(&world.kinds[p.kind].id)) {
+            of.remove(&p.key);
+            ids.extend(p.check.iter().filter(|id| self.done.site.marked(id) == Some(true)).cloned());
         }
+        self.done.site.change(&ids, false);
+        self.marked.clear();
         self.error = self.done.save().err();
         self.skipped.clear();
         self.again();
@@ -250,7 +275,7 @@ mod tests {
 
     fn world() -> World {
         let kind = |id: &str| Kind { id: id.into(), name: id.to_uppercase(), layer: "items".into() };
-        let pin = |x: f32, kind: usize, respawn: Option<u32>| Pin { x, y: 0.0, layer: "items".into(), icon: 0, kind, key: format!("k{x}"), respawn };
+        let pin = |x: f32, kind: usize, respawn: Option<u32>| Pin { x, y: 0.0, layer: "items".into(), icon: 0, kind, key: format!("k{x}"), respawn, check: respawn.is_none().then(|| format!("pin:w:{x}:collected")), height: None };
         World::of(&REGIONS[0], vec![pin(10.0, 0, None), pin(20.0, 0, Some(900)), pin(-15.0, 0, None), pin(5.0, 1, None)], vec![kind("egg"), kind("daisy")])
     }
 
@@ -326,5 +351,24 @@ mod tests {
         let aside = file.with_extension("unreadable.json");
         assert_eq!(std::fs::read_to_string(&aside).unwrap(), "{half");
         let _ = std::fs::remove_file(aside);
+    }
+
+    #[test]
+    fn with_the_checklist_synced_it_is_what_counts() {
+        let (mut w, kinds) = (world(), vec!["egg".to_string()]);
+        // the first egg and the daisy are one find
+        w.links.insert("pin:w:10:collected".into(), vec!["pin:w:5:collected".into()]);
+        let (mut r, file) = route("site");
+        r.done.site.test_state("me", &["pin:w:-15:collected"]);
+        let s = r.step(&w, Some((0.0, 0.0)), &kinds);
+        assert_eq!((s.left, s.stops[0]), (2, (10.0, 0.0)), "marked on the site: off the route");
+        r.collect(&w);
+        assert_eq!(r.done.site.test_changes(), [(vec!["pin:w:10:collected".to_string(), "pin:w:5:collected".into()], true)]);
+        r.looked = None;
+        assert!(r.step(&w, Some((0.0, 0.0)), &kinds).hidden.contains(&3), "its other half too");
+        r.undo();
+        assert_eq!(r.done.site.test_changes().len(), 1);
+        assert_eq!(r.step(&w, Some((0.0, 0.0)), &kinds).left, 2);
+        let _ = std::fs::remove_file(file);
     }
 }

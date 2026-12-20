@@ -401,8 +401,10 @@ fn compose(world: &World, sheet: &Sheet, mask: &[u8], at: P2, heading: Option<f6
         target(&mut to, look, ui, turn, at, route);
     }
     if let (Some(&stop), Some(mut to)) = (route.stops.first(), PixmapMut::from_bytes(under, side, strip(route, f64::from(ui)) as u32)) {
-        let metres = (stop.0 - at.0).hypot(stop.1 - at.1) / world.region.metre;
-        label(&mut to, ui, &format!("{} · {}", route.name, distance(metres)));
+        // along the way when there is one
+        let on = if route.path.is_empty() { std::slice::from_ref(&stop) } else { &route.path[..] };
+        let metres = on.iter().fold((0.0, at), |(far, from), &p| (far + (p.0 - from.0).hypot(p.1 - from.1), p)).0 / world.region.metre;
+        label(&mut to, ui, &format!("{} · {}{}", route.name, distance(metres), if route.below { " · underground" } else { "" }));
     }
 }
 
@@ -436,7 +438,8 @@ fn trail(to: &mut PixmapMut, look: &Look, mask: &[u8], ui: f32, turn: f64, at: P
     let mut b = PathBuilder::new();
     let c = look.side as f32 / 2.0;
     b.move_to(c, c);
-    for &s in &route.stops {
+    // over the ground to the target, then straight from stop to stop
+    for &s in route.path.iter().chain(route.stops.iter().skip(usize::from(!route.path.is_empty()))) {
         let (x, y) = on_frame(look, turn, at, s);
         b.line_to(x, y);
     }
@@ -679,6 +682,12 @@ mod tests {
                 let kinds = vec!["items|Chest".to_string()];
                 let mut r = crate::route::Route::new(crate::route::Done::open(out.join("none.json")));
                 route = r.step(&world, Some(at), &kinds);
+                let l = crate::ground::folder(world.region.ground).map(crate::ground::Level::new);
+                if let (Some(mut l), Some(&to)) = (l, route.stops.get(2)) {
+                    route.stops.drain(..2);
+                    let way = l.way(crate::ground::cell_of(world.region, at), crate::ground::cell_of(world.region, to));
+                    route.path = way.unwrap_or_default().into_iter().skip(1).map(|c| crate::ground::place_of(world.region, c)).collect();
+                }
             } else if i == 1 {
                 route = Shown { stops: vec![(at.0 + 300.0, at.1 - 160.0), (at.0 + 360.0, at.1 - 100.0)], name: "Lumin Amber".into(), ..Shown::default() };
             }

@@ -6,9 +6,11 @@
 
 mod draw;
 mod follow;
+mod ground;
 mod place;
 mod route;
 mod settings;
+mod sync;
 mod world;
 
 use serde_json::{Value, json};
@@ -44,6 +46,8 @@ fn main() {
         let (sh, s, p) = (shared.clone(), settings.clone(), pressed.clone());
         std::thread::spawn(move || keys(&sh, &s, &p));
     }
+    let mut walker = ground::Walker::new();
+    let mut sync = sync::Sync::new(&data);
     let mut route = route::Route::new(route::Done::open(data.join("done.json")));
 
     let begun = Instant::now();
@@ -77,7 +81,16 @@ fn main() {
             if pressed.skip.swap(0, Ordering::Relaxed) > 0 {
                 route.skip(world);
             }
-            let now = route.step(world, found, file.now.kinds());
+            sync.step(file.now.sync, &mut route.done.site);
+            if file.now.sync && sync.wants(world.region.id) {
+                let here = route.done.checked(world);
+                sync.raise(world.region.id, here, &mut route.done.site);
+            }
+            let mut now = route.step(world, found, file.now.kinds());
+            if file.now.walk {
+                now.path = walker.step(world.region, found, now.stops.first().copied(), now.height).unwrap_or_default();
+                now.below = walker.below;
+            }
             let mut shown = way.lock().unwrap();
             if *shown != now {
                 *shown = now;
@@ -88,6 +101,7 @@ fn main() {
             let mut status = status(&shared, &drawn.lock().unwrap(), &file.now);
             if let Some(world) = &world {
                 collecting(&mut status, world, &way.lock().unwrap(), &route);
+                status["sync"] = if !file.now.sync { "off" } else if sync.state.is_empty() { "none" } else { sync.state.as_str() }.into();
             }
             if try_for.is_some() {
                 println!("{status}");
@@ -96,6 +110,8 @@ fn main() {
         }
         std::thread::sleep(Duration::from_millis(100));
     }
+    // the last marks go to aLogs, which sends them when it can
+    sync.step(file.now.sync, &mut route.done.site);
     shared.quit.store(true, Ordering::Relaxed);
     if let Some(d) = drawer {
         let _ = d.join();
