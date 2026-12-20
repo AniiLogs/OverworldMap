@@ -1,4 +1,4 @@
-//! Collecting: the player picks kinds of things, and is taken from one to the next. What is marked done is kept in
+//! Collecting: the layer picks kinds of things, and is taken from one to the next. What is marked done is kept in
 //! `done.json` in the plug-in's data folder, by world; a thing whose respawn time the game's files tell comes back on the
 //! route by itself when that has passed.
 
@@ -97,7 +97,7 @@ pub struct Route {
     stops: Vec<usize>,
     skipped: HashMap<String, Instant>,
     /// The last ones marked, to take back.
-    marked: Vec<(&'static str, Vec<(String, Option<u64>)>, Vec<String>)>,
+    marked: Vec<(&'static str, Vec<(String, Option<u64>)>, Vec<String>, bool)>,
     hidden: std::sync::Arc<HashSet<usize>>,
     version: u64,
     looked: Option<Instant>,
@@ -173,13 +173,23 @@ impl Route {
     /// The target is collected: kept, and on to the next.
     pub fn collect(&mut self, world: &World) {
         let Some(t) = self.target.filter(|_| self.world == world.region.id) else { return };
+        self.mark(world, t, true);
+    }
+
+    /// A pin marked collected (or done), or not any more, by the player's own word (the map's right-click menu, a
+    /// checkmark the game shows): kept, on the checklist too, and undone by Undo like the rest.
+    pub fn mark(&mut self, world: &World, t: usize, on: bool) {
+        if t >= world.pins.len() {
+            return;
+        }
+        let here = world.region.id;
         // a Lumin puzzle and its Amber are one find
         let ids: Vec<String> = world.pins[t].check.iter().flat_map(|id| std::iter::once(id).chain(world.links.get(id).into_iter().flatten())).cloned().collect();
         let keys: Vec<String> = world.pins.iter().enumerate().filter(|(i, p)| *i == t || p.check.as_ref().is_some_and(|c| ids.contains(c))).map(|(_, p)| p.key.clone()).collect();
-        let of = self.done.worlds.entry(self.world.into()).or_default();
-        let before = keys.into_iter().map(|k| { let was = of.insert(k.clone(), now()); (k, was) }).collect();
-        self.done.site.change(&ids, true);
-        self.marked.push((self.world, before, ids));
+        let of = self.done.worlds.entry(here.into()).or_default();
+        let before = keys.into_iter().map(|k| { let was = if on { of.insert(k.clone(), now()) } else { of.remove(&k) }; (k, was) }).collect();
+        self.done.site.change(&ids, on);
+        self.marked.push((here, before, ids, on));
         if self.marked.len() > 50 {
             self.marked.remove(0);
         }
@@ -197,7 +207,7 @@ impl Route {
 
     /// The last one marked wasn't: it is the target again (the nearest then, where the player stands).
     pub fn undo(&mut self) {
-        let Some((world, before, ids)) = self.marked.pop() else { return };
+        let Some((world, before, ids, on)) = self.marked.pop() else { return };
         let of = self.done.worlds.entry(world.into()).or_default();
         for (key, was) in before {
             match was {
@@ -205,7 +215,7 @@ impl Route {
                 None => of.remove(&key),
             };
         }
-        self.done.site.change(&ids, false);
+        self.done.site.change(&ids, !on);
         self.error = self.done.save().err();
         self.again();
     }
@@ -295,6 +305,26 @@ mod tests {
         let kind = |id: &str| Kind { id: id.into(), name: id.to_uppercase(), layer: "items".into() };
         let pin = |x: f32, kind: usize, respawn: Option<u32>| Pin { x, y: 0.0, layer: "items".into(), icon: 0, kind, key: format!("k{x}"), respawn, check: respawn.is_none().then(|| format!("pin:w:{x}:collected")), height: None };
         World::of(&REGIONS[0], vec![pin(10.0, 0, None), pin(20.0, 0, Some(900)), pin(-15.0, 0, None), pin(5.0, 1, None)], vec![kind("egg"), kind("daisy")])
+    }
+
+    /// Marked on the map (right-click): gone at once, on the checklist, and Undo puts it back; marked as not done, back.
+    #[test]
+    fn marked_from_the_map() {
+        let (w, kinds) = (world(), vec!["egg".to_string()]);
+        let (mut r, file) = route("marked");
+        r.done.site.test_state("c", &[]);
+        r.step(&w, Some((0.0, 0.0)), &kinds, &Default::default());
+        r.mark(&w, 0, true);
+        let s = r.step(&w, Some((0.0, 0.0)), &kinds, &Default::default());
+        assert!(s.hidden.contains(&0) && s.left == 2);
+        assert_eq!(r.done.site.test_changes(), [(vec!["pin:w:10:collected".to_string()], true)]);
+        r.mark(&w, 0, false);
+        assert!(!r.step(&w, Some((0.0, 0.0)), &kinds, &Default::default()).hidden.contains(&0));
+        assert_eq!(r.done.site.test_changes(), [(vec!["pin:w:10:collected".to_string()], false)]);
+        r.undo();
+        assert!(r.step(&w, Some((0.0, 0.0)), &kinds, &Default::default()).hidden.contains(&0), "undoing the unmark marks it again");
+        assert_eq!(r.done.site.test_changes(), [(vec!["pin:w:10:collected".to_string()], true)]);
+        let _ = std::fs::remove_file(file);
     }
 
     fn route(name: &str) -> (Route, PathBuf) {

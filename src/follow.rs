@@ -73,6 +73,8 @@ pub struct Shared {
     pub report: Mutex<Report>,
     /// The world whose map is loaded (the player found on it or not yet).
     pub world: Mutex<Option<Arc<World>>>,
+    /// Pins the player marked on the map (its right-click menu): the map's id, the pin's key, collected or not.
+    pub marking: Mutex<Vec<(&'static str, String, bool)>>,
 }
 
 pub fn player_log() -> PathBuf {

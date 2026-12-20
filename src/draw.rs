@@ -544,6 +544,8 @@ struct Hand {
     /// Changed, and not in the file yet, since.
     changed: Option<Instant>,
     through: Option<bool>,
+    /// Right-clicked there (screen pixels): the pin under it gets its menu.
+    right: Option<(i32, i32)>,
 }
 
 impl Hand {
@@ -567,6 +569,7 @@ impl Hand {
                     self.changed = Some(Instant::now());
                 }
                 Mouse::Up => self.held = None,
+                Mouse::Right => self.right = Some((x, y)),
                 Mouse::WheelUp | Mouse::WheelDown => {
                     let up = what == Mouse::WheelUp;
                     if shift() {
@@ -591,6 +594,48 @@ impl Hand {
             save(s);
         }
     }
+}
+
+/// The pin drawn under a spot of the map (pixels from its corner), of those the player can mark: one-time finds and what
+/// comes back, not where an Aniimo lives.
+fn pin_under(world: &World, look: &Look, way: &Shown, at: P2, turn: f64, (sx, sy): P2) -> Option<usize> {
+    let c = look.side as f64 / 2.0;
+    let (sin, cos) = turn.to_radians().sin_cos();
+    let chosen = look.settings.kinds();
+    world.pins.iter().enumerate()
+        .filter(|(i, p)| !way.hidden.contains(i) && (p.check.is_some() || p.respawn.is_some()) && (look.settings.layer(&p.layer) || chosen.contains(&world.kinds[p.kind].id)))
+        .map(|(i, p)| {
+            let (x, y) = ((f64::from(p.x) - at.0) * look.scale, (f64::from(p.y) - at.1) * look.scale);
+            (i, (c + x * cos + y * sin - sx).hypot(c - x * sin + y * cos - sy))
+        })
+        .filter(|(_, d)| *d <= look.pin * 0.7)
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(i, _)| i)
+}
+
+/// A small menu of `items` at (x, y) on the screen, over the map's window: which was chosen.
+fn menu(hwnd: usize, x: i32, y: i32, items: &[String]) -> Option<usize> {
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{AppendMenuW, CreatePopupMenu, DestroyMenu, MF_STRING, PostMessageW, SetForegroundWindow, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, WM_NULL};
+        let m = CreatePopupMenu();
+        if m.is_null() {
+            return None;
+        }
+        for (k, item) in items.iter().enumerate() {
+            let wide: Vec<u16> = item.encode_utf16().chain([0]).collect();
+            AppendMenuW(m, MF_STRING, k + 1, wide.as_ptr());
+        }
+        let h = hwnd as windows_sys::Win32::Foundation::HWND;
+        // the menu closes when clicked away from only with its window in front (and a message after it)
+        SetForegroundWindow(h);
+        let chosen = TrackPopupMenu(m, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON, x, y, 0, h, std::ptr::null());
+        PostMessageW(h, WM_NULL, 0, 0);
+        DestroyMenu(m);
+        return usize::try_from(chosen).ok().filter(|c| *c > 0).map(|c| c - 1);
+    }
+    #[cfg(not(windows))]
+    None
 }
 
 /// Where the map's corner goes: its place in percent of the room there is.
@@ -771,6 +816,20 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
                 win.show_premultiplied(&out, look.side as i32, high as i32, x, y);
                 (spot, parked) = ((x, y), false);
                 (frames, spent) = (frames + 1, spent + t0.elapsed());
+            }
+            if let Some((cx, cy)) = hand.right.take() {
+                let turn = if look.settings.turn { glide.camera.or(glide.heading).unwrap_or(0.0) } else { 0.0 };
+                if let Some(i) = pin_under(world, &look, &way, at, turn, (f64::from(cx - spot.0), f64::from(cy - spot.1))) {
+                    let p = &world.pins[i];
+                    let done = way.hidden.contains(&i);
+                    // a Sanctum (the game's own dungeons) or an event is done; the rest is collected
+                    let what = if p.layer == "teleports" || p.layer == "misc" { "completed" } else { "collected" };
+                    let name = &world.kinds[p.kind].name;
+                    let item = if done { format!("{name}: mark as not {what}") } else { format!("{name}: mark as {what}") };
+                    if menu(win.hwnd, cx, cy, &[item]) == Some(0) {
+                        sh.marking.lock().unwrap().push((world.region.id, p.key.clone(), !done));
+                    }
+                }
             }
             let a = (s.opacity * 255.0) as i32;
             if a != alpha {
