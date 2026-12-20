@@ -2,7 +2,8 @@
 //! the arrow from Sanctum Helper's reader, and their place on the map (place.rs). Thirty pictures a second; the drawing
 //! glides between them (draw.rs).
 
-use crate::place::{self, Found, Look};
+use crate::place::{self, Found};
+use crate::track::{Answer, Track};
 use crate::world::{self, Region, World};
 use alogs_gamelog::{LogWatcher, SystemClock, scene_of};
 use alogs_sanctum::capture::GameWindow;
@@ -24,10 +25,6 @@ const MINIMAP: RegionF = RegionF { x: 75.0, y: 32.0, w: 210.0, h: 210.0 };
 const GONE: Duration = Duration::from_millis(1500);
 /// ...but this long while the minimap shows and only can't be told apart (bare ground).
 const HELD: Duration = Duration::from_secs(6);
-/// After this the whole map is searched again (a teleport).
-/// Lines scoring less than this are followed, but checked (bare ground).
-const WEAK: f64 = 0.30;
-const LOST: Duration = Duration::from_millis(600);
 
 /// What the drawing needs.
 #[derive(Clone, Default)]
@@ -55,7 +52,8 @@ pub struct Report {
     pub state: &'static str,
     pub loading: Option<String>,
     pub error: Option<String>,
-    pub score: f64,
+    /// How far off the map's art is from the minimap where the player is, in grey levels (place.rs Fit).
+    pub off: f64,
     pub places: u32,
     pub looks: u32,
     pub place_ms: f64,
@@ -93,13 +91,15 @@ struct Facing {
     cone: AngleFilter,
     heading: Option<(f64, Instant)>,
     camera: Option<(f64, Instant)>,
+    /// The way the camera looks in the last picture itself.
+    seen: Option<f64>,
     retry: Instant,
 }
 
 impl Facing {
     fn new(assets: &Path) -> Facing {
         Facing { arrows: HeadingDetector::new(&assets.join("player_arrow.png"), assets), smooth: HeadingSmoother::default(), cone: AngleFilter::default(),
-            heading: None, camera: None, retry: Instant::now() }
+            heading: None, camera: None, seen: None, retry: Instant::now() }
     }
 
     fn read(&mut self, mm: &Mat, ui: f64) {
@@ -117,9 +117,8 @@ impl Facing {
                 None => self.retry = now + Duration::from_millis(if fresh.is_some() { 60 } else { 500 }),
             }
         }
-        if let (Some(c), sure) = vision::from_view_cone(mm, ui)
-            && sure >= 0.2
-        {
+        self.seen = place::camera(mm, self.seen);
+        if let Some(c) = self.seen {
             let c = if self.camera.is_some_and(|c| c.1.elapsed() < Duration::from_secs(1)) { self.cone.next(c, now) } else { self.cone.reset(c, now) };
             self.camera = Some((c, now));
         }
@@ -153,88 +152,6 @@ impl Map {
     }
 }
 
-/// Following on one world's map.
-#[derive(Default)]
-struct Track {
-    /// How the minimap is drawn now (Region::zooms); 0 until found.
-    zoom: f64,
-    at: Option<P2>,
-    speed: P2,
-    /// When the picture of the last sure place was taken.
-    last: Option<Instant>,
-    /// When it was set anew: a search of the whole map takes a second or more, so its picture is old already.
-    begun: Option<Instant>,
-    score: f64,
-}
-
-impl Track {
-    fn set(&mut self, at: P2, when: Instant, score: f64, zoom: f64) {
-        *self = Track { begun: Some(Instant::now()), zoom, at: Some(at), speed: (0.0, 0.0), last: Some(when), score };
-    }
-
-    /// Followed now: read a moment ago, or only just found.
-    fn going(&self) -> bool {
-        [self.last, self.begun].into_iter().flatten().any(|t| t.elapsed() < LOST)
-    }
-
-    /// The next place, near where the last one and the speed say; None when nothing there is like the minimap.
-    fn step(&mut self, look: &Look, world: &World, when: Instant) -> Option<P2> {
-        let (at, last) = (self.at?, self.last?);
-        let dt = when.saturating_duration_since(last).as_secs_f64();
-        if dt < 0.004 {
-            return None; // the same picture again
-        }
-        let expected = (at.0 + self.speed.0 * dt.min(0.4), at.1 + self.speed.1 * dt.min(0.4));
-        // walking, riding and flying stay well under 250 map pixels a second
-        // (from a search: as far as a rider gets meanwhile)
-        let reach = (6.0 + 250.0 * dt).min(if dt > 0.5 { 110.0 } else { 60.0 }) as i32;
-        let (found, score) = look.expected(&world.lines, expected, reach);
-        self.score = score;
-        if !place::followed(look, &world.art, found, score) {
-            return None;
-        }
-        // the place is sure to a fraction of a pixel: mostly taken as it is; the speed is eased in, it carries the drawing
-        let off = (found.0 - expected.0, found.1 - expected.1);
-        // ...the clearer the lines, the more
-        let trust = (score * 1.3).clamp(0.2, 0.75);
-        let now = (expected.0 + trust * off.0, expected.1 + trust * off.1);
-        let ease = (dt / 0.12 * trust / 0.75).min(1.0);
-        for (v, (n, o)) in [(&mut self.speed.0, (now.0, at.0)), (&mut self.speed.1, (now.1, at.1))] {
-            *v += ((n - o) / dt - *v) * ease;
-        }
-        (self.at, self.last) = (Some(now), Some(when));
-        self.at
-    }
-}
-
-/// The player looked for on a whole world's map, at each way its minimap is drawn: the better of them.
-fn find(mm: &Mat, ui: f64, cone: Option<f64>, world: &World) -> Option<(Found, f64)> {
-    let mut best: Option<(Found, f64)> = None;
-    // both are always looked at: the right place at the wrong zoom scores well too, and lies a few metres off
-    std::thread::scope(|s| {
-        let all = world.region.zooms.map(|zoom| s.spawn(move || {
-            below_normal();
-            let look = Look::new(mm, ui, zoom, cone);
-            if look.useful() { place::search(&look, &world.lines, &world.art, &world.small).map(|f| (f, zoom)) } else { None }
-        }));
-        for (f, zoom) in all.into_iter().filter_map(|t| t.join().ok().flatten()) {
-            if best.is_none_or(|b| f.score > b.0.score) {
-                best = Some((f, zoom));
-            }
-        }
-    });
-    // the rough look can miss it at its true zoom and find it at the other: both at the very spot
-    if let Some((f, drawn)) = best {
-        for zoom in world.region.zooms.into_iter().filter(|z| *z != drawn) {
-            let (at, score, lines, colours) = place::again(&Look::new(mm, ui, zoom, cone), &world.lines, &world.art, f.at);
-            if score > f.score {
-                best = Some((Found { at, score, second: f.second, lines, colours }, zoom));
-            }
-        }
-    }
-    best
-}
-
 /// The place the game's own map said on this world's art; None when it is off it. Which of the two worlds on the one map
 /// is the world looked at (`checked` tries both).
 fn said_at(world: &World, (x, z): P2) -> Option<P2> {
@@ -246,23 +163,6 @@ fn said_at(world: &World, (x, z): P2) -> Option<P2> {
 /// Breezy Plains and Whisperwake Isles are on one map in the game: the second one's places are written moved by this much
 /// (scene_data wholemapOffset, MapHelper.GetSceneOffset).
 const SHARED: P2 = (2048.0, -2048.0);
-
-/// The place the game's own map said, checked against the minimap: a little around it, as the player may have moved.
-fn checked(mm: &Mat, ui: f64, cone: Option<f64>, world: &World, (x, z): P2) -> Option<(P2, f64, f64)> {
-    let mut best: Option<(P2, f64, f64)> = None;
-    if let Some(near) = said_at(world, (x, z)) {
-        for zoom in world.region.zooms {
-            let look = Look::new(mm, ui, zoom, cone);
-            if look.at_all() {
-                let (at, score) = look.around(&world.lines, near, 40);
-                if place::followed(&look, &world.art, at, score) && best.is_none_or(|b| score > b.1) {
-                    best = Some((at, score, zoom));
-                }
-            }
-        }
-    }
-    best
-}
 
 /// Which worlds to look for the player in: the one the log names, else (the shared world's spaces have no number) all
 /// of them, the last one found first.
@@ -295,7 +195,6 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
     let mut said: Option<(P2, Instant)> = None;
     let mut reading: Option<JoinHandle<Option<P2>>> = None;
     let mut read_at = Instant::now();
-    let mut weak: Option<Instant> = None;
     let (mut next_search, mut misses) = (Instant::now(), 0u32);
     let mut facing = Facing::new(&assets);
     let mut pace = Pace::default();
@@ -311,7 +210,8 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
             if log.current != space {
                 space.clone_from(&log.current);
                 // another space: looked for again at once
-                (track, misses, next_search) = (Track::default(), 0, t0);
+                track.forget();
+                (misses, next_search) = (0, t0);
                 clear(&sh);
             }
         }
@@ -327,7 +227,7 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
         // not one of these worlds' map: the first that could be (one at a time; a map still loading is waited for)
         let fits = map.region().is_some_and(|m| wanted.iter().any(|r| r.scene == m.scene));
         if !fits && !map.busy() && search.is_none() && !(wanted.is_empty() && matches!(map, Map::None)) {
-            track = Track::default();
+            track.forget();
             clear(&sh);
             map = wanted.first().map_or(Map::None, |r| start(&sh, &data, r));
         }
@@ -402,91 +302,65 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
             }
         }
         let t1 = Instant::now();
-        let cone = vision::from_view_cone(&mm, ui);
-        let cone = cone.0.filter(|_| cone.1 >= 0.2);
+        let cone = facing.seen;
         if arrow && let Some((at_said, when)) = said {
             if when.elapsed() > Duration::from_secs(90) {
                 said = None;
-            } else if let Some((p, score, zoom)) = checked(&mm, ui, cone, &world, at_said) {
+            } else if let Some((fit, zoom)) = said_at(&world, at_said).and_then(|p| track.checked(&mm, ui, cone, &world, p)) {
+                let p = fit.at;
                 // the map was right: from here on, whatever was followed before
-                if track.at.is_none_or(|t| (t.0 - p.0).hypot(t.1 - p.1) > 20.0) || !track.going() {
-                    track.set(p, at, score, zoom);
+                if track.at.is_none_or(|t| (t.0 - p.0).hypot(t.1 - p.1) > 20.0) || !track.going(t1) {
+                    track.set(p, at, t1, zoom);
                     (misses, found_in, search) = (0, Some(world.region), None);
                 }
                 said = None;
-            } else if let Some(p) = said_at(&world, at_said).filter(|_| !track.going()) {
+            } else if let Some(p) = said_at(&world, at_said).filter(|_| !track.going(t1)) {
                 // the minimap can't say yes or no here (bare ground): the map is taken at its word, as the player asked
                 // for it. Followed for sure somewhere else meanwhile, it was a spot selected on the map.
-                track.set(p, at, 0.0, world.region.zooms[0]);
+                track.set(p, at, t1, place::DRAWN);
                 (misses, found_in, search, said) = (0, Some(world.region), None, None);
             } else if when.elapsed() > Duration::from_secs(8) {
                 said = None;
             }
         }
-        let zoom = if track.zoom > 0.0 { track.zoom } else { world.region.zooms[0] };
-        let look = Look::new(&mm, ui, zoom, cone);
         let mut place = None;
         if let Some((s, taken, h)) = search.take_if(|s| s.2.is_finished()) {
-            match h.join().ok().flatten().filter(|f| f.0.sure()) {
-                // a check on a place followed only weakly (below): right, and it goes on
-                Some((f, _)) if s == world.region.scene && track.at.is_some_and(|t| (t.0 - f.at.0).hypot(t.1 - f.at.1) < 25.0)
-                    && track.going() => {
-                    weak = None;
-                }
-                Some((f, zoom)) if s == world.region.scene => {
-                    weak = None;
-                    track.set(f.at, taken, f.score, zoom);
-                    (misses, found_in) = (0, Some(world.region));
-                }
-                _ if track.going() => {}      // a check that couldn't say
-                _ => {
+            let found = h.join().ok().flatten();
+            match if s == world.region.scene { track.searched(found, taken, t1) } else { Answer::Unsure } {
+                Answer::Found => (misses, found_in) = (0, Some(world.region)),
+                Answer::GoesOn => {}
+                other => {
                     misses += 1;
                     // seldom after a while: the player is somewhere these maps don't show
-                    next_search = Instant::now() + Duration::from_millis(match misses { 0..=6 => 400, 7..=12 => 1500, _ => 5000 });
-                    // twice nothing here, and the log doesn't say which world: the next one
-                    if wanted.len() > 1 && misses.is_multiple_of(2) {
+                    next_search = t1 + Duration::from_millis(match misses { 0..=6 => 400, 7..=12 => 1500, _ => 5000 });
+                    // nothing like it here, twice (or long nothing sure), and the log doesn't say which world: the next one
+                    if wanted.len() > 1 && misses.is_multiple_of(if other == Answer::Elsewhere { 2 } else { 6 }) {
                         let i = wanted.iter().position(|r| r.scene == world.region.scene).unwrap_or(0);
                         map = start(&sh, &data, wanted[(i + 1) % wanted.len()]);
-                        track = Track::default();
+                        track.forget();
                         continue;
                     }
                 }
             }
         }
-        if arrow && (look.useful() || track.zoom > 0.0) {
-            if track.going() {
-                place = track.step(&look, &world, at);
-                // into or out of a close-up area: the other way it is drawn
-                if place.is_none() && track.last.is_some_and(|t| at.saturating_duration_since(t) > Duration::from_millis(200)) {
-                    for other in world.region.zooms.into_iter().filter(|z| *z != zoom) {
-                        place = track.step(&Look::new(&mm, ui, other, cone), &world, at);
-                        if place.is_some() {
-                            track.zoom = other;
-                        }
-                    }
-                }
+        if arrow {
+            let going = track.going(t1);
+            if going {
+                place = track.step(&mm, ui, cone, &world, at, t1);
                 pace.place(t1.elapsed());
-                // on bare ground it can drift off without a sign: after a second of weak looks the whole map is asked
-                if place.is_some() && track.score >= WEAK {
-                    weak = None;
-                } else if weak.get_or_insert(Instant::now()).elapsed() > Duration::from_secs(1) && search.is_none() && Instant::now() >= next_search {
-                    next_search = Instant::now() + Duration::from_secs(4);
-                    let (w, mm) = (world.clone(), mm.clone());
-                    search = Some((world.region.scene, at, std::thread::spawn(move || {
-                        below_normal();
-                        find(&mm, ui, cone, &w)
-                    })));
-                }
-            } else if search.is_none() && Instant::now() >= next_search {
-                let (w, mm) = (world.clone(), mm.clone());
+            }
+            if search.is_none() && if going { place.is_some() && track.asks(t1) } else { t1 >= next_search } {
+                track.asked(t1);
+                let (world, look) = (world.clone(), track.whole(&mm, ui, cone));
                 search = Some((world.region.scene, at, std::thread::spawn(move || {
                     below_normal();
-                    find(&mm, ui, cone, &w)
+                    look(&world)
                 })));
             }
         }
         // the minimap is there and just can't be read for a moment: the map holds still where it was
-        let shown = track.last.is_some_and(|t| t.elapsed() <= if arrow { HELD } else { GONE });
+        let blind = arrow && track.blind(t1);
+        let shown = track.last.is_some_and(|t| t.elapsed() <= if arrow && !blind { HELD } else { GONE });
         note(&sh, |r| r.at = track.at.filter(|_| shown).map(|p| {
             let (x, z) = world.region.to_game(p);
             let (x, z) = if world.region.scene == 3003 { (x + SHARED.0, z + SHARED.1) } else { (x, z) };
@@ -507,7 +381,7 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
         if let Some((looks, places, look_ms, place_ms)) = pace.second() {
             note(&sh, |r| (r.looks, r.places, r.look_ms, r.place_ms) = (looks, places, look_ms, place_ms));
         }
-        note(&sh, |r| (r.state, r.score) = (if shown { "following" } else if arrow { "searching" } else { "covered" }, track.score));
+        note(&sh, |r| (r.state, r.off) = (if shown { "following" } else if blind { "open" } else if arrow { "searching" } else { "covered" }, track.off));
         std::thread::sleep(LOOK.saturating_sub(t0.elapsed()).max(Duration::from_millis(1)));
     }
 }
@@ -602,49 +476,6 @@ impl Pace {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// By hand, on pictures of your own (the top of the game's picture at 1920 wide, as aLogs' bar_lost keeps them):
-    /// `OW_DATA=<data folder> OW_PICTURES=<folder> OW_STEP=10 cargo test --release -- --ignored --nocapture saved_pictures`.
-    #[test]
-    #[ignore]
-    fn saved_pictures_are_found_on_the_map() {
-        let data = PathBuf::from(std::env::var("OW_DATA").unwrap());
-        let step: usize = std::env::var("OW_STEP").ok().and_then(|s| s.parse().ok()).unwrap_or(10);
-        let worlds: Vec<World> = world::REGIONS.iter().map(|r| world::load(&data, r, &|s| println!("{s}")).unwrap())
-            .collect();
-        let mut files: Vec<PathBuf> = std::fs::read_dir(std::env::var("OW_PICTURES").unwrap()).unwrap().flatten().map(|e| e.path())
-            .filter(|p| p.extension().is_some_and(|e| e == "jpg" || e == "png")).collect();
-        files.sort();
-        for f in files.iter().step_by(step) {
-            let Ok(p) = image::open(f) else { continue };
-            let p = p.to_rgb8();
-            if p.width() != 1920 {
-                continue;
-            }
-            let cut = image::imageops::crop_imm(&p, 75, 32, 210, 210).to_image();
-            let mm = Mat { w: 210, h: 210, c: 3, data: cut.pixels().flat_map(|q| [q[2], q[1], q[0]]).collect() };
-            let mut line = format!("{}", f.file_stem().unwrap().to_string_lossy());
-            let mut facing = Facing::new(Path::new("assets"));
-            let t2 = Instant::now();
-            facing.read(&mm, 1.0);
-            let (arrow, read) = (facing.arrow(), t2.elapsed().as_micros());
-            line += &format!(" arrow {arrow} {read}us");
-            let t2 = Instant::now();
-            facing.read(&mm, 1.0);
-            line += &format!(" then {}us", t2.elapsed().as_micros());
-            for w in &worlds {
-                let t0 = Instant::now();
-                let Some((p, zoom)) = find(&mm, 1.0, vision::from_view_cone(&mm, 1.0).0, w) else { line += " | nothing"; continue };
-                line += &format!(" | {} {} ({:.0},{:.0}) {:.2}/{:.2} lines {:.2} colours {:.2} x{zoom} {}ms", w.region.id.split('-').next().unwrap(), if arrow && p.sure() { "FOUND" } else { "-" }, p.at.0, p.at.1, p.score, p.second, p.lines, p.colours, t0.elapsed().as_millis());
-            }
-            println!("{line} lines {:.1}", Look::new(&mm, 1.0, 1.2, None).detail);
-        }
-    }
-}
-
 #[cfg(all(test, windows))]
 mod live {
     use super::*;
@@ -697,196 +528,6 @@ mod live {
         }
     }
 
-    /// A minimap (4K) as the game draws it at a place: see-through, darker and bluer at night, faded at the rim, with the
-    /// cone, the arrow, scenery behind it and the game's own icons (`filters`: 0 none, 1 all, 2 half of them).
-    #[allow(clippy::too_many_arguments)]
-    fn drawn(world: &World, at: P2, zoom: f64, (b, (bx, by)): (&Mat, (usize, usize)), night: f64, thick: f64, cone: f64, filters: usize) -> Mat {
-        use alogs_sanctum::cv::{Interp, resize};
-        // between the pixels too, as a moving player's map is
-        let mut map = Mat::new(420, 420, 3);
-        for i in 0..420 * 420 {
-            let (x, y) = (at.0 + ((i % 420) as f64 + 0.5 - 210.0) / zoom / 2.0 - 0.5, at.1 + ((i / 420) as f64 + 0.5 - 210.0) / zoom / 2.0 - 0.5);
-            let (x0, y0) = (x.floor().clamp(0.0, world.art.w as f64 - 2.0), y.floor().clamp(0.0, world.art.h as f64 - 2.0));
-            let (fx, fy) = ((x - x0).clamp(0.0, 1.0), (y - y0).clamp(0.0, 1.0));
-            let o = (y0 as usize * world.art.w + x0 as usize) * 3;
-            for c in 0..3 {
-                let p = |k: usize| f64::from(world.art.data[o + k + c]);
-                let row = world.art.w * 3;
-                map.data[i * 3 + c] = ((p(0) * (1.0 - fx) + p(3) * fx) * (1.0 - fy) + (p(row) * (1.0 - fx) + p(row + 3) * fx) * fy) as u8;
-            }
-        }
-        let b = resize(&b.roi(bx, by, 210, 210), 420, 420, 0.0, 0.0, Interp::Linear);
-        let mut mm = Mat::new(420, 420, 3);
-        for i in 0..420 * 420 {
-            let (dx, dy) = ((i % 420) as f64 + 0.5 - 210.0, (i / 420) as f64 + 0.5 - 210.0);
-            let d = dx.hypot(dy) / 192.0;
-            let a = if d > 1.0 { 0.0 } else { thick * ((1.0 - d) / 0.22).clamp(0.0, 1.0) };
-            let turned = ((dx.atan2(-dy).to_degrees() - cone + 540.0).rem_euclid(360.0) - 180.0).abs();
-            let white = if turned < 45.0 && d < 0.6 { 0.75 * (1.0 - d / 0.7) } else { 0.0 };
-            for c in 0..3 {
-                let dark = 1.0 - night * [0.35, 0.55, 0.65][c];
-                let v = f64::from(map.data[i * 3 + c]) * a + f64::from(b.data[i * 3 + c]) * dark * (1.0 - a);
-                let v = v * (1.0 - white) + 235.0 * white;
-                mm.data[i * 3 + c] = if d < 0.11 { [60, 220, 250][c] } else { v as u8 };
-            }
-        }
-        // the game's own icons: the map's filters all off, all on, or half of them there (a newer account)
-        if filters > 0 {
-            for p in &world.pins {
-                if !matches!(p.layer.as_str(), "teleports" | "ambers" | "misc" | "eggs") && !p.kind_is_chest(&world) { continue; }
-                let (px, py) = (210.0 + (f64::from(p.x) - at.0) * zoom * 2.0, 210.0 + (f64::from(p.y) - at.1) * zoom * 2.0);
-                if (px - 210.0).hypot(py - 210.0) > 185.0 || (filters == 2 && p.key.len() % 2 == 0) { continue; }
-                let Some(icon) = world.icons.get(p.icon).and_then(Option::as_ref) else { continue };
-                let k = 46.0 / f64::from(icon.width().max(icon.height()));
-                let got = (p.x as usize + p.y as usize) % 5 != 0;
-                for y in -23i32..23 { for x in -23i32..23 {
-                    let (ix, iy) = (((f64::from(x) + 23.0) / k) as u32, ((f64::from(y) + 23.0) / k) as u32);
-                    let (tx, ty) = (px as i32 + x, py as i32 + y);
-                    if ix >= icon.width() || iy >= icon.height() || !(0..420).contains(&tx) || !(0..420).contains(&ty) { continue; }
-                    let i = (ty * 420 + tx) as usize * 3;
-                    let q = icon.pixel(ix, iy).unwrap();
-                    let a = f64::from(q.alpha()) / 255.0 * if got { 0.6 } else { 1.0 };
-                    for (c, v) in [q.blue(), q.green(), q.red()].into_iter().enumerate() {
-                        // what is collected is drawn pale
-                        let v = if got { 225.0 } else { f64::from(v) / (f64::from(q.alpha()) / 255.0).max(0.01) };
-                        mm.data[i + c] = (f64::from(mm.data[i + c]) * (1.0 - a) + v.min(255.0) * a) as u8;
-                    }
-                    // with a green tick at its corner
-                    if got && (x - 12).pow(2) + (y - 12).pow(2) < 80 {
-                        mm.data[i..i + 3].copy_from_slice(&[60, 220, 150]);
-                    }
-                } }
-            }
-        }
-        mm
-    }
-
-    /// By hand: a ride across a world, 30 pictures a second: how far off the place is, how it shakes and whether it is lost.
-    #[test]
-    #[ignore]
-    fn rides() {
-        let var = |k: &str| std::env::var(k).unwrap();
-        let world = world::load(Path::new(&var("OW_DATA")), &world::REGIONS[var("OW_WORLD").parse::<usize>().unwrap()], &|_| {}).unwrap();
-        let behind: Vec<Mat> = std::fs::read_dir(var("OW_PICTURES")).unwrap().flatten().filter_map(|e| image::open(e.path()).ok()).map(|p| { let p = p.to_rgb8(); Mat { w: p.width() as usize, h: p.height() as usize, c: 3, data: p.pixels().flat_map(|q| [q[2], q[1], q[0]]).collect() } }).filter(|m| m.w > 400 && m.h > 400).collect();
-        let count: usize = var("OW_COUNT").parse().unwrap();
-        for n in 0..count {
-            let mut seed = n as u64 * 0x9E37_79B9_7F4A_7C15 + 777;
-            let mut rnd = || { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; (seed >> 11) as f64 / (1u64 << 53) as f64 };
-            let pin = &world.pins[(rnd() * world.pins.len() as f64) as usize];
-            let mut at = (f64::from(pin.x).clamp(200.0, world.art.w as f64 - 200.0), f64::from(pin.y).clamp(200.0, world.art.h as f64 - 200.0));
-            let (night, thick, filters, mut way) = (rnd(), 0.70 + 0.2 * rnd(), n % 3, rnd() * 360.0);
-            // standing, walking (5 m a second), riding (18)
-            let speed = [0.0, 5.0, 18.0][n % 3] * world.region.metre;
-            let zoom = world.region.zooms[0];
-            let t0 = Instant::now();
-            let mut track = Track::default();
-            track.set(at, t0, 0.8, zoom);
-            let (mut glide_errors, mut shakes, mut lost, mut last) = (vec![], vec![], 0, None::<(P2, P2)>);
-            let b = &behind[n % behind.len()];
-            let (fx, fy) = ((rnd() * (b.w - 320) as f64) as usize, (rnd() * (b.h - 320) as f64) as usize);
-            for k in 1..=300usize {
-                let when = t0 + Duration::from_millis(33 * k as u64);
-                way += (rnd() - 0.5) * 8.0;
-                let (s, c) = way.to_radians().sin_cos();
-                at = ((at.0 + s * speed * 0.033).clamp(130.0, world.art.w as f64 - 130.0), (at.1 - c * speed * 0.033).clamp(130.0, world.art.h as f64 - 130.0));
-                let mm = drawn(&world, at, zoom, (b, (fx + k % 60, fy + (k / 3) % 60)), night, thick, way.rem_euclid(360.0), filters);
-                let look = Look::new(&mm, 2.0, zoom, Some(way.rem_euclid(360.0)));
-                match track.step(&look, &world, when) {
-                    Some(p) => {
-                        let off = (p.0 - at.0, p.1 - at.1);
-                        glide_errors.push(off.0.hypot(off.1) / world.region.metre);
-                        if let Some((l, _)) = last { let l: P2 = l; shakes.push((off.0 - l.0).hypot(off.1 - l.1) / world.region.metre); }
-                        last = Some((off, p));
-                    }
-                    None => lost += 1,
-                }
-            }
-            glide_errors.sort_by(f64::total_cmp);
-            shakes.sort_by(f64::total_cmp);
-            let q = |v: &Vec<f64>, p: f64| if v.is_empty() { -1.0 } else { v[((v.len() - 1) as f64 * p) as usize] };
-            println!("ride {n} {} filters {filters} night {night:.1}: off by {:.2} m usually, {:.2} m at worst; shakes {:.3} m usually, {:.2} m at worst; not read {lost} of 300", ["standing", "walking", "riding"][n % 3], q(&glide_errors, 0.5), q(&glide_errors, 1.0), q(&shakes, 0.5), q(&shakes, 0.99));
-        }
-    }
-
-    /// By hand: places all over a world, each drawn as the game draws its minimap (see-through, darker and bluer at night,
-    /// faded at the rim, with the cone, the arrow and scenery behind it from `OW_PICTURES`), then looked for. What matters is
-    /// that none is found wrong. `OW_WORLD`, `OW_COUNT`.
-    #[test]
-    #[ignore]
-    fn whole_world() {
-        use alogs_sanctum::cv::{Interp, resize};
-        let var = |k: &str| std::env::var(k).unwrap();
-        let world = Arc::new(world::load(Path::new(&var("OW_DATA")), &world::REGIONS[var("OW_WORLD").parse::<usize>().unwrap()], &|_| {}).unwrap());
-        let behind: Arc<Vec<Mat>> = Arc::new(std::fs::read_dir(var("OW_PICTURES")).unwrap().flatten().filter_map(|e| image::open(e.path()).ok()).map(|p| { let p = p.to_rgb8(); Mat { w: p.width() as usize, h: p.height() as usize, c: 3, data: p.pixels().flat_map(|q| [q[2], q[1], q[0]]).collect() } }).filter(|m| m.w > 400 && m.h > 400).collect());
-        let count: usize = var("OW_COUNT").parse().unwrap();
-        let next = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let all = Arc::new(Mutex::new(vec![]));
-        let kinds = Arc::new(Mutex::new(vec![]));
-        std::thread::scope(|sc| for _ in 0..6 {
-            let (world, behind, next, all, kinds) = (world.clone(), behind.clone(), next.clone(), all.clone(), kinds.clone());
-            sc.spawn(move || {
-                below_normal();
-                loop {
-                    let n = next.fetch_add(1, Ordering::Relaxed);
-                    if n >= count { break; }
-                    let mut seed = n as u64 * 0x9E37_79B9_7F4A_7C15 + 12345;
-                    let mut rnd = || { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; (seed >> 11) as f64 / (1u64 << 53) as f64 };
-                    // on land or the shore: a pin near it
-                    let pin = &world.pins[(rnd() * world.pins.len() as f64) as usize];
-                    let at = (f64::from(pin.x) + rnd() * 120.0 - 60.0, f64::from(pin.y) + rnd() * 120.0 - 60.0);
-                    let zoom = world.region.zooms[usize::from(rnd() < 0.15)];
-                    let side = (210.0 / zoom).round() as usize;
-                    let (x, y) = (at.0 - side as f64 / 2.0, at.1 - side as f64 / 2.0);
-                    if x < 2.0 || y < 2.0 || x as usize + side + 2 > world.art.w || y as usize + side + 2 > world.art.h { continue; }
-                    let at = (x.floor() + side as f64 / 2.0, y.floor() + side as f64 / 2.0);
-                    let b = &behind[(rnd() * behind.len() as f64) as usize];
-                    let from = ((rnd() * (b.w - 300) as f64) as usize, (rnd() * (b.h - 300) as f64) as usize);
-                    let night = rnd();
-                    let thick = 0.70 + 0.2 * rnd();
-                    let cone = rnd() * 360.0;
-                    let filters = n % 3;
-                    let mm = drawn(&world, at, zoom, (b, from), night, thick, cone, filters);
-                    let f = find(&mm, 2.0, Some(cone), &world);
-                    let off = f.map_or(9999.0, |f| (f.0.at.0 - at.0).hypot(f.0.at.1 - at.1));
-                    let mut all = all.lock().unwrap();
-                    all.push((at, zoom, f, off));
-                    kinds.lock().unwrap().push((filters, night > 0.5));
-                }
-            });
-        });
-        let all = all.lock().unwrap();
-        let sure = |a: &(P2, f64, Option<(Found, f64)>, f64)| a.2.is_some_and(|f| f.0.sure());
-        let right = all.iter().filter(|a| sure(a) && a.3 < 6.0).count();
-        let mut wrong: Vec<_> = all.iter().filter(|a| sure(a) && a.3 >= 6.0).collect();
-        wrong.sort_by(|a, b| b.2.unwrap().0.score.total_cmp(&a.2.unwrap().0.score));
-        let best = all.iter().filter(|a| !sure(a) && a.3 < 6.0).count();
-        println!("{}: {} places, {right} right, {} WRONG, {} not sure ({best} of them the right place)", world.region.name, all.len(), wrong.len(), all.len() - right - wrong.len());
-        let kinds = kinds.lock().unwrap();
-        for (name, of) in [("filters off", 0usize), ("filters on", 1), ("half on", 2), ("day", 3), ("night", 4), ("usual zoom", 5), ("close-up", 6)] {
-            let mine: Vec<_> = all.iter().zip(kinds.iter()).filter(|(a, k)| match of { 0..=2 => k.0 == of, 3 => !k.1, 4 => k.1, 5 => a.1 == world.region.zooms[0], _ => a.1 != world.region.zooms[0] }).map(|(a, _)| a).collect();
-            println!("  {name}: {} places, {} right, {} WRONG, best is right {}", mine.len(), mine.iter().filter(|a| sure(a) && a.3 < 6.0).count(), mine.iter().filter(|a| sure(a) && a.3 >= 6.0).count(), mine.iter().filter(|a| a.3 < 6.0).count());
-        }
-        for w in wrong.iter().take(12) { let f = w.2.unwrap().0; println!("  wrong at ({:.0},{:.0}) x{} said ({:.0},{:.0}) x{} score {:.2}/{:.2} lines {:.2} colours {:.2}", w.0.0, w.0.1, w.1, f.at.0, f.at.1, w.2.unwrap().1, f.score, f.second, f.lines, f.colours); }
-        if let Ok(to) = std::env::var("OW_CSV") {
-            let rows: String = all.iter().filter_map(|a| a.2.map(|f| format!("{:.3},{:.3},{:.3},{:.3},{:.1}\n", f.0.score, f.0.second, f.0.lines, f.0.colours, a.3))).collect();
-            std::fs::write(to, rows).unwrap();
-        }
-    }
-
-    /// By hand: kept minimap pictures (`OW_MM`, split by ;) looked for on `OW_WORLD`.
-    #[test]
-    #[ignore]
-    fn kept() {
-        let var = |k: &str| std::env::var(k).unwrap();
-        let world = world::load(Path::new(&var("OW_DATA")), &world::REGIONS[var("OW_WORLD").parse::<usize>().unwrap()], &|_| {}).unwrap();
-        for file in var("OW_MM").split(';') {
-            let mm = vision::imread(Path::new(file)).unwrap();
-            let t = Instant::now();
-            let f = find(&mm, 2.0, vision::from_view_cone(&mm, 2.0).0, &world);
-            println!("{} {:?} {} ms, in the game {:?}", file.rsplit('/').next().unwrap(), f.map(|f| (f.0.at, f.0.score, f.0.second, f.0.lines, f.0.colours, f.1, f.0.sure())), t.elapsed().as_millis(), f.map(|f| world.region.to_game(f.0.at)));
-        }
-    }
-
     /// By hand, with the game open: what the minimap shows and what the map draws there, side by side (`OW_DATA`,
     /// `OW_OUT`: folders, `OW_WORLD`: which of REGIONS).
     #[test]
@@ -916,7 +557,7 @@ mod live {
         let (wx, wy, ww, wh) = crate::mapcoord::part((w, h), ui);
         let words = whole.roi(wx as usize, wy as usize, ww as usize, wh as usize);
         println!("the game's map says {:?}", crate::mapcoord::read(&alogs_sanctum::ocr::OcrService::new(Some("en-US")), &words, ui));
-        let found = find(&mm, ui, vision::from_view_cone(&mm, ui).0, &world);
+        let found = crate::track::find(&mm, ui, place::camera(&mm, None), &world, &Default::default());
         println!("client {:?} ui {ui} found {found:?} in the game {:?}", game.client, found.map(|f| world.region.to_game(f.0.at)));
         if let Some((f, _)) = found {
             // the art there at the minimap's own scale

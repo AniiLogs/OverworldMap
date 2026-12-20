@@ -13,6 +13,7 @@ alogs-capture = { git = "https://github.com/AniiLogs/aLogs", rev = "087a6ddb8a32
 alogs-gamedata = { git = "https://github.com/AniiLogs/aLogs", rev = "087a6ddb8a321507cfe55fd3efa6fcb6b0af61cc" }   # where the game is installed
 alogs-gamelog = { git = "https://github.com/AniiLogs/aLogs", rev = "087a6ddb8a321507cfe55fd3efa6fcb6b0af61cc" }
 image = { version = "0.25", default-features = false, features = ["png", "webp"] }
+rustfft = "6"
 ruzstd = "0.8"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

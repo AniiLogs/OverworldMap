@@ -647,6 +647,7 @@ dependencies = [
  "alogs-gamelog",
  "alogs-sanctum",
  "image",
+ "rustfft",
  "ruzstd",
  "serde",
  "serde_json",
