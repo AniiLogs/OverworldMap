@@ -7,8 +7,9 @@ Plains, Whisperwake Isles and Astra.
 > Unofficial fan tool, not affiliated with or endorsed by Pawprint Studio. Map art and icons come from the game and
 > belong to their owners.
 
-**Install:** aLogs › General Settings › Plug-ins › Overworld Map › Install. Its switch is in aLogs' sidebar, its options in
-General Settings › Overworld Map (size, place, zoom, shape, turning, pins, frames a second).
+**Install:** aLogs › General Settings › Plug-ins › Overworld Map › Install. Its switch is in aLogs' sidebar, its options on its own
+page there, under Settings. Move the map shows it over the game to be dragged; in the game it can be dragged any time the
+cursor shows (Alt). Scroll on it to zoom, Shift and scroll to resize it.
 
 ## Collecting
 
@@ -20,7 +21,7 @@ here are marked on the site for the character you play, and the other way round 
 
 ## What it reads, writes and sends
 
-- **Reads:** the minimap, in the picture of the game aLogs already takes (its shared capture), and the game's own text log,
+- **Reads:** the minimap, and the coordinates on the game's full map when it is open (the map is put right by them), in the picture of the game aLogs already takes (its shared capture), and the game's own text log,
   to know when you change worlds. Never the game's memory or network traffic, and it never presses anything. While you are
   collecting, it watches its two keys (only with the map following you in the game).
 - **Reads, while you collect:** the ground in the game's installed files (`AssetsExtra\Voxel`), to lead you around cliffs and
@@ -38,6 +39,7 @@ Pins show where things can be, not which of them are there right now: a picture 
 
 | Part | Does | Shares |
 | --- | --- | --- |
+| `mapcoord.rs` | the coordinates the game's full map shows | Windows' text reader, through Sanctum Helper |
 | `follow.rs` | 30 pictures of the minimap a second, the world, the arrow | aLogs' shared capture and log reader; Sanctum Helper's arrow and cone reader |
 | `place.rs` | the place on the map: about 0.6 ms when following, 0.1 to 0.2 s for a search of a whole world | Sanctum Helper's picture library |
 | `route.rs` | collecting: a short way through the nearest (nearest next, then shortened), what is done | |

@@ -6,7 +6,7 @@ use crate::follow::{Seen, Shared, below_normal};
 use crate::route::Shown;
 use crate::settings::Settings;
 use crate::world::World;
-use alogs_capture::layered::{self, Layered};
+use alogs_capture::layered::{self, Layered, Mouse};
 use alogs_sanctum::cv::Mat;
 use alogs_sanctum::overlay::text;
 use alogs_sanctum::vision::{P2, ui_scale};
@@ -19,7 +19,7 @@ use tiny_skia::{Color, FillRule, FilterQuality, GradientStop, Mask, Paint, PathB
 
 /// How fast the shown place closes in on the read one: a critically damped spring (no overshoot, no sudden change of
 /// speed), the motion Genshin-helper's radar has (github.com/tuanminh26596/Genshin-helper, MIT).
-const SPRING: f64 = 18.0;
+const SPRING: f64 = 14.0;
 /// Further than this (map pixels) is a teleport: shown at once.
 const JUMP: f64 = 60.0;
 /// The place read is this old at most when it is carried on along the player's speed.
@@ -350,7 +350,7 @@ fn marks(to: &mut PixmapMut, look: &Look, ui: f32, turn: f64, heading: Option<f6
 
 /// A whole frame as it goes on the screen.
 #[cfg(test)]
-fn picture(world: &World, s: &Settings, client: (i32, i32, i32, i32), at: P2, heading: Option<f64>, camera: Option<f64>, route: &Shown) -> Option<Pixmap> {
+pub(crate) fn picture(world: &World, s: &Settings, client: (i32, i32, i32, i32), at: P2, heading: Option<f64>, camera: Option<f64>, route: &Shown) -> Option<Pixmap> {
     let look = Look::new(s, world, client, route.version);
     let sheet = Sheet::make(world, look.clone(), at, &route.hidden);
     let mask = shape(look.side, s.shape != "square");
@@ -504,9 +504,122 @@ pub struct Drawn {
     pub shown: bool,
 }
 
-pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Shown>>, drawn: Arc<Mutex<Drawn>>) {
+/// The mouse on the map: dragged it moves, the wheel zooms, Shift and the wheel make it bigger or smaller. In the game
+/// only while the cursor shows (Alt), and everywhere while the page has it unlocked to be placed.
+#[derive(Default)]
+struct Hand {
+    /// Where on the map it was taken hold of.
+    held: Option<(i32, i32)>,
+    /// Changed, and not in the file yet, since.
+    changed: Option<Instant>,
+    through: Option<bool>,
+}
+
+impl Hand {
+    /// `spot`: where the map is now and its side, when it shows. What changed is in `s` at once and in the file once the
+    /// hand rests.
+    fn step(&mut self, win: &Layered, s: &mut Settings, client: (i32, i32, i32, i32), spot: Option<(i32, i32, i32)>, save: &dyn Fn(&Settings)) {
+        let reach = spot.is_some_and(|(x, y, side)| cursor().is_some_and(|(cx, cy)| (x..x + side).contains(&cx) && (y..y + side).contains(&cy)));
+        let through = self.held.is_none() && !reach;
+        if self.through != Some(through) {
+            win.click_through(through);
+            self.through = Some(through);
+        }
+        for (hwnd, what, x, y) in layered::take_events() {
+            let (true, Some((sx, sy, side))) = (hwnd == win.hwnd, spot) else { continue };
+            match what {
+                Mouse::Down => self.held = Some((x - sx, y - sy)),
+                Mouse::Move if self.held.is_some() => {
+                    let (hx, hy) = self.held.unwrap();
+                    let share = |at: i32, from: i32, all: i32| (f64::from(at - from) / f64::from((all - side).max(1)) * 100.0).clamp(0.0, 100.0);
+                    (s.x, s.y) = (share(x - hx, client.0, client.2), share(y - hy, client.1, client.3));
+                    self.changed = Some(Instant::now());
+                }
+                Mouse::Up => self.held = None,
+                Mouse::WheelUp | Mouse::WheelDown => {
+                    let up = what == Mouse::WheelUp;
+                    if shift() {
+                        let (size, by) = (s.size, if up { 20.0 } else { -20.0 });
+                        s.size = (size + by).clamp(120.0, 640.0);
+                        // about its middle
+                        let grown = f64::from(side) * (s.size / size - 1.0);
+                        for (v, all) in [(&mut s.x, client.2), (&mut s.y, client.3)] {
+                            let at = *v / 100.0 * f64::from(all - side) - grown / 2.0;
+                            *v = (at / (f64::from(all - side) - grown).max(1.0) * 100.0).clamp(0.0, 100.0);
+                        }
+                    } else {
+                        s.zoom = (s.zoom * if up { 1.15 } else { 1.0 / 1.15 }).clamp(0.3, 4.0);
+                    }
+                    self.changed = Some(Instant::now());
+                }
+                _ => {}
+            }
+        }
+        if self.held.is_none() && self.changed.is_some_and(|t| t.elapsed() > Duration::from_millis(400)) {
+            self.changed = None;
+            save(s);
+        }
+    }
+}
+
+/// Where the map's corner goes: its place in percent of the room there is.
+fn place_of(s: &Settings, client: (i32, i32, i32, i32), side: usize, high: usize) -> (i32, i32) {
+    let room = |all: i32| f64::from((all - side as i32).max(0));
+    let x = client.0 + (s.x / 100.0 * room(client.2)).round() as i32;
+    (x, client.1 + ((s.y / 100.0 * room(client.3)).round() as i32).min((client.3 - high as i32).max(0)))
+}
+
+/// Where the cursor is, while it shows.
+fn cursor() -> Option<(i32, i32)> {
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{CURSOR_SHOWING, CURSORINFO, GetCursorInfo};
+        let mut c: CURSORINFO = std::mem::zeroed();
+        c.cbSize = size_of::<CURSORINFO>() as u32;
+        return (GetCursorInfo(&mut c) != 0 && c.flags & CURSOR_SHOWING != 0).then_some((c.ptScreenPos.x, c.ptScreenPos.y));
+    }
+    #[cfg(not(windows))]
+    None
+}
+
+fn shift() -> bool {
+    #[cfg(windows)]
+    unsafe {
+        return windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(0x10) < 0;
+    }
+    #[cfg(not(windows))]
+    false
+}
+
+/// The map to place by hand where there is none to show (no world yet, or aLogs in front): its shape, with the words.
+fn example(s: &Settings, side: usize, mask: &[u8], ui: f32, out: &mut [u8]) {
+    for (i, (p, &m)) in out.chunks_exact_mut(4).zip(mask).enumerate() {
+        let (x, y) = (i % side, i / side);
+        let line = x % (side / 6) < 2 || y % (side / 6) < 2;
+        let c = if line { [62, 92, 78] } else { [44, 68, 58] };
+        let m = u32::from(m);
+        p.copy_from_slice(&[(c[0] * m / 255) as u8, (c[1] * m / 255) as u8, (c[2] * m / 255) as u8, m as u8]);
+    }
+    if let Some(mut to) = PixmapMut::from_bytes(out, side as u32, side as u32) {
+        let look = Look { scene: 0, side, scale: 1.0, pin: 0.0, settings: s.clone(), route: 0 };
+        marks(&mut to, &look, ui, 0.0, Some(0.0), None);
+    }
+    let high = (26.0 * ui) as usize;
+    for (i, words) in ["Drag to move", "Scroll: zoom", "Shift + scroll: size"].into_iter().enumerate() {
+        let top = side * 62 / 100 + i * high;
+        if top + high < side
+            && let Some(mut to) = PixmapMut::from_bytes(&mut out[top * side * 4..(top + high) * side * 4], side as u32, high as u32)
+        {
+            label(&mut to, ui, words);
+        }
+    }
+}
+
+pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Shown>>, drawn: Arc<Mutex<Drawn>>, save: impl Fn(&Settings)) {
     let Some(win) = Layered::new() else { return };
     win.click_through(true);
+    let mut hand = Hand::default();
+    let mut placing = false;
     let mut excluded = None;
     let mut glide = Glide::default();
     let mut sheet: Option<Sheet> = None;
@@ -531,6 +644,12 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
             *drawn.lock().unwrap() = Drawn { fps: (f64::from(frames) / t).round() as u32, ms, shown: !parked };
             (since, frames, spent) = (now, 0, Duration::ZERO);
         }
+        let (window, unlocked) = (*sh.window.lock().unwrap(), sh.placing.load(Ordering::Relaxed));
+        if let Some(client) = window {
+            let mut s = settings.lock().unwrap();
+            let side = (s.size * ui_scale(client.2.max(1) as usize, client.3.max(1) as usize)).round() as i32;
+            hand.step(&win, &mut s, client, (!parked).then_some((spot.0, spot.1, side)), &save);
+        }
         let s = settings.lock().unwrap().clone();
         let seen = sh.seen.lock().unwrap().clone();
         // the copy of the screen other readers use must not have this map in it; a window's own picture never does
@@ -541,6 +660,28 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
         }
         let mut moved = glide.step(&seen, now, dt);
         let (Some(client), Some(world), Some(at), true) = (seen.client, &seen.world, glide.at, s.show) else {
+            if let (true, Some(client)) = (unlocked, window) {
+                let ui = ui_scale(client.2.max(1) as usize, client.3.max(1) as usize);
+                let side = (s.size * ui).round().clamp(80.0, 1600.0) as usize;
+                let circle = s.shape != "square";
+                let (x, y) = place_of(&s, client, side, side);
+                let new = (mask.0, mask.1) != (side, circle);
+                if new {
+                    mask = (side, circle, shape(side, circle));
+                }
+                if new || parked || !placing || spot != (x, y) {
+                    out.clear();
+                    out.resize(side * side * 4, 0);
+                    example(&s, side, &mask.2, ui as f32, &mut out);
+                    win.show_premultiplied(&out, side as i32, side as i32, x, y);
+                    win.set_alpha(235);
+                    (alpha, parked, placing, spot) = (235, false, true, (x, y));
+                }
+                std::thread::sleep(Duration::from_millis(10));
+                next = Instant::now();
+                continue;
+            }
+            placing = false;
             if !parked {
                 win.park();
                 parked = true;
@@ -554,6 +695,9 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
             next = Instant::now();
             continue;
         };
+        if std::mem::take(&mut placing) {
+            moved = true;
+        }
         let way = route.lock().unwrap().clone();
         if way != was {
             was.clone_from(&way);
@@ -588,8 +732,7 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
             }
             // the words' room hangs under the map: the map itself stays where it is, unless it would push them off
             let high = look.side + strip(&way, ui_scale(client.2.max(1) as usize, client.3.max(1) as usize));
-            let x = client.0 + ((s.x / 100.0) * f64::from(client.2 - look.side as i32).max(0.0)) as i32;
-            let y = client.1 + (((s.y / 100.0) * f64::from(client.3 - look.side as i32).max(0.0)) as i32).min((client.3 - high as i32).max(0));
+            let (x, y) = place_of(&s, client, look.side, high);
             if moved || parked || spot != (x, y) {
                 let t0 = Instant::now();
                 out.resize(look.side * high * 4, 0);
@@ -628,6 +771,22 @@ mod tests {
         }
         assert_eq!(way(10.0, 350.0), 20.0);
         assert_eq!(way(350.0, 10.0), -20.0);
+    }
+
+    #[test]
+    fn the_map_keeps_its_place_on_every_screen() {
+        let s = Settings::default();
+        // under the quest text on the left, the same share of a 1080p, 1440p and 4K screen
+        for (w, h) in [(1920, 1080), (2560, 1440), (3840, 2160)] {
+            let k = f64::from(h) / 1080.0;
+            let side = (s.size * ui_scale(w as usize, h as usize)).round() as usize;
+            let (x, y) = place_of(&s, (0, 0, w, h), side, side);
+            assert!((f64::from(x) / k - 48.0).abs() < 1.5 && (f64::from(y) / k - 509.0).abs() < 1.5 && (side as f64 / k - 320.0).abs() < 1.0, "{w}x{h}: {x} {y} {side}");
+        }
+        // an ultrawide: still at the left edge, and whole
+        let side = (s.size * ui_scale(3440, 1440)).round() as usize;
+        let (x, y) = place_of(&s, (0, 0, 3440, 1440), side, side + 40);
+        assert!((0..120).contains(&x) && y + side as i32 + 40 <= 1440);
     }
 
     fn sheet(turn: bool) -> Sheet {

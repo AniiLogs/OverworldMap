@@ -7,6 +7,7 @@
 mod draw;
 mod follow;
 mod ground;
+mod mapcoord;
 mod place;
 mod route;
 mod settings;
@@ -52,7 +53,8 @@ fn main() {
     };
     let drawer = try_for.is_none().then(|| {
         let (sh, s, w, d) = (shared.clone(), settings.clone(), way.clone(), drawn.clone());
-        std::thread::spawn(move || draw::run(sh, s, w, d))
+        let data = data.clone();
+        std::thread::spawn(move || draw::run(sh, s, w, d, |s| { let _ = settings::keep_hand(&data, s); }))
     });
     let pressed = Arc::new(Pressed::default());
     {
@@ -64,6 +66,7 @@ fn main() {
     let mut route = route::Route::new(route::Done::open(data.join("done.json")));
 
     let begun = Instant::now();
+    let mut placing: Option<Instant> = None;
     let mut said = Instant::now() - Duration::from_secs(1);
     loop {
         if parent.is_some_and(|p| !process_alive(p)) || try_for.is_some_and(|t| begun.elapsed() > t) || follower.is_finished() {
@@ -73,6 +76,16 @@ fn main() {
         if asked.iter().any(|c| c["command"] == "quit") {
             break;
         }
+        for c in &asked {
+            match c["command"].as_str() {
+                // unlocked for a while only: the page says so again while it is open
+                Some("place") => placing = Some(Instant::now()),
+                Some("place-done") => placing = None,
+                _ => {}
+            }
+        }
+        placing = placing.filter(|t| t.elapsed() < Duration::from_secs(8));
+        shared.placing.store(placing.is_some(), Ordering::Relaxed);
         if file.reload() {
             *settings.lock().unwrap() = file.now.clone();
         }
@@ -141,6 +154,7 @@ fn status(sh: &follow::Shared, d: &draw::Drawn, s: &settings::Settings) -> Value
         "loading": r.loading, "error": r.error,
         "score": (r.score * 100.0).round() / 100.0,
         "looks": r.looks, "places": r.places, "look_ms": r.look_ms, "place_ms": r.place_ms,
+        "said": r.said, "at": r.at,
         "shown": d.shown, "fps": d.fps, "frame_ms": d.ms, "on": s.show,
     })
 }

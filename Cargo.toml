@@ -8,7 +8,7 @@ license = "MIT"
 # The work is shared, not copied: Sanctum Helper's picture library, minimap tracker, arrow reader and shared-capture
 # reader, and aLogs' overlay window and game log reader. One aLogs commit for both (the one Sanctum Helper pins).
 [dependencies]
-alogs-sanctum = { git = "https://github.com/AniiLogs/SanctumHelper", rev = "fd18d0c" }
+alogs-sanctum = { git = "https://github.com/AniiLogs/SanctumHelper", rev = "11f5fec" }
 alogs-capture = { git = "https://github.com/AniiLogs/aLogs", rev = "087a6ddb8a321507cfe55fd3efa6fcb6b0af61cc" }
 alogs-gamedata = { git = "https://github.com/AniiLogs/aLogs", rev = "087a6ddb8a321507cfe55fd3efa6fcb6b0af61cc" }   # where the game is installed
 alogs-gamelog = { git = "https://github.com/AniiLogs/aLogs", rev = "087a6ddb8a321507cfe55fd3efa6fcb6b0af61cc" }

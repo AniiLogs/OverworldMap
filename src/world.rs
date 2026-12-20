@@ -26,6 +26,9 @@ pub struct Region {
     /// y of 0, pixels a metre), from its scene_data.
     pub ground: &'static str,
     pub lies: (f64, f64, f64, f64),
+    /// How the minimap draws that art: screen pixels (at 1080p) a pixel, the usual one first and the one inside the
+    /// world's close-up areas (scene_data miniMapImageScale on the game's 2700-high interface, for this art's size).
+    pub zooms: [f64; 2],
 }
 
 impl Region {
@@ -39,10 +42,10 @@ impl Region {
 }
 
 pub const REGIONS: [Region; 3] = [
-    Region { scene: 3000, id: "country-of-time", name: "Breezy Plains", art: 1.0, metre: 1.5, ground: "Level_BW_CountryOfTime", lies: (2976.0, 1.5, 3072.0, 1.5) },
-    Region { scene: 3003, id: "whisperwake-isles", name: "Whisperwake Isles", art: 1.0, metre: 1.5, ground: "Level_BW_CountryOfTime_Water", lies: (2560.0, 1.5, 2560.0, 1.5) },
+    Region { scene: 3000, id: "country-of-time", name: "Breezy Plains", art: 1.0, metre: 1.5, ground: "Level_BW_CountryOfTime", lies: (2976.0, 1.5, 3072.0, 1.5), zooms: [1.2, 1.6] },
+    Region { scene: 3003, id: "whisperwake-isles", name: "Whisperwake Isles", art: 1.0, metre: 1.5, ground: "Level_BW_CountryOfTime_Water", lies: (2560.0, 1.5, 2560.0, 1.5), zooms: [1.2, 1.6] },
     Region { scene: 501, id: "astra", name: "Astra", art: 2.0 / 3.0, metre: 4.985 * 2.0 / 3.0, ground: "Level_BW_Ark",
-        lies: ((3840.0 - 49.349 * 4.98514) * 2.0 / 3.0, 4.98514 * 2.0 / 3.0, (665.0 + 1075.455 * 4.89812) * 2.0 / 3.0, 4.89812 * 2.0 / 3.0) },
+        lies: ((3840.0 - 49.349 * 4.98514) * 2.0 / 3.0, 4.98514 * 2.0 / 3.0, (665.0 + 1075.455 * 4.89812) * 2.0 / 3.0, 4.89812 * 2.0 / 3.0), zooms: [1.2, 0.48] },
 ];
 
 pub fn region(scene: i64) -> Option<&'static Region> {
@@ -67,6 +70,13 @@ pub struct Pin {
     pub height: Option<f32>,
 }
 
+#[cfg(test)]
+impl Pin {
+    pub fn kind_is_chest(&self, world: &World) -> bool {
+        world.kinds[self.kind].name.contains("Chest")
+    }
+}
+
 /// A kind of thing with pins: what a player can choose to collect.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Kind {
@@ -82,6 +92,8 @@ pub struct World {
     /// The art in colour, shared by the follower and the drawing: the one copy in memory.
     pub art: Arc<Mat>,
     pub small: crate::place::Small,
+    /// The art's lines, what the minimap is compared with (place.rs).
+    pub lines: Mat,
     pub pins: Vec<Pin>,
     pub icons: Vec<Option<tiny_skia::Pixmap>>,
     pub kinds: Vec<Kind>,
@@ -93,7 +105,7 @@ pub struct World {
 impl World {
     pub fn of(region: &'static Region, pins: Vec<Pin>, kinds: Vec<Kind>) -> World {
         let art = Arc::new(Mat::filled(64, 64, 3, 90));
-        World { region, small: crate::place::Small::new(&art), art, pins, icons: vec![], kinds, links: HashMap::new() }
+        World { region, small: crate::place::Small::new(&art), lines: crate::place::lines(&art, crate::place::BLUR), art, pins, icons: vec![], kinds, links: HashMap::new() }
     }
 }
 
@@ -319,7 +331,8 @@ fn open(home: &Path, region: &'static Region) -> Result<World, String> {
     let arts = MapArtCache::new(Arc::new(db));
     let art = arts.get(&layout, 0).ok_or("the kept map can't be read")?.bgr();
     let small = crate::place::Small::new(&art);
-    Ok(World { region, art, small, pins, icons, kinds, links })
+    let lines = crate::place::lines(&art, crate::place::BLUR);
+    Ok(World { region, art, small, lines, pins, icons, kinds, links })
 }
 
 #[cfg(test)]

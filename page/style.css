@@ -41,3 +41,9 @@ h3 { font-size: 12px; margin: 12px 0 2px; color: #8d93a7; font-weight: 600; }
 .buttons { display: flex; flex-wrap: wrap; gap: 8px; margin: 8px 0; }
 button.quiet, .key { background: #2c3040; }
 .key { justify-self: start; min-width: 90px; }
+.pick { display: inline-flex; gap: 4px; }
+.pick button { background: #2c3040; padding: 5px 14px; }
+.pick button[aria-pressed="true"] { background: #3a6ff7; }
+.tabs { display: flex; gap: 4px; margin: 0 0 12px; padding: 4px; border: 1px solid #2c3040; border-radius: 11px; width: max-content; max-width: 100%; }
+.tabs button { background: transparent; color: #8d93a7; padding: 6px 16px; }
+.tabs button[aria-selected="true"] { background: #3a6ff7; color: #fff; }

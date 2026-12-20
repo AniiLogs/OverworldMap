@@ -98,7 +98,7 @@ dependencies = [
 [[package]]
 name = "alogs-sanctum"
 version = "0.1.40"
-source = "git+https://github.com/AniiLogs/SanctumHelper?rev=fd18d0c#fd18d0ccf383a869c24f1e38954403d0f24d8acc"
+source = "git+https://github.com/AniiLogs/SanctumHelper?rev=11f5fec#11f5fecbc368c87509779ad1ac8dc4b0afe9e12c"
 dependencies = [
  "ab_glyph",
  "alogs-capture",

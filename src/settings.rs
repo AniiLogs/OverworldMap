@@ -53,8 +53,8 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Settings {
         Settings {
-            show: true, shape: "circle".into(), size: 260.0, x: 90.0, y: 45.0, zoom: 1.0, opacity: 0.95, turn: false, cone: true, fps: 60,
-            recordable: false, travel: true, lumin: true, eggs: true, explore: true, items: false, aniimo: false, pin_size: 22.0,
+            show: true, shape: "square".into(), size: 320.0, x: 3.0, y: 67.0, zoom: 0.5, opacity: 0.95, turn: false, cone: true, fps: 60,
+            recordable: false, travel: true, lumin: true, eggs: true, explore: true, items: false, aniimo: false, pin_size: 16.0,
             collecting: false, collect: vec![], way: true, walk: true, sync: true, key_done: 0xDD, key_skip: 0xDB,
         }
     }
@@ -64,12 +64,12 @@ impl Settings {
     /// Every number inside what the drawing can take, whatever the file says.
     fn checked(mut self) -> Settings {
         let c = |v: f64, lo: f64, hi: f64, d: f64| if v.is_finite() { v.clamp(lo, hi) } else { d };
-        self.size = c(self.size, 120.0, 640.0, 260.0);
-        self.x = c(self.x, 0.0, 100.0, 90.0);
-        self.y = c(self.y, 0.0, 100.0, 45.0);
-        self.zoom = c(self.zoom, 0.3, 4.0, 1.0);
+        self.size = c(self.size, 120.0, 640.0, 320.0);
+        self.x = c(self.x, 0.0, 100.0, 3.0);
+        self.y = c(self.y, 0.0, 100.0, 67.0);
+        self.zoom = c(self.zoom, 0.3, 4.0, 0.5);
         self.opacity = c(self.opacity, 0.2, 1.0, 0.95);
-        self.pin_size = c(self.pin_size, 10.0, 48.0, 22.0);
+        self.pin_size = c(self.pin_size, 10.0, 48.0, 16.0);
         self.fps = self.fps.clamp(15, 60);
         self.collect.truncate(300);
         // never a mouse button, and not one key for both
@@ -129,6 +129,21 @@ impl File {
     }
 }
 
+/// What was changed with the mouse on the map itself, put into the file beside everything else there (aLogs does the
+/// same with what the page saves).
+pub fn keep_hand(data: &Path, s: &Settings) -> std::io::Result<()> {
+    let path = data.join("settings.json");
+    let mut all = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(t.trim_start_matches('\u{feff}')).ok())
+        .and_then(|v| v.as_object().cloned()).unwrap_or_default();
+    let round = |v: f64, by: f64| serde_json::json!((v * by).round() / by);
+    for (key, value) in [("x", round(s.x, 10.0)), ("y", round(s.y, 10.0)), ("zoom", round(s.zoom, 100.0)), ("size", round(s.size, 1.0))] {
+        all.insert(key.into(), value);
+    }
+    let tmp = path.with_extension("hand.tmp");
+    std::fs::write(&tmp, serde_json::to_string_pretty(&all)?)?;
+    std::fs::rename(&tmp, &path)
+}
+
 /// One value the page got wrong doesn't lose the others: each is taken on its own.
 fn parse(text: &str) -> Option<Settings> {
     let file: serde_json::Value = serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()?;
@@ -150,7 +165,7 @@ mod tests {
     #[test]
     fn a_wrong_value_keeps_the_others() {
         let s = parse(r#"{"size": "big", "zoom": 99, "turn": true, "unknown": 1}"#).unwrap();
-        assert_eq!((s.size, s.zoom, s.turn), (260.0, 4.0, true));
+        assert_eq!((s.size, s.zoom, s.turn), (320.0, 4.0, true));
         assert_eq!(parse("{}").unwrap(), Settings::default());
         assert!(parse("{\"size\":").is_none());
         let s = parse(r#"{"key_done": 1, "key_skip": 219, "collect": ["eggs|Alpha Egg"]}"#).unwrap();
@@ -158,8 +173,19 @@ mod tests {
     }
 
     #[test]
+    fn the_hands_changes_leave_the_rest_of_the_file() {
+        let data = std::env::temp_dir().join(format!("overworld-hand-{}", std::process::id()));
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(data.join("settings.json"), r#"{"collect": ["eggs|Alpha Egg"], "x": 1}"#).unwrap();
+        keep_hand(&data, &Settings { x: 42.123, size: 400.0, ..Settings::default() }).unwrap();
+        let f = File::open(&data);
+        assert_eq!((f.now.x, f.now.size, f.now.collect.len()), (42.1, 400.0, 1));
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
     fn the_page_has_the_same_defaults() {
-        let page = include_str!("../page/settings.html");
+        let page = include_str!("../page/settings.js");
         let line = page.split("const DEFAULTS = ").nth(1).and_then(|t| t.split(";").next()).unwrap();
         let theirs: serde_json::Map<String, serde_json::Value> = serde_json::from_str(line).unwrap();
         let ours = serde_json::to_value(Settings::default()).unwrap();
@@ -167,7 +193,8 @@ mod tests {
         assert_eq!(parse(line).unwrap(), Settings::default());
         let main = include_str!("../page/index.html");
         for key in theirs.keys() {
-            assert!(page.contains(&format!("data-key=\"{key}\"")) || main.contains(&format!("keep({{ {key} }})")) || main.contains(&format!("save({{ {key}")), "{key} has no control");
+            // the place is dragged, and the three beside it have a control of their own
+            assert!(matches!(key.as_str(), "x" | "y" | "show" | "shape" | "size" | "zoom") || main.contains(&format!("data-key=\"{key}\"")) || main.contains(&format!("keep({{ {key} }})")) || main.contains(&format!("save({{ {key}")), "{key} has no control");
         }
     }
 }
