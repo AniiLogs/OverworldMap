@@ -57,11 +57,27 @@ More frames never mean more pictures of the game: the map glides between the pla
 The minimap is the map's art at 70% strength with an even veil over it, the same by day and night, in rain and in every
 world, and the white view cone on it is always the same picture. So the art's own colours are worked back from the minimap,
 the cone taken off, and you are where the art differs least: by about 2 grey levels of 255 at the right place in 4K, by 5 or
-more anywhere else. Over open sea or sky the game's minimap shows nothing to go by; the map hides there until it does.
+more anywhere else.
+
+A place counts only when it **holds**: the art must fit worse a few pixels away, whichever way, and no stretch of road or
+coast within 20 m may fit as well. That is what tells a right place from a wrong one (a wrong one fits no worse next door),
+and it is asked of every look while you are followed, not only when you are found. Where it fails, over open sea or sky
+and along a single straight edge, the game's minimap shows nothing to tell where you are, and the map hides until it
+does: a place is drawn for a fifth of a second after the picture it was read from and no longer. Fog, a quest's circle or
+a tracked path over part of the minimap: the whole map is then searched slice by slice of the minimap, so what is covered
+spoils its own slices only.
+
+The plug-in's `log.txt` (in its data folder, on your PC only) keeps numbers for looking into a wrong place afterwards:
+what each search of the whole map said, each jump of the place shown, and the coordinates of the game's own map (M)
+against the place it had, with a count of how often they were more than 6 m apart. Places in the game's metres; no
+names, nothing of your account, no pictures.
 
 `src/measure.rs` measures it by hand: `OW_DATA=<data folder> OW_WORLD=0 OW_COUNT=1000 cargo test --release whole_world -- --ignored
---nocapture` draws minimaps as the game does at places all over a world and looks for them, `rides` follows made-up rides with
-teleports, and `pictures` places real ones (`OW_PICTURES`). What matters most is that none is found wrong.
+--nocapture` draws minimaps as the game does at places all over a world and looks for them, `margins` does so with every
+third one from another world (which must never be found) and writes what each search said, for choosing the limits,
+`rides` follows made-up rides with teleports and counts what would be drawn, `nothing_to_see` says how much of each world
+shows nothing, and `pictures` places real ones (`OW_PICTURES`). `OW_SET` picks other places and rides: the limits were
+chosen on sets 0 to 2 and checked on set 9. What matters most is that none is found wrong.
 
 ## Building
 

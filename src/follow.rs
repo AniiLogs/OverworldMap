@@ -2,7 +2,7 @@
 //! the arrow from Sanctum Helper's reader, and their place on the map (place.rs). Thirty pictures a second; the drawing
 //! glides between them (draw.rs).
 
-use crate::place::{self, Found};
+use crate::place::{self, Fit, Found};
 use crate::track::{Answer, Track};
 use crate::world::{self, Region, World};
 use alogs_gamelog::{LogWatcher, SystemClock, scene_of};
@@ -21,10 +21,6 @@ use std::time::{Duration, Instant};
 const LOOK: Duration = Duration::from_millis(33);
 /// The minimap on a 1080p screen, as Sanctum Helper has it.
 const MINIMAP: RegionF = RegionF { x: 75.0, y: 32.0, w: 210.0, h: 210.0 };
-/// No place for this long: the map goes (a menu, a cutscene, a loading screen, or somewhere the map doesn't show).
-const GONE: Duration = Duration::from_millis(1500);
-/// ...but this long while the minimap shows and only can't be told apart (bare ground).
-const HELD: Duration = Duration::from_secs(6);
 
 /// What the drawing needs.
 #[derive(Clone, Default)]
@@ -164,6 +160,79 @@ fn said_at(world: &World, (x, z): P2) -> Option<P2> {
 /// (scene_data wholemapOffset, MapHelper.GetSceneOffset).
 const SHARED: P2 = (2048.0, -2048.0);
 
+/// A place of a world's art in the game's own metres, as its map writes them.
+fn metres(world: &World, p: P2) -> (i32, i32) {
+    let (x, z) = world.region.to_game(p);
+    let (x, z) = if world.region.scene == 3003 { (x + SHARED.0, z + SHARED.1) } else { (x, z) };
+    (x.round() as i32, z.round() as i32)
+}
+
+/// Numbers for looking into a wrong place afterwards, in the plug-in's own log.txt on this PC: what each search of the
+/// whole map said, each jump of the place shown, and the game's own map's coordinates against the place had. Places are in
+/// the game's metres; nothing of the player's account, name or pictures.
+#[derive(Default)]
+struct Trace {
+    /// The place shown last, and when.
+    last: Option<(P2, Instant)>,
+    told: Option<Instant>,
+    unsure: Option<Instant>,
+    /// How often the game's map said a place, and how often the place had was further off than APART.
+    maps: u32,
+    apart: u32,
+}
+
+/// The game's map and the place had differ by more than this many metres: counted (the map writes whole metres).
+const APART: f64 = 6.0;
+
+impl Trace {
+    fn write(line: String) {
+        alogs_sanctum::settings::log(&line);
+    }
+
+    fn at(world: &World, p: Option<P2>) -> String {
+        p.map_or("-".into(), |p| { let (x, z) = metres(world, p); format!("{x},{z}") })
+    }
+
+    /// A search of the whole map and what came of it; the unsure ones every other second at most.
+    fn searched(&mut self, world: &World, found: Option<(Found, f64)>, answer: Answer, had: Option<P2>, took: Duration, now: Instant) {
+        if !matches!(answer, Answer::Found) && self.unsure.replace(now).is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(2)) {
+            return;
+        }
+        let said = found.map_or("nothing".into(), |(f, zoom)| format!("at {} off {:.2} next {:.2} held {:.2} sure {} zoom {zoom}", Trace::at(world, Some(f.at)), f.off, f.next, f.held, u8::from(f.sure())));
+        Trace::write(format!("place search {} {answer:?} {said} had {} after {} ms", world.region.scene, Trace::at(world, had), took.as_millis()));
+    }
+
+    /// The place shown now: a line every ten seconds, and one for each jump further than anyone rides.
+    fn shown(&mut self, world: &World, place: Option<P2>, track: &Track, now: Instant) {
+        let Some(p) = place else { return };
+        if let Some((before, when)) = self.last {
+            let (gone, dt) = ((p.0 - before.0).hypot(p.1 - before.1), now.saturating_duration_since(when).as_secs_f64());
+            if gone > 8.0 + place::FASTEST * dt.min(5.0) {
+                Trace::write(format!("place jump {} from {} to {} by {:.0} m after {dt:.2} s", world.region.scene, Trace::at(world, Some(before)), Trace::at(world, Some(p)), gone / world.region.metre));
+            }
+        }
+        self.last = Some((p, now));
+        if self.told.is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(10)) {
+            self.told = Some(now);
+            Trace::write(format!("place shown {} at {} off {:.2} held {:.2} speed {:.1} m/s", world.region.scene, Trace::at(world, Some(p)), track.off, track.held(), track.speed.0.hypot(track.speed.1) / world.region.metre));
+        }
+    }
+
+    /// The game's own map said where the player is: against the place had, shown `age` ago.
+    fn map_said(&mut self, world: &World, said: P2, had: Option<P2>, age: Option<Duration>) {
+        self.maps += 1;
+        let apart = said_at(world, said).zip(had).map(|(s, h)| (s.0 - h.0).hypot(s.1 - h.1) / world.region.metre);
+        self.apart += u32::from(apart.is_some_and(|a| a > APART));
+        Trace::write(format!("place map {} says {:.0},{:.0} had {} shown {} s ago apart {} m; so far {} said, {} apart", world.region.scene, said.0, said.1, Trace::at(world, had),
+            age.map_or("-".into(), |a| format!("{:.1}", a.as_secs_f64())), apart.map_or("-".into(), |a| format!("{a:.0}")), self.maps, self.apart));
+    }
+
+    /// What the minimap made of the place the map said, once it showed again.
+    fn map_checked(world: &World, said: P2, what: &str, fit: Option<Fit>) {
+        Trace::write(format!("place map {} said {:.0},{:.0}: {what}{}", world.region.scene, said.0, said.1, fit.map_or(String::new(), |f| format!(", the minimap there at {} off {:.2} held {:.2}", Trace::at(world, Some(f.at)), f.off, f.held))));
+    }
+}
+
 /// Which worlds to look for the player in: the one the log names, else (the shared world's spaces have no number) all
 /// of them, the last one found first.
 fn candidates(space: Option<&str>, instance: bool, found: Option<&'static Region>) -> Vec<&'static Region> {
@@ -190,6 +259,7 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
     let mut map = Map::None;
     let mut found_in: Option<&'static Region> = None;
     let mut track = Track::default();
+    let mut trace = Trace::default();
     let mut search: Option<(i64, Instant, JoinHandle<Option<(Found, f64)>>)> = None;
     // what the game's own map said last (mapcoord.rs), being read, and when it was last looked at
     let mut said: Option<(P2, Instant)> = None;
@@ -273,7 +343,7 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
         };
         let world = world.clone();
         let Some((mm, ui, at)) = minimap(&game) else {
-            if track.last.is_none_or(|t| t.elapsed() > GONE) {
+            if !track.shows(false, Instant::now()) {
                 hide(&sh);
                 note(&sh, |r| r.state = "no_picture");
             }
@@ -289,6 +359,7 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
         {
             said = Some((at, Instant::now()));
             note(&sh, |r| r.said = Some(at));
+            trace.map_said(&world, at, track.at, track.shown_ago(Instant::now()));
         }
         if !arrow && reading.is_none() && read_at.elapsed() > Duration::from_millis(900) {
             read_at = Instant::now();
@@ -308,6 +379,7 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
                 said = None;
             } else if let Some((fit, zoom)) = said_at(&world, at_said).and_then(|p| track.checked(&mm, ui, cone, &world, p)) {
                 let p = fit.at;
+                Trace::map_checked(&world, at_said, if track.at.is_some_and(|t| (t.0 - p.0).hypot(t.1 - p.1) <= 20.0) { "the place had is right" } else { "the minimap agrees with the map, the place is set there" }, Some(fit));
                 // the map was right: from here on, whatever was followed before
                 if track.at.is_none_or(|t| (t.0 - p.0).hypot(t.1 - p.1) > 20.0) || !track.going(t1) {
                     track.set(p, at, t1, zoom);
@@ -318,15 +390,20 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
                 // the minimap can't say yes or no here (bare ground): the map is taken at its word, as the player asked
                 // for it. Followed for sure somewhere else meanwhile, it was a spot selected on the map.
                 track.set(p, at, t1, place::DRAWN);
+                Trace::map_checked(&world, at_said, "the minimap can't tell, taken at its word", None);
                 (misses, found_in, search, said) = (0, Some(world.region), None, None);
             } else if when.elapsed() > Duration::from_secs(8) {
+                Trace::map_checked(&world, at_said, "not what the minimap shows (a spot selected on the map, or the place followed is right)", None);
                 said = None;
             }
         }
         let mut place = None;
         if let Some((s, taken, h)) = search.take_if(|s| s.2.is_finished()) {
             let found = h.join().ok().flatten();
-            match if s == world.region.scene { track.searched(found, taken, t1) } else { Answer::Unsure } {
+            let had = track.at.filter(|_| track.going(t1));
+            let answer = if s == world.region.scene { track.searched(found, taken, t1) } else { Answer::Unsure };
+            trace.searched(&world, found, answer, had, t1.saturating_duration_since(taken), t1);
+            match answer {
                 Answer::Found => (misses, found_in) = (0, Some(world.region)),
                 Answer::GoesOn => {}
                 other => {
@@ -349,7 +426,7 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
                 place = track.step(&mm, ui, cone, &world, at, t1);
                 pace.place(t1.elapsed());
             }
-            if search.is_none() && if going { place.is_some() && track.asks(t1) } else { t1 >= next_search } {
+            if search.is_none() && if going { track.followed(at) && track.asks(t1) } else { t1 >= next_search } {
                 track.asked(t1);
                 let (world, look) = (world.clone(), track.whole(&mm, ui, cone));
                 search = Some((world.region.scene, at, std::thread::spawn(move || {
@@ -359,13 +436,11 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
             }
         }
         // the minimap is there and just can't be read for a moment: the map holds still where it was
-        let blind = arrow && track.blind(t1);
-        let shown = track.last.is_some_and(|t| t.elapsed() <= if arrow && !blind { HELD } else { GONE });
-        note(&sh, |r| r.at = track.at.filter(|_| shown).map(|p| {
-            let (x, z) = world.region.to_game(p);
-            let (x, z) = if world.region.scene == 3003 { (x + SHARED.0, z + SHARED.1) } else { (x, z) };
-            (x.round() as i32, z.round() as i32)
-        }));
+        let blind = arrow && track.blind();
+        // a place is shown only fresh from a picture that pinned it down: never where the player was a while ago
+        let shown = track.shows(arrow, t1);
+        note(&sh, |r| r.at = track.at.filter(|_| shown).map(|p| metres(&world, p)));
+        trace.shown(&world, track.at.filter(|_| shown), &track, t1);
         {
             let mut s = sh.seen.lock().unwrap();
             (s.client, s.screen_copy) = (Some(game.client), shared_capture::screen_copy());

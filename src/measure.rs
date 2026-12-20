@@ -187,6 +187,22 @@ fn somewhere(world: &World, r: &mut Rnd) -> (P2, bool) {
     ((at.0.clamp(1.0, world.art.w as f64 - 1.0), at.1.clamp(1.0, world.art.h as f64 - 1.0)), near)
 }
 
+/// How much the land around a place says where it is: how far the art compared is off, in grey levels of the minimap, when
+/// it is moved a few pixels, whichever way says least. The open sea and the sky: next to nothing.
+fn shows(world: &World, at: P2) -> f64 {
+    let art = &world.art;
+    let p = |x: i32, y: i32| &art.data[((at.1 as i32 + y).clamp(0, art.h as i32 - 1) as usize * art.w + (at.0 as i32 + x).clamp(0, art.w as i32 - 1) as usize) * 3..][..3];
+    let spots: Vec<(i32, i32)> = (-20i32..=20).flat_map(|y| (-20i32..=20).map(move |x| (x * 3, y * 3))).filter(|(x, y)| (15.0..63.0).contains(&f64::from(x * x + y * y).sqrt())).collect();
+    (0..16).map(|k| {
+        let (s, c) = (f64::from(k) * std::f64::consts::TAU / 16.0).sin_cos();
+        let (dx, dy) = ((8.0 * c).round() as i32, (8.0 * s).round() as i32);
+        (spots.iter().map(|&(x, y)| (0..3).map(|c| (0.7 * (f64::from(p(x, y)[c]) - f64::from(p(x + dx, y + dy)[c]))).powi(2)).sum::<f64>() / 3.0).sum::<f64>() / spots.len() as f64).sqrt()
+    }).fold(f64::MAX, f64::min)
+}
+
+/// Less than this is nothing to go by.
+const SHOWS: f64 = 1.0;
+
 /// A place further off than this many art pixels (4 m) is wrong.
 const WRONG: f64 = 6.0;
 
@@ -201,7 +217,7 @@ fn apart(a: P2, b: P2) -> f64 {
 fn whole_world() {
     let world = load(number("OW_WORLD", 0));
     let (count, odd, plain) = (number("OW_COUNT", 1000), number("OW_ODD", 0) > 0, number("OW_PLAIN", 0) > 0);
-    struct One { at: P2, near: bool, how: How, sure: bool, off: f64, again: bool, off2: f64, fit: f64, next: f64 }
+    struct One { n: usize, shows: f64, truth: f64, truth2: f64, at: P2, near: bool, how: How, sure: bool, off: f64, again: bool, off2: f64, fit: f64, next: f64 }
     let (next, all) = (AtomicUsize::new(0), Mutex::new(vec![]));
     std::thread::scope(|s| (0..number("OW_THREADS", 8)).for_each(|_| { s.spawn(|| loop {
         let n = next.fetch_add(1, Ordering::Relaxed);
@@ -228,7 +244,8 @@ fn whole_world() {
         let at2 = (at.0 + way.cos() * gone, at.1 + way.sin() * gone);
         let g = if sure { None } else { look(at2, &How { cone: how.cone + 40.0, seed: how.seed + 777_777, ..how.clone() }) };
         let again = g.zip(f).is_some_and(|(g, f)| g.sure() || g.again(&f, 0.6));
-        all.lock().unwrap().push(One { at, near, how, sure, off: f.map_or(9999.0, |f| apart(f.at, at)), again, off2: g.map_or(9999.0, |g| apart(g.at, at2)), fit: f.map_or(99.0, |f| f.off), next: f.map_or(99.0, |f| f.next) });
+        let truth = |at: P2, how: &How| { let mm = drawn(&world, at, place::DRAWN, how); place::Look::new(&mm, how.ui, place::DRAWN, place::camera(&mm, None), &Tone::default()).around(&world.art, at, 2).off };
+        all.lock().unwrap().push(One { n, shows: shows(&world, at), truth: truth(at, &how), truth2: f.map_or(9999.0, |_| truth(at2, &How { cone: how.cone + 40.0, seed: how.seed + 777_777, ..how.clone() })), at, near, how, sure, off: f.map_or(9999.0, |f| apart(f.at, at)), again, off2: g.map_or(9999.0, |g| apart(g.at, at2)), fit: f.map_or(99.0, |f| f.off), next: f.map_or(99.0, |f| f.next) });
     }); }));
     let all = all.into_inner().unwrap();
     println!("{} {}", world.region.name, if odd { "on screens that change the colours" } else { "" });
@@ -241,6 +258,9 @@ fn whole_world() {
         println!("  {name:<16} {:5} places: right {:5.1}%, WRONG {wrong}, not sure {:5.1}%; with a second look right {:5.1}%, WRONG {}", v.len(), share(right), share(v.len() - right - wrong), share(right + right2), wrong + wrong2);
     };
     tell("all", &|_| true);
+    tell("shows land", &|o| o.shows >= SHOWS);
+    tell("land near pins", &|o| o.near && o.shows >= SHOWS);
+    tell("nothing to see", &|o| o.shows < SHOWS);
     tell("near pins", &|o| o.near);
     tell("anywhere", &|o| !o.near);
     tell("plain picture", &|o| o.near && o.how.circles == 0 && !o.how.path && o.how.fog == 0.0);
@@ -257,8 +277,13 @@ fn whole_world() {
     for o in all.iter().filter(|o| o.sure && o.off >= WRONG || o.again && o.off2 >= WRONG) {
         println!("  WRONG at {:?} {:.0} px ({:.0}), {:.2} next {:.2}, {:?}", o.at, o.off, o.off2, o.fit, o.next, o.how);
     }
+    if var("OW_TELL").is_some() {
+        for o in all.iter().filter(|o| o.shows >= SHOWS && !o.sure && !o.again) {
+            println!("  MISS {} shows {:.1} at {:.0?}: found {:.0} px off at {:.2}, next {:.2}, truth {:.2}; second {:.0} px off, truth {:.2}; icons {} circles {} path {} fog {:.2} ui {:.1}", o.n, o.shows, o.at, o.off, o.fit, o.next, o.truth, o.off2, o.truth2, o.how.icons, o.how.circles, o.how.path, o.how.fog, o.how.ui);
+        }
+    }
     if let Some(to) = var("OW_CSV") {
-        let rows: String = all.iter().map(|o| format!("{:.1},{:.1},{},{:.1},{:.3},{:.3},{},{:.1},{}\n", o.at.0, o.at.1, u8::from(o.sure), o.off, o.fit, o.next, u8::from(o.again), o.off2, o.near)).collect();
+        let rows: String = all.iter().map(|o| format!("{},{:.2},{:.1},{:.1},{},{:.1},{:.3},{:.3},{},{:.1},{}\n", o.n, o.shows, o.at.0, o.at.1, u8::from(o.sure), o.off, o.fit, o.next, u8::from(o.again), o.off2, o.near)).collect();
         std::fs::write(to, rows).unwrap();
     }
 }
@@ -282,7 +307,7 @@ fn rides() {
             continue;
         }
         follow::below_normal();
-        let mut r = Rnd::new(n + 500_000);
+        let mut r = Rnd::new(n + 500_000 + 10_000 * number("OW_SET", 0));
         let (start, near) = somewhere(&world, &mut r);
         let how = How { circles: 0, path: false, fog: 0.0, ..How::new(&mut r, n, false) };
         let kind = n % 4;
@@ -299,6 +324,7 @@ fn rides() {
         // a search's answer comes 0.2 s after its picture
         let mut search: Option<(usize, Instant, Option<(place::Found, f64)>)> = None;
         let mut cone = None;
+        let mut carried: Option<(P2, P2, Instant)> = None;
         for k in 1..=750usize {
             let now = t0 + Duration::from_millis(33 * k as u64);
             way += (r.f() - 0.5) * 8.0;
@@ -322,11 +348,22 @@ fn rides() {
             let going = track.going(now);
             let p = if going { track.step(&mm, how.ui, cone, &world, now, now) } else { None };
             ms += t.elapsed().as_secs_f64() * 1000.0;
-            if search.is_none() && if going { p.is_some() && track.asks(now) } else { k % 15 == 0 } {
+            // what is drawn: the place read, or for a moment the last one carried on (follow.rs, draw.rs)
+            if let Some(p) = p {
+                carried = Some((p, track.speed, now));
+            }
+            if !track.shows(true, now) {
+                carried = None;
+            }
+            let p = p.or_else(|| carried.map(|(p, v, t)| {
+                let dt = now.saturating_duration_since(t).as_secs_f64().min(0.15);
+                (p.0 + v.0 * dt, p.1 + v.1 * dt)
+            }));
+            if search.is_none() && if going { track.followed(now) && track.asks(now) } else { k % 15 == 0 } {
                 track.asked(now);
                 search = Some((k + 6, now, track.whole(&mm, how.ui, cone)(&world)));
             }
-            if told && k % 10 == 0 {
+            if told && k.is_multiple_of(number("OW_EVERY", 10)) {
                 println!("  {k}: at {at:.0?} shown {p:.0?} {track:.2?}");
             }
             match p {
@@ -358,6 +395,8 @@ fn rides() {
                 at(&mut offs, 0.5), at(&mut offs, 0.99), at(&mut worst, 0.5), at(&mut worst, 1.0), at(&mut shakes, 0.5), at(&mut shakes, 0.99), 100.0 * mine.iter().map(|a| a.5).sum::<usize>() as f64 / looks.max(1) as f64, 100.0 * offs.iter().filter(|o| **o > 4.0).count() as f64 / looks.max(1) as f64, mine.iter().filter(|a| a.6.is_some()).count(), mine.len());
         }
     }
+    let (shown, wrong): (usize, usize) = all.iter().fold((0, 0), |s, a| (s.0 + a.3.len(), s.1 + a.3.iter().filter(|o| **o > 4.0).count()));
+    println!("  of {} looks while going {} showed a place, {} of them more than 4 m off; teleports noticed within 5 s: {} of {}", all.len() * 600, shown, wrong, all.iter().filter(|a| a.6.is_some()).count(), all.len());
     println!("  {:.2} ms a look (cone, colours, place)", all.iter().map(|a| a.7).sum::<f64>() / all.len() as f64);
     for a in all.iter().filter(|a| a.3.iter().any(|o| *o > 4.0)) {
         println!("  drifted: ride {} ({}) by {:.1} m, ends at {:?}", a.0, a.1, a.3.iter().copied().fold(0.0, f64::max), a.8);
@@ -443,4 +482,77 @@ fn cone_shake() {
         let q = |v: &mut Vec<f64>, p: f64| { v.sort_by(f64::total_cmp); v[((v.len() - 1) as f64 * p) as usize] };
         println!("  {name:<13} off {:.2} usually, {:.2} for 1 of 20, {:.2} at most; a step of {:.2} usually, {:.2} for 1 of 20", q(&mut sums[j], 0.5), q(&mut sums[j], 0.95), q(&mut sums[j], 1.0), q(&mut steps[j], 0.5), q(&mut steps[j], 0.95));
     }
+}
+/// How much of each world shows nothing to go by, and how even its sea is: by hand.
+#[test]
+#[ignore]
+fn nothing_to_see() {
+    for which in 0..3 {
+        let world = load(which);
+        let (w, h) = (world.art.w, world.art.h);
+        let (mut all, mut none, mut little) = (0, 0, 0);
+        let mut flat = vec![];
+        for y in (40..h - 40).step_by(24) {
+            for x in (40..w - 40).step_by(24) {
+                let s = shows(&world, (x as f64, y as f64));
+                all += 1;
+                none += usize::from(s < 0.3);
+                little += usize::from((0.3..SHOWS).contains(&s));
+                if s < 0.3 && flat.len() < 4000 {
+                    flat.push(s);
+                }
+            }
+        }
+        flat.sort_by(f64::total_cmp);
+        println!("{}: {w} x {h}; of {all} places {:.1}% show nothing (under 0.3), {:.1}% hardly anything (0.3 to {SHOWS}); the nothing ones: {:.3} usually, {:.3} at most", world.region.name, 100.0 * none as f64 / all as f64, 100.0 * little as f64 / all as f64, flat.get(flat.len() / 2).copied().unwrap_or(0.0), flat.last().copied().unwrap_or(0.0));
+    }
+}
+
+/// What a whole search says of minimaps of this world (`OW_WORLD`) and, every third one, of another world, which it must
+/// never find: a line each to `OW_CSV`, for choosing when a search is sure. `OW_COUNT`, `OW_SET`.
+#[test]
+#[ignore]
+fn margins() {
+    let worlds: Vec<World> = (0..3).map(load).collect();
+    let which = number("OW_WORLD", 0);
+    let (count, set) = (number("OW_COUNT", 1500), number("OW_SET", 0));
+    let (next, all) = (AtomicUsize::new(0), Mutex::new(vec![]));
+    std::thread::scope(|s| (0..number("OW_THREADS", 6)).for_each(|_| { s.spawn(|| loop {
+        let n = next.fetch_add(1, Ordering::Relaxed);
+        if n >= count {
+            break;
+        }
+        follow::below_normal();
+        let mut r = Rnd::new(n + 100_000 * set + 7_000_000);
+        let from = if n % 7 >= 5 && number("OW_HARD", 0) == 0 { (which + 1 + n % 2) % 3 } else { which };
+        let source = &worlds[from];
+        let (mut at, _) = somewhere(source, &mut r);
+        // land, mostly: the sea says nothing either way
+        for _ in 0..20 {
+            if shows(source, at) >= SHOWS { break; }
+            at = somewhere(source, &mut r).0;
+        }
+        let mut how = How::new(&mut r, n, false);
+        if number("OW_HARD", 0) > 0 {
+            // always something over it
+            how.fog = 0.3 + 0.4 * r.f();
+            how.circles = (r.f() * 3.0) as usize;
+        }
+        let mm = drawn(source, at, place::DRAWN, &how);
+        let t = Instant::now();
+        let cone = place::camera(&mm, None);
+        let f = track::find(&mm, how.ui, cone, &worlds[which], &Tone::default()).map(|f| f.0);
+        let ms = t.elapsed().as_millis();
+        let truth = place::Look::new(&mm, how.ui, place::DRAWN, cone, &Tone::default()).around(&source.art, at, 2);
+        // once more 0.6 s later, a little way on
+        let (way, gone) = (r.f() * std::f64::consts::TAU, 10.0 + 25.0 * r.f());
+        let at2 = (at.0 + way.cos() * gone, at.1 + way.sin() * gone);
+        let mm2 = drawn(source, at2, place::DRAWN, &How { cone: how.cone + 40.0, seed: how.seed + 777_777, ..how.clone() });
+        let g = if number("OW_HARD", 0) > 0 { None } else { track::find(&mm2, how.ui, place::camera(&mm2, None), &worlds[which], &Tone::default()).map(|f| f.0) };
+        let second = format!("{:.3},{:.3},{:.3},{:.1},{:.1}", g.map_or(99.0, |f| f.off), g.map_or(99.0, |f| f.next), g.map_or(0.0, |f| f.held), g.map_or(9999.0, |f| apart(f.at, at2)), g.zip(f).map_or(9999.0, |(g, f)| apart(g.at, f.at)));
+        let line = format!("{n},{},{:.2},{:.3},{:.3},{:.3},{:.1},{:.3},{:.3},{},{},{},{:.2},{:.2},{ms},{second}\n", u8::from(from == which), shows(source, at),
+            f.map_or(99.0, |f| f.off), f.map_or(99.0, |f| f.next), f.map_or(0.0, |f| f.held), f.map_or(9999.0, |f| apart(f.at, at)), truth.off, truth.held, how.icons, how.circles, u8::from(how.path), how.fog, how.ui);
+        all.lock().unwrap().push(line);
+    }); }));
+    std::fs::write(var("OW_CSV").expect("OW_CSV"), all.into_inner().unwrap().concat()).unwrap();
 }
