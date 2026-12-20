@@ -106,16 +106,16 @@ struct Look {
     settings: Settings,
     /// The route's version: which pins are collected and left out.
     route: u64,
-    /// How high the player is, to the metre (height.rs): pins on other levels are drawn faint, marked up or down.
-    level: Option<i32>,
+    /// The version of the pins' marks (height.rs): those the player can't walk to are drawn faint, marked up or down.
+    marks: u64,
 }
 
 impl Look {
-    fn new(s: &Settings, world: &World, client: (i32, i32, i32, i32), route: u64, me: Option<f32>) -> Look {
+    fn new(s: &Settings, world: &World, client: (i32, i32, i32, i32), route: u64, marks: u64) -> Look {
         let ui = ui_scale(client.2.max(1) as usize, client.3.max(1) as usize);
         let side = (s.size * ui).round().clamp(80.0, 1600.0) as usize;
         // a smaller art (Astra's) covers more world a pixel: the same zoom shows as much of each world as its own minimap
-        Look { scene: world.region.scene, side, scale: s.zoom * ui, pin: s.pin_size * ui, settings: s.clone(), route, level: me.map(|h| h.round() as i32) }
+        Look { scene: world.region.scene, side, scale: s.zoom * ui, pin: s.pin_size * ui, settings: s.clone(), route, marks }
     }
 }
 
@@ -128,7 +128,7 @@ pub struct Sheet {
 }
 
 impl Sheet {
-    fn make(world: &World, look: Look, centre: P2, hidden: &HashSet<usize>) -> Sheet {
+    fn make(world: &World, look: Look, centre: P2, hidden: &HashSet<usize>, marks: &[i8]) -> Sheet {
         let reach = if look.settings.turn { look.side as f64 * std::f64::consts::SQRT_2 } else { look.side as f64 };
         let side = (reach + look.side as f64 * 0.6).ceil() as usize + 4;
         let mut data = vec![0u8; side * side * 4];
@@ -136,7 +136,7 @@ impl Sheet {
         if !look.settings.turn
             && let Some(mut to) = PixmapMut::from_bytes(&mut data, side as u32, side as u32)
         {
-            pins(&mut to, world, &look, hidden, |x, y| ((x - centre.0) * look.scale + side as f64 / 2.0, (y - centre.1) * look.scale + side as f64 / 2.0));
+            pins(&mut to, world, &look, hidden, marks, |x, y| ((x - centre.0) * look.scale + side as f64 / 2.0, (y - centre.1) * look.scale + side as f64 / 2.0));
         }
         Sheet { look, centre, side, data }
     }
@@ -188,7 +188,7 @@ fn sample(m: &Mat, x: f64, y: f64) -> [u32; 3] {
     })
 }
 
-fn pins(to: &mut PixmapMut, world: &World, look: &Look, hidden: &HashSet<usize>, place: impl Fn(f64, f64) -> P2) {
+fn pins(to: &mut PixmapMut, world: &World, look: &Look, hidden: &HashSet<usize>, marks: &[i8], place: impl Fn(f64, f64) -> P2) {
     let (w, h, r) = (f64::from(to.width()), f64::from(to.height()), look.pin / 2.0);
     let paint = PixmapPaint { quality: FilterQuality::Bilinear, ..PixmapPaint::default() };
     // what is being collected shows whatever its layer's switch says; collected ones don't
@@ -204,12 +204,12 @@ fn pins(to: &mut PixmapMut, world: &World, look: &Look, hidden: &HashSet<usize>,
         let Some(icon) = world.icons.get(p.icon).and_then(Option::as_ref) else { continue };
         let k = (look.pin / f64::from(icon.width().max(icon.height()))) as f32;
         let at = Transform::from_translate((x - f64::from(icon.width()) * f64::from(k) / 2.0) as f32, (y - f64::from(icon.height()) * f64::from(k) / 2.0) as f32).pre_scale(k, k);
-        // on another level than the player (a cave below, a ledge above): faint, with which way
-        let other = look.level.zip(p.height).map(|(me, h)| h - me as f32).filter(|d| d.abs() > crate::height::APART);
+        // where the player can't walk to (a cave below, a ledge above; height.rs): faint, with which way
+        let other = marks.get(i).copied().filter(|m| *m != 0);
         let faint = PixmapPaint { opacity: 0.4, ..paint };
         to.draw_pixmap(0, 0, icon.as_ref(), if other.is_some() { &faint } else { &paint }, at, None);
         if let Some(d) = other {
-            updown(to, x + r * 0.62, y - r * 0.62, r * 0.42, d > 0.0);
+            updown(to, x + r * 0.62, y - r * 0.62, r * 0.42, d > 0);
         }
     }
 }
@@ -375,8 +375,8 @@ fn marks(to: &mut PixmapMut, look: &Look, ui: f32, turn: f64, heading: Option<f6
 /// A whole frame as it goes on the screen.
 #[cfg(test)]
 pub(crate) fn picture(world: &World, s: &Settings, client: (i32, i32, i32, i32), at: P2, heading: Option<f64>, camera: Option<f64>, route: &Shown) -> Option<Pixmap> {
-    let look = Look::new(s, world, client, route.version, route.me);
-    let sheet = Sheet::make(world, look.clone(), at, &route.hidden);
+    let look = Look::new(s, world, client, route.version, route.marks_version);
+    let sheet = Sheet::make(world, look.clone(), at, &route.hidden, &route.marks);
     let mask = shape(look.side, s.shape != "square");
     let ui = ui_scale(client.2 as usize, client.3 as usize);
     let mut out = Pixmap::new(look.side as u32, (look.side + strip(route, ui)) as u32)?;
@@ -404,7 +404,7 @@ fn compose(world: &World, sheet: &Sheet, mask: &[u8], at: P2, heading: Option<f6
         if let Some(over) = &mut over {
             let (sin, cos) = turn.to_radians().sin_cos();
             let c = f64::from(side) / 2.0;
-            pins(&mut over.as_mut(), world, look, &route.hidden, |x, y| {
+            pins(&mut over.as_mut(), world, look, &route.hidden, &route.marks, |x, y| {
                 let (x, y) = ((x - at.0) * look.scale, (y - at.1) * look.scale);
                 (c + x * cos + y * sin, c - x * sin + y * cos)
             });
@@ -429,9 +429,9 @@ fn compose(world: &World, sheet: &Sheet, mask: &[u8], at: P2, heading: Option<f6
         let on = if route.path.is_empty() { std::slice::from_ref(&stop) } else { &route.path[..] };
         let metres = on.iter().fold((0.0, at), |(far, from), &p| (far + (p.0 - from.0).hypot(p.1 - from.1), p)).0 / world.region.metre;
         // up or down from the player when that is known (height.rs), else whether it lies under the ground
-        let rise = route.height.zip(route.me).map(|(h, me)| h - me).filter(|d| d.abs() > crate::height::APART);
+        let rise = route.height.zip(route.me).map(|(h, me)| h - me).filter(|_| route.level != 0);
         let level = match rise {
-            Some(d) => format!(" · {:.0} m {}", d.abs(), if d > 0.0 { "above" } else { "below" }),
+            Some(d) => format!(" · {:.0} m {}", d.abs(), if route.level > 0 { "above" } else { "below" }),
             None if route.below && route.me.is_none() => " · underground".to_string(),
             None => String::new(),
         };
@@ -632,7 +632,7 @@ fn example(s: &Settings, side: usize, mask: &[u8], ui: f32, out: &mut [u8]) {
         p.copy_from_slice(&[(c[0] * m / 255) as u8, (c[1] * m / 255) as u8, (c[2] * m / 255) as u8, m as u8]);
     }
     if let Some(mut to) = PixmapMut::from_bytes(out, side as u32, side as u32) {
-        let look = Look { scene: 0, side, scale: 1.0, pin: 0.0, settings: s.clone(), route: 0, level: None };
+        let look = Look { scene: 0, side, scale: 1.0, pin: 0.0, settings: s.clone(), route: 0, marks: 0 };
         marks(&mut to, &look, ui, 0.0, Some(0.0), None);
     }
     let high = (26.0 * ui) as usize;
@@ -734,7 +734,7 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
             was.clone_from(&way);
             moved = true;
         }
-        let look = Look::new(&s, world, client, way.version, way.me);
+        let look = Look::new(&s, world, client, way.version, way.marks_version);
         if let Some(h) = making.take_if(|h| h.is_finished())
             && let Ok(made) = h.join()
             && made.look == look
@@ -747,10 +747,10 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
             // a little ahead along the player's way, so it lasts longer
             let to = (at.0 + glide.speed.0 * 0.3, at.1 + glide.speed.1 * 0.3);
             let to = if (to.0 - at.0).hypot(to.1 - at.1) * look.scale < look.side as f64 * 0.15 { to } else { at };
-            let hidden = way.hidden.clone();
+            let (hidden, marks) = (way.hidden.clone(), way.marks.clone());
             making = Some(std::thread::spawn(move || {
                 below_normal();
-                Sheet::make(&world, look, to, &hidden)
+                Sheet::make(&world, look, to, &hidden, &marks)
             }));
         }
         // the old sheet serves until the new one is there, unless it is for another look or too far behind
@@ -825,7 +825,7 @@ mod tests {
         let side = 200;
         let settings = Settings { turn, ..Settings::default() };
         let data = (0..side * side).flat_map(|i| [(i % side) as u8, (i / side) as u8, 0, 255]).collect();
-        Sheet { look: Look { scene: 1, side: 100, scale: 2.0, pin: 10.0, settings, route: 0, level: None }, centre: (500.0, 500.0), side, data }
+        Sheet { look: Look { scene: 1, side: 100, scale: 2.0, pin: 10.0, settings, route: 0, marks: 0 }, centre: (500.0, 500.0), side, data }
     }
 
     #[test]
@@ -871,7 +871,7 @@ mod tests {
             if i == 0 {
                 let kinds = vec!["items|Chest".to_string()];
                 let mut r = crate::route::Route::new(crate::route::Done::open(out.join("none.json")));
-                route = r.step(&world, Some(at), &kinds, None);
+                route = r.step(&world, Some(at), &kinds, &Default::default());
                 let l = crate::ground::folder(world.region.ground).map(crate::ground::Level::new);
                 if let (Some(mut l), Some(&to)) = (l, route.stops.get(2)) {
                     route.stops.drain(..2);
@@ -883,9 +883,9 @@ mod tests {
             }
             let p = picture(&world, &settings, client, at, Some(60.0), Some(35.0), &route).unwrap();
             p.save_png(out.join(format!("map-{i}-{}.png", settings.turn))).unwrap();
-            let look = Look::new(&settings, &world, client, route.version, None);
+            let look = Look::new(&settings, &world, client, route.version, 0);
             let t = Instant::now();
-            let sheet = Sheet::make(&world, look.clone(), at, &route.hidden);
+            let sheet = Sheet::make(&world, look.clone(), at, &route.hidden, &route.marks);
             let made = t.elapsed();
             let mask = shape(look.side, settings.shape != "square");
             let mut buf = vec![0; look.side * (look.side + strip(&route, 2.0)) * 4];

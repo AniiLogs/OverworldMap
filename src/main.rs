@@ -129,13 +129,16 @@ fn main() {
                     hs.sort_by(f32::total_cmp);
                     hs.get(hs.len() / 2).copied()
                 }));
-            let me = heights.step(world.region, found, world.within, hint);
+            // what the player can walk to, worked out for this very map (a newer one is on its way otherwise)
+            let lv = heights.step(world, found, hint).clone();
+            let (me, marks, version) = if lv.map == world.region.id { (lv.me, lv.marks, lv.version) } else { (None, Arc::default(), 0) };
             if me.map(f32::round) != level_said.map(f32::round) {
                 level_said = me;
-                alogs_sanctum::settings::log(&format!("height on {}: {}", world.region.name, me.map_or("not known".into(), |h| format!("{h:.1} m"))));
+                let (up, down) = (marks.iter().filter(|m| **m > 0).count(), marks.iter().filter(|m| **m < 0).count());
+                alogs_sanctum::settings::log(&format!("height on {}: {}; pins above {up}, below {down}", world.region.name, me.map_or("not known".into(), |h| format!("{h:.1} m"))));
             }
-            let mut now = route.step(world, found, file.now.kinds(), me);
-            now.me = me;
+            let mut now = route.step(world, found, file.now.kinds(), &marks);
+            (now.me, now.marks_version) = (me, version);
             if file.now.walk {
                 now.path = walker.step(world.region, found, now.stops.first().copied(), now.height).unwrap_or_default();
                 now.below = walker.below;
