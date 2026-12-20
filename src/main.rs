@@ -19,7 +19,19 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+/// Windows gives this program the screen's true pixels, whatever its display scaling. Without it, at 150% the game's
+/// window read as 2560x1440 for 3840x2160: aLogs' shared picture is for the true size, so every request was refused and
+/// the map never came up (19 Dec 2026). Before any window or thread.
+fn true_pixels() {
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+}
+
 fn main() {
+    true_pixels();
     let (parent, data, try_for) = args();
     let hosted = data.join("hosted");
     let _ = std::fs::create_dir_all(&hosted);
@@ -31,6 +43,7 @@ fn main() {
     let mut file = settings::File::open(&data);
     let settings = Arc::new(Mutex::new(file.now.clone()));
     let shared = Arc::new(follow::Shared::default());
+    shared.behind.store(try_for.is_some(), Ordering::Relaxed);
     let drawn = Arc::new(Mutex::new(draw::Drawn::default()));
     let way = Arc::new(Mutex::new(route::Shown::default()));
     let follower = {

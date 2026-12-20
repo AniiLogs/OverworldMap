@@ -1,7 +1,7 @@
 {
   "id": "overworld-map",
   "name": "Overworld Map",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "icon": null,
   "page": "page/index.html",
   "settings": "page/settings.html",

@@ -60,6 +60,8 @@ pub struct Report {
 
 #[derive(Default)]
 pub struct Shared {
+    /// Reads the game with another window in front too (`--try`, a look by hand).
+    pub behind: AtomicBool,
     pub quit: AtomicBool,
     pub seen: Mutex<Seen>,
     pub report: Mutex<Report>,
@@ -250,7 +252,7 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
             Map::Failed(r, at) if at.elapsed() > Duration::from_secs(60) => start(&sh, &data, r),
             m => m,
         };
-        let front = game.is_valid() && game.is_foreground();
+        let front = game.is_valid() && (game.is_foreground() || sh.behind.load(Ordering::Relaxed));
         note(&sh, |r| {
             (r.game, r.capture) = (game.is_valid(), shared_capture::app_present());
             r.region = if track.at.is_some() { map.region().map(|m| m.name) } else { None };
