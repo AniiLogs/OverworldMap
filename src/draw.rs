@@ -214,7 +214,7 @@ fn pins(to: &mut PixmapMut, world: &World, look: &Look, hidden: &HashSet<usize>,
     }
 }
 
-/// A small triangle at (x, y): up for above the player, down for below.
+/// A small triangle at (x, y): sky blue pointing up for above the player, brown pointing down for below.
 fn updown(to: &mut PixmapMut, x: f64, y: f64, r: f64, up: bool) {
     let (x, y, r) = (x as f32, y as f32, r as f32);
     let s = if up { -1.0 } else { 1.0 };
@@ -224,7 +224,7 @@ fn updown(to: &mut PixmapMut, x: f64, y: f64, r: f64, up: bool) {
     b.line_to(x + r * 0.95, y - s * r * 0.65);
     b.close();
     let Some(path) = b.finish() else { return };
-    let fill = Paint { shader: tiny_skia::Shader::SolidColor(if up { Color::from_rgba8(120, 200, 255, 255) } else { Color::from_rgba8(255, 170, 70, 255) }), anti_alias: true, ..Paint::default() };
+    let fill = Paint { shader: tiny_skia::Shader::SolidColor(if up { Color::from_rgba8(125, 205, 255, 255) } else { Color::from_rgba8(150, 96, 52, 255) }), anti_alias: true, ..Paint::default() };
     to.fill_path(&path, &fill, FillRule::Winding, Transform::identity(), None);
     let edge = Paint { shader: tiny_skia::Shader::SolidColor(Color::from_rgba8(20, 20, 20, 230)), anti_alias: true, ..Paint::default() };
     to.stroke_path(&path, &edge, &Stroke { width: (r * 0.22).max(1.0), ..Stroke::default() }, Transform::identity(), None);

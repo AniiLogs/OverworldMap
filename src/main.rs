@@ -95,9 +95,11 @@ fn main() {
         if file.reload() {
             *settings.lock().unwrap() = file.now.clone();
         }
-        let world = shared.world.lock().unwrap().clone();
+        // the map the player is followed on (a cave's or a floor's in one) with the place on it, taken together; the
+        // world's own before the first place
+        let (followed, found) = { let s = shared.seen.lock().unwrap(); (s.world.clone(), s.place) };
+        let world = followed.or_else(|| shared.world.lock().unwrap().clone());
         if let Some(world) = &world {
-            let found = shared.seen.lock().unwrap().place;
             for c in &asked {
                 match c["command"].as_str() {
                     Some("collected") => route.collect(world),
@@ -119,7 +121,14 @@ fn main() {
                 sync.raise(world.region.id, here, &mut route.done.site);
             }
             // how high the player is (height.rs); a teleport they stand by says so at once
-            let hint = found.and_then(|p| world.pins.iter().filter(|q| q.layer == "teleports" && (f64::from(q.x) - p.0).hypot(f64::from(q.y) - p.1) <= 6.0 * world.region.metre).find_map(|q| q.height));
+            let near = |p: (f64, f64), q: &world::Pin, m: f64| (f64::from(q.x) - p.0).hypot(f64::from(q.y) - p.1) <= m * world.region.metre;
+            let hint = found.and_then(|p| world.pins.iter().filter(|q| q.layer == "teleports" && near(p, q, 6.0)).find_map(|q| q.height))
+                // in a cave or a building nothing else known: the level most of its pins near by lie on
+                .or_else(|| found.filter(|_| world.within.is_some()).and_then(|p| {
+                    let mut hs: Vec<f32> = world.pins.iter().filter(|q| near(p, q, 40.0)).filter_map(|q| q.height).collect();
+                    hs.sort_by(f32::total_cmp);
+                    hs.get(hs.len() / 2).copied()
+                }));
             let me = heights.step(world.region, found, world.within, hint);
             if me.map(f32::round) != level_said.map(f32::round) {
                 level_said = me;

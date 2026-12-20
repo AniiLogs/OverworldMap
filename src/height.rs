@@ -20,11 +20,13 @@ type Ask = (&'static Region, P2, Option<(f32, f32)>, Option<f32>);
 
 /// The level the player stands on among those at `cell`, from what was followed before.
 pub fn choose(levels: &[f32], within: Option<(f32, f32)>, before: Option<f32>, hint: Option<f32>, outdoors: bool) -> Option<f32> {
-    let here: Vec<f32> = levels.iter().copied().filter(|h| within.is_none_or(|(lo, hi)| (lo - 2.0..=hi + 2.0).contains(h))).collect();
     if outdoors {
         // the world's own map shows the ground's top: on it, or above it flying
         return levels.first().copied();
     }
+    // in a cave or a building: under something, so never the top (the ground over a cave, a lakebed, a roof)
+    let covered = if levels.len() > 1 { &levels[1..] } else { levels };
+    let here: Vec<f32> = covered.iter().copied().filter(|h| within.is_none_or(|(lo, hi)| (lo - 2.0..=hi + 2.0).contains(h))).collect();
     match (here.as_slice(), before.or(hint)) {
         ([], _) => None,
         ([one], _) => Some(*one),
@@ -63,10 +65,10 @@ impl Heights {
                     level = Some((region.ground, ground::folder(region.ground).map(Level::new)));
                 }
                 let game = region.to_game(at);
-                let before = last.filter(|l| l.0 == region.ground && (l.1.0 - game.0).hypot(l.1.1 - game.1) <= FAR).map(|l| l.2);
+                let before = last.filter(|l| l.0 == region.id && (l.1.0 - game.0).hypot(l.1.1 - game.1) <= FAR).map(|l| l.2);
                 let levels: Vec<f32> = level.as_mut().and_then(|l| l.1.as_mut()).and_then(|l| l.at(ground::cell_of(region, at))).map(|g| g.levels().collect()).unwrap_or_default();
                 let h = choose(&levels, within, before, hint, within.is_none());
-                last = h.map(|h| (region.ground, game, h));
+                last = h.map(|h| (region.id, game, h));
                 if tell.send(h).is_err() {
                     break;
                 }
@@ -120,5 +122,7 @@ mod tests {
         assert_eq!(choose(&[-70.0], cave, None, None, false), Some(-70.0));
         // dropped down a hole: the highest below
         assert_eq!(choose(&[-40.0, -77.0], cave, Some(-60.0), None, false), Some(-77.0));
+        // by Magmarex (20 Dec 2026): the lakebed over the cave is not it; the pins near by say the chamber's floor
+        assert_eq!(choose(&[10.55, -11.15, -79.45], cave, None, Some(-76.0), false), Some(-79.45));
     }
 }
