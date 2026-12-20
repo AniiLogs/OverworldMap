@@ -106,14 +106,16 @@ struct Look {
     settings: Settings,
     /// The route's version: which pins are collected and left out.
     route: u64,
+    /// How high the player is, to the metre (height.rs): pins on other levels are drawn faint, marked up or down.
+    level: Option<i32>,
 }
 
 impl Look {
-    fn new(s: &Settings, world: &World, client: (i32, i32, i32, i32), route: u64) -> Look {
+    fn new(s: &Settings, world: &World, client: (i32, i32, i32, i32), route: u64, me: Option<f32>) -> Look {
         let ui = ui_scale(client.2.max(1) as usize, client.3.max(1) as usize);
         let side = (s.size * ui).round().clamp(80.0, 1600.0) as usize;
         // a smaller art (Astra's) covers more world a pixel: the same zoom shows as much of each world as its own minimap
-        Look { scene: world.region.scene, side, scale: s.zoom * ui, pin: s.pin_size * ui, settings: s.clone(), route }
+        Look { scene: world.region.scene, side, scale: s.zoom * ui, pin: s.pin_size * ui, settings: s.clone(), route, level: me.map(|h| h.round() as i32) }
     }
 }
 
@@ -202,8 +204,30 @@ fn pins(to: &mut PixmapMut, world: &World, look: &Look, hidden: &HashSet<usize>,
         let Some(icon) = world.icons.get(p.icon).and_then(Option::as_ref) else { continue };
         let k = (look.pin / f64::from(icon.width().max(icon.height()))) as f32;
         let at = Transform::from_translate((x - f64::from(icon.width()) * f64::from(k) / 2.0) as f32, (y - f64::from(icon.height()) * f64::from(k) / 2.0) as f32).pre_scale(k, k);
-        to.draw_pixmap(0, 0, icon.as_ref(), &paint, at, None);
+        // on another level than the player (a cave below, a ledge above): faint, with which way
+        let other = look.level.zip(p.height).map(|(me, h)| h - me as f32).filter(|d| d.abs() > crate::height::APART);
+        let faint = PixmapPaint { opacity: 0.4, ..paint };
+        to.draw_pixmap(0, 0, icon.as_ref(), if other.is_some() { &faint } else { &paint }, at, None);
+        if let Some(d) = other {
+            updown(to, x + r * 0.62, y - r * 0.62, r * 0.42, d > 0.0);
+        }
     }
+}
+
+/// A small triangle at (x, y): up for above the player, down for below.
+fn updown(to: &mut PixmapMut, x: f64, y: f64, r: f64, up: bool) {
+    let (x, y, r) = (x as f32, y as f32, r as f32);
+    let s = if up { -1.0 } else { 1.0 };
+    let mut b = PathBuilder::new();
+    b.move_to(x, y + s * r);
+    b.line_to(x - r * 0.95, y - s * r * 0.65);
+    b.line_to(x + r * 0.95, y - s * r * 0.65);
+    b.close();
+    let Some(path) = b.finish() else { return };
+    let fill = Paint { shader: tiny_skia::Shader::SolidColor(if up { Color::from_rgba8(120, 200, 255, 255) } else { Color::from_rgba8(255, 170, 70, 255) }), anti_alias: true, ..Paint::default() };
+    to.fill_path(&path, &fill, FillRule::Winding, Transform::identity(), None);
+    let edge = Paint { shader: tiny_skia::Shader::SolidColor(Color::from_rgba8(20, 20, 20, 230)), anti_alias: true, ..Paint::default() };
+    to.stroke_path(&path, &edge, &Stroke { width: (r * 0.22).max(1.0), ..Stroke::default() }, Transform::identity(), None);
 }
 
 /// The map's shape: how much of each pixel is in it.
@@ -351,7 +375,7 @@ fn marks(to: &mut PixmapMut, look: &Look, ui: f32, turn: f64, heading: Option<f6
 /// A whole frame as it goes on the screen.
 #[cfg(test)]
 pub(crate) fn picture(world: &World, s: &Settings, client: (i32, i32, i32, i32), at: P2, heading: Option<f64>, camera: Option<f64>, route: &Shown) -> Option<Pixmap> {
-    let look = Look::new(s, world, client, route.version);
+    let look = Look::new(s, world, client, route.version, route.me);
     let sheet = Sheet::make(world, look.clone(), at, &route.hidden);
     let mask = shape(look.side, s.shape != "square");
     let ui = ui_scale(client.2 as usize, client.3 as usize);
@@ -404,7 +428,14 @@ fn compose(world: &World, sheet: &Sheet, mask: &[u8], at: P2, heading: Option<f6
         // along the way when there is one
         let on = if route.path.is_empty() { std::slice::from_ref(&stop) } else { &route.path[..] };
         let metres = on.iter().fold((0.0, at), |(far, from), &p| (far + (p.0 - from.0).hypot(p.1 - from.1), p)).0 / world.region.metre;
-        label(&mut to, ui, &format!("{} · {}{}", route.name, distance(metres), if route.below { " · underground" } else { "" }));
+        // up or down from the player when that is known (height.rs), else whether it lies under the ground
+        let rise = route.height.zip(route.me).map(|(h, me)| h - me).filter(|d| d.abs() > crate::height::APART);
+        let level = match rise {
+            Some(d) => format!(" · {:.0} m {}", d.abs(), if d > 0.0 { "above" } else { "below" }),
+            None if route.below && route.me.is_none() => " · underground".to_string(),
+            None => String::new(),
+        };
+        label(&mut to, ui, &format!("{} · {}{level}", route.name, distance(metres)));
     }
 }
 
@@ -601,7 +632,7 @@ fn example(s: &Settings, side: usize, mask: &[u8], ui: f32, out: &mut [u8]) {
         p.copy_from_slice(&[(c[0] * m / 255) as u8, (c[1] * m / 255) as u8, (c[2] * m / 255) as u8, m as u8]);
     }
     if let Some(mut to) = PixmapMut::from_bytes(out, side as u32, side as u32) {
-        let look = Look { scene: 0, side, scale: 1.0, pin: 0.0, settings: s.clone(), route: 0 };
+        let look = Look { scene: 0, side, scale: 1.0, pin: 0.0, settings: s.clone(), route: 0, level: None };
         marks(&mut to, &look, ui, 0.0, Some(0.0), None);
     }
     let high = (26.0 * ui) as usize;
@@ -703,7 +734,7 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
             was.clone_from(&way);
             moved = true;
         }
-        let look = Look::new(&s, world, client, way.version);
+        let look = Look::new(&s, world, client, way.version, way.me);
         if let Some(h) = making.take_if(|h| h.is_finished())
             && let Ok(made) = h.join()
             && made.look == look
@@ -794,7 +825,7 @@ mod tests {
         let side = 200;
         let settings = Settings { turn, ..Settings::default() };
         let data = (0..side * side).flat_map(|i| [(i % side) as u8, (i / side) as u8, 0, 255]).collect();
-        Sheet { look: Look { scene: 1, side: 100, scale: 2.0, pin: 10.0, settings, route: 0 }, centre: (500.0, 500.0), side, data }
+        Sheet { look: Look { scene: 1, side: 100, scale: 2.0, pin: 10.0, settings, route: 0, level: None }, centre: (500.0, 500.0), side, data }
     }
 
     #[test]
@@ -840,7 +871,7 @@ mod tests {
             if i == 0 {
                 let kinds = vec!["items|Chest".to_string()];
                 let mut r = crate::route::Route::new(crate::route::Done::open(out.join("none.json")));
-                route = r.step(&world, Some(at), &kinds);
+                route = r.step(&world, Some(at), &kinds, None);
                 let l = crate::ground::folder(world.region.ground).map(crate::ground::Level::new);
                 if let (Some(mut l), Some(&to)) = (l, route.stops.get(2)) {
                     route.stops.drain(..2);
@@ -852,7 +883,7 @@ mod tests {
             }
             let p = picture(&world, &settings, client, at, Some(60.0), Some(35.0), &route).unwrap();
             p.save_png(out.join(format!("map-{i}-{}.png", settings.turn))).unwrap();
-            let look = Look::new(&settings, &world, client, route.version);
+            let look = Look::new(&settings, &world, client, route.version, None);
             let t = Instant::now();
             let sheet = Sheet::make(&world, look.clone(), at, &route.hidden);
             let made = t.elapsed();

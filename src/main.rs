@@ -7,6 +7,7 @@
 mod draw;
 mod follow;
 mod ground;
+mod height;
 mod mapcoord;
 #[cfg(test)]
 mod measure;
@@ -65,6 +66,8 @@ fn main() {
         std::thread::spawn(move || keys(&sh, &s, &p));
     }
     let mut walker = ground::Walker::new();
+    let mut heights = height::Heights::new();
+    let mut level_said: Option<f32> = None;
     let mut sync = sync::Sync::new(&data);
     let mut route = route::Route::new(route::Done::open(data.join("done.json")));
 
@@ -115,7 +118,15 @@ fn main() {
                 let here = route.done.checked(world);
                 sync.raise(world.region.id, here, &mut route.done.site);
             }
-            let mut now = route.step(world, found, file.now.kinds());
+            // how high the player is (height.rs); a teleport they stand by says so at once
+            let hint = found.and_then(|p| world.pins.iter().filter(|q| q.layer == "teleports" && (f64::from(q.x) - p.0).hypot(f64::from(q.y) - p.1) <= 6.0 * world.region.metre).find_map(|q| q.height));
+            let me = heights.step(world.region, found, world.within, hint);
+            if me.map(f32::round) != level_said.map(f32::round) {
+                level_said = me;
+                alogs_sanctum::settings::log(&format!("height on {}: {}", world.region.name, me.map_or("not known".into(), |h| format!("{h:.1} m"))));
+            }
+            let mut now = route.step(world, found, file.now.kinds(), me);
+            now.me = me;
             if file.now.walk {
                 now.path = walker.step(world.region, found, now.stops.first().copied(), now.height).unwrap_or_default();
                 now.below = walker.below;

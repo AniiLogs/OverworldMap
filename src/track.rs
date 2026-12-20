@@ -316,7 +316,7 @@ mod tests {
             }
         }
         let art = Arc::new(art);
-        World { region: &REGIONS[0], small: place::Small::new(&art), art, pins: vec![], icons: vec![], kinds: vec![], links: Default::default(), floors: vec![], outline: vec![] }
+        World { region: &REGIONS[0], small: place::Small::new(&art), art, pins: vec![], icons: vec![], kinds: vec![], links: Default::default(), floors: vec![], outline: vec![], within: None }
     }
 
     /// Riding from the land out to sea: shown to the pixel while the land pins the place down, not at all once nothing

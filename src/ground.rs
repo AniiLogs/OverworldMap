@@ -34,6 +34,20 @@ pub struct Ground {
     pub height: f32,
     pub water: bool,
     pub wall: bool,
+    /// Every height one can stand at here (solid ground with room above it: a cave floor under the ground, the
+    /// ground, a ledge), highest first, metres; NaN past the last.
+    pub levels: [f32; LEVELS],
+}
+
+/// Levels kept a cell.
+pub const LEVELS: usize = 6;
+/// Room above ground one stands on (metres).
+const ROOM: f32 = 1.5;
+
+impl Ground {
+    pub fn levels(&self) -> impl Iterator<Item = f32> + '_ {
+        self.levels.iter().copied().take_while(|h| !h.is_nan())
+    }
 }
 
 type Part = Box<[Ground]>;
@@ -94,6 +108,14 @@ fn parse_part(raw: &[u8]) -> Option<Part> {
         let start = starts[i];
         let end = sorted[sorted.partition_point(|s| *s <= start).min(sorted.len() - 1)].min(spans);
         let (mut ground, mut water, mut wall) = (None::<f32>, None::<f32>, false);
+        let mut levels = [f32::NAN; LEVELS];
+        // solid spans, bottom up: each top with ROOM above it (to the next solid one) is a level
+        let solid: Vec<(f32, f32)> = (start..end).filter(|k| u32_at(base + k * 8 + 4).unwrap_or(0) & (WATER | OCEANS | AIR_WALL) == 0)
+            .map(|k| (f32::from(u16_at(base + k * 8).unwrap_or(0)) * 0.05 - 500.0, f32::from(u16_at(base + k * 8 + 2).unwrap_or(0)) * 0.05 - 500.0)).collect();
+        let stand: Vec<f32> = solid.iter().enumerate().filter(|(j, s)| solid.get(j + 1).is_none_or(|n| n.0 - s.1 >= ROOM)).map(|(_, s)| s.1).rev().collect();
+        for (l, h) in levels.iter_mut().zip(stand) {
+            *l = h;
+        }
         for k in start..end {
             let (top, kind) = (u16_at(base + k * 8 + 2).unwrap_or(0), u32_at(base + k * 8 + 4).unwrap_or(0));
             let top = f32::from(top) * 0.05 - 500.0;
@@ -106,10 +128,10 @@ fn parse_part(raw: &[u8]) -> Option<Part> {
             }
         }
         match (ground, water) {
-            (Some(g), Some(w)) if w > g + 0.9 => Ground { height: w, water: true, wall },
-            (Some(g), _) => Ground { height: g, water: false, wall },
-            (None, Some(w)) => Ground { height: w, water: true, wall },
-            (None, None) => Ground { height: 0.0, water: true, wall },
+            (Some(g), Some(w)) if w > g + 0.9 => Ground { height: w, water: true, wall, levels },
+            (Some(g), _) => Ground { height: g, water: false, wall, levels },
+            (None, Some(w)) => Ground { height: w, water: true, wall, levels },
+            (None, None) => Ground { height: 0.0, water: true, wall, levels },
         }
     };
     let columns: Vec<Ground> = (0..n).map(column).collect();
@@ -120,7 +142,7 @@ fn parse_part(raw: &[u8]) -> Option<Part> {
             let water = of(&|g| g.water) * 2 > PER * PER;
             let mut heights: Vec<f32> = (0..PER * PER).map(|i| &columns[(z * PER + i / PER) * COLUMNS + x * PER + i % PER]).filter(|g| g.water == water).map(|g| g.height).collect();
             heights.sort_by(f32::total_cmp);
-            out.push(Ground { height: heights.get(heights.len() / 2).copied().unwrap_or(0.0), water, wall: of(&|g| g.wall) * 2 > PER * PER });
+            out.push(Ground { height: heights.get(heights.len() / 2).copied().unwrap_or(0.0), water, wall: of(&|g| g.wall) * 2 > PER * PER, levels: columns[(z * PER + PER / 2) * COLUMNS + x * PER + PER / 2].levels });
         }
     }
     Some(out.into())
@@ -350,7 +372,7 @@ mod tests {
             for px in 0..side {
                 let part: Vec<Ground> = (0..CELLS * CELLS).map(|i| {
                     let h = height(px * CELLS + i % CELLS, pz * CELLS + i / CELLS);
-                    Ground { height: if h.is_nan() { 0.0 } else { h }, water: h.is_nan(), wall: false }
+                    Ground { height: if h.is_nan() { 0.0 } else { h }, water: h.is_nan(), wall: false, levels: [if h.is_nan() { f32::NAN } else { h }, f32::NAN, f32::NAN, f32::NAN, f32::NAN, f32::NAN] }
                 }).collect();
                 l.parts.insert((px, pz), Some(part.into()));
             }
@@ -437,6 +459,49 @@ mod tests {
             longer.sort_by(f64::total_cmp);
             if !times.is_empty() {
                 println!("  {} ways, {lost} none; {} ms in the middle, {} ms at most; {:.2} times the straight line in the middle, {:.2} at most", times.len(), times[times.len() / 2], times[times.len() - 1], longer[longer.len() / 2], longer[longer.len() - 1]);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod spans_by_hand {
+    use super::*;
+
+    /// By hand: the raw spans of the half-metre columns at a place in the game (`OW_AT`: "x,z" metres), as the game's
+    /// files have them, bottom up: what each of the 8 bytes holds.
+    #[test]
+    #[ignore]
+    fn spans_here() {
+        let at: Vec<f64> = std::env::var("OW_AT").unwrap().split(',').map(|v| v.parse().unwrap()).collect();
+        let dir = folder("Level_BW_CountryOfTime").unwrap();
+        let (cx, cz) = ((at[0] / 0.5).floor() as i32, (at[1] / 0.5).floor() as i32);
+        let cols = COLUMNS as i32;
+        let part = (cx.div_euclid(cols), cz.div_euclid(cols));
+        let key = (u32::from(part.0 as u16) << 16) | u32::from(part.1 as u16);
+        let packed = std::fs::read(dir.join(format!("region_{key}.pmap.zstd"))).unwrap();
+        let size = u32::from_le_bytes(packed[..4].try_into().unwrap()) as usize;
+        let mut raw = Vec::new();
+        ruzstd::decoding::StreamingDecoder::new(&packed[4..]).unwrap().read_to_end(&mut raw).unwrap();
+        assert_eq!(raw.len(), size);
+        let u32_at = |i: usize| u32::from_le_bytes(raw[i..i + 4].try_into().unwrap());
+        let u16_at = |i: usize| u16::from_le_bytes(raw[i..i + 2].try_into().unwrap());
+        let (spans, n) = (u32_at(12) as usize, COLUMNS * COLUMNS);
+        let more_at = 16 + n * 2;
+        let more = u32_at(more_at) as usize;
+        let base = more_at + 4 + more * 4;
+        let start = |i: usize| { let p = u16_at(16 + i * 2) as usize; if p >= 0x10000 - more.min(0x10000) { u32_at(more_at + 4 + (0xFFFF - p) * 4) as usize } else { p } };
+        let mut all: Vec<usize> = (0..n).map(start).collect();
+        all.sort_unstable();
+        all.dedup();
+        all.push(spans);
+        for dz in [-4, 0, 4] {
+            for dx in [-4, 0, 4] {
+                let i = ((cz + dz).rem_euclid(cols) * cols + (cx + dx).rem_euclid(cols)) as usize;
+                let s = start(i);
+                let e = all[all.partition_point(|v| *v <= s).min(all.len() - 1)].min(spans);
+                let list: Vec<String> = (s..e).map(|k| format!("[{:.2} {:.2} {:#x}]", f32::from(u16_at(base + k * 8)) * 0.05 - 500.0, f32::from(u16_at(base + k * 8 + 2)) * 0.05 - 500.0, u32_at(base + k * 8 + 4))).collect();
+                println!("{dx:+} {dz:+}: {}", list.join(" "));
             }
         }
     }

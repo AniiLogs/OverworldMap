@@ -111,6 +111,8 @@ pub struct World {
     pub floors: Vec<Arc<World>>,
     /// A floor's: where it lies on its world's art (the game's area for it), corner by corner.
     pub outline: Vec<(f64, f64)>,
+    /// A floor's: the heights of the game's area for it (metres, lowest and highest).
+    pub within: Option<(f32, f32)>,
 }
 
 impl World {
@@ -138,7 +140,7 @@ impl World {
 impl World {
     pub fn of(region: &'static Region, pins: Vec<Pin>, kinds: Vec<Kind>) -> World {
         let art = Arc::new(Mat::filled(64, 64, 3, 90));
-        World { region, small: crate::place::Small::new(&art), art, pins, icons: vec![], kinds, links: HashMap::new(), floors: vec![], outline: vec![] }
+        World { region, small: crate::place::Small::new(&art), art, pins, icons: vec![], kinds, links: HashMap::new(), floors: vec![], outline: vec![], within: None }
     }
 }
 
@@ -220,6 +222,7 @@ pub fn load(data: &Path, region: &'static Region, said: &dyn Fn(String)) -> Resu
         }
         if let Ok(mut w) = open(&fhome, r) {
             w.outline = f["outline"].as_array().into_iter().flatten().filter_map(|p| Some((p[0].as_f64()?, p[1].as_f64()?))).collect();
+            w.within = f["low"].as_f64().zip(f["high"].as_f64()).map(|(l, h)| (l as f32, h as f32));
             world.floors.push(Arc::new(w));
         }
     }
@@ -248,7 +251,8 @@ fn floors_of(index: &Value, region: &Region, w: f64, h: f64) -> Value {
         let lies = [a * (max - pax * sx - left), a * sx, a * (pay * sy - may - top), a * sy];
         let outline: Vec<Value> = sections.iter().find(|s| s["target_map_id"] == id).and_then(|s| s["polygon"].as_array()).into_iter().flatten()
             .filter_map(|p| Some(serde_json::json!([n(&p["x"])? * w, n(&p["y"])? * h]))).collect();
-        out.push(serde_json::json!({ "id": id, "label": label, "lies": lies, "outline": outline }));
+        let v = &m["scene_volume"];
+        out.push(serde_json::json!({ "id": id, "label": label, "lies": lies, "outline": outline, "low": v["minimum_height"], "high": v["maximum_height"] }));
     }
     Value::Array(out)
 }
@@ -442,7 +446,7 @@ fn open(home: &Path, region: &'static Region) -> Result<World, String> {
     let icons = kept["icons"].as_array().into_iter().flatten().map(|i| pixmap(&home.join("icons").join(format!("{}.png", i.as_str()?)))).collect();
     let art = art_of(home, region.scene, (w, h))?;
     let small = crate::place::Small::new(&art);
-    Ok(World { region, art, small, pins, icons, kinds, links, floors: vec![], outline: vec![] })
+    Ok(World { region, art, small, pins, icons, kinds, links, floors: vec![], outline: vec![], within: None })
 }
 
 /// The `art.png` kept in `home`, `size` big, as place.rs reads art.
