@@ -685,3 +685,21 @@ mod live {
         std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(usual)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The log compares the game's own map with the place had in the game's metres: there and back they are the same, in
+    /// the second part of Idyll too, whose places the game writes moved.
+    #[test]
+    fn a_place_is_logged_as_the_games_map_writes_it() {
+        for (region, said) in [(&world::REGIONS[0], (-1459.0, 805.0)), (&world::REGIONS[1], (2300.0, -1900.0)), (&world::REGIONS[2], (52.0, 475.0))] {
+            let w = World::of(region, vec![], vec![]);
+            let moved = if region.scene == 3003 { (said.0 - SHARED.0, said.1 - SHARED.1) } else { said };
+            let at = region.to_art(moved);
+            assert_eq!(metres(&w, at), (said.0 as i32, said.1 as i32), "{}", region.name);
+            assert_eq!(Trace::at(&w, Some(at)), format!("{},{}", said.0 as i32, said.1 as i32));
+        }
+    }
+}

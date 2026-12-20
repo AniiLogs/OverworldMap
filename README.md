@@ -60,7 +60,7 @@ the cone taken off, and you are where the art differs least: by about 2 grey lev
 more anywhere else.
 
 A place counts only when it **holds**: the art must fit worse a few pixels away, whichever way, and no stretch of road or
-coast within 20 m may fit as well. That is what tells a right place from a wrong one (a wrong one fits no worse next door),
+coast close by may fit as well. That is what tells a right place from a wrong one (a wrong one fits no worse next door),
 and it is asked of every look while you are followed, not only when you are found. Where it fails, over open sea or sky
 and along a single straight edge, the game's minimap shows nothing to tell where you are, and the map hides until it
 does: a place is drawn for a fifth of a second after the picture it was read from and no longer. Fog, a quest's circle or

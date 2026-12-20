@@ -319,6 +319,8 @@ fn rides() {
         let mut track = Track::default();
         track.set(at, t0, t0, place::DRAWN);
         let (mut offs, mut shakes, mut lost, mut last) = (vec![], vec![], 0, None::<P2>);
+        // looks where the minimap shows land or coast, and those of them that showed a place
+        let mut land = (0usize, 0usize);
         let mut ms = 0.0;
         let mut noticed = None;
         // a search's answer comes 0.2 s after its picture
@@ -366,6 +368,9 @@ fn rides() {
             if told && k.is_multiple_of(number("OW_EVERY", 10)) {
                 println!("  {k}: at {at:.0?} shown {p:.0?} {track:.2?}");
             }
+            if k <= 600 && shows(&world, at) >= SHOWS {
+                land = (land.0 + 1, land.1 + usize::from(p.is_some()));
+            }
             match p {
                 _ if k > 600 => if noticed.is_none() && p.is_some_and(|p| apart(p, at) < WRONG) { noticed = Some(k - 600); },
                 Some(p) => {
@@ -379,7 +384,7 @@ fn rides() {
                 None => { lost += 1; last = None; }
             }
         }
-        all.lock().unwrap().push((n, kind, near, offs, shakes, lost, noticed, ms / 750.0, at));
+        all.lock().unwrap().push((n, kind, near, offs, shakes, lost, noticed, ms / 750.0, at, land));
     }); }));
     let mut all = all.into_inner().unwrap();
     all.sort_by_key(|a| a.0);
@@ -397,6 +402,8 @@ fn rides() {
     }
     let (shown, wrong): (usize, usize) = all.iter().fold((0, 0), |s, a| (s.0 + a.3.len(), s.1 + a.3.iter().filter(|o| **o > 4.0).count()));
     println!("  of {} looks while going {} showed a place, {} of them more than 4 m off; teleports noticed within 5 s: {} of {}", all.len() * 600, shown, wrong, all.iter().filter(|a| a.6.is_some()).count(), all.len());
+    let land = all.iter().fold((0, 0), |s, a| (s.0 + a.9.0, s.1 + a.9.1));
+    println!("  where the minimap shows land or coast: a place shown in {} of {} looks ({:.1}%)", land.1, land.0, 100.0 * land.1 as f64 / land.0.max(1) as f64);
     println!("  {:.2} ms a look (cone, colours, place)", all.iter().map(|a| a.7).sum::<f64>() / all.len() as f64);
     for a in all.iter().filter(|a| a.3.iter().any(|o| *o > 4.0)) {
         println!("  drifted: ride {} ({}) by {:.1} m, ends at {:?}", a.0, a.1, a.3.iter().copied().fold(0.0, f64::max), a.8);
