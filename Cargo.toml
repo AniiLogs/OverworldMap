@@ -1,0 +1,32 @@
+[package]
+name = "overworld-map"
+version = "0.1.0"         # the plug-in's version is plugin.json's; this one needn't follow it
+edition = "2024"
+publish = false
+license = "MIT"
+
+# The work is shared, not copied: Sanctum Helper's picture library, minimap tracker, arrow reader and shared-capture
+# reader, and aLogs' overlay window and game log reader. One aLogs commit for both (the one Sanctum Helper pins).
+[dependencies]
+alogs-sanctum = { git = "https://github.com/AniiLogs/SanctumHelper", rev = "fd18d0c" }
+alogs-capture = { git = "https://github.com/AniiLogs/aLogs", rev = "087a6ddb8a321507cfe55fd3efa6fcb6b0af61cc" }
+alogs-gamelog = { git = "https://github.com/AniiLogs/aLogs", rev = "087a6ddb8a321507cfe55fd3efa6fcb6b0af61cc" }
+image = { version = "0.25", default-features = false, features = ["png", "webp"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tiny-skia = "0.11"
+ureq = "2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading"] }
+
+[profile.release]
+opt-level = 3
+lto = true
+strip = true
+
+[profile.dev]
+opt-level = 2
+
+[dev-dependencies]
+image = { version = "0.25", default-features = false, features = ["png", "webp", "jpeg"] }

@@ -1,0 +1,18 @@
+{
+  "id": "overworld-map",
+  "name": "Overworld Map",
+  "version": "0.1.0",
+  "icon": null,
+  "page": "page/index.html",
+  "settings": "page/settings.html",
+  "needs": ["capture"],
+  "notices": {},
+  "min_alogs": "0.1.40",
+  "updates": "approved",
+  "exe": "overworld-map.exe",
+  "args": [],
+  "runs": "game",
+  "default": true,
+  "opt_in": false,
+  "about": "A live map of the open world over the game: where you are, which way you face, and what's around you."
+}

@@ -1,0 +1,100 @@
+name: Build
+
+# An aLogs plug-in ships the standard way (github.com/AniiLogs/aLogs, docs/plugin-makers.md): a GitHub release of this
+# repository whose asset is the plug-in's zip, `<id>-<version>.zip`, with plugin.json at its top.
+#
+# Every PR and push: builds the program (release), lays out plugin.json, the program and page/, and packs them with
+# aLogs' own plugin-pack (which checks plugin.json first); the zip is kept as the run's artifact. On main, when
+# plugin.json's version has no release yet, it publishes release v<version> with the zip. So: raise "version" in
+# plugin.json, merge to main, and the release is out.
+#
+# Nothing here is signed and this repository holds no key. Once AniiLogs has approved the plug-in, every release you
+# publish reaches players. Never replace a release's asset: aLogs checks each download against GitHub's own sha256 of
+# it. Publish a new version instead.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    permissions:
+      contents: write   # publishing the release (main only)
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust
+        run: rustup show active-toolchain || rustup default stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test
+        run: cargo test --release --locked
+
+      - name: Build
+        run: cargo build --release --locked
+
+      - name: aLogs' plugin-pack
+        run: cargo install --git https://github.com/AniiLogs/aLogs alogs-plugins --bin plugin-pack --root target/tools
+
+      - name: Lay out and pack the plug-in
+        id: pack
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $manifest = Get-Content plugin.json -Raw | ConvertFrom-Json
+          $id = $manifest.id
+          $version = $manifest.version
+          $dir = "target/plugin-$id"
+          if (Test-Path $dir) { Remove-Item -Recurse -Force $dir }
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          Copy-Item plugin.json $dir
+          Copy-Item -Recurse page "$dir/page"
+          Copy-Item -Recurse assets "$dir/assets"
+          if ($manifest.exe) { Copy-Item "target/release/$($manifest.exe)" $dir }
+          if ($manifest.icon) { Copy-Item $manifest.icon "$dir/$($manifest.icon)" }
+          $zip = "target/$id-$version.zip"
+          ./target/tools/bin/plugin-pack.exe $dir $zip
+          if ($LASTEXITCODE -ne 0) { throw "plugin-pack failed" }
+          $sha = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLower()
+          "id=$id" >> $env:GITHUB_OUTPUT
+          "name=$($manifest.name)" >> $env:GITHUB_OUTPUT
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "sha=$sha" >> $env:GITHUB_OUTPUT
+          "### $($manifest.name) $version`n`n``$id-$version.zip``, sha256 ``$sha``" >> $env:GITHUB_STEP_SUMMARY
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.pack.outputs.id }}-${{ steps.pack.outputs.version }}-${{ github.sha }}
+          path: target/${{ steps.pack.outputs.id }}-${{ steps.pack.outputs.version }}.zip
+          retention-days: 90
+          if-no-files-found: error
+
+      - name: Publish the release (main, a version with no release yet)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ID: ${{ steps.pack.outputs.id }}
+          NAME: ${{ steps.pack.outputs.name }}
+          VERSION: ${{ steps.pack.outputs.version }}
+          SHA: ${{ steps.pack.outputs.sha }}
+        run: |
+          $tag = "v$env:VERSION"
+          gh release view $tag 2>$null | Out-Null
+          if ($LASTEXITCODE -eq 0) {
+            "Release $tag exists already: nothing published (raise the version in plugin.json for a new one)."
+            "Release $tag exists already: nothing published." >> $env:GITHUB_STEP_SUMMARY
+            exit 0
+          }
+          $notes = "$env:NAME $env:VERSION, an aLogs plug-in.`n`nAsset: ``$env:ID-$env:VERSION.zip``, sha256 ``$env:SHA``."
+          gh release create $tag "target/$env:ID-$env:VERSION.zip" --title "$env:NAME $env:VERSION" --notes $notes --target $env:GITHUB_SHA
+          if ($LASTEXITCODE -ne 0) { throw "gh release create failed" }
+          "Published release $tag." >> $env:GITHUB_STEP_SUMMARY

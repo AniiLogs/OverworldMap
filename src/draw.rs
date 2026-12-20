@@ -1,0 +1,570 @@
+//! The map over the game, up to 60 times a second and only while something moved. What a frame needs is made ready
+//! before (the art around the player at the size shown, with its pins: a `Sheet`, drawn on a thread of its own), so a
+//! frame is one copy out of it plus the arrow. Nothing here reads the game: more frames never mean more pictures of it.
+
+use crate::follow::{Seen, Shared, below_normal};
+use crate::settings::Settings;
+use crate::world::World;
+use alogs_capture::layered::{self, Layered};
+use alogs_sanctum::cv::Mat;
+use alogs_sanctum::vision::{P2, ui_scale};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+use tiny_skia::{Color, FillRule, FilterQuality, GradientStop, Paint, PathBuilder, Pixmap, PixmapMut, PixmapPaint, PixmapRef, Point, RadialGradient, SpreadMode, Stroke, Transform};
+
+/// How fast the shown place closes in on the read one: a critically damped spring (no overshoot, no sudden change of
+/// speed), the motion Genshin-helper's radar has (github.com/tuanminh26596/Genshin-helper, MIT).
+const SPRING: f64 = 18.0;
+/// Further than this (map pixels) is a teleport: shown at once.
+const JUMP: f64 = 60.0;
+/// The place read is this old at most when it is carried on along the player's speed.
+const AHEAD: f64 = 0.15;
+
+/// One step of the spring towards `target`: (place, speed).
+pub fn spring(at: f64, speed: f64, target: f64, dt: f64) -> (f64, f64) {
+    let x = at - target;
+    let e = (-SPRING * dt).exp();
+    (target + (x + (speed + SPRING * x) * dt) * e, (speed - (speed + SPRING * x) * SPRING * dt) * e)
+}
+
+/// The shortest way from one angle to another, in degrees.
+fn way(to: f64, from: f64) -> f64 {
+    (to - from + 540.0).rem_euclid(360.0) - 180.0
+}
+
+/// What is shown now, gliding after what was read.
+#[derive(Default)]
+struct Glide {
+    scene: i64,
+    at: Option<P2>,
+    speed: P2,
+    heading: Option<f64>,
+    camera: Option<f64>,
+}
+
+impl Glide {
+    /// A step of `dt` seconds; whether anything moved.
+    fn step(&mut self, seen: &Seen, now: Instant, dt: f64) -> bool {
+        let (Some(world), Some(place)) = (&seen.world, seen.place) else {
+            return std::mem::take(&mut self.at).is_some();
+        };
+        let ahead = seen.at.map_or(0.0, |t| now.saturating_duration_since(t).as_secs_f64()).min(AHEAD);
+        let target = (place.0 + seen.speed.0 * ahead, place.1 + seen.speed.1 * ahead);
+        let mut moved = false;
+        match self.at {
+            Some(at) if self.scene == world.region.scene && (at.0 - target.0).hypot(at.1 - target.1) <= JUMP => {
+                // at rest: held still, so a standing player's map doesn't shiver
+                if (at.0 - target.0).hypot(at.1 - target.1) > 0.12 || self.speed.0.hypot(self.speed.1) > 0.6 {
+                    let (x, vx) = spring(at.0, self.speed.0, target.0, dt);
+                    let (y, vy) = spring(at.1, self.speed.1, target.1, dt);
+                    (self.at, self.speed) = (Some((x, y)), (vx, vy));
+                    moved = true;
+                } else {
+                    self.speed = (0.0, 0.0);
+                }
+            }
+            _ => {
+                (self.at, self.speed, self.scene) = (Some(target), (0.0, 0.0), world.region.scene);
+                moved = true;
+            }
+        }
+        let a = 1.0 - (-dt / 0.03).exp();
+        for (shown, read) in [(&mut self.heading, seen.heading), (&mut self.camera, seen.camera)] {
+            match (*shown, read) {
+                (Some(s), Some(r)) if way(r, s).abs() > 0.25 => {
+                    *shown = Some((s + way(r, s) * a).rem_euclid(360.0));
+                    moved = true;
+                }
+                (None, Some(r)) => {
+                    *shown = Some(r);
+                    moved = true;
+                }
+                (Some(_), None) => {
+                    *shown = None;
+                    moved = true;
+                }
+                _ => {}
+            }
+        }
+        moved
+    }
+}
+
+/// How the map is drawn: what a sheet is made for.
+#[derive(Clone, PartialEq)]
+struct Look {
+    scene: i64,
+    /// The map's side, and screen pixels a map pixel.
+    side: usize,
+    scale: f64,
+    pin: f64,
+    settings: Settings,
+}
+
+impl Look {
+    fn new(s: &Settings, world: &World, client: (i32, i32, i32, i32)) -> Look {
+        let ui = ui_scale(client.2.max(1) as usize, client.3.max(1) as usize);
+        let side = (s.size * ui).round().clamp(80.0, 1600.0) as usize;
+        // a smaller art (Astra's) covers more world a pixel: the same zoom shows as much of each world as its own minimap
+        Look { scene: world.region.scene, side, scale: s.zoom * ui, pin: s.pin_size * ui, settings: s.clone() }
+    }
+}
+
+/// The art around a place, at the size shown, opaque; with the pins on it while north is up.
+pub struct Sheet {
+    look: Look,
+    centre: P2,
+    side: usize,
+    data: Vec<u8>,
+}
+
+impl Sheet {
+    fn make(world: &World, look: Look, centre: P2) -> Sheet {
+        let reach = if look.settings.turn { look.side as f64 * std::f64::consts::SQRT_2 } else { look.side as f64 };
+        let side = (reach + look.side as f64 * 0.6).ceil() as usize + 4;
+        let mut data = vec![0u8; side * side * 4];
+        art_into(&world.art, centre, look.scale, side, &mut data);
+        if !look.settings.turn
+            && let Some(mut to) = PixmapMut::from_bytes(&mut data, side as u32, side as u32)
+        {
+            pins(&mut to, world, &look, |x, y| ((x - centre.0) * look.scale + side as f64 / 2.0, (y - centre.1) * look.scale + side as f64 / 2.0));
+        }
+        Sheet { look, centre, side, data }
+    }
+
+    /// Still good for this place: all of the map shown lies on it, with room to spare.
+    fn holds(&self, look: &Look, at: P2) -> bool {
+        self.look == *look && self.off(at) < look.side as f64 * 0.27
+    }
+
+    fn off(&self, at: P2) -> f64 {
+        (at.0 - self.centre.0).abs().max((at.1 - self.centre.1).abs()) * self.look.scale
+    }
+}
+
+/// The art (BGR) around `centre` at `scale`, as RGBA; outside the art, its dark ground. Shrunk art is averaged.
+fn art_into(art: &Mat, centre: P2, scale: f64, side: usize, out: &mut [u8]) {
+    let n = if scale < 0.75 { (1.0 / scale).ceil().min(4.0) as usize } else { 1 };
+    for (y, row) in out.chunks_exact_mut(side * 4).enumerate() {
+        for (x, p) in row.chunks_exact_mut(4).enumerate() {
+            let mut sum = [0u32; 3];
+            for j in 0..n {
+                for i in 0..n {
+                    let f = |v: usize, k: usize| v as f64 + (k as f64 + 0.5) / n as f64 - side as f64 / 2.0;
+                    let c = sample(art, centre.0 + f(x, i) / scale - 0.5, centre.1 + f(y, j) / scale - 0.5);
+                    for (s, v) in sum.iter_mut().zip(c) {
+                        *s += v;
+                    }
+                }
+            }
+            let d = (n * n) as u32 * 256;
+            p.copy_from_slice(&[(sum[2] / d) as u8, (sum[1] / d) as u8, (sum[0] / d) as u8, 255]);
+        }
+    }
+}
+
+/// Between four pixels of the art, x 256.
+fn sample(m: &Mat, x: f64, y: f64) -> [u32; 3] {
+    const GROUND: [u32; 3] = [20 * 256; 3];
+    let (x0, y0) = (x.floor(), y.floor());
+    if x0 < 0.0 || y0 < 0.0 || x0 as usize + 1 >= m.w || y0 as usize + 1 >= m.h {
+        return GROUND;
+    }
+    let (fx, fy) = (((x - x0) * 16.0) as u32, ((y - y0) * 16.0) as u32);
+    let at = (y0 as usize * m.w + x0 as usize) * 3;
+    let below = at + m.w * 3;
+    std::array::from_fn(|c| {
+        let v = |i: usize| u32::from(m.data[i + c]);
+        (v(at) * (16 - fx) + v(at + 3) * fx) * (16 - fy) + (v(below) * (16 - fx) + v(below + 3) * fx) * fy
+    })
+}
+
+fn pins(to: &mut PixmapMut, world: &World, look: &Look, place: impl Fn(f64, f64) -> P2) {
+    let (w, h, r) = (f64::from(to.width()), f64::from(to.height()), look.pin / 2.0);
+    let paint = PixmapPaint { quality: FilterQuality::Bilinear, ..PixmapPaint::default() };
+    for p in world.pins.iter().filter(|p| look.settings.layer(&p.layer)) {
+        let (x, y) = place(f64::from(p.x), f64::from(p.y));
+        if x < -r || y < -r || x > w + r || y > h + r {
+            continue;
+        }
+        let Some(icon) = world.icons.get(p.icon).and_then(Option::as_ref) else { continue };
+        let k = (look.pin / f64::from(icon.width().max(icon.height()))) as f32;
+        let at = Transform::from_translate((x - f64::from(icon.width()) * f64::from(k) / 2.0) as f32, (y - f64::from(icon.height()) * f64::from(k) / 2.0) as f32).pre_scale(k, k);
+        to.draw_pixmap(0, 0, icon.as_ref(), &paint, at, None);
+    }
+}
+
+/// The map's shape: how much of each pixel is in it.
+fn shape(side: usize, circle: bool) -> Vec<u8> {
+    let r = side as f64 / 2.0;
+    let corner = if circle { r } else { r * 0.12 };
+    (0..side * side).map(|i| {
+        let (x, y) = (((i % side) as f64 + 0.5 - r).abs(), ((i / side) as f64 + 0.5 - r).abs());
+        let (dx, dy) = ((x - (r - corner)).max(0.0), (y - (r - corner)).max(0.0));
+        ((corner - dx.hypot(dy) - 0.5).clamp(0.0, 1.0) * 255.0) as u8
+    }).collect()
+}
+
+/// One frame: the sheet around `at`, cut to the shape, turned by `turn` degrees (what is up on the map).
+fn frame(sheet: &Sheet, mask: &[u8], at: P2, turn: f64, out: &mut [u8]) {
+    let side = sheet.look.side;
+    let half = side as f64 / 2.0;
+    let mid = sheet.side as f64 / 2.0;
+    let (ox, oy) = ((at.0 - sheet.centre.0) * sheet.look.scale + mid, (at.1 - sheet.centre.1) * sheet.look.scale + mid);
+    if turn == 0.0 {
+        return straight(sheet, mask, ox - half, oy - half, out);
+    }
+    let (sin, cos) = turn.to_radians().sin_cos();
+    const ONE: f64 = 65536.0;
+    let (du, dv) = ((cos * ONE) as i64, (sin * ONE) as i64);
+    let last = sheet.side as i64 - 2;
+    for (y, (row, mask)) in out.chunks_exact_mut(side * 4).zip(mask.chunks_exact(side)).enumerate() {
+        let (dx, dy) = (0.5 - half, y as f64 + 0.5 - half);
+        let mut u = ((ox + dx * cos - dy * sin - 0.5) * ONE) as i64;
+        let mut v = ((oy + dx * sin + dy * cos - 0.5) * ONE) as i64;
+        for (p, &m) in row.chunks_exact_mut(4).zip(mask) {
+            if m == 0 {
+                p.copy_from_slice(&[0; 4]);
+            } else {
+                let (ux, vy) = ((u >> 16).clamp(0, last) as usize, (v >> 16).clamp(0, last) as usize);
+                let (fx, fy) = (((u >> 8) & 255) as u32, ((v >> 8) & 255) as u32);
+                let i = (vy * sheet.side + ux) * 4;
+                let j = i + sheet.side * 4;
+                let (a, b) = (&sheet.data[i..i + 8], &sheet.data[j..j + 8]);
+                for c in 0..3 {
+                    let top = u32::from(a[c]) * (256 - fx) + u32::from(a[c + 4]) * fx;
+                    let low = u32::from(b[c]) * (256 - fx) + u32::from(b[c + 4]) * fx;
+                    let v = (top * (256 - fy) + low * fy + 32768) >> 16;
+                    p[c] = if m == 255 { v as u8 } else { (v * u32::from(m) / 255) as u8 };
+                }
+                p[3] = m;
+            }
+            u += du;
+            v += dv;
+        }
+    }
+}
+
+/// `frame` with north up, from (x, y) of the sheet on: every pixel lies between its four the same way, so whole rows
+/// are mixed at once (the compiler makes it work on many bytes a step).
+fn straight(sheet: &Sheet, mask: &[u8], x: f64, y: f64, out: &mut [u8]) {
+    let side = sheet.look.side;
+    let most = (sheet.side - side - 1) as f64;
+    let (x, y) = (x.clamp(0.0, most - 0.01), y.clamp(0.0, most - 0.01));
+    let (x0, y0) = (x as usize, y as usize);
+    let (fx, fy) = (((x - x0 as f64) * 16.0) as u16, ((y - y0 as f64) * 16.0) as u16);
+    let part = [(16 - fx) * (16 - fy), fx * (16 - fy), (16 - fx) * fy, fx * fy];
+    let n = side * 4;
+    for (j, (row, mask)) in out.chunks_exact_mut(n).zip(mask.chunks_exact(side)).enumerate() {
+        let at = ((y0 + j) * sheet.side + x0) * 4;
+        let (a, b) = (&sheet.data[at..at + n + 4], &sheet.data[at + sheet.side * 4..at + sheet.side * 4 + n + 4]);
+        for ((((p, &a0), &a1), &b0), &b1) in row.iter_mut().zip(&a[..n]).zip(&a[4..]).zip(&b[..n]).zip(&b[4..]) {
+            *p = ((u16::from(a0) * part[0] + u16::from(a1) * part[1] + u16::from(b0) * part[2] + u16::from(b1) * part[3] + 127) >> 8) as u8;
+        }
+        // the shape: only its edge needs work of its own
+        for (p, &m) in row.chunks_exact_mut(4).zip(mask) {
+            match m {
+                255 => {}
+                0 => p.copy_from_slice(&[0; 4]),
+                m => p.iter_mut().for_each(|v| *v = (u32::from(*v) * u32::from(m) / 255) as u8),
+            }
+        }
+    }
+}
+
+fn paint(c: Color) -> Paint<'static> {
+    let mut p = Paint::default();
+    p.set_color(c);
+    p.anti_alias = true;
+    p
+}
+
+/// The ring around the map, the way the camera looks and the player's arrow.
+fn marks(to: &mut PixmapMut, look: &Look, ui: f32, turn: f64, heading: Option<f64>, camera: Option<f64>) {
+    let side = look.side as f32;
+    let c = side / 2.0;
+    if let Some(cam) = camera.filter(|_| look.settings.cone) {
+        let a = ((cam - turn) as f32).to_radians();
+        let r = (c * 0.62).min(90.0 * ui);
+        let mut b = PathBuilder::new();
+        b.move_to(c, c);
+        for i in 0..=12 {
+            let t = a - std::f32::consts::FRAC_PI_4 + std::f32::consts::FRAC_PI_2 * i as f32 / 12.0;
+            b.line_to(c + r * t.sin(), c - r * t.cos());
+        }
+        b.close();
+        let stops = vec![GradientStop::new(0.0, Color::from_rgba8(255, 255, 255, 120)), GradientStop::new(1.0, Color::from_rgba8(255, 255, 255, 0))];
+        if let (Some(path), Some(shader)) = (b.finish(), RadialGradient::new(Point::from_xy(c, c), Point::from_xy(c, c), r, stops, SpreadMode::Pad, Transform::identity())) {
+            to.fill_path(&path, &Paint { shader, anti_alias: true, ..Paint::default() }, FillRule::Winding, Transform::identity(), None);
+        }
+    }
+    let mut b = PathBuilder::new();
+    if look.settings.shape == "square" {
+        let (o, r) = (1.5 * ui, side * 0.06);
+        let e = side - o;
+        b.move_to(o + r, o);
+        b.line_to(e - r, o);
+        b.quad_to(e, o, e, o + r);
+        b.line_to(e, e - r);
+        b.quad_to(e, e, e - r, e);
+        b.line_to(o + r, e);
+        b.quad_to(o, e, o, e - r);
+        b.line_to(o, o + r);
+        b.quad_to(o, o, o + r, o);
+        b.close();
+    } else {
+        b.push_circle(c, c, c - 1.5 * ui);
+    }
+    if let Some(path) = b.finish() {
+        to.stroke_path(&path, &paint(Color::from_rgba8(255, 255, 255, 170)), &Stroke { width: 2.0 * ui, ..Stroke::default() }, Transform::identity(), None);
+    }
+    let r = 11.0 * ui;
+    let mut b = PathBuilder::new();
+    if heading.is_some() {
+        b.move_to(0.0, -r);
+        b.line_to(r * 0.72, r * 0.8);
+        b.line_to(0.0, r * 0.42);
+        b.line_to(-r * 0.72, r * 0.8);
+        b.close();
+    } else {
+        b.push_circle(0.0, 0.0, r * 0.55);
+    }
+    if let Some(path) = b.finish() {
+        let at = Transform::from_translate(c, c).pre_rotate((heading.unwrap_or(0.0) - turn) as f32);
+        to.fill_path(&path, &paint(Color::from_rgba8(255, 206, 64, 255)), FillRule::Winding, at, None);
+        to.stroke_path(&path, &paint(Color::from_rgba8(40, 32, 12, 255)), &Stroke { width: 1.6 * ui, ..Stroke::default() }, at, None);
+    }
+}
+
+/// A whole frame as it goes on the screen.
+#[cfg(test)]
+fn picture(world: &World, s: &Settings, client: (i32, i32, i32, i32), at: P2, heading: Option<f64>, camera: Option<f64>) -> Option<Pixmap> {
+    let look = Look::new(s, world, client);
+    let sheet = Sheet::make(world, look.clone(), at);
+    let mask = shape(look.side, s.shape != "square");
+    let mut out = Pixmap::new(look.side as u32, look.side as u32)?;
+    compose(world, &sheet, &mask, at, heading, camera, client, out.data_mut());
+    Some(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compose(world: &World, sheet: &Sheet, mask: &[u8], at: P2, heading: Option<f64>, camera: Option<f64>, client: (i32, i32, i32, i32), out: &mut [u8]) {
+    let look = &sheet.look;
+    let turn = if look.settings.turn { camera.or(heading).unwrap_or(0.0) } else { 0.0 };
+    frame(sheet, mask, at, turn, out);
+    let side = look.side as u32;
+    if look.settings.turn {
+        // turning: the pins stay upright, so they are drawn on the frame, then cut to the shape
+        let mut over = Pixmap::new(side, side);
+        if let Some(over) = &mut over {
+            let (sin, cos) = turn.to_radians().sin_cos();
+            let c = f64::from(side) / 2.0;
+            pins(&mut over.as_mut(), world, look, |x, y| {
+                let (x, y) = ((x - at.0) * look.scale, (y - at.1) * look.scale);
+                (c + x * cos + y * sin, c - x * sin + y * cos)
+            });
+            for (p, &m) in over.data_mut().chunks_exact_mut(4).zip(mask) {
+                if m != 255 {
+                    p.iter_mut().for_each(|v| *v = (u32::from(*v) * u32::from(m) / 255) as u8);
+                }
+            }
+            if let (Some(mut to), Some(from)) = (PixmapMut::from_bytes(out, side, side), PixmapRef::from_bytes(over.data(), side, side)) {
+                to.draw_pixmap(0, 0, from, &PixmapPaint::default(), Transform::identity(), None);
+            }
+        }
+    }
+    if let Some(mut to) = PixmapMut::from_bytes(out, side, side) {
+        marks(&mut to, look, ui_scale(client.2.max(1) as usize, client.3.max(1) as usize) as f32, turn, heading, camera);
+    }
+}
+
+/// For the page: frames drawn in the last second, and what one costs.
+#[derive(Clone, Copy, Default)]
+pub struct Drawn {
+    pub fps: u32,
+    pub ms: f64,
+    pub shown: bool,
+}
+
+pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, drawn: Arc<Mutex<Drawn>>) {
+    let Some(win) = Layered::new() else { return };
+    win.click_through(true);
+    let mut excluded = None;
+    let mut glide = Glide::default();
+    let mut sheet: Option<Sheet> = None;
+    let mut making: Option<JoinHandle<Sheet>> = None;
+    let mut mask: (usize, bool, Vec<u8>) = (0, true, vec![]);
+    let mut out: Vec<u8> = vec![];
+    let mut parked = true;
+    let mut alpha = -1;
+    let mut last = Instant::now();
+    let mut next = last;
+    let mut spot = (0, 0);
+    let (mut since, mut frames, mut spent) = (last, 0u32, Duration::ZERO);
+    while !sh.quit.load(Ordering::Relaxed) {
+        layered::pump();
+        let now = Instant::now();
+        let dt = now.duration_since(last).as_secs_f64().min(0.1);
+        last = now;
+        if since.elapsed() >= Duration::from_secs(1) {
+            let t = since.elapsed().as_secs_f64();
+            let ms = if frames == 0 { 0.0 } else { (spent.as_secs_f64() * 100_000.0 / f64::from(frames)).round() / 100.0 };
+            *drawn.lock().unwrap() = Drawn { fps: (f64::from(frames) / t).round() as u32, ms, shown: !parked };
+            (since, frames, spent) = (now, 0, Duration::ZERO);
+        }
+        let s = settings.lock().unwrap().clone();
+        let seen = sh.seen.lock().unwrap().clone();
+        // the copy of the screen other readers use must not have this map in it; a window's own picture never does
+        let hide = !s.recordable || seen.screen_copy || alogs_sanctum::shared_capture::clean_now();
+        if excluded != Some(hide) {
+            win.hide_from_capture(hide);
+            excluded = Some(hide);
+        }
+        let mut moved = glide.step(&seen, now, dt);
+        let (Some(client), Some(world), Some(at), true) = (seen.client, &seen.world, glide.at, s.show) else {
+            if !parked {
+                win.park();
+                parked = true;
+            }
+            // hidden for a while: the big pictures go
+            if making.as_ref().is_some_and(JoinHandle::is_finished) {
+                making = None;
+            }
+            sheet = None;
+            std::thread::sleep(Duration::from_millis(60));
+            next = Instant::now();
+            continue;
+        };
+        let look = Look::new(&s, world, client);
+        if let Some(h) = making.take_if(|h| h.is_finished())
+            && let Ok(made) = h.join()
+            && made.look == look
+        {
+            sheet = Some(made);
+            moved = true;
+        }
+        if !sheet.as_ref().is_some_and(|h| h.holds(&look, at)) && making.is_none() {
+            let (world, look) = (world.clone(), look.clone());
+            // a little ahead along the player's way, so it lasts longer
+            let to = (at.0 + glide.speed.0 * 0.3, at.1 + glide.speed.1 * 0.3);
+            let to = if (to.0 - at.0).hypot(to.1 - at.1) * look.scale < look.side as f64 * 0.15 { to } else { at };
+            making = Some(std::thread::spawn(move || {
+                below_normal();
+                Sheet::make(&world, look, to)
+            }));
+        }
+        // the old sheet serves until the new one is there, unless it is for another look or too far behind
+        let usable = sheet.as_ref().filter(|h| h.look.scene == look.scene && h.look.side == look.side && h.look.scale == look.scale && h.off(at) < look.side as f64 * 0.8);
+        if let Some(h) = usable {
+            let circle = s.shape != "square";
+            if (mask.0, mask.1) != (look.side, circle) {
+                mask = (look.side, circle, shape(look.side, circle));
+                moved = true;
+            }
+            let x = client.0 + ((s.x / 100.0) * f64::from(client.2 - look.side as i32).max(0.0)) as i32;
+            let y = client.1 + ((s.y / 100.0) * f64::from(client.3 - look.side as i32).max(0.0)) as i32;
+            if moved || parked || spot != (x, y) {
+                let t0 = Instant::now();
+                out.resize(look.side * look.side * 4, 0);
+                compose(world, h, &mask.2, at, glide.heading, glide.camera, client, &mut out);
+                win.show_premultiplied(&out, look.side as i32, look.side as i32, x, y);
+                (spot, parked) = ((x, y), false);
+                (frames, spent) = (frames + 1, spent + t0.elapsed());
+            }
+            let a = (s.opacity * 255.0) as i32;
+            if a != alpha {
+                win.set_alpha(a);
+                alpha = a;
+            }
+        }
+        let each = Duration::from_secs_f64(1.0 / f64::from(s.fps));
+        next = (next + each).max(Instant::now());
+        std::thread::sleep(next.saturating_duration_since(Instant::now()).min(each));
+    }
+    win.park();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_spring_arrives_without_overshooting_at_any_frame_rate() {
+        for fps in [30.0, 60.0, 144.0] {
+            let (mut x, mut v) = (0.0, 0.0);
+            for _ in 0..(fps as usize) {
+                let before = x;
+                (x, v) = spring(x, v, 100.0, 1.0 / fps);
+                assert!(x <= 100.0001 && x >= before - 1e-9, "{fps}: {x}");
+            }
+            assert!(x > 99.9, "{fps}: {x}");
+        }
+        assert_eq!(way(10.0, 350.0), 20.0);
+        assert_eq!(way(350.0, 10.0), -20.0);
+    }
+
+    fn sheet(turn: bool) -> Sheet {
+        // a sheet whose red is its x and green its y
+        let side = 200;
+        let settings = Settings { turn, ..Settings::default() };
+        let data = (0..side * side).flat_map(|i| [(i % side) as u8, (i / side) as u8, 0, 255]).collect();
+        Sheet { look: Look { scene: 1, side: 100, scale: 2.0, pin: 10.0, settings }, centre: (500.0, 500.0), side, data }
+    }
+
+    #[test]
+    fn a_frame_is_the_sheet_around_the_player() {
+        let mut out = vec![0; 100 * 100 * 4];
+        let mask = shape(100, true);
+        let mid = |out: &[u8], x: usize, y: usize| (out[(y * 100 + x) * 4], out[(y * 100 + x) * 4 + 1], out[(y * 100 + x) * 4 + 3]);
+        frame(&sheet(false), &mask, (500.0, 500.0), 0.0, &mut out);
+        assert_eq!(mid(&out, 50, 50), (100, 100, 255));
+        assert_eq!(mid(&out, 0, 0).2, 0, "outside the circle");
+        // five map pixels east are ten on the screen
+        frame(&sheet(false), &mask, (505.0, 500.0), 0.0, &mut out);
+        assert_eq!(mid(&out, 50, 50), (110, 100, 255));
+        // looking east: east is up, so what is above the player has the larger x
+        frame(&sheet(true), &mask, (500.0, 500.0), 90.0, &mut out);
+        let (x, y, _) = mid(&out, 50, 20);
+        assert!((129..=131).contains(&x) && (99..=101).contains(&y), "{x} {y}");
+    }
+
+    #[test]
+    fn a_standing_player_moves_nothing() {
+        let seen = Seen::default();
+        let mut g = Glide { at: Some((1.0, 1.0)), ..Glide::default() };
+        assert!(g.step(&seen, Instant::now(), 0.016), "gone: one last change");
+        assert!(!g.step(&seen, Instant::now(), 0.016));
+    }
+
+    /// By hand: the map as it looks, and what a frame costs on a 4K screen (`OW_DATA`, `OW_OUT`: a folder).
+    #[test]
+    #[ignore]
+    fn drawn() {
+        let data = std::path::PathBuf::from(std::env::var("OW_DATA").unwrap());
+        let out = std::path::PathBuf::from(std::env::var("OW_OUT").unwrap());
+        let client = (0, 0, 3840, 2160);
+        for (i, at, settings) in [
+            (1, (2181.0, 1094.0), Settings::default()),
+            (1, (946.0, 1705.0), Settings { turn: true, zoom: 1.6, ..Settings::default() }),
+            (0, (2800.0, 1500.0), Settings { shape: "square".into(), items: true, aniimo: true, zoom: 0.8, size: 400.0, ..Settings::default() }),
+            (2, (2161.0, 2591.0), Settings::default()),
+        ] {
+            let world = crate::world::load(&data, &crate::world::REGIONS[i], &|_| {}).unwrap();
+            let p = picture(&world, &settings, client, at, Some(60.0), Some(35.0)).unwrap();
+            p.save_png(out.join(format!("map-{i}-{}.png", settings.turn))).unwrap();
+            let look = Look::new(&settings, &world, client);
+            let t = Instant::now();
+            let sheet = Sheet::make(&world, look.clone(), at);
+            let made = t.elapsed();
+            let mask = shape(look.side, settings.shape != "square");
+            let mut buf = vec![0; look.side * look.side * 4];
+            let t = Instant::now();
+            for n in 0..100 {
+                compose(&world, &sheet, &mask, (at.0 + f64::from(n) * 0.3, at.1), Some(60.0), Some(35.0), client, &mut buf);
+            }
+            println!("{} {} px: a frame {:.2} ms, a sheet {} ms, {} pins", world.region.name, look.side, t.elapsed().as_secs_f64() * 10.0, made.as_millis(), world.pins.len());
+        }
+    }
+}

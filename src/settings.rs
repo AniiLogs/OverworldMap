@@ -1,0 +1,142 @@
+//! The plug-in's settings.json, as its settings page saved it (aLogs merges each save into the file). Every value has a
+//! default, so a missing or older file is fine.
+
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    /// The map over the game. Off: the plug-in still follows you for its page, and draws nothing.
+    pub show: bool,
+    /// "circle" or "square".
+    pub shape: String,
+    /// The map's side on a 1080p screen; it grows with the game's interface.
+    pub size: f64,
+    /// Where its middle is, in percent of the game's picture.
+    pub x: f64,
+    pub y: f64,
+    /// How close: screen pixels (at 1080p) per map pixel. The game's own minimap is 1.2.
+    pub zoom: f64,
+    pub opacity: f64,
+    /// Turn the map so the way the camera looks is up (off: north is up, like the game's minimap).
+    pub turn: bool,
+    /// The way the camera looks, as a light cone.
+    pub cone: bool,
+    /// The map's own frames a second at most: 60, or 30 for a weaker PC.
+    pub fps: u32,
+    /// Also in screenshots and recordings.
+    pub recordable: bool,
+    /// Pin layers shown.
+    pub travel: bool,
+    pub lumin: bool,
+    pub eggs: bool,
+    pub explore: bool,
+    pub items: bool,
+    pub aniimo: bool,
+    pub pin_size: f64,
+}
+
+impl Default for Settings {
+    fn default() -> Settings {
+        Settings {
+            show: true, shape: "circle".into(), size: 260.0, x: 90.0, y: 45.0, zoom: 1.0, opacity: 0.95, turn: false, cone: true, fps: 60,
+            recordable: false, travel: true, lumin: true, eggs: true, explore: true, items: false, aniimo: false, pin_size: 22.0,
+        }
+    }
+}
+
+impl Settings {
+    /// Every number inside what the drawing can take, whatever the file says.
+    fn checked(mut self) -> Settings {
+        let c = |v: f64, lo: f64, hi: f64, d: f64| if v.is_finite() { v.clamp(lo, hi) } else { d };
+        self.size = c(self.size, 120.0, 640.0, 260.0);
+        self.x = c(self.x, 0.0, 100.0, 90.0);
+        self.y = c(self.y, 0.0, 100.0, 45.0);
+        self.zoom = c(self.zoom, 0.3, 4.0, 1.0);
+        self.opacity = c(self.opacity, 0.2, 1.0, 0.95);
+        self.pin_size = c(self.pin_size, 10.0, 48.0, 22.0);
+        self.fps = self.fps.clamp(15, 60);
+        self
+    }
+
+    pub fn layer(&self, id: &str) -> bool {
+        match id {
+            "teleports" => self.travel,
+            "ambers" => self.lumin,
+            "eggs" => self.eggs,
+            "misc" => self.explore,
+            "items" => self.items,
+            "aniimo" => self.aniimo,
+            _ => false,
+        }
+    }
+}
+
+pub struct File {
+    path: PathBuf,
+    seen: Option<SystemTime>,
+    pub now: Settings,
+}
+
+impl File {
+    pub fn open(data: &Path) -> File {
+        let mut f = File { path: data.join("settings.json"), seen: None, now: Settings::default() };
+        f.reload();
+        f
+    }
+
+    /// Reads the file again when it changed; whether it did.
+    pub fn reload(&mut self) -> bool {
+        let modified = std::fs::metadata(&self.path).and_then(|m| m.modified()).ok();
+        if modified == self.seen {
+            return false;
+        }
+        let Some(new) = std::fs::read_to_string(&self.path).ok().and_then(|t| parse(&t)) else { return false };   // half written: next time
+        self.seen = modified;
+        let changed = new != self.now;
+        self.now = new;
+        changed
+    }
+}
+
+/// One value the page got wrong doesn't lose the others: each is taken on its own.
+fn parse(text: &str) -> Option<Settings> {
+    let file: serde_json::Value = serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()?;
+    let mut all = serde_json::to_value(Settings::default()).ok()?;
+    for (key, value) in file.as_object()? {
+        let Some(old) = all.get(key).cloned() else { continue };
+        all[key] = value.clone();
+        if serde_json::from_value::<Settings>(all.clone()).is_err() {
+            all[key] = old;
+        }
+    }
+    serde_json::from_value::<Settings>(all).ok().map(Settings::checked)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_wrong_value_keeps_the_others() {
+        let s = parse(r#"{"size": "big", "zoom": 99, "turn": true, "unknown": 1}"#).unwrap();
+        assert_eq!((s.size, s.zoom, s.turn), (260.0, 4.0, true));
+        assert_eq!(parse("{}").unwrap(), Settings::default());
+        assert!(parse("{\"size\":").is_none());
+    }
+
+    #[test]
+    fn the_page_has_the_same_defaults() {
+        let page = include_str!("../page/settings.html");
+        let line = page.split("const DEFAULTS = ").nth(1).and_then(|t| t.split(";").next()).unwrap();
+        let theirs: serde_json::Map<String, serde_json::Value> = serde_json::from_str(line).unwrap();
+        let ours = serde_json::to_value(Settings::default()).unwrap();
+        assert_eq!(theirs.len(), ours.as_object().unwrap().len());
+        assert_eq!(parse(line).unwrap(), Settings::default());
+        for key in theirs.keys() {
+            assert!(page.contains(&format!("data-key=\"{key}\"")), "{key} has no control");
+        }
+    }
+}

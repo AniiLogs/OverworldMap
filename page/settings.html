@@ -1,0 +1,77 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Overworld Map settings</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div class="card">
+    <h2>Map</h2>
+    <label class="check"><input type="checkbox" data-key="show"> Show the map over the game</label>
+    <label class="row">Shape <select data-key="shape"><option value="circle">Round</option><option value="square">Square</option></select></label>
+    <label class="row">Size <input type="range" data-key="size" min="120" max="640" step="10"><output></output></label>
+    <label class="row">Zoom <input type="range" data-key="zoom" min="0.3" max="4" step="0.1" data-unit="×"><output></output></label>
+    <label class="row">Opacity <input type="range" data-key="opacity" min="0.2" max="1" step="0.05" data-percent><output></output></label>
+    <label class="check"><input type="checkbox" data-key="turn"> Turn the map with the camera <span class="note">(off: north stays up)</span></label>
+    <label class="check"><input type="checkbox" data-key="cone"> Show where the camera looks</label>
+  </div>
+  <div class="card">
+    <h2>Place on the screen</h2>
+    <label class="row">Left to right <input type="range" data-key="x" min="0" max="100" step="1" data-unit="%"><output></output></label>
+    <label class="row">Top to bottom <input type="range" data-key="y" min="0" max="100" step="1" data-unit="%"><output></output></label>
+  </div>
+  <div class="card">
+    <h2>Pins</h2>
+    <div class="grid">
+      <label class="check"><input type="checkbox" data-key="travel"> Travel</label>
+      <label class="check"><input type="checkbox" data-key="lumin"> Lumin</label>
+      <label class="check"><input type="checkbox" data-key="eggs"> Eggs</label>
+      <label class="check"><input type="checkbox" data-key="explore"> Explore</label>
+      <label class="check"><input type="checkbox" data-key="items"> Items</label>
+      <label class="check"><input type="checkbox" data-key="aniimo"> Aniimo</label>
+    </div>
+    <label class="row">Pin size <input type="range" data-key="pin_size" min="10" max="48" step="1"><output></output></label>
+  </div>
+  <div class="card">
+    <h2>Performance and recording</h2>
+    <label class="row">Frames a second <select data-key="fps" data-number><option value="60">60 (smooth)</option><option value="30">30 (lighter)</option></select></label>
+    <label class="check"><input type="checkbox" data-key="recordable"> Show the map in screenshots and recordings</label>
+    <p class="note">On Windows 10 aLogs may copy the screen to read the game; the map then stays out of recordings even with this on.</p>
+  </div>
+  <p class="foot"><button type="button" id="reset">Back to the defaults</button> <span class="note" id="said"></span></p>
+  <script src="alogs.js"></script>
+  <script>
+    "use strict";
+    // the same as Settings::default() in src/settings.rs (a test there compares them)
+    const DEFAULTS = { "show": true, "shape": "circle", "size": 260, "x": 90, "y": 45, "zoom": 1, "opacity": 0.95, "turn": false, "cone": true, "fps": 60, "recordable": false, "travel": true, "lumin": true, "eggs": true, "explore": true, "items": false, "aniimo": false, "pin_size": 22 };
+    const fields = [...document.querySelectorAll("[data-key]")];
+    const said = document.getElementById("said");
+    function shown(f) {
+      const out = f.parentElement.querySelector("output");
+      if (out) out.textContent = "percent" in f.dataset ? `${Math.round(f.value * 100)}%` : `${f.value}${f.dataset.unit || ""}`;
+    }
+    function fill(settings) {
+      const all = { ...DEFAULTS, ...(settings || {}) };
+      for (const f of fields) {
+        if (f.type === "checkbox") f.checked = all[f.dataset.key] === true; else f.value = String(all[f.dataset.key]);
+        shown(f);
+      }
+    }
+    const value = (f) => f.type === "checkbox" ? f.checked : f.type === "range" || "number" in f.dataset ? Number(f.value) : f.value;
+    let waiting = {}, timer = 0;
+    async function save(changes) {
+      try { await alogs.save(changes); said.textContent = "Saved."; } catch (e) { said.textContent = String(e.message || e); }
+    }
+    // sliders save while they move, a few times a second, so the map over the game follows
+    function soon(key, v) {
+      waiting[key] = v;
+      if (!timer) timer = setTimeout(() => { const all = waiting; waiting = {}; timer = 0; save(all); }, 150);
+    }
+    for (const f of fields) f.addEventListener("input", () => { shown(f); soon(f.dataset.key, value(f)); });
+    document.getElementById("reset").addEventListener("click", () => { fill({}); save(DEFAULTS); });
+    fill({});
+    alogs.state().then((s) => fill(s.settings), (e) => { said.textContent = String(e.message || e); });
+  </script>
+</body>
+</html>

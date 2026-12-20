@@ -1,0 +1,59 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Overworld Map</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <h1>Overworld Map</h1>
+  <div class="card">
+    <p class="state"><span class="dot" id="dot"></span><span id="state">Waiting for aLogs…</span></p>
+    <p class="note" id="more"></p>
+    <label class="check"><input type="checkbox" id="show"> Show the map over the game</label>
+  </div>
+  <div class="card">
+    <h2>Right now</h2>
+    <dl>
+      <dt>World</dt><dd id="region">–</dd>
+      <dt>Map frames</dt><dd id="fps">–</dd>
+      <dt>Position reads</dt><dd id="places">–</dd>
+      <dt>Match</dt><dd id="score">–</dd>
+    </dl>
+  </div>
+  <div class="card">
+    <h2>What it does</h2>
+    <p>Follows you on the maps of Breezy Plains, Whisperwake Isles and Astra, with the pins of the AniiLogs interactive map. Size, place, zoom and pins are in General Settings › Overworld Map.</p>
+    <p class="note">It only looks at the minimap, in the picture aLogs already takes of the game, and at the game's own log to know when you change worlds. It never reads the game's memory and never presses anything. The maps and pins come from aniilogs.app the first time you visit each world, and are kept on this PC. Nothing about you is sent.</p>
+    <p class="note">Pins show where things can be. The map can't see which of them are there right now.</p>
+  </div>
+  <script src="alogs.js"></script>
+  <script>
+    "use strict";
+    const $ = (id) => document.getElementById(id);
+    const STATES = {
+      no_game: "Waiting for Aniimo", behind: "The map shows while Aniimo is in front", loading: "Getting the map ready", following: "Following you",
+      searching: "Finding you on the map", covered: "Waiting for the minimap (a menu or cutscene covers it)", no_picture: "Waiting for a picture of the game",
+      no_capture: "Waiting for aLogs' screen capture", instance: "No overworld here (a match or instance)", no_map: "No map for this place yet", failed: "The map couldn't be loaded",
+    };
+    function fill(s) {
+      const now = s.status;
+      const on = s.settings?.show !== false;
+      $("show").checked = on;
+      $("dot").className = "dot" + (now && now.state === "following" ? " on" : "");
+      $("state").textContent = !now ? "Starts with the game" : STATES[now.state] || "Starting";
+      $("more").textContent = now?.error ? `${now.error}. Tried again in a minute.` : now?.loading || (!on ? "The map is switched off below." : "");
+      $("region").textContent = now?.region || "–";
+      $("fps").textContent = now?.shown ? (now.fps ? `${now.fps} a second, ${now.frame_ms} ms each` : "none needed: nothing moved") : "–";
+      $("places").textContent = now?.places ? `${now.places} a second, ${now.place_ms} ms each` : "–";
+      $("score").textContent = now?.state === "following" ? `${Math.round(now.score * 100)}%` : "–";
+    }
+    $("show").addEventListener("change", () => alogs.save({ show: $("show").checked }).catch((e) => { $("more").textContent = String(e.message || e); }));
+    async function look() {
+      try { fill(await alogs.state()); } catch (e) { $("state").textContent = String(e.message || e); }
+      setTimeout(look, document.hidden ? 5000 : 1000);
+    }
+    look();
+  </script>
+</body>
+</html>
