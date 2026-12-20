@@ -36,6 +36,14 @@ pub struct Settings {
     pub items: bool,
     pub aniimo: bool,
     pub pin_size: f64,
+    /// Collecting (route.rs): on, and the kinds chosen (world.rs Kind::id).
+    pub collecting: bool,
+    pub collect: Vec<String>,
+    /// The way through the next few drawn on the map.
+    pub way: bool,
+    /// Windows key codes: this one is collected; not this one now. 0: none. Two keys the game itself doesn't use.
+    pub key_done: i32,
+    pub key_skip: i32,
 }
 
 impl Default for Settings {
@@ -43,6 +51,7 @@ impl Default for Settings {
         Settings {
             show: true, shape: "circle".into(), size: 260.0, x: 90.0, y: 45.0, zoom: 1.0, opacity: 0.95, turn: false, cone: true, fps: 60,
             recordable: false, travel: true, lumin: true, eggs: true, explore: true, items: false, aniimo: false, pin_size: 22.0,
+            collecting: false, collect: vec![], way: true, key_done: 0xDD, key_skip: 0xDB,
         }
     }
 }
@@ -58,7 +67,22 @@ impl Settings {
         self.opacity = c(self.opacity, 0.2, 1.0, 0.95);
         self.pin_size = c(self.pin_size, 10.0, 48.0, 22.0);
         self.fps = self.fps.clamp(15, 60);
+        self.collect.truncate(300);
+        // never a mouse button, and not one key for both
+        for k in [&mut self.key_done, &mut self.key_skip] {
+            if !(8..=254).contains(k) {
+                *k = 0;
+            }
+        }
+        if self.key_skip == self.key_done {
+            self.key_skip = 0;
+        }
         self
+    }
+
+    /// What is being collected now.
+    pub fn kinds(&self) -> &[String] {
+        if self.collecting { &self.collect } else { &[] }
     }
 
     pub fn layer(&self, id: &str) -> bool {
@@ -125,6 +149,8 @@ mod tests {
         assert_eq!((s.size, s.zoom, s.turn), (260.0, 4.0, true));
         assert_eq!(parse("{}").unwrap(), Settings::default());
         assert!(parse("{\"size\":").is_none());
+        let s = parse(r#"{"key_done": 1, "key_skip": 219, "collect": ["eggs|Alpha Egg"]}"#).unwrap();
+        assert_eq!((s.key_done, s.key_skip, s.kinds().len()), (0, 219, 0));
     }
 
     #[test]
@@ -135,8 +161,9 @@ mod tests {
         let ours = serde_json::to_value(Settings::default()).unwrap();
         assert_eq!(theirs.len(), ours.as_object().unwrap().len());
         assert_eq!(parse(line).unwrap(), Settings::default());
+        let main = include_str!("../page/index.html");
         for key in theirs.keys() {
-            assert!(page.contains(&format!("data-key=\"{key}\"")), "{key} has no control");
+            assert!(page.contains(&format!("data-key=\"{key}\"")) || main.contains(&format!("keep({{ {key} }})")) || main.contains(&format!("save({{ {key}")), "{key} has no control");
         }
     }
 }

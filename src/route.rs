@@ -1,0 +1,330 @@
+//! Collecting: the player picks kinds of things, and is taken from one to the next. What is marked done is kept in
+//! `done.json` in the plug-in's data folder, by world; a thing whose respawn time the game's files tell comes back on the
+//! route by itself when that has passed.
+
+use crate::world::{Pin, World};
+use alogs_sanctum::vision::P2;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::PathBuf;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// How many of the nearest are put in a good order at a time: the way through them is worked out again at every stop.
+const AHEAD: usize = 60;
+/// How many stops after the target are drawn as the way.
+pub const SHOWN: usize = 6;
+/// A skipped one isn't offered again for this long.
+const SKIPPED: Duration = Duration::from_secs(600);
+
+pub fn now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+/// What was collected when (unix seconds), by world and pin.
+#[derive(Default)]
+pub struct Done {
+    file: PathBuf,
+    worlds: BTreeMap<String, BTreeMap<String, u64>>,
+}
+
+impl Done {
+    pub fn open(file: PathBuf) -> Done {
+        let worlds = match std::fs::read_to_string(&file) {
+            Ok(t) => serde_json::from_str(&t).unwrap_or_else(|_| {
+                // unreadable: kept aside, never written over
+                let _ = std::fs::rename(&file, file.with_extension("unreadable.json"));
+                BTreeMap::new()
+            }),
+            Err(_) => BTreeMap::new(),
+        };
+        Done { file, worlds }
+    }
+
+    fn save(&self) -> Result<(), String> {
+        let tmp = self.file.with_extension("tmp");
+        let text = serde_json::to_string(&self.worlds).map_err(|e| e.to_string())?;
+        std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, &self.file)).map_err(|e| format!("what you collected couldn't be saved: {e}"))
+    }
+
+    /// Whether this pin is collected and not back yet.
+    pub fn is(&self, world: &str, pin: &Pin, now: u64) -> bool {
+        self.worlds.get(world).and_then(|w| w.get(&pin.key)).is_some_and(|at| pin.respawn.is_none_or(|s| now < at + u64::from(s)))
+    }
+}
+
+/// What the drawing and the page show of the route.
+#[derive(Clone, Default, PartialEq)]
+pub struct Shown {
+    /// The target first, then the stops after it: places on the art.
+    pub stops: Vec<P2>,
+    pub name: String,
+    pub left: usize,
+    pub all: usize,
+    /// Goes up whenever the pins to draw change.
+    pub version: u64,
+    /// Pins not to draw: collected ones.
+    pub hidden: std::sync::Arc<HashSet<usize>>,
+}
+
+pub struct Route {
+    pub done: Done,
+    pub error: Option<String>,
+    world: &'static str,
+    kinds: HashSet<String>,
+    target: Option<usize>,
+    stops: Vec<usize>,
+    skipped: HashMap<String, Instant>,
+    /// The last ones marked, to take back.
+    marked: Vec<(&'static str, String, Option<u64>)>,
+    hidden: std::sync::Arc<HashSet<usize>>,
+    version: u64,
+    looked: Option<Instant>,
+}
+
+impl Route {
+    pub fn new(done: Done) -> Route {
+        Route { done, error: None, world: "", kinds: HashSet::new(), target: None, stops: vec![], skipped: HashMap::new(), marked: vec![],
+            hidden: std::sync::Arc::default(), version: 0, looked: None }
+    }
+
+    fn again(&mut self) {
+        (self.target, self.looked) = (None, None);
+        self.stops.clear();
+    }
+
+    /// The route as it stands with the player at `at`; `kinds`: what is collected (none: no route).
+    pub fn step(&mut self, world: &World, at: Option<P2>, kinds: &[String]) -> Shown {
+        if self.world != world.region.id || self.kinds.len() != kinds.len() || !kinds.iter().all(|k| self.kinds.contains(k)) {
+            (self.world, self.kinds) = (world.region.id, kinds.iter().cloned().collect());
+            self.again();
+        }
+        // things come back with time: looked at every two seconds
+        if self.looked.is_none_or(|t| t.elapsed() > Duration::from_secs(2)) {
+            self.looked = Some(Instant::now());
+            let now = now();
+            let hidden: HashSet<usize> = world.pins.iter().enumerate().filter(|(_, p)| self.done.is(self.world, p, now)).map(|(i, _)| i).collect();
+            if hidden != *self.hidden {
+                self.hidden = std::sync::Arc::new(hidden);
+                self.version += 1;
+            }
+            self.skipped.retain(|_, t| t.elapsed() < SKIPPED);
+            if self.target.is_some_and(|t| self.hidden.contains(&t)) {
+                self.target = None;
+            }
+        }
+        let wanted = |i: &usize| self.kinds.contains(&world.kinds[world.pins[*i].kind].id);
+        let all: Vec<usize> = (0..world.pins.len()).filter(wanted).collect();
+        let left: Vec<usize> = all.iter().copied().filter(|i| !self.hidden.contains(i)).collect();
+        if self.target.is_none()
+            && let Some(at) = at
+        {
+            let mut open: Vec<usize> = left.iter().copied().filter(|&i| !self.skipped.contains_key(&world.pins[i].key)).collect();
+            if open.is_empty() && !left.is_empty() {
+                self.skipped.clear(); // only skipped ones are left: they are offered again
+                open.clone_from(&left);
+            }
+            self.stops = order(at, &open.iter().map(|&i| (i, place(&world.pins[i]))).collect::<Vec<_>>());
+            self.target = self.stops.first().copied();
+            self.version += 1;
+        }
+        Shown {
+            stops: if self.target.is_some() { self.stops.iter().take(SHOWN).map(|&i| place(&world.pins[i])).collect() } else { vec![] },
+            name: self.target.map_or(String::new(), |t| world.kinds[world.pins[t].kind].name.clone()),
+            left: left.len(), all: all.len(), version: self.version, hidden: self.hidden.clone(),
+        }
+    }
+
+    /// The target is collected: kept, and on to the next.
+    pub fn collect(&mut self, world: &World) {
+        let Some(t) = self.target.filter(|_| self.world == world.region.id) else { return };
+        let key = world.pins[t].key.clone();
+        let before = self.done.worlds.entry(self.world.into()).or_default().insert(key.clone(), now());
+        self.marked.push((self.world, key, before));
+        if self.marked.len() > 50 {
+            self.marked.remove(0);
+        }
+        self.error = self.done.save().err();
+        self.again();
+    }
+
+    /// Not this one now: the next, and this one again in ten minutes.
+    pub fn skip(&mut self, world: &World) {
+        if let Some(t) = self.target.filter(|_| self.world == world.region.id) {
+            self.skipped.insert(world.pins[t].key.clone(), Instant::now());
+            self.again();
+        }
+    }
+
+    /// The last one marked wasn't: it is the target again (the nearest then, where the player stands).
+    pub fn undo(&mut self) {
+        let Some((world, key, before)) = self.marked.pop() else { return };
+        let of = self.done.worlds.entry(world.into()).or_default();
+        match before {
+            Some(t) => of.insert(key, t),
+            None => of.remove(&key),
+        };
+        self.error = self.done.save().err();
+        self.again();
+    }
+
+    /// Starts over with what is being collected in this world: none of it counts as collected any more.
+    pub fn reset(&mut self, world: &World) {
+        if let Some(of) = self.done.worlds.get_mut(world.region.id) {
+            let mut gone = HashSet::new();
+            for p in world.pins.iter().filter(|p| self.kinds.contains(&world.kinds[p.kind].id)) {
+                if of.remove(&p.key).is_some() {
+                    gone.insert(p.key.clone());
+                }
+            }
+            self.marked.retain(|m| !gone.contains(&m.1));
+        }
+        self.error = self.done.save().err();
+        self.skipped.clear();
+        self.again();
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.marked.is_empty()
+    }
+}
+
+fn place(p: &Pin) -> P2 {
+    (f64::from(p.x), f64::from(p.y))
+}
+
+fn far(a: P2, b: P2) -> f64 {
+    (a.0 - b.0).hypot(a.1 - b.1)
+}
+
+/// A short way through the nearest of these from where the player stands: each time the nearest next, then every stretch
+/// that is shorter walked the other way round is turned (2-opt) and every stop moved where it costs least, so nothing close by is left behind for later.
+fn order(from: P2, all: &[(usize, P2)]) -> Vec<usize> {
+    let mut near: Vec<(usize, P2)> = all.to_vec();
+    near.sort_by(|a, b| far(from, a.1).total_cmp(&far(from, b.1)).then(a.0.cmp(&b.0)));
+    near.truncate(AHEAD);
+    let mut way: Vec<(usize, P2)> = Vec::with_capacity(near.len());
+    let mut at = from;
+    while !near.is_empty() {
+        let i = (0..near.len()).min_by(|&a, &b| far(at, near[a].1).total_cmp(&far(at, near[b].1))).unwrap();
+        at = near[i].1;
+        way.push(near.remove(i));
+    }
+    let spot = |way: &[(usize, P2)], i: usize| if i == 0 { from } else { way[i - 1].1 };
+    for _ in 0..20 {
+        let mut better = false;
+        for i in 0..way.len() {
+            for j in i + 1..way.len() {
+                let (a, b, c) = (spot(&way, i), way[i].1, way[j].1);
+                let d = way.get(j + 1).map(|d| d.1);
+                let now = far(a, b) + d.map_or(0.0, |d| far(c, d));
+                let turned = far(a, c) + d.map_or(0.0, |d| far(b, d));
+                if turned + 1e-6 < now {
+                    way[i..=j].reverse();
+                    better = true;
+                }
+            }
+        }
+        // and every stop put where it makes the way shortest
+        for i in 0..way.len() {
+            let stop = way.remove(i);
+            let cost = |way: &[(usize, P2)], k: usize| {
+                let (a, d) = (spot(way, k), way.get(k).map(|d| d.1));
+                far(a, stop.1) + d.map_or(0.0, |d| far(stop.1, d) - far(a, d))
+            };
+            let here = cost(&way, i);
+            let (k, best) = (0..=way.len()).map(|k| (k, cost(&way, k))).min_by(|a, b| a.1.total_cmp(&b.1)).unwrap();
+            let k = if best + 1e-6 < here { k } else { i };
+            better |= k != i;
+            way.insert(k, stop);
+        }
+        if !better {
+            break;
+        }
+    }
+    way.into_iter().map(|w| w.0).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::world::{Kind, REGIONS};
+
+    fn world() -> World {
+        let kind = |id: &str| Kind { id: id.into(), name: id.to_uppercase(), layer: "items".into() };
+        let pin = |x: f32, kind: usize, respawn: Option<u32>| Pin { x, y: 0.0, layer: "items".into(), icon: 0, kind, key: format!("k{x}"), respawn };
+        World::of(&REGIONS[0], vec![pin(10.0, 0, None), pin(20.0, 0, Some(900)), pin(-15.0, 0, None), pin(5.0, 1, None)], vec![kind("egg"), kind("daisy")])
+    }
+
+    fn route(name: &str) -> (Route, PathBuf) {
+        let file = std::env::temp_dir().join(format!("overworld-map-{name}-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&file);
+        (Route::new(Done::open(file.clone())), file)
+    }
+
+    #[test]
+    fn from_one_to_the_next_until_all_are_done() {
+        let (w, kinds) = (world(), vec!["egg".to_string()]);
+        let (mut r, file) = route("next");
+        let s = r.step(&w, Some((0.0, 0.0)), &kinds);
+        assert_eq!((s.left, s.all, s.name.as_str(), s.stops.len()), (3, 3, "EGG", 3));
+        assert_eq!(s.stops[0], (-15.0, 0.0), "15 back first, then both ahead: shorter than leaving it for last");
+        // the target stays while the player walks past others
+        assert_eq!(r.step(&w, Some((12.0, 0.0)), &kinds).stops[0], (-15.0, 0.0));
+        r.collect(&w);
+        let s = r.step(&w, Some((-15.0, 0.0)), &kinds);
+        assert_eq!((s.left, s.stops[0]), (2, (10.0, 0.0)));
+        assert!(s.hidden.contains(&2));
+        r.undo();
+        assert_eq!(r.step(&w, Some((-15.0, 0.0)), &kinds).stops[0], (-15.0, 0.0));
+        for _ in 0..3 {
+            r.collect(&w);
+            r.step(&w, Some((0.0, 0.0)), &kinds);
+        }
+        let s = r.step(&w, Some((0.0, 0.0)), &kinds);
+        assert_eq!((s.left, s.stops.len()), (0, 0));
+        // kept for the next start
+        let again = Done::open(file.clone());
+        assert!(again.is(w.region.id, &w.pins[0], now()));
+        r.reset(&w);
+        assert_eq!(r.step(&w, Some((0.0, 0.0)), &kinds).left, 3);
+        let _ = std::fs::remove_file(file);
+    }
+
+    #[test]
+    fn what_respawns_comes_back_and_the_rest_stays_done() {
+        let (w, kinds) = (world(), vec!["egg".to_string()]);
+        let (mut r, file) = route("back");
+        r.step(&w, Some((20.0, 0.0)), &kinds);
+        r.target = Some(1);
+        r.collect(&w);
+        r.target = Some(0);
+        r.collect(&w);
+        let t = now();
+        assert!(r.done.is(w.region.id, &w.pins[1], t + 800) && !r.done.is(w.region.id, &w.pins[1], t + 901));
+        assert!(r.done.is(w.region.id, &w.pins[0], t + 1_000_000));
+        let _ = std::fs::remove_file(file);
+    }
+
+    #[test]
+    fn a_skipped_one_waits_unless_nothing_else_is_left() {
+        let (w, kinds) = (world(), vec!["daisy".to_string()]);
+        let (mut r, _) = route("skip");
+        assert_eq!(r.step(&w, Some((0.0, 0.0)), &kinds).stops, [(5.0, 0.0)]);
+        r.skip(&w);
+        assert_eq!(r.step(&w, Some((0.0, 0.0)), &kinds).stops, [(5.0, 0.0)], "the only one");
+        let kinds = vec!["egg".to_string()];
+        let first = r.step(&w, Some((0.0, 0.0)), &kinds).stops[0];
+        r.skip(&w);
+        assert_ne!(r.step(&w, Some((0.0, 0.0)), &kinds).stops[0], first);
+        assert_eq!(r.step(&w, Some((0.0, 0.0)), &[]).stops.len(), 0);
+    }
+
+    #[test]
+    fn an_unreadable_list_is_kept_aside() {
+        let (_, file) = route("bad");
+        std::fs::write(&file, "{half").unwrap();
+        assert!(Done::open(file.clone()).worlds.is_empty());
+        let aside = file.with_extension("unreadable.json");
+        assert_eq!(std::fs::read_to_string(&aside).unwrap(), "{half");
+        let _ = std::fs::remove_file(aside);
+    }
+}

@@ -20,12 +20,14 @@ pub struct Region {
     pub id: &'static str,
     pub name: &'static str,
     pub art: f64,
+    /// Pixels of that art a metre.
+    pub metre: f64,
 }
 
 pub const REGIONS: [Region; 3] = [
-    Region { scene: 3000, id: "country-of-time", name: "Breezy Plains", art: 1.0 },
-    Region { scene: 3003, id: "whisperwake-isles", name: "Whisperwake Isles", art: 1.0 },
-    Region { scene: 501, id: "astra", name: "Astra", art: 2.0 / 3.0 },
+    Region { scene: 3000, id: "country-of-time", name: "Breezy Plains", art: 1.0, metre: 1.5 },
+    Region { scene: 3003, id: "whisperwake-isles", name: "Whisperwake Isles", art: 1.0, metre: 1.5 },
+    Region { scene: 501, id: "astra", name: "Astra", art: 2.0 / 3.0, metre: 4.985 * 2.0 / 3.0 },
 ];
 
 pub fn region(scene: i64) -> Option<&'static Region> {
@@ -39,6 +41,20 @@ pub struct Pin {
     pub y: f32,
     pub layer: String,
     pub icon: usize,
+    /// What it is (World::kinds), and which one of them, the same at every start.
+    pub kind: usize,
+    pub key: String,
+    /// Seconds until it is there again after it was collected, where the game's files say.
+    pub respawn: Option<u32>,
+}
+
+/// A kind of thing with pins: what a player can choose to collect.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Kind {
+    /// The layer and the name: the same in every world.
+    pub id: String,
+    pub name: String,
+    pub layer: String,
 }
 
 /// One region, ready to follow and draw.
@@ -49,6 +65,15 @@ pub struct World {
     pub small: crate::place::Small,
     pub pins: Vec<Pin>,
     pub icons: Vec<Option<tiny_skia::Pixmap>>,
+    pub kinds: Vec<Kind>,
+}
+
+#[cfg(test)]
+impl World {
+    pub fn of(region: &'static Region, pins: Vec<Pin>, kinds: Vec<Kind>) -> World {
+        let art = Arc::new(Mat::filled(64, 64, 3, 90));
+        World { region, small: crate::place::Small::new(&art), art, pins, icons: vec![], kinds }
+    }
 }
 
 fn get(path: &str, most: u64) -> Result<Vec<u8>, String> {
@@ -110,7 +135,7 @@ fn fetch(home: &Path, region: &Region, said: &dyn Fn(String)) -> Result<(), Stri
     let tiles = map["tiles"].as_array().filter(|t| !t.is_empty() && t.len() <= 200).ok_or("the site's map has no tiles")?;
     let data_url = map["data_url"].as_str().ok_or("the site's map has no pins")?;
     let names: Vec<&str> = tiles.iter().filter_map(|t| t["image"].as_str()).collect();
-    let version = key(&format!("1 {} {} {data_url}", region.art, names.join(" ")));
+    let version = key(&format!("2 {} {} {data_url}", region.art, names.join(" ")));
     if std::fs::read_to_string(home.join("version.txt")).is_ok_and(|v| v == version) {
         return Ok(());
     }
@@ -134,7 +159,7 @@ fn fetch(home: &Path, region: &Region, said: &dyn Fn(String)) -> Result<(), Stri
         art = image::imageops::resize(&art, aw, ah, image::imageops::FilterType::Triangle);
     }
     let pins: Value = serde_json::from_slice(&get(data_url, 60_000_000)?).map_err(|e| e.to_string())?;
-    let (pins, icons) = take_pins(&pins, f64::from(aw), f64::from(ah));
+    let (pins, icons, kinds) = take_pins(&pins, f64::from(aw), f64::from(ah));
     for (i, icon) in icons.iter().enumerate() {
         let file = home.join("icons").join(format!("{}.png", key(icon)));
         if file.is_file() {
@@ -157,16 +182,19 @@ fn fetch(home: &Path, region: &Region, said: &dyn Fn(String)) -> Result<(), Stri
     art.write_to(&mut out, image::ImageFormat::Png).map_err(|e| e.to_string())?;
     let _ = std::fs::remove_file(home.join("version.txt"));
     whole(&home.join("art.png"), out.get_ref())?;
-    let kept = serde_json::json!({ "pins": pins.iter().map(|p| serde_json::json!([p.x, p.y, p.layer, p.icon])).collect::<Vec<_>>(), "icons": icons.iter().map(|i| key(i)).collect::<Vec<_>>() });
+    let kept = serde_json::json!({ "pins": pins.iter().map(|p| serde_json::json!([p.x, p.y, p.layer, p.icon, p.kind, p.key, p.respawn])).collect::<Vec<_>>(), "icons": icons.iter().map(|i| key(i)).collect::<Vec<_>>(),
+        "kinds": kinds.iter().map(|k| serde_json::json!([k.id, k.name, k.layer])).collect::<Vec<_>>() });
     whole(&home.join("pins.json"), kept.to_string().as_bytes())?;
     whole(&home.join("version.txt"), version.as_bytes())
 }
 
-/// The site's spawns as pins on art of this size, with the icons they use (once each).
-fn take_pins(data: &Value, w: f64, h: f64) -> (Vec<Pin>, Vec<String>) {
+/// The site's spawns as pins on art of this size, with the icons and kinds they use (once each).
+fn take_pins(data: &Value, w: f64, h: f64) -> (Vec<Pin>, Vec<String>, Vec<Kind>) {
     let of_item: HashMap<&str, &Value> = data["items"].as_array().into_iter().flatten().filter_map(|i| Some((i["item_id"].as_str()?, i))).collect();
     let mut icons: Vec<String> = Vec::new();
     let mut at: HashMap<String, usize> = HashMap::new();
+    let mut kinds: Vec<Kind> = Vec::new();
+    let mut kind_at: HashMap<String, usize> = HashMap::new();
     let mut pins = Vec::new();
     for s in data["spawns"].as_array().into_iter().flatten() {
         let item = s["item_id"].as_str().and_then(|i| of_item.get(i).copied()).unwrap_or(&Value::Null);
@@ -177,9 +205,19 @@ fn take_pins(data: &Value, w: f64, h: f64) -> (Vec<Pin>, Vec<String>) {
             continue;
         }
         let n = *at.entry(icon.to_string()).or_insert_with(|| { icons.push(icon.to_string()); icons.len() - 1 });
-        pins.push(Pin { x: (x * w) as f32, y: (y * h) as f32, layer: layer.to_string(), icon: n });
+        // a Lumin Marking is named after its place: one kind all the same
+        let name = match (item["display_name"].as_str().or_else(|| s["display_name"].as_str()), s["display_type_label"].as_str()) {
+            (_, Some("Lumin Marking")) => "Lumin Marking",
+            (Some(n), _) if !n.trim().is_empty() => n.trim(),
+            _ => "Other",
+        };
+        let id = format!("{layer}|{name}");
+        let kind = *kind_at.entry(id.clone()).or_insert_with(|| { kinds.push(Kind { id, name: name.to_string(), layer: layer.to_string() }); kinds.len() - 1 });
+        let respawn = s["respawn_seconds"].as_u64().or_else(|| item["respawn_seconds"].as_u64()).filter(|n| *n > 0).and_then(|n| u32::try_from(n).ok());
+        let key = format!("{}@{}", s["item_id"].as_str().unwrap_or(""), s["coordinate_key"].as_str().map_or_else(|| format!("{x:.5},{y:.5}"), str::to_string));
+        pins.push(Pin { x: (x * w) as f32, y: (y * h) as f32, layer: layer.to_string(), icon: n, kind, key, respawn });
     }
-    (pins, icons)
+    (pins, icons, kinds)
 }
 
 fn pixmap(path: &Path) -> Option<tiny_skia::Pixmap> {
@@ -189,8 +227,11 @@ fn pixmap(path: &Path) -> Option<tiny_skia::Pixmap> {
 fn open(home: &Path, region: &'static Region) -> Result<World, String> {
     let (w, h) = image::image_dimensions(home.join("art.png")).map_err(|e| format!("the kept map can't be read: {e}"))?;
     let kept: Value = serde_json::from_slice(&std::fs::read(home.join("pins.json")).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    let text = |v: &Value| v.as_str().map(str::to_string);
+    let kinds: Vec<Kind> = kept["kinds"].as_array().into_iter().flatten().filter_map(|k| Some(Kind { id: text(&k[0])?, name: text(&k[1])?, layer: text(&k[2])? })).collect();
     let pins = kept["pins"].as_array().into_iter().flatten().filter_map(|p| {
-        Some(Pin { x: p[0].as_f64()? as f32, y: p[1].as_f64()? as f32, layer: p[2].as_str()?.to_string(), icon: p[3].as_u64()? as usize })
+        Some(Pin { x: p[0].as_f64()? as f32, y: p[1].as_f64()? as f32, layer: text(&p[2])?, icon: p[3].as_u64()? as usize,
+            kind: p[4].as_u64().map(|k| k as usize).filter(|k| *k < kinds.len())?, key: text(&p[5])?, respawn: p[6].as_u64().map(|s| s as u32) })
     }).collect();
     let icons = kept["icons"].as_array().into_iter().flatten().map(|i| pixmap(&home.join("icons").join(format!("{}.png", i.as_str()?)))).collect();
     let layout = Layout { scene: region.scene, number: region.scene, kind: "island".into(), image: "art.png".into(),
@@ -199,7 +240,7 @@ fn open(home: &Path, region: &'static Region) -> Result<World, String> {
     let arts = MapArtCache::new(Arc::new(db));
     let art = arts.get(&layout, 0).ok_or("the kept map can't be read")?.bgr();
     let small = crate::place::Small::new(&art);
-    Ok(World { region, art, small, pins, icons })
+    Ok(World { region, art, small, pins, icons, kinds })
 }
 
 #[cfg(test)]
@@ -209,11 +250,13 @@ mod tests {
     #[test]
     fn pins_land_on_the_art_and_share_icons() {
         let data = serde_json::json!({ "items": [{ "item_id": "1", "icon": "a.png", "layer_id": "items" }], "spawns": [
-            { "item_id": "1", "layer_id": "items", "normalized": { "x": 0.5, "y": 0.25 } },
-            { "item_id": "2", "layer_id": "eggs", "icon": "a.png", "normalized": { "x": 1.0, "y": 1.0 } },
+            { "item_id": "1", "layer_id": "items", "coordinate_key": "C1", "respawn_seconds": 900, "normalized": { "x": 0.5, "y": 0.25 } },
+            { "item_id": "2", "layer_id": "eggs", "display_name": "Old Oak", "display_type_label": "Lumin Marking", "icon": "a.png", "normalized": { "x": 1.0, "y": 1.0 } },
             { "item_id": "1", "layer_id": "items", "normalized": { "x": 1.5, "y": 0.2 } },
             { "item_id": "2", "layer_id": "misc", "icon": "b.png", "event_ends_at": "2026-12-20T00:00:00Z", "normalized": { "x": 0.1, "y": 0.2 } }] });
-        let (pins, icons) = take_pins(&data, 200.0, 100.0);
+        let (pins, icons, kinds) = take_pins(&data, 200.0, 100.0);
+        assert_eq!(kinds.iter().map(|k| k.id.as_str()).collect::<Vec<_>>(), ["items|Other", "eggs|Lumin Marking"]);
+        assert_eq!((pins[0].key.as_str(), pins[0].respawn, pins[1].respawn), ("1@C1", Some(900), None));
         assert_eq!(icons, ["a.png"]);
         assert_eq!(pins.iter().map(|p| (p.x, p.y, p.layer.as_str(), p.icon)).collect::<Vec<_>>(), [(100.0, 25.0, "items", 0), (200.0, 100.0, "eggs", 0)]);
     }

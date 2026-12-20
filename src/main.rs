@@ -7,12 +7,13 @@
 mod draw;
 mod follow;
 mod place;
+mod route;
 mod settings;
 mod world;
 
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -29,14 +30,21 @@ fn main() {
     let settings = Arc::new(Mutex::new(file.now.clone()));
     let shared = Arc::new(follow::Shared::default());
     let drawn = Arc::new(Mutex::new(draw::Drawn::default()));
+    let way = Arc::new(Mutex::new(route::Shown::default()));
     let follower = {
         let (sh, data) = (shared.clone(), data.clone());
         std::thread::spawn(move || follow::run(sh, data, assets))
     };
     let drawer = try_for.is_none().then(|| {
-        let (sh, s, d) = (shared.clone(), settings.clone(), drawn.clone());
-        std::thread::spawn(move || draw::run(sh, s, d))
+        let (sh, s, w, d) = (shared.clone(), settings.clone(), way.clone(), drawn.clone());
+        std::thread::spawn(move || draw::run(sh, s, w, d))
     });
+    let pressed = Arc::new(Pressed::default());
+    {
+        let (sh, s, p) = (shared.clone(), settings.clone(), pressed.clone());
+        std::thread::spawn(move || keys(&sh, &s, &p));
+    }
+    let mut route = route::Route::new(route::Done::open(data.join("done.json")));
 
     let begun = Instant::now();
     let mut said = Instant::now() - Duration::from_secs(1);
@@ -44,21 +52,49 @@ fn main() {
         if parent.is_some_and(|p| !process_alive(p)) || try_for.is_some_and(|t| begun.elapsed() > t) || follower.is_finished() {
             break;
         }
-        if commands(&hosted).iter().any(|c| c["command"] == "quit") {
+        let asked = commands(&hosted);
+        if asked.iter().any(|c| c["command"] == "quit") {
             break;
         }
         if file.reload() {
             *settings.lock().unwrap() = file.now.clone();
         }
+        let world = shared.world.lock().unwrap().clone();
+        if let Some(world) = &world {
+            let found = shared.seen.lock().unwrap().place;
+            for c in &asked {
+                match c["command"].as_str() {
+                    Some("collected") => route.collect(world),
+                    Some("skip") => route.skip(world),
+                    Some("undo") => route.undo(),
+                    Some("start-over") => route.reset(world),
+                    _ => {}
+                }
+            }
+            if pressed.done.swap(0, Ordering::Relaxed) > 0 {
+                route.collect(world);
+            }
+            if pressed.skip.swap(0, Ordering::Relaxed) > 0 {
+                route.skip(world);
+            }
+            let now = route.step(world, found, file.now.kinds());
+            let mut shown = way.lock().unwrap();
+            if *shown != now {
+                *shown = now;
+            }
+        }
         if said.elapsed() >= Duration::from_secs(1) {
             said = Instant::now();
-            let status = status(&shared, &drawn.lock().unwrap(), &file.now);
+            let mut status = status(&shared, &drawn.lock().unwrap(), &file.now);
+            if let Some(world) = &world {
+                collecting(&mut status, world, &way.lock().unwrap(), &route);
+            }
             if try_for.is_some() {
                 println!("{status}");
             }
             let _ = write_whole(&hosted.join("status.json"), status.to_string().as_bytes());
         }
-        std::thread::sleep(Duration::from_millis(150));
+        std::thread::sleep(Duration::from_millis(100));
     }
     shared.quit.store(true, Ordering::Relaxed);
     if let Some(d) = drawer {
@@ -78,6 +114,54 @@ fn status(sh: &follow::Shared, d: &draw::Drawn, s: &settings::Settings) -> Value
         "looks": r.looks, "places": r.places, "look_ms": r.look_ms, "place_ms": r.place_ms,
         "shown": d.shown, "fps": d.fps, "frame_ms": d.ms, "on": s.show,
     })
+}
+
+/// What the page's collecting part shows: the kinds of this world with how many are left, and the route.
+fn collecting(status: &mut Value, world: &world::World, way: &route::Shown, route: &route::Route) {
+    let mut count = vec![(0u32, 0u32); world.kinds.len()];
+    for (i, p) in world.pins.iter().enumerate() {
+        count[p.kind].0 += 1;
+        count[p.kind].1 += u32::from(!way.hidden.contains(&i));
+    }
+    status["world"] = world.region.name.into();
+    status["kinds"] = world.kinds.iter().zip(&count).map(|(k, (all, left))| json!([k.id, k.name, k.layer, all, left])).collect();
+    status["route"] = json!({ "target": if way.stops.is_empty() { None } else { Some(&way.name) }, "left": way.left, "all": way.all,
+        "undo": route.can_undo(), "error": route.error });
+}
+
+/// Presses of the two collecting keys since they were last looked at.
+#[derive(Default)]
+struct Pressed {
+    done: AtomicU32,
+    skip: AtomicU32,
+}
+
+/// Watches the two keys, only while something is being collected and the map follows the player in the game (so not in a
+/// menu, and not in another program). They are only looked at: the game gets them as ever.
+fn keys(sh: &follow::Shared, settings: &Mutex<settings::Settings>, pressed: &Pressed) {
+    use alogs_sanctum::input::key_held;
+    let mut was = [true; 2];
+    while !sh.quit.load(Ordering::Relaxed) {
+        let (on, keys) = {
+            let s = settings.lock().unwrap();
+            (!s.kinds().is_empty(), [s.key_done, s.key_skip])
+        };
+        let on = on && { let s = sh.seen.lock().unwrap(); s.client.is_some() && s.place.is_some() };
+        if !on {
+            // a key already down when this starts isn't a press
+            was = [true; 2];
+            std::thread::sleep(Duration::from_millis(150));
+            continue;
+        }
+        for ((was, key), count) in was.iter_mut().zip(keys).zip([&pressed.done, &pressed.skip]) {
+            let held = key != 0 && key_held(key);
+            if held && !*was {
+                count.fetch_add(1, Ordering::Relaxed);
+            }
+            *was = held;
+        }
+        std::thread::sleep(Duration::from_millis(12));
+    }
 }
 
 fn args() -> (Option<u32>, PathBuf, Option<Duration>) {

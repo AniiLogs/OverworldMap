@@ -1,7 +1,7 @@
 {
   "id": "overworld-map",
   "name": "Overworld Map",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "icon": null,
   "page": "page/index.html",
   "settings": "page/settings.html",
@@ -14,5 +14,5 @@
   "runs": "game",
   "default": true,
   "opt_in": false,
-  "about": "A live map of the open world over the game: where you are, which way you face, and what's around you."
+  "about": "A live map of the open world over the game: where you are, which way you face, what's around you, and a route for collecting."
 }

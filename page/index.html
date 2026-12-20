@@ -13,6 +13,21 @@
     <label class="check"><input type="checkbox" id="show"> Show the map over the game</label>
   </div>
   <div class="card">
+    <h2>Collecting</h2>
+    <label class="check"><input type="checkbox" id="collecting"> Take me from one to the next</label>
+    <p id="route" class="state"></p>
+    <p class="buttons">
+      <button type="button" data-do="collected">Collected</button>
+      <button type="button" data-do="skip">Skip</button>
+      <button type="button" data-do="undo" class="quiet">Undo</button>
+      <button type="button" id="over" class="quiet">Start over</button>
+    </p>
+    <p class="note" id="keys"></p>
+    <input type="text" id="find" placeholder="Search: chest, amber, egg…" aria-label="Search the kinds">
+    <div id="kinds"></div>
+    <p class="note">What you mark is kept on this PC. Plants and the like come back on the route when their respawn time has passed; everything else stays collected until you start over. The distance is a straight line.</p>
+  </div>
+  <div class="card">
     <h2>Right now</h2>
     <dl>
       <dt>World</dt><dd id="region">–</dd>
@@ -24,7 +39,7 @@
   <div class="card">
     <h2>What it does</h2>
     <p>Follows you on the maps of Breezy Plains, Whisperwake Isles and Astra, with the pins of the AniiLogs interactive map. Size, place, zoom and pins are in General Settings › Overworld Map.</p>
-    <p class="note">It only looks at the minimap, in the picture aLogs already takes of the game, and at the game's own log to know when you change worlds. It never reads the game's memory and never presses anything. The maps and pins come from aniilogs.app the first time you visit each world, and are kept on this PC. Nothing about you is sent.</p>
+    <p class="note">It only looks at the minimap, in the picture aLogs already takes of the game, and at the game's own log to know when you change worlds. It never reads the game's memory and never presses anything. While you collect, it watches your two collecting keys, only in the game. The maps and pins come from aniilogs.app the first time you visit each world, and are kept on this PC. Nothing about you is sent.</p>
     <p class="note">Pins show where things can be. The map can't see which of them are there right now.</p>
   </div>
   <script src="alogs.js"></script>
@@ -36,7 +51,69 @@
       searching: "Finding you on the map", covered: "Waiting for the minimap (a menu or cutscene covers it)", no_picture: "Waiting for a picture of the game",
       no_capture: "Waiting for aLogs' screen capture", instance: "No overworld here (a match or instance)", no_map: "No map for this place yet", failed: "The map couldn't be loaded",
     };
+    const LAYERS = { ambers: "Lumin", eggs: "Eggs", items: "Items", misc: "Explore", teleports: "Travel", aniimo: "Aniimo" };
+    const KEY = (c) => ({ 0: "", 186: ";", 187: "=", 188: ",", 189: "-", 190: ".", 191: "/", 192: "`", 219: "[", 220: "\\", 221: "]", 222: "'", 32: "Space", 13: "Enter", 35: "End", 36: "Home", 45: "Insert", 46: "Delete" }[c] ?? (c >= 112 && c <= 135 ? `F${c - 111}` : c >= 96 && c <= 105 ? `Num ${c - 96}` : c >= 48 && c <= 90 ? String.fromCharCode(c) : `key ${c}`));
+    let chosen = new Set(), kinds = [], saving = 0, drawnAs = "";
+    function list() {
+      const find = $("find").value.trim().toLowerCase();
+      const all = [...kinds];
+      // chosen ones this world doesn't have stay listed, so they can be taken off
+      for (const id of chosen) if (!all.some((k) => k[0] === id)) all.push([id, id.split("|")[1] || id, id.split("|")[0], 0, 0]);
+      const as = JSON.stringify([all, [...chosen], find]);
+      if (as === drawnAs) return;
+      drawnAs = as;
+      const box = $("kinds");
+      const at = box.scrollTop;
+      box.replaceChildren();
+      if (!all.length) { const p = document.createElement("p"); p.className = "note"; p.textContent = "The list shows once the map of the world you are in is loaded (start Aniimo)."; box.append(p); return; }
+      for (const [layer, title] of Object.entries(LAYERS)) {
+        const rows = all.filter((k) => k[2] === layer && k[1].toLowerCase().includes(find)).sort((a, b) => chosen.has(b[0]) - chosen.has(a[0]) || a[1].localeCompare(b[1]));
+        if (!rows.length) continue;
+        const h = document.createElement("h3"); h.textContent = title; box.append(h);
+        for (const [id, name, , count, left] of rows) {
+          const l = document.createElement("label"); l.className = "check";
+          const c = document.createElement("input"); c.type = "checkbox"; c.checked = chosen.has(id); c.dataset.id = id;
+          const n = document.createElement("span"); n.textContent = name;
+          const m = document.createElement("span"); m.className = "note count"; m.textContent = !count ? "not in this world" : left === count ? String(count) : `${left} of ${count} left`;
+          l.append(c, n, m); box.append(l);
+        }
+      }
+      box.scrollTop = at;
+    }
+    async function keep(changes) {
+      saving = Date.now();
+      try { await alogs.save(changes); } catch (e) { $("more").textContent = String(e.message || e); }
+    }
+    $("kinds").addEventListener("change", (e) => {
+      if (!e.target.dataset.id) return;
+      if (e.target.checked) chosen.add(e.target.dataset.id); else chosen.delete(e.target.dataset.id);
+      const collect = [...chosen];
+      keep({ collect });
+      if (e.target.checked && !$("collecting").checked) { $("collecting").checked = true; keep({ collecting: true }); }
+      list();
+    });
+    $("find").addEventListener("input", list);
+    $("collecting").addEventListener("change", () => { const collecting = $("collecting").checked; keep({ collecting }); });
+    for (const b of document.querySelectorAll("[data-do]")) b.addEventListener("click", () => alogs.command(b.dataset.do).catch((e) => { $("more").textContent = String(e.message || e); }));
+    let sure = 0;
+    $("over").addEventListener("click", () => {
+      if (Date.now() - sure > 4000) { sure = Date.now(); $("over").textContent = "Sure? Click again"; setTimeout(() => { $("over").textContent = "Start over"; }, 4000); return; }
+      sure = 0; $("over").textContent = "Start over"; alogs.command("start-over").catch(() => {});
+    });
+    function route(s) {
+      const r = s.status?.route, on = s.settings?.collecting === true;
+      if (Date.now() - saving > 2500) { $("collecting").checked = on; chosen = new Set(Array.isArray(s.settings?.collect) ? s.settings.collect : []); }
+      kinds = s.status?.kinds || [];
+      $("route").textContent = !on ? "" : !chosen.size ? "Choose what to collect below." : !r ? "Starts when you are in the game." : r.target ? `Next: ${r.target} · ${r.left} of ${r.all} left in ${s.status.world}`
+        : !r.all ? `None of these in ${s.status.world}` : !r.left ? `All ${r.all} collected in ${s.status.world}` : "Waiting to find you on the map";
+      for (const b of document.querySelectorAll("[data-do]")) b.disabled = b.dataset.do === "undo" ? !r?.undo : !r?.target;
+      $("over").disabled = !r || !chosen.size || r.left === r.all;
+      const done = KEY(s.settings?.key_done ?? 221), skip = KEY(s.settings?.key_skip ?? 219);
+      $("keys").textContent = r?.error || [done && `In the game: ${done} marks it collected`, skip && `${skip} skips it`].filter(Boolean).join(", ") + (done || skip ? ". Change the keys in General Settings." : "");
+      list();
+    }
     function fill(s) {
+      route(s);
       const now = s.status;
       const on = s.settings?.show !== false;
       $("show").checked = on;

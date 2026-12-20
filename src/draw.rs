@@ -3,16 +3,19 @@
 //! frame is one copy out of it plus the arrow. Nothing here reads the game: more frames never mean more pictures of it.
 
 use crate::follow::{Seen, Shared, below_normal};
+use crate::route::Shown;
 use crate::settings::Settings;
 use crate::world::World;
 use alogs_capture::layered::{self, Layered};
 use alogs_sanctum::cv::Mat;
+use alogs_sanctum::overlay::text;
 use alogs_sanctum::vision::{P2, ui_scale};
+use std::collections::HashSet;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
-use tiny_skia::{Color, FillRule, FilterQuality, GradientStop, Paint, PathBuilder, Pixmap, PixmapMut, PixmapPaint, PixmapRef, Point, RadialGradient, SpreadMode, Stroke, Transform};
+use tiny_skia::{Color, FillRule, FilterQuality, GradientStop, Mask, Paint, PathBuilder, Pixmap, PixmapMut, PixmapPaint, PixmapRef, Point, RadialGradient, SpreadMode, Stroke, Transform};
 
 /// How fast the shown place closes in on the read one: a critically damped spring (no overshoot, no sudden change of
 /// speed), the motion Genshin-helper's radar has (github.com/tuanminh26596/Genshin-helper, MIT).
@@ -101,14 +104,16 @@ struct Look {
     scale: f64,
     pin: f64,
     settings: Settings,
+    /// The route's version: which pins are collected and left out.
+    route: u64,
 }
 
 impl Look {
-    fn new(s: &Settings, world: &World, client: (i32, i32, i32, i32)) -> Look {
+    fn new(s: &Settings, world: &World, client: (i32, i32, i32, i32), route: u64) -> Look {
         let ui = ui_scale(client.2.max(1) as usize, client.3.max(1) as usize);
         let side = (s.size * ui).round().clamp(80.0, 1600.0) as usize;
         // a smaller art (Astra's) covers more world a pixel: the same zoom shows as much of each world as its own minimap
-        Look { scene: world.region.scene, side, scale: s.zoom * ui, pin: s.pin_size * ui, settings: s.clone() }
+        Look { scene: world.region.scene, side, scale: s.zoom * ui, pin: s.pin_size * ui, settings: s.clone(), route }
     }
 }
 
@@ -121,7 +126,7 @@ pub struct Sheet {
 }
 
 impl Sheet {
-    fn make(world: &World, look: Look, centre: P2) -> Sheet {
+    fn make(world: &World, look: Look, centre: P2, hidden: &HashSet<usize>) -> Sheet {
         let reach = if look.settings.turn { look.side as f64 * std::f64::consts::SQRT_2 } else { look.side as f64 };
         let side = (reach + look.side as f64 * 0.6).ceil() as usize + 4;
         let mut data = vec![0u8; side * side * 4];
@@ -129,7 +134,7 @@ impl Sheet {
         if !look.settings.turn
             && let Some(mut to) = PixmapMut::from_bytes(&mut data, side as u32, side as u32)
         {
-            pins(&mut to, world, &look, |x, y| ((x - centre.0) * look.scale + side as f64 / 2.0, (y - centre.1) * look.scale + side as f64 / 2.0));
+            pins(&mut to, world, &look, hidden, |x, y| ((x - centre.0) * look.scale + side as f64 / 2.0, (y - centre.1) * look.scale + side as f64 / 2.0));
         }
         Sheet { look, centre, side, data }
     }
@@ -181,10 +186,15 @@ fn sample(m: &Mat, x: f64, y: f64) -> [u32; 3] {
     })
 }
 
-fn pins(to: &mut PixmapMut, world: &World, look: &Look, place: impl Fn(f64, f64) -> P2) {
+fn pins(to: &mut PixmapMut, world: &World, look: &Look, hidden: &HashSet<usize>, place: impl Fn(f64, f64) -> P2) {
     let (w, h, r) = (f64::from(to.width()), f64::from(to.height()), look.pin / 2.0);
     let paint = PixmapPaint { quality: FilterQuality::Bilinear, ..PixmapPaint::default() };
-    for p in world.pins.iter().filter(|p| look.settings.layer(&p.layer)) {
+    // what is being collected shows whatever its layer's switch says; collected ones don't
+    let chosen: Vec<bool> = world.kinds.iter().map(|k| look.settings.kinds().contains(&k.id)).collect();
+    for (i, p) in world.pins.iter().enumerate() {
+        if hidden.contains(&i) || !(look.settings.layer(&p.layer) || chosen[p.kind]) {
+            continue;
+        }
         let (x, y) = place(f64::from(p.x), f64::from(p.y));
         if x < -r || y < -r || x > w + r || y > h + r {
             continue;
@@ -340,17 +350,26 @@ fn marks(to: &mut PixmapMut, look: &Look, ui: f32, turn: f64, heading: Option<f6
 
 /// A whole frame as it goes on the screen.
 #[cfg(test)]
-fn picture(world: &World, s: &Settings, client: (i32, i32, i32, i32), at: P2, heading: Option<f64>, camera: Option<f64>) -> Option<Pixmap> {
-    let look = Look::new(s, world, client);
-    let sheet = Sheet::make(world, look.clone(), at);
+fn picture(world: &World, s: &Settings, client: (i32, i32, i32, i32), at: P2, heading: Option<f64>, camera: Option<f64>, route: &Shown) -> Option<Pixmap> {
+    let look = Look::new(s, world, client, route.version);
+    let sheet = Sheet::make(world, look.clone(), at, &route.hidden);
     let mask = shape(look.side, s.shape != "square");
-    let mut out = Pixmap::new(look.side as u32, look.side as u32)?;
-    compose(world, &sheet, &mask, at, heading, camera, client, out.data_mut());
+    let ui = ui_scale(client.2 as usize, client.3 as usize);
+    let mut out = Pixmap::new(look.side as u32, (look.side + strip(route, ui)) as u32)?;
+    compose(world, &sheet, &mask, at, heading, camera, client, route, out.data_mut());
     Some(out)
 }
 
+/// Room under the map for the target's name and distance, while there is one.
+fn strip(route: &Shown, ui: f64) -> usize {
+    if route.stops.is_empty() { 0 } else { (28.0 * ui).ceil() as usize }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn compose(world: &World, sheet: &Sheet, mask: &[u8], at: P2, heading: Option<f64>, camera: Option<f64>, client: (i32, i32, i32, i32), out: &mut [u8]) {
+fn compose(world: &World, sheet: &Sheet, mask: &[u8], at: P2, heading: Option<f64>, camera: Option<f64>, client: (i32, i32, i32, i32), route: &Shown, out: &mut [u8]) {
+    let side = sheet.look.side;
+    let (out, under) = out.split_at_mut(side * side * 4);
+    under.fill(0);
     let look = &sheet.look;
     let turn = if look.settings.turn { camera.or(heading).unwrap_or(0.0) } else { 0.0 };
     frame(sheet, mask, at, turn, out);
@@ -361,7 +380,7 @@ fn compose(world: &World, sheet: &Sheet, mask: &[u8], at: P2, heading: Option<f6
         if let Some(over) = &mut over {
             let (sin, cos) = turn.to_radians().sin_cos();
             let c = f64::from(side) / 2.0;
-            pins(&mut over.as_mut(), world, look, |x, y| {
+            pins(&mut over.as_mut(), world, look, &route.hidden, |x, y| {
                 let (x, y) = ((x - at.0) * look.scale, (y - at.1) * look.scale);
                 (c + x * cos + y * sin, c - x * sin + y * cos)
             });
@@ -375,9 +394,103 @@ fn compose(world: &World, sheet: &Sheet, mask: &[u8], at: P2, heading: Option<f6
             }
         }
     }
+    let ui = ui_scale(client.2.max(1) as usize, client.3.max(1) as usize) as f32;
     if let Some(mut to) = PixmapMut::from_bytes(out, side, side) {
-        marks(&mut to, look, ui_scale(client.2.max(1) as usize, client.3.max(1) as usize) as f32, turn, heading, camera);
+        trail(&mut to, look, mask, ui, turn, at, route);
+        marks(&mut to, look, ui, turn, heading, camera);
+        target(&mut to, look, ui, turn, at, route);
     }
+    if let (Some(&stop), Some(mut to)) = (route.stops.first(), PixmapMut::from_bytes(under, side, strip(route, f64::from(ui)) as u32)) {
+        let metres = (stop.0 - at.0).hypot(stop.1 - at.1) / world.region.metre;
+        label(&mut to, ui, &format!("{} · {}", route.name, distance(metres)));
+    }
+}
+
+/// A distance as it is said: to 5 m when far, to the metre when near.
+fn distance(metres: f64) -> String {
+    match metres {
+        m if m < 4.0 => "here".into(),
+        m if m < 100.0 => format!("{m:.0} m"),
+        m if m < 995.0 => format!("{:.0} m", (m / 5.0).round() * 5.0),
+        m => format!("{:.1} km", m / 1000.0),
+    }
+}
+
+/// Where a place of the art is on the frame.
+fn on_frame(look: &Look, turn: f64, at: P2, p: P2) -> (f32, f32) {
+    let (x, y) = ((p.0 - at.0) * look.scale, (p.1 - at.1) * look.scale);
+    let (sin, cos) = turn.to_radians().sin_cos();
+    let c = look.side as f64 / 2.0;
+    ((c + x * cos + y * sin) as f32, (c - x * sin + y * cos) as f32)
+}
+
+const GOLD: (u8, u8, u8) = (255, 214, 92);
+
+/// The way from the player to the target and the stops after it, inside the map's shape.
+fn trail(to: &mut PixmapMut, look: &Look, mask: &[u8], ui: f32, turn: f64, at: P2, route: &Shown) {
+    if !look.settings.way || route.stops.is_empty() {
+        return;
+    }
+    let size = tiny_skia::IntSize::from_wh(look.side as u32, look.side as u32);
+    let Some(mask) = size.and_then(|s| Mask::from_vec(mask.to_vec(), s)) else { return };
+    let mut b = PathBuilder::new();
+    let c = look.side as f32 / 2.0;
+    b.move_to(c, c);
+    for &s in &route.stops {
+        let (x, y) = on_frame(look, turn, at, s);
+        b.line_to(x, y);
+    }
+    if let Some(path) = b.finish() {
+        let line = |width: f32| Stroke { width, line_cap: tiny_skia::LineCap::Round, line_join: tiny_skia::LineJoin::Round, ..Stroke::default() };
+        to.stroke_path(&path, &paint(Color::from_rgba8(20, 16, 6, 110)), &line(4.5 * ui), Transform::identity(), Some(&mask));
+        to.stroke_path(&path, &paint(Color::from_rgba8(GOLD.0, GOLD.1, GOLD.2, 200)), &line(2.0 * ui), Transform::identity(), Some(&mask));
+    }
+}
+
+/// The target: a ring around it on the map, or an arrow at the map's edge towards it.
+fn target(to: &mut PixmapMut, look: &Look, ui: f32, turn: f64, at: P2, route: &Shown) {
+    let Some(&stop) = route.stops.first() else { return };
+    let (x, y) = on_frame(look, turn, at, stop);
+    let c = look.side as f32 / 2.0;
+    let (dx, dy) = (x - c, y - c);
+    // how far from the middle the map reaches that way, in shares of its half
+    let out = if look.settings.shape == "square" { dx.abs().max(dy.abs()) } else { dx.hypot(dy) } / c;
+    let (gold, dark) = (paint(Color::from_rgba8(GOLD.0, GOLD.1, GOLD.2, 255)), paint(Color::from_rgba8(40, 32, 12, 255)));
+    let r = look.pin as f32 * 0.72;
+    if out * c + r * 0.6 < c {
+        if let Some(ring) = PathBuilder::from_circle(x, y, r) {
+            to.stroke_path(&ring, &dark, &Stroke { width: 4.5 * ui, ..Stroke::default() }, Transform::identity(), None);
+            to.stroke_path(&ring, &gold, &Stroke { width: 2.5 * ui, ..Stroke::default() }, Transform::identity(), None);
+        }
+        return;
+    }
+    let k = (c - 15.0 * ui) / (out * c);
+    let mut b = PathBuilder::new();
+    let a = 11.0 * ui;
+    b.move_to(0.0, -a);
+    b.line_to(a * 0.85, a * 0.7);
+    b.line_to(-a * 0.85, a * 0.7);
+    b.close();
+    if let Some(path) = b.finish() {
+        let t = Transform::from_translate(c + dx * k, c + dy * k).pre_rotate(dx.atan2(-dy).to_degrees());
+        to.fill_path(&path, &gold, FillRule::Winding, t, None);
+        to.stroke_path(&path, &dark, &Stroke { width: 1.8 * ui, ..Stroke::default() }, t, None);
+    }
+}
+
+/// One line in the middle of the room under the map, dark around the letters so it reads on any ground.
+fn label(to: &mut PixmapMut, ui: f32, words: &str) {
+    let (w, h) = (to.width() as f32, to.height() as f32);
+    let mut size = 15.0 * f64::from(ui);
+    let (wide, _) = text::measure(words, size);
+    if wide > f64::from(w) - 8.0 {
+        size *= (f64::from(w) - 8.0) / wide; // a long name is written smaller, whole
+    }
+    let Some((path, _, high)) = text::label_path(words, size, false) else { return };
+    let t = Transform::from_translate(w / 2.0, (h - high as f32) / 2.0);
+    let around = Stroke { width: 4.0 * ui, line_join: tiny_skia::LineJoin::Round, ..Stroke::default() };
+    to.stroke_path(&path, &paint(Color::from_rgba8(16, 14, 20, 220)), &around, t, None);
+    to.fill_path(&path, &paint(Color::from_rgba8(255, 244, 214, 255)), FillRule::Winding, t, None);
 }
 
 /// For the page: frames drawn in the last second, and what one costs.
@@ -388,7 +501,7 @@ pub struct Drawn {
     pub shown: bool,
 }
 
-pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, drawn: Arc<Mutex<Drawn>>) {
+pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Shown>>, drawn: Arc<Mutex<Drawn>>) {
     let Some(win) = Layered::new() else { return };
     win.click_through(true);
     let mut excluded = None;
@@ -402,6 +515,7 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, drawn: Arc<Mutex<Dra
     let mut last = Instant::now();
     let mut next = last;
     let mut spot = (0, 0);
+    let mut was = Shown::default();
     let (mut since, mut frames, mut spent) = (last, 0u32, Duration::ZERO);
     while !sh.quit.load(Ordering::Relaxed) {
         layered::pump();
@@ -437,7 +551,12 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, drawn: Arc<Mutex<Dra
             next = Instant::now();
             continue;
         };
-        let look = Look::new(&s, world, client);
+        let way = route.lock().unwrap().clone();
+        if way != was {
+            was.clone_from(&way);
+            moved = true;
+        }
+        let look = Look::new(&s, world, client, way.version);
         if let Some(h) = making.take_if(|h| h.is_finished())
             && let Ok(made) = h.join()
             && made.look == look
@@ -450,9 +569,10 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, drawn: Arc<Mutex<Dra
             // a little ahead along the player's way, so it lasts longer
             let to = (at.0 + glide.speed.0 * 0.3, at.1 + glide.speed.1 * 0.3);
             let to = if (to.0 - at.0).hypot(to.1 - at.1) * look.scale < look.side as f64 * 0.15 { to } else { at };
+            let hidden = way.hidden.clone();
             making = Some(std::thread::spawn(move || {
                 below_normal();
-                Sheet::make(&world, look, to)
+                Sheet::make(&world, look, to, &hidden)
             }));
         }
         // the old sheet serves until the new one is there, unless it is for another look or too far behind
@@ -463,13 +583,15 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, drawn: Arc<Mutex<Dra
                 mask = (look.side, circle, shape(look.side, circle));
                 moved = true;
             }
+            // the words' room hangs under the map: the map itself stays where it is, unless it would push them off
+            let high = look.side + strip(&way, ui_scale(client.2.max(1) as usize, client.3.max(1) as usize));
             let x = client.0 + ((s.x / 100.0) * f64::from(client.2 - look.side as i32).max(0.0)) as i32;
-            let y = client.1 + ((s.y / 100.0) * f64::from(client.3 - look.side as i32).max(0.0)) as i32;
+            let y = client.1 + (((s.y / 100.0) * f64::from(client.3 - look.side as i32).max(0.0)) as i32).min((client.3 - high as i32).max(0));
             if moved || parked || spot != (x, y) {
                 let t0 = Instant::now();
-                out.resize(look.side * look.side * 4, 0);
-                compose(world, h, &mask.2, at, glide.heading, glide.camera, client, &mut out);
-                win.show_premultiplied(&out, look.side as i32, look.side as i32, x, y);
+                out.resize(look.side * high * 4, 0);
+                compose(world, h, &mask.2, at, glide.heading, glide.camera, client, &way, &mut out);
+                win.show_premultiplied(&out, look.side as i32, high as i32, x, y);
                 (spot, parked) = ((x, y), false);
                 (frames, spent) = (frames + 1, spent + t0.elapsed());
             }
@@ -510,7 +632,7 @@ mod tests {
         let side = 200;
         let settings = Settings { turn, ..Settings::default() };
         let data = (0..side * side).flat_map(|i| [(i % side) as u8, (i / side) as u8, 0, 255]).collect();
-        Sheet { look: Look { scene: 1, side: 100, scale: 2.0, pin: 10.0, settings }, centre: (500.0, 500.0), side, data }
+        Sheet { look: Look { scene: 1, side: 100, scale: 2.0, pin: 10.0, settings, route: 0 }, centre: (500.0, 500.0), side, data }
     }
 
     #[test]
@@ -548,23 +670,36 @@ mod tests {
         for (i, at, settings) in [
             (1, (2181.0, 1094.0), Settings::default()),
             (1, (946.0, 1705.0), Settings { turn: true, zoom: 1.6, ..Settings::default() }),
-            (0, (2800.0, 1500.0), Settings { shape: "square".into(), items: true, aniimo: true, zoom: 0.8, size: 400.0, ..Settings::default() }),
+            (0, (2800.0, 1500.0), Settings { shape: "square".into(), collecting: true, collect: vec!["items|Chest".into()], zoom: 0.8, size: 400.0, ..Settings::default() }),
             (2, (2161.0, 2591.0), Settings::default()),
         ] {
             let world = crate::world::load(&data, &crate::world::REGIONS[i], &|_| {}).unwrap();
-            let p = picture(&world, &settings, client, at, Some(60.0), Some(35.0)).unwrap();
+            let mut route = Shown::default();
+            if i == 0 {
+                let kinds = vec!["items|Chest".to_string()];
+                let mut r = crate::route::Route::new(crate::route::Done::open(out.join("none.json")));
+                route = r.step(&world, Some(at), &kinds);
+            } else if i == 1 {
+                route = Shown { stops: vec![(at.0 + 300.0, at.1 - 160.0), (at.0 + 360.0, at.1 - 100.0)], name: "Lumin Amber".into(), ..Shown::default() };
+            }
+            let p = picture(&world, &settings, client, at, Some(60.0), Some(35.0), &route).unwrap();
             p.save_png(out.join(format!("map-{i}-{}.png", settings.turn))).unwrap();
-            let look = Look::new(&settings, &world, client);
+            let look = Look::new(&settings, &world, client, route.version);
             let t = Instant::now();
-            let sheet = Sheet::make(&world, look.clone(), at);
+            let sheet = Sheet::make(&world, look.clone(), at, &route.hidden);
             let made = t.elapsed();
             let mask = shape(look.side, settings.shape != "square");
-            let mut buf = vec![0; look.side * look.side * 4];
+            let mut buf = vec![0; look.side * (look.side + strip(&route, 2.0)) * 4];
             let t = Instant::now();
             for n in 0..100 {
-                compose(&world, &sheet, &mask, (at.0 + f64::from(n) * 0.3, at.1), Some(60.0), Some(35.0), client, &mut buf);
+                compose(&world, &sheet, &mask, (at.0 + f64::from(n) * 0.3, at.1), Some(60.0), Some(35.0), client, &route, &mut buf);
             }
             println!("{} {} px: a frame {:.2} ms, a sheet {} ms, {} pins", world.region.name, look.side, t.elapsed().as_secs_f64() * 10.0, made.as_millis(), world.pins.len());
         }
+    }
+
+    #[test]
+    fn distances_are_said_as_people_say_them() {
+        assert_eq!([2.0, 47.4, 143.0, 1240.0].map(distance), ["here", "47 m", "145 m", "1.2 km"]);
     }
 }

@@ -63,6 +63,8 @@ pub struct Shared {
     pub quit: AtomicBool,
     pub seen: Mutex<Seen>,
     pub report: Mutex<Report>,
+    /// The world whose map is loaded (the player found on it or not yet).
+    pub world: Mutex<Option<Arc<World>>>,
 }
 
 pub fn player_log() -> PathBuf {
@@ -236,7 +238,9 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
                 Ok(w) => {
                     note(&sh, |r| (r.loading, r.error) = (None, None));
                     next_search = Instant::now();
-                    Map::Ready(Arc::new(w))
+                    let w = Arc::new(w);
+                    *sh.world.lock().unwrap() = Some(w.clone());
+                    Map::Ready(w)
                 }
                 Err(why) => {
                     note(&sh, |r| (r.loading, r.error) = (None, Some(why)));
