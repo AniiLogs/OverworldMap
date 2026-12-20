@@ -326,9 +326,14 @@ impl Look {
 
     /// As `off`, from every third point and by colour alone: enough to choose where to look closely.
     fn roughly_off(&self, p: &Patch, x: i32, y: i32) -> f32 {
+        self.roughly(p, x, y, 3)
+    }
+
+    /// ...from every `nth` point.
+    fn roughly(&self, p: &Patch, x: i32, y: i32, nth: usize) -> f32 {
         let shift = (y * p.side + x) * 3;
         let mut sum = 0.0f32;
-        for (&i, v) in p.at.iter().zip(&self.points).step_by(3) {
+        for (&i, v) in p.at.iter().zip(&self.points).step_by(nth) {
             let c = &p.data[(i + shift) as usize..][..3];
             let d = [0, 1, 2].map(|k| f32::from(c[k]) - v.art[k]);
             sum += ((d[0] * d[0] + d[1] * d[1] + d[2] * d[2]) * v.part * v.part).min(3.0 * MOST * MOST);
@@ -414,15 +419,24 @@ impl Look {
     /// How far off the art is at the best other place close by, 7 to RIVAL pixels from `at`: a whole search takes places
     /// this close for one, yet under fog a stretch of coast or a row of houses can fit as well a few metres on.
     fn rival(&self, art: &Mat, at: P2) -> f64 {
+        self.rival_under(art, at, None)
+    }
+
+    /// As `rival`, when all that is asked is whether one is off by less than `under`: looked for with fewer points, and
+    /// one far above it is not followed downhill. Half the work, for every fourth look while following.
+    fn rival_under(&self, art: &Mat, at: P2, under: Option<f32>) -> f64 {
+        let (nth, kept) = if under.is_some() { (6, 12) } else { (3, 8) };
         let (cx, cy) = ((at.0 - 0.5).round() as i32, (at.1 - 0.5).round() as i32);
         let patch = &self.patch(art, (cx, cy), RIVAL);
         let mut rough: Vec<(f32, i32, i32)> = (-RIVAL..=RIVAL).step_by(3).flat_map(|y| (-RIVAL..=RIVAL).step_by(3).map(move |x| (x, y)))
-            .filter(|(x, y)| (49..=RIVAL * RIVAL).contains(&(x * x + y * y))).map(|(x, y)| (self.roughly_off(patch, x, y), x, y)).collect();
+            .filter(|(x, y)| (49..=RIVAL * RIVAL).contains(&(x * x + y * y))).map(|(x, y)| (self.roughly(patch, x, y, nth), x, y)).collect();
         rough.sort_by(|a, b| a.0.total_cmp(&b.0));
         // the few best of them closely, each downhill as far as it stays away
-        rough.iter().take(8).map(|&(_, x, y)| {
+        let mut least = f32::MAX;
+        for &(_, x, y) in rough.iter().take(kept) {
             let mut best = (self.off(patch, x, y), x, y);
-            for _ in 0..4 {
+            let far = under.is_some_and(|u| best.0.sqrt() > u * 1.5);
+            for _ in 0..if far { 0 } else { 4 } {
                 let (b, bx, by) = best;
                 for (dx, dy) in [(0, -1), (-1, 0), (1, 0), (0, 1)] {
                     let (x, y) = (bx + dx, by + dy);
@@ -437,13 +451,18 @@ impl Look {
                     break;
                 }
             }
-            best.0
-        }).fold(f32::MAX, f32::min).sqrt().into()
+            least = least.min(best.0);
+            if under.is_some_and(|u| least.sqrt() < u) {
+                break;
+            }
+        }
+        least.sqrt().into()
     }
 
     /// No other place close by fits as well as this one (`rival`, FOUND).
     pub fn alone(&self, art: &Mat, fit: &Fit) -> bool {
-        self.rival(art, fit.at) >= fit.off * FOUND.1
+        let least = fit.off * FOUND.1;
+        self.rival_under(art, fit.at, Some(least as f32)) >= least
     }
 
     /// The same seen on a screen whose colours are off by this much (`shift`).
@@ -982,6 +1001,10 @@ pub(crate) mod tests {
             let look_us = time(&mut || { std::hint::black_box(Look::new(&mm, ui, DRAWN, Some(40.0), &tone)); });
             let look = Look::new(&mm, ui, DRAWN, Some(40.0), &tone);
             let place_us = time(&mut || { std::hint::black_box(look.expected(&art, (413.0, 303.0), 14)); });
+            let rival_us = time(&mut || { std::hint::black_box(look.rival(&art, (412.0, 305.0))); });
+            let here = look.around(&art, (412.0, 305.0), 4);
+            let alone_us = time(&mut || { std::hint::black_box(look.alone(&art, &here)); });
+            println!("ui {ui}: a rival {rival_us} us, alone {alone_us} us");
             let t = std::time::Instant::now();
             std::hint::black_box(search(&Look::whole(&mm, ui, DRAWN, Some(40.0), &tone), &art, &small));
             println!("ui {ui}: the camera {camera_us} us, a look {look_us} us, {} points, a place {place_us} us; this small world {} ms", look.points.len(), t.elapsed().as_millis());
