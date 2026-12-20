@@ -105,7 +105,7 @@ impl Track {
     }
 
     /// The minimap read for `search`.
-    pub fn whole(&self, mm: &Mat, ui: f64, cone: Option<f64>) -> impl FnOnce(&World) -> Option<(Found, f64)> + Send + use<> {
+    pub fn whole(&self, mm: &Mat, ui: f64, cone: Option<f64>) -> impl Fn(&World) -> Option<(Found, f64)> + Send + use<> {
         let (mm, tone) = (mm.clone(), self.tone);
         move |world| find(&mm, ui, cone, world, &tone)
     }
@@ -316,7 +316,7 @@ mod tests {
             }
         }
         let art = Arc::new(art);
-        World { region: &REGIONS[0], small: place::Small::new(&art), art, pins: vec![], icons: vec![], kinds: vec![], links: Default::default() }
+        World { region: &REGIONS[0], small: place::Small::new(&art), art, pins: vec![], icons: vec![], kinds: vec![], links: Default::default(), floors: vec![], outline: vec![] }
     }
 
     /// Riding from the land out to sea: shown to the pixel while the land pins the place down, not at all once nothing

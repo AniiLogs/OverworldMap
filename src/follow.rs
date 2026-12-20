@@ -183,6 +183,9 @@ struct Trace {
     apart: u32,
 }
 
+/// Lost this close to a cave's, interior's or floor's outline (art pixels, about 170 m), its map is searched too.
+const NEAR_FLOOR: f64 = 250.0;
+
 /// The game's map and the place had differ by more than this many metres: counted (the map writes whole metres).
 const APART: f64 = 6.0;
 
@@ -277,7 +280,12 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
     let mut found_in: Option<&'static Region> = None;
     let mut track = Track::default();
     let mut trace = Trace::default();
-    let mut search: Option<(i64, Instant, JoinHandle<Option<(Found, f64)>>)> = None;
+    // a search of the whole map: of the world followed, and while lost of the floors (or the world) the player may have
+    // gone into; which of them was sure first
+    #[allow(clippy::type_complexity)]
+    let mut search: Option<(i64, Instant, Vec<Arc<World>>, JoinHandle<Option<(usize, (Found, f64))>>)> = None;
+    // the cave, interior or floor followed now (World::floors); None on the world's own map
+    let mut inside: Option<Arc<World>> = None;
     // what the game's own map said last (mapcoord.rs), being read, and when it was last looked at
     let mut said: Option<(P2, Instant)> = None;
     let mut reading: Option<JoinHandle<Option<P2>>> = None;
@@ -298,6 +306,7 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
                 space.clone_from(&log.current);
                 // another space: looked for again at once
                 track.forget();
+                inside = None;
                 (misses, next_search) = (0, t0);
                 clear(&sh);
             }
@@ -315,6 +324,7 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
         let fits = map.region().is_some_and(|m| wanted.iter().any(|r| r.scene == m.scene));
         if !fits && !map.busy() && search.is_none() && !(wanted.is_empty() && matches!(map, Map::None)) {
             track.forget();
+            inside = None;
             clear(&sh);
             map = wanted.first().map_or(Map::None, |r| start(&sh, &data, r));
         }
@@ -342,7 +352,7 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
         });
         // a search can end while the game is behind: its answer is old then
         let (Map::Ready(world), true) = (&map, front) else {
-            if search.as_ref().is_some_and(|s| s.2.is_finished()) {
+            if search.as_ref().is_some_and(|s| s.3.is_finished()) {
                 search = None;
             }
             hide(&sh);
@@ -358,7 +368,9 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
             wait(&sh, 150);
             continue;
         };
-        let world = world.clone();
+        let top = world.clone();
+        let mut world = inside.clone().filter(|f| top.floors.iter().any(|g| Arc::ptr_eq(f, g))).unwrap_or_else(|| top.clone());
+        note(&sh, |r| r.region = track.at.map(|_| world.region.name));
         let Some((mm, ui, at)) = minimap(&game) else {
             let shown = track.shows(false, Instant::now());
             trace.hides(&world, shown, "no picture of the game", &track, Instant::now());
@@ -402,28 +414,37 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
                 // the map was right: from here on, whatever was followed before
                 if track.at.is_none_or(|t| (t.0 - p.0).hypot(t.1 - p.1) > 20.0) || !track.going(t1) {
                     track.set(p, at, t1, zoom);
-                    (misses, found_in, search) = (0, Some(world.region), None);
+                    (misses, found_in, search) = (0, Some(top.region), None);
                 }
                 said = None;
-            } else if let Some(p) = said_at(&world, at_said).filter(|_| !track.going(t1)) {
+            } else if let Some(p) = said_at(&world, at_said).filter(|p| !track.going(t1) && (!Arc::ptr_eq(&world, &top) || !top.floors.iter().any(|f| f.near_outline(*p, 30.0)))) {
                 // the minimap can't say yes or no here (bare ground): the map is taken at its word, as the player asked
                 // for it. Followed for sure somewhere else meanwhile, it was a spot selected on the map.
                 track.set(p, at, t1, place::DRAWN);
                 Trace::map_checked(&world, at_said, "the minimap can't tell, taken at its word", None);
-                (misses, found_in, search, said) = (0, Some(world.region), None, None);
+                (misses, found_in, search, said) = (0, Some(top.region), None, None);
             } else if when.elapsed() > Duration::from_secs(8) {
                 Trace::map_checked(&world, at_said, "not what the minimap shows (a spot selected on the map, or the place followed is right)", None);
                 said = None;
             }
         }
         let mut place = None;
-        if let Some((s, taken, h)) = search.take_if(|s| s.2.is_finished()) {
-            let found = h.join().ok().flatten();
+        if let Some((s, taken, looked, h)) = search.take_if(|s| s.3.is_finished()) {
+            let got = h.join().ok().flatten();
+            let found = got.map(|g| g.1);
+            // sure on another map than the one followed: into a cave, interior or floor, or back out of one
+            let moved = got.filter(|(i, f)| *i > 0 && f.0.sure()).and_then(|(i, _)| looked.get(i).cloned());
+            if let Some(w) = moved {
+                Trace::write(format!("place map changed from {} to {}", world.region.name, w.region.name));
+                inside = (!Arc::ptr_eq(&w, &top)).then(|| w.clone());
+                track.forget();
+                world = w;
+            }
             let had = track.at.filter(|_| track.going(t1));
-            let answer = if s == world.region.scene { track.searched(found, taken, t1) } else { Answer::Unsure };
+            let answer = if s == world.region.scene || looked.iter().any(|w| Arc::ptr_eq(w, &world)) && found.is_some_and(|f| f.0.sure()) { track.searched(found, taken, t1) } else { Answer::Unsure };
             trace.searched(&world, found, answer, had, t1.saturating_duration_since(taken), t1);
             match answer {
-                Answer::Found => (misses, found_in) = (0, Some(world.region)),
+                Answer::Found => (misses, found_in) = (0, Some(top.region)),
                 Answer::GoesOn => {}
                 other => {
                     misses += 1;
@@ -431,9 +452,10 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
                     next_search = t1 + Duration::from_millis(match misses { 0..=6 => 400, 7..=12 => 1500, _ => 5000 });
                     // nothing like it here, twice (or long nothing sure), and the log doesn't say which world: the next one
                     if wanted.len() > 1 && misses.is_multiple_of(if other == Answer::Elsewhere { 2 } else { 6 }) {
-                        let i = wanted.iter().position(|r| r.scene == world.region.scene).unwrap_or(0);
+                        let i = wanted.iter().position(|r| r.scene == top.region.scene).unwrap_or(0);
                         map = start(&sh, &data, wanted[(i + 1) % wanted.len()]);
                         track.forget();
+                        inside = None;
                         continue;
                     }
                 }
@@ -447,10 +469,35 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
             }
             if search.is_none() && if going { track.followed(at) && track.asks(t1) } else { t1 >= next_search } {
                 track.asked(t1);
-                let (world, look) = (world.clone(), track.whole(&mm, ui, cone));
-                search = Some((world.region.scene, at, std::thread::spawn(move || {
+                // lost: the floors the player may have gone into (near the place had), or the world and its other
+                // floors from inside one
+                let mut looked = vec![world.clone()];
+                if !going {
+                    if Arc::ptr_eq(&world, &top) {
+                        looked.extend(top.floors.iter().filter(|f| track.at.is_none_or(|p| f.near_outline(p, NEAR_FLOOR))).cloned());
+                    } else {
+                        looked.extend(std::iter::once(top.clone()).chain(top.floors.iter().filter(|f| !Arc::ptr_eq(f, &world)).cloned()));
+                    }
+                }
+                // floors one above the other (the same part of the game's picture): up or down the stairs, the place
+                // holds on both; the one that fits better is the floor (right in 147 of 148 such tests, measure.rs floors)
+                let stacked = looked.len();
+                let above: Vec<Arc<World>> = top.floors.iter().filter(|f| !looked.iter().any(|l| Arc::ptr_eq(l, f)) && f.region.lies == world.region.lies).cloned().collect();
+                looked.extend(above);
+                let look = track.whole(&mm, ui, cone);
+                let maps = looked.clone();
+                search = Some((world.region.scene, at, looked, std::thread::spawn(move || {
                     below_normal();
-                    look(&world)
+                    let sure = |i: usize| look(&maps[i]).filter(|f| f.0.sure()).map(|f| (i, f));
+                    let best = |a: &(usize, (Found, f64)), b: &(usize, (Found, f64))| a.1.0.off.total_cmp(&b.1.0.off);
+                    // the map followed when it is sure there (or a floor above or below it that fits better); else the
+                    // surest of the others
+                    let mine = look(&maps[0]);
+                    if mine.is_some_and(|f| f.0.sure()) {
+                        return (stacked..maps.len()).filter_map(sure).chain(std::iter::once((0, mine.unwrap()))).min_by(best);
+                    }
+                    let other = (1..maps.len()).filter_map(sure).min_by(best);
+                    other.or(mine.map(|f| (0, f)))
                 })));
             }
         }
@@ -623,6 +670,38 @@ mod live {
                 None => {}
             }
             std::thread::sleep(Duration::from_millis(1500));
+        }
+    }
+
+    /// By hand, with the game open in a cave: the minimap looked for on a floor's map (`OW_FLOOR`: the site's whole
+    /// picture of it), and where that is in the game (`OW_CROP`: its atlas crop, "left,top").
+    #[test]
+    #[ignore]
+    fn floor_here() {
+        crate::true_pixels();
+        let file = PathBuf::from(std::env::var("OW_FLOOR").unwrap());
+        let crop: Vec<f64> = std::env::var("OW_CROP").unwrap().split(',').map(|v| v.parse().unwrap()).collect();
+        let part = image::open(&file).unwrap().to_rgba8();
+        let mut art = image::RgbaImage::from_pixel(part.width(), part.height(), image::Rgba([20, 20, 20, 255]));
+        image::imageops::overlay(&mut art, &part, 0, 0);
+        let home = std::env::temp_dir().join("ow-floor-here");
+        std::fs::create_dir_all(&home).unwrap();
+        art.save(home.join("art.png")).unwrap();
+        let art = world::art_of(&home, 3000, (part.width(), part.height())).unwrap();
+        let world = World { region: &world::REGIONS[0], small: place::Small::new(&art), art, pins: vec![], icons: vec![], kinds: vec![], links: Default::default(), floors: vec![], outline: vec![] };
+        let mut game = GameWindow::default();
+        game.refresh("Aniimo");
+        for k in 0..6 {
+            let until = Instant::now() + Duration::from_secs(5);
+            let (mm, ui, _) = loop {
+                if let Some(m) = minimap(&game) { break m; }
+                assert!(Instant::now() < until, "no picture");
+                std::thread::sleep(Duration::from_millis(20));
+            };
+            let found = crate::track::find(&mm, ui, place::camera(&mm, None), &world, &Default::default());
+            let game_at = found.map(|(f, _)| ((f.at.0 + crop[0]) / 1.5 - 2048.0, 2048.0 - (f.at.1 + crop[1]) / 1.5));
+            println!("{k}: found {:?} in the game {game_at:?}", found.map(|(f, _)| (f.at, f.off, f.held, f.sure())));
+            std::thread::sleep(Duration::from_millis(700));
         }
     }
 

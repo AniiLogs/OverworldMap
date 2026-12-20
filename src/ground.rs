@@ -275,10 +275,10 @@ impl Walker {
         let (tell, found) = channel();
         std::thread::spawn(move || {
             crate::follow::below_normal();
-            let mut level: Option<(i64, Option<Level>)> = None;
+            let mut level: Option<(&'static str, Option<Level>)> = None;
             while let Ok((region, from, to, height)) = asks.recv() {
-                if level.as_ref().is_none_or(|l| l.0 != region.scene) {
-                    level = Some((region.scene, folder(region.ground).map(Level::new)));
+                if level.as_ref().is_none_or(|l| l.0 != region.ground) {
+                    level = Some((region.ground, folder(region.ground).map(Level::new)));
                 }
                 let metres = (from.0 - to.0).hypot(from.1 - to.1) / region.metre;
                 let way = level.as_mut().and_then(|l| l.1.as_mut()).filter(|_| metres <= FAR).and_then(|l| l.way(cell_of(region, from), cell_of(region, to))).map(|w| {

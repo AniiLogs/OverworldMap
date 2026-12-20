@@ -563,3 +563,79 @@ fn margins() {
     }); }));
     std::fs::write(var("OW_CSV").expect("OW_CSV"), all.into_inner().unwrap().concat()).unwrap();
 }
+
+/// Caves, interiors and floors (World::floors): minimaps drawn on each floor's own map, and on the world's map around each
+/// floor's outline, searched on every map the follower may try (the floor, the world, the other floors). Wrong: sure on
+/// the right map but more than WRONG off, or sure on any other map at all. `OW_WORLD`, `OW_COUNT` a floor, `OW_SET`.
+#[test]
+#[ignore]
+fn floors() {
+    let top = load(number("OW_WORLD", 0));
+    let count = number("OW_COUNT", 300);
+    let top = std::sync::Arc::new(top);
+    let maps: Vec<std::sync::Arc<World>> = std::iter::once(top.clone()).chain(top.floors.iter().cloned()).collect();
+    println!("{} and {} floors", top.region.name, top.floors.len());
+    // inside the floor's own ground: not its dark surround
+    let ground = |w: &World, at: P2| { let i = (at.1 as usize * w.art.w + at.0 as usize) * 3; w.art.data[i..i + 3].iter().map(|v| i32::from(*v)).sum::<i32>() > 3 * 40 };
+    for (k, map) in maps.iter().enumerate() {
+        // the world itself: only around the floors' outlines, where they could be mixed up
+        if k == 0 && top.floors.is_empty() {
+            continue;
+        }
+        let (next, all) = (AtomicUsize::new(0), Mutex::new(vec![]));
+        std::thread::scope(|s| (0..number("OW_THREADS", 8)).for_each(|_| { s.spawn(|| loop {
+            let n = next.fetch_add(1, Ordering::Relaxed);
+            if n >= count {
+                break;
+            }
+            follow::below_normal();
+            let mut r = Rnd::new(n + 1000 * k + 100_000 * number("OW_SET", 0));
+            let at = loop {
+                let p = (r.f() * map.art.w as f64, r.f() * map.art.h as f64);
+                let fits = if k == 0 { top.floors.iter().any(|f| f.near_outline(p, 250.0)) } else { ground(map, p) };
+                if fits {
+                    break p;
+                }
+            };
+            let how = How::new(&mut r, n, false);
+            let mm = drawn(map, at, place::DRAWN, &how);
+            let cone = place::camera(&mm, None);
+            let mut right = 0u8;
+            let mut wrong: Vec<String> = vec![];
+            // sure on another floor at the very same spot in the game (floors one above the other): not wrong about
+            // where, only about which floor; whether the right floor fits better
+            let (mut same, mut mine, mut best_other) = (0u8, None::<f64>, f64::MAX);
+            let truth = map.region.to_game(at);
+            for (j, other) in maps.iter().enumerate() {
+                let Some((f, _)) = track::find(&mm, how.ui, cone, other, &Tone::default()) else { continue };
+                if !f.sure() {
+                    continue;
+                }
+                let there = other.region.to_game(f.at);
+                if j == k && apart(f.at, at) < WRONG {
+                    (right, mine) = (1, Some(f.off));
+                } else if j != k && apart(there, truth) * map.region.metre < WRONG {
+                    same = 1;
+                    best_other = best_other.min(f.off);
+                } else {
+                    wrong.push(format!("{} at {:.0?} off {:.2} next {:.2}", other.region.name, f.at, f.off, f.next));
+                }
+            }
+            let picked = same == 0 || mine.is_some_and(|m| m < best_other);
+            all.lock().unwrap().push((shows(map, at), right, wrong, at, same, picked));
+        }); }));
+        let all = all.into_inner().unwrap();
+        let tell = |name: &str, which: &dyn Fn(f64) -> bool| {
+            let v: Vec<_> = all.iter().filter(|o| which(o.0)).collect();
+            let right = v.iter().filter(|o| o.1 == 1 && o.2.is_empty()).count();
+            let wrong = v.iter().filter(|o| !o.2.is_empty()).count();
+            let (same, picked) = (v.iter().filter(|o| o.4 == 1).count(), v.iter().filter(|o| o.4 == 1 && o.5).count());
+            println!("  {:<42} {name:<12} {:4} places: right {:5.1}%, WRONG {wrong}; another floor fits the same spot {same}, the right one fits better in {picked}", map.region.name, v.len(), 100.0 * right as f64 / v.len().max(1) as f64);
+        };
+        tell("all", &|_| true);
+        tell("shows land", &|s| s >= SHOWS);
+        for o in all.iter().filter(|o| !o.2.is_empty()) {
+            println!("    WRONG at {:.0?}: {}", o.3, o.2.join("; "));
+        }
+    }
+}

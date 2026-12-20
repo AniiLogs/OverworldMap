@@ -107,13 +107,38 @@ pub struct World {
     pub kinds: Vec<Kind>,
     /// Checklist ids that are one find (a Lumin puzzle and its Amber): marking one marks the others.
     pub links: HashMap<String, Vec<String>>,
+    /// Its caves, interiors and upper floors: the minimap shows their own map there.
+    pub floors: Vec<Arc<World>>,
+    /// A floor's: where it lies on its world's art (the game's area for it), corner by corner.
+    pub outline: Vec<(f64, f64)>,
+}
+
+impl World {
+    /// A place on this world's art lies within `margin` pixels of the floor's outline.
+    pub fn near_outline(&self, p: (f64, f64), margin: f64) -> bool {
+        let o = &self.outline;
+        if o.len() < 3 {
+            return false;
+        }
+        let (mut inside, mut nearest) = (false, f64::MAX);
+        for i in 0..o.len() {
+            let (a, b) = (o[i], o[(i + 1) % o.len()]);
+            if (a.1 > p.1) != (b.1 > p.1) && p.0 < a.0 + (p.1 - a.1) * (b.0 - a.0) / (b.1 - a.1) {
+                inside = !inside;
+            }
+            let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+            let t = (((p.0 - a.0) * dx + (p.1 - a.1) * dy) / (dx * dx + dy * dy).max(1e-9)).clamp(0.0, 1.0);
+            nearest = nearest.min((a.0 + t * dx - p.0).hypot(a.1 + t * dy - p.1));
+        }
+        inside || nearest <= margin
+    }
 }
 
 #[cfg(test)]
 impl World {
     pub fn of(region: &'static Region, pins: Vec<Pin>, kinds: Vec<Kind>) -> World {
         let art = Arc::new(Mat::filled(64, 64, 3, 90));
-        World { region, small: crate::place::Small::new(&art), art, pins, icons: vec![], kinds, links: HashMap::new() }
+        World { region, small: crate::place::Small::new(&art), art, pins, icons: vec![], kinds, links: HashMap::new(), floors: vec![], outline: vec![] }
     }
 }
 
@@ -161,17 +186,99 @@ fn picture(bytes: &[u8]) -> Result<image::RgbaImage, String> {
 pub fn load(data: &Path, region: &'static Region, said: &dyn Fn(String)) -> Result<World, String> {
     let home = data.join("maps").join(region.id);
     std::fs::create_dir_all(home.join("icons")).map_err(|e| e.to_string())?;
-    if let Err(why) = fetch(&home, region, said) {
+    let index = get("data/map_site_data.json", 20_000_000).and_then(|b| serde_json::from_slice::<Value>(&b).map_err(|e| e.to_string()));
+    if let Err(why) = index.clone().and_then(|i| fetch(&i, &home, region, said)) {
         if !home.join("version.txt").is_file() {
             return Err(why);
         }
         said(format!("{}: the kept map is used ({why})", region.name));
     }
-    open(&home, region)
+    let mut world = open(&home, region)?;
+    // its caves, interiors and floors: as the site lists them now, else as it did last time
+    let list = match &index {
+        Ok(i) => {
+            let list = floors_of(i, region, world.art.w as f64, world.art.h as f64);
+            whole(&home.join("floors.json"), list.to_string().as_bytes())?;
+            list
+        }
+        Err(_) => std::fs::read(home.join("floors.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default(),
+    };
+    for (n, f) in list.as_array().into_iter().flatten().enumerate() {
+        let Some(r) = floor_region(region, n, f) else { continue };
+        let fhome = home.join("floors").join(r.id);
+        if std::fs::create_dir_all(fhome.join("icons")).is_err() {
+            continue;
+        }
+        // one that can't be had costs only itself
+        if let Ok(i) = &index
+            && let Err(why) = fetch(i, &fhome, r, said)
+        {
+            said(format!("{}: {why}", r.name));
+        }
+        if !fhome.join("version.txt").is_file() {
+            continue;
+        }
+        if let Ok(mut w) = open(&fhome, r) {
+            w.outline = f["outline"].as_array().into_iter().flatten().filter_map(|p| Some((p[0].as_f64()?, p[1].as_f64()?))).collect();
+            world.floors.push(Arc::new(w));
+        }
+    }
+    Ok(world)
 }
 
-fn fetch(home: &Path, region: &Region, said: &dyn Fn(String)) -> Result<(), String> {
-    let index: Value = serde_json::from_slice(&get("data/map_site_data.json", 20_000_000)?).map_err(|e| e.to_string())?;
+/// The site's caves, interiors and floors of a world: each with where it lies on that world's art (`w` x `h`) and how
+/// the game's metres lie on its own art (Region::lies), from the game's own numbers for it (its map's two corner points
+/// and the part of the game's picture of it the site kept).
+fn floors_of(index: &Value, region: &Region, w: f64, h: f64) -> Value {
+    let maps = index["maps"].as_array().cloned().unwrap_or_default();
+    let sections = maps.iter().find(|m| m["id"] == region.id).and_then(|m| m["map_sections"].as_array().cloned()).unwrap_or_default();
+    let mut out = Vec::new();
+    for m in maps.iter().filter(|m| m["parent_map_id"] == region.id) {
+        let t = &m["transform"];
+        let n = |v: &Value| v.as_f64();
+        let (Some(id), Some(label)) = (m["id"].as_str(), m["label"].as_str()) else { continue };
+        let (Some(left), Some(top)) = (n(&m["atlas_crop"]["left"]), n(&m["atlas_crop"]["top"])) else { continue };
+        let (Some(max), Some(may), Some(mbx), Some(mby)) = (n(&t["map_a_position"]["x"]), n(&t["map_a_position"]["y"]), n(&t["map_b_position"]["x"]), n(&t["map_b_position"]["y"])) else { continue };
+        let (Some(pax), Some(pay), Some(pbx), Some(pby)) = (n(&t["point_a_position"]["x"]), n(&t["point_a_position"]["y"]), n(&t["point_b_position"]["x"]), n(&t["point_b_position"]["y"])) else { continue };
+        if pbx == pax || pby == pay {
+            continue;
+        }
+        let (sx, sy) = ((mbx - max) / (pbx - pax), (mby - may) / (pby - pay));
+        let a = region.art;
+        let lies = [a * (max - pax * sx - left), a * sx, a * (pay * sy - may - top), a * sy];
+        let outline: Vec<Value> = sections.iter().find(|s| s["target_map_id"] == id).and_then(|s| s["polygon"].as_array()).into_iter().flatten()
+            .filter_map(|p| Some(serde_json::json!([n(&p["x"])? * w, n(&p["y"])? * h]))).collect();
+        out.push(serde_json::json!({ "id": id, "label": label, "lies": lies, "outline": outline }));
+    }
+    Value::Array(out)
+}
+
+/// A floor's own Region (made once a run: Regions live as long as the plug-in). Its scene is its world's x 1000 and its
+/// place in the list, so that nothing takes it for the world itself.
+fn floor_region(parent: &'static Region, n: usize, f: &Value) -> Option<&'static Region> {
+    static MADE: std::sync::Mutex<Vec<&'static Region>> = std::sync::Mutex::new(Vec::new());
+    let (id, label) = (f["id"].as_str()?, f["label"].as_str()?);
+    let l: Vec<f64> = f["lies"].as_array()?.iter().filter_map(Value::as_f64).collect();
+    if !kx_ok(&l) {
+        return None;
+    }
+    let (x0, kx, y0, ky) = (l[0], l[1], l[2], l[3]);
+    let scene = parent.scene * 1000 + n as i64 + 1;
+    let mut made = MADE.lock().unwrap();
+    if let Some(r) = made.iter().find(|r| r.id == id && r.scene == scene && r.lies == (x0, kx, y0, ky)) {
+        return Some(r);
+    }
+    let r: &'static Region = Box::leak(Box::new(Region { scene, id: Box::leak(id.to_string().into_boxed_str()), name: Box::leak(label.to_string().into_boxed_str()),
+        art: parent.art, metre: kx, ground: parent.ground, lies: (x0, kx, y0, ky), close: None }));
+    made.push(r);
+    Some(r)
+}
+
+fn kx_ok(l: &[f64]) -> bool {
+    l.len() == 4 && l.iter().all(|v| v.is_finite()) && l[1] > 0.1 && l[3] > 0.1
+}
+
+fn fetch(index: &Value, home: &Path, region: &Region, said: &dyn Fn(String)) -> Result<(), String> {
     let map = index["maps"].as_array().and_then(|l| l.iter().find(|m| m["id"] == region.id)).ok_or("the site has no such map")?;
     let tiles = map["tiles"].as_array().filter(|t| !t.is_empty() && t.len() <= 200).ok_or("the site's map has no tiles")?;
     let data_url = map["data_url"].as_str().ok_or("the site's map has no pins")?;
@@ -333,13 +440,17 @@ fn open(home: &Path, region: &'static Region) -> Result<World, String> {
     }).collect();
     let links = serde_json::from_value(kept["links"].clone()).unwrap_or_default();
     let icons = kept["icons"].as_array().into_iter().flatten().map(|i| pixmap(&home.join("icons").join(format!("{}.png", i.as_str()?)))).collect();
-    let layout = Layout { scene: region.scene, number: region.scene, kind: "island".into(), image: "art.png".into(),
-        image_size: vec![i64::from(w), i64::from(h)], ..Default::default() };
+    let art = art_of(home, region.scene, (w, h))?;
+    let small = crate::place::Small::new(&art);
+    Ok(World { region, art, small, pins, icons, kinds, links, floors: vec![], outline: vec![] })
+}
+
+/// The `art.png` kept in `home`, `size` big, as place.rs reads art.
+pub fn art_of(home: &Path, scene: i64, (w, h): (u32, u32)) -> Result<Arc<Mat>, String> {
+    let layout = Layout { scene, number: scene, kind: "island".into(), image: "art.png".into(), image_size: vec![i64::from(w), i64::from(h)], ..Default::default() };
     let db = LayoutDb { layouts: vec![layout.clone()], root: PathBuf::from(home), ..Default::default() };
     let arts = MapArtCache::new(Arc::new(db));
-    let art = arts.get(&layout, 0).ok_or("the kept map can't be read")?.bgr();
-    let small = crate::place::Small::new(&art);
-    Ok(World { region, art, small, pins, icons, kinds, links })
+    Ok(arts.get(&layout, 0).ok_or("the kept map can't be read")?.bgr())
 }
 
 #[cfg(test)]
@@ -379,5 +490,40 @@ mod tests {
                 println!("ID {} {}", p.key, p.check.as_deref().unwrap_or("-"));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod floor_tests {
+    use super::*;
+
+    /// A floor's outline: inside, near the edge, and far.
+    #[test]
+    fn near_a_floors_outline() {
+        let mut w = World::of(&REGIONS[0], vec![], vec![]);
+        w.outline = vec![(100.0, 100.0), (200.0, 100.0), (200.0, 200.0), (100.0, 200.0)];
+        assert!(w.near_outline((150.0, 150.0), 0.0));
+        assert!(w.near_outline((230.0, 150.0), 40.0) && !w.near_outline((230.0, 150.0), 20.0));
+        assert!(!w.near_outline((500.0, 500.0), 250.0));
+        assert!(!World::of(&REGIONS[0], vec![], vec![]).near_outline((0.0, 0.0), 1e9));
+    }
+
+    /// Where a floor's art lies in the game, from the site's numbers for Blazing Rock Cavern: the place found on it in
+    /// the game (20 Dec 2026) is the place the game's own map said a few steps before.
+    #[test]
+    fn a_floor_lies_as_the_game_says() {
+        let index = serde_json::json!({ "maps": [
+            { "id": "country-of-time", "map_sections": [{ "target_map_id": "cave", "polygon": [{ "x": 0.5, "y": 0.5 }, { "x": 0.6, "y": 0.5 }, { "x": 0.6, "y": 0.6 }] }] },
+            { "id": "cave", "label": "Cave", "parent_map_id": "country-of-time", "atlas_crop": { "left": 3072, "top": 0 }, "transform": {
+                "map_a_position": { "x": 0, "y": 0 }, "map_b_position": { "x": 9216, "y": -9216 },
+                "point_a_position": { "x": -2048, "y": 2048 }, "point_b_position": { "x": 4096, "y": -4096 } } }] });
+        let list = floors_of(&index, &REGIONS[0], 4256.0, 3264.0);
+        let r = floor_region(&REGIONS[0], 0, &list[0]).unwrap();
+        let (x, z) = r.to_game((887.2, 777.8));
+        assert!((x - 591.5).abs() < 0.1 && (z - 1529.5).abs() < 0.1, "{x} {z}");
+        assert_eq!(list[0]["outline"][0], serde_json::json!([2128.0, 1632.0]));
+        // the world itself, by the same numbers
+        let (wx, wz) = REGIONS[0].to_game((3817.5, 738.0));
+        assert!((wx - 561.0).abs() < 0.5 && (wz - 1556.0).abs() < 0.5, "{wx} {wz}");
     }
 }
