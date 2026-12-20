@@ -223,6 +223,7 @@ pub fn load(data: &Path, region: &'static Region, said: &dyn Fn(String)) -> Resu
         if let Ok(mut w) = open(&fhome, r) {
             w.outline = f["outline"].as_array().into_iter().flatten().filter_map(|p| Some((p[0].as_f64()?, p[1].as_f64()?))).collect();
             w.within = f["low"].as_f64().zip(f["high"].as_f64()).map(|(l, h)| (l as f32, h as f32));
+            take_in(&world, &mut w);
             world.floors.push(Arc::new(w));
         }
     }
@@ -529,5 +530,31 @@ mod floor_tests {
         // the world itself, by the same numbers
         let (wx, wz) = REGIONS[0].to_game((3817.5, 738.0));
         assert!((wx - 561.0).abs() < 0.5 && (wz - 1556.0).abs() < 0.5, "{wx} {wz}");
+    }
+}
+
+/// What the site lists on the world's map only, though it lies in a floor (its outline, its heights): put on the floor's
+/// map too, as it is. The site's floor lists miss chests (none of Blazing Rock Cavern's 16) and more; the game's minimap
+/// shows them there. Each keeps its checklist id, the one the site's checklist has. One the floor has already (the same
+/// kind of thing within 2 m) isn't taken again.
+fn take_in(top: &World, floor: &mut World) {
+    let Some((low, high)) = floor.within else { return };
+    // the same thing in both lists: "Pebbling (Basic Form)" there is "Pebbling (Basic)" here
+    let plain = |n: &str| n.replace(" Form)", ")");
+    let mut icons: HashMap<usize, usize> = HashMap::new();
+    for p in &top.pins {
+        let Some(h) = p.height else { continue };
+        if !(low - 2.0..=high + 2.0).contains(&h) || !floor.near_outline((f64::from(p.x), f64::from(p.y)), 0.0) {
+            continue;
+        }
+        let (x, y) = floor.region.to_art(top.region.to_game((f64::from(p.x), f64::from(p.y))));
+        let kind = &top.kinds[p.kind];
+        let near = 2.0 * floor.region.metre;
+        if floor.pins.iter().any(|q| plain(&floor.kinds[q.kind].name) == plain(&kind.name) && (f64::from(q.x) - x).hypot(f64::from(q.y) - y) <= near) {
+            continue;
+        }
+        let k = floor.kinds.iter().position(|k| k.layer == kind.layer && plain(&k.name) == plain(&kind.name)).unwrap_or_else(|| { floor.kinds.push(kind.clone()); floor.kinds.len() - 1 });
+        let icon = *icons.entry(p.icon).or_insert_with(|| { floor.icons.push(top.icons.get(p.icon).cloned().flatten()); floor.icons.len() - 1 });
+        floor.pins.push(Pin { x: x as f32, y: y as f32, kind: k, icon, ..p.clone() });
     }
 }

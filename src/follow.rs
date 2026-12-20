@@ -178,6 +178,8 @@ struct Trace {
     last: Option<(P2, Instant)>,
     told: Option<Instant>,
     unsure: Option<Instant>,
+    /// The map the place shown last was on.
+    map: &'static str,
     /// Since when no place is shown while one was, and why.
     hidden: Option<(Instant, &'static str)>,
     /// How often the game's map said a place, and how often the place had was further off than APART.
@@ -212,13 +214,14 @@ impl Trace {
     /// The place shown now: a line every ten seconds, and one for each jump further than anyone rides.
     fn shown(&mut self, world: &World, place: Option<P2>, track: &Track, now: Instant) {
         let Some(p) = place else { return };
-        if let Some((before, when)) = self.last {
+        // on another map (into a cave, out of one) the place isn't comparable
+        if let Some((before, when)) = self.last.filter(|_| self.map == world.region.id) {
             let (gone, dt) = ((p.0 - before.0).hypot(p.1 - before.1), now.saturating_duration_since(when).as_secs_f64());
             if gone > 8.0 + place::FASTEST * dt.min(5.0) {
                 Trace::write(format!("place jump {} from {} to {} by {:.0} m after {dt:.2} s", world.region.scene, Trace::at(world, Some(before)), Trace::at(world, Some(p)), gone / world.region.metre));
             }
         }
-        self.last = Some((p, now));
+        (self.last, self.map) = (Some((p, now)), world.region.id);
         if self.told.is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(10)) {
             self.told = Some(now);
             Trace::write(format!("place shown {} at {} off {:.2} held {:.2} speed {:.1} m/s", world.region.scene, Trace::at(world, Some(p)), track.off, track.held(), track.speed.0.hypot(track.speed.1) / world.region.metre));
@@ -295,6 +298,7 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
     let (mut next_search, mut misses) = (Instant::now(), 0u32);
     let mut facing = Facing::new(&assets);
     let mut pace = Pace::default();
+    let mut ticks = crate::ticks::Ticks::default();
     while !sh.quit.load(Ordering::Relaxed) {
         let t0 = Instant::now();
         if log_at.is_none_or(|t| t.elapsed() >= Duration::from_millis(500)) {
@@ -467,6 +471,12 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
             let going = track.going(t1);
             if going {
                 place = track.step(&mm, ui, cone, &world, at, t1);
+                // the game's checkmarks on what was collected (one-time finds)
+                if let Some(p) = place {
+                    for key in ticks.look(&mm, ui, track.zoom(), &world, p) {
+                        sh.marking.lock().unwrap().push((world.region.id, key, true));
+                    }
+                }
                 pace.place(t1.elapsed());
             }
             if search.is_none() && if going { track.followed(at) && track.asks(t1) } else { t1 >= next_search } {
@@ -805,5 +815,72 @@ mod tests {
             assert_eq!(metres(&w, at), (said.0 as i32, said.1 as i32), "{}", region.name);
             assert_eq!(Trace::at(&w, Some(at)), format!("{},{}", said.0 as i32, said.1 as i32));
         }
+    }
+}
+
+#[cfg(test)]
+mod checks_by_hand {
+    use super::*;
+
+    /// By hand, with the game open: the minimap (`OW_OUT/mm.png`, and `mm-pins.png` with a cross where each pin of the
+    /// map found lies), for reading the game's checkmarks. `OW_DATA`: the maps.
+    #[test]
+    #[ignore]
+    fn minimap_with_pins() {
+        crate::true_pixels();
+        let out = PathBuf::from(std::env::var("OW_OUT").unwrap());
+        let top = world::load(Path::new(&std::env::var("OW_DATA").unwrap()), &world::REGIONS[0], &|_| {}).unwrap();
+        let maps: Vec<Arc<World>> = std::iter::once(Arc::new(world::load(Path::new(&std::env::var("OW_DATA").unwrap()), &world::REGIONS[0], &|_| {}).unwrap())).chain(top.floors.iter().cloned()).collect();
+        let mut game = GameWindow::default();
+        game.refresh("Aniimo");
+        let until = Instant::now() + Duration::from_secs(5);
+        let (mm, ui, _) = loop {
+            if let Some(m) = minimap(&game) { break m; }
+            assert!(Instant::now() < until, "no picture");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let rgb = |m: &Mat| image::RgbImage::from_fn(m.w as u32, m.h as u32, |x, y| { let i = (y as usize * m.w + x as usize) * m.c; image::Rgb([m.data[i + 2], m.data[i + 1], m.data[i]]) });
+        let mut pic = rgb(&mm);
+        pic.save(out.join("mm.png")).unwrap();
+        let cone = place::camera(&mm, None);
+        let found = maps.iter().filter_map(|w| crate::track::find(&mm, ui, cone, w, &Default::default()).filter(|f| f.0.sure()).map(|f| (w.clone(), f))).min_by(|a, b| a.1.0.off.total_cmp(&b.1.0.off));
+        let Some((w, (f, zoom))) = found else { panic!("not found") };
+        println!("on {} at {:?} (game {:?}) zoom {zoom} ui {ui}, minimap {}x{}", w.region.name, f.at, w.region.to_game(f.at), mm.w, mm.h);
+        let k = zoom * ui;
+        let (cx, cy) = (mm.w as f64 / 2.0, mm.h as f64 / 2.0);
+        for p in &w.pins {
+            let (x, y) = (cx + (f64::from(p.x) - f.at.0) * k, cy + (f64::from(p.y) - f.at.1) * k);
+            if (x - cx).hypot(y - cy) > cx {
+                continue;
+            }
+            let (bx, by, r) = (x + 9.0 * ui, y + 9.0 * ui, 5.0 * ui);
+            let (mut all, mut green, mut white) = (0, 0, 0);
+            for yy in (by - r) as i32..=(by + r) as i32 {
+                for xx in (bx - r) as i32..=(bx + r) as i32 {
+                    if xx < 0 || yy < 0 || xx >= mm.w as i32 || yy >= mm.h as i32 || (f64::from(xx) - bx).hypot(f64::from(yy) - by) > r { continue }
+                    let i = (yy as usize * mm.w + xx as usize) * 3;
+                    let (b, g, rr) = (i32::from(mm.data[i]), i32::from(mm.data[i + 1]), i32::from(mm.data[i + 2]));
+                    all += 1;
+                    green += i32::from(g > 140 && g - rr > 25 && g - b > 60);
+                    white += i32::from(b > 200 && g > 200 && rr > 200);
+                }
+            }
+            if p.check.is_none() { continue }
+            println!("  {:>6.1},{:>6.1}  green {:>3}% white {:>3}%  {}  {}", x, y, 100 * green / all.max(1), 100 * white / all.max(1), w.kinds[p.kind].name, p.check.as_deref().unwrap_or("-"));
+            for d in -4i32..=4 {
+                for (px, py) in [(x as i32 + d, y as i32), (x as i32, y as i32 + d)] {
+                    if px >= 0 && py >= 0 && (px as u32) < pic.width() && (py as u32) < pic.height() {
+                        pic.put_pixel(px as u32, py as u32, image::Rgb([255, 0, 255]));
+                    }
+                }
+            }
+        }
+        pic.save(out.join("mm-pins.png")).unwrap();
+        let mut t = crate::ticks::Ticks::default();
+        let mut got = vec![];
+        for _ in 0..3 {
+            got = t.look(&mm, ui, zoom, &w, f.at);
+        }
+        println!("ticked: {:?}", got.iter().map(|k| { let p = w.pins.iter().find(|p| &p.key == k).unwrap(); format!("{} {}", w.kinds[p.kind].name, p.key) }).collect::<Vec<_>>());
     }
 }

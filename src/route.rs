@@ -176,6 +176,11 @@ impl Route {
         self.mark(world, t, true);
     }
 
+    /// Whether a pin is marked collected (or done) and not back yet.
+    pub fn is_marked(&self, world: &World, i: usize) -> bool {
+        world.pins.get(i).is_some_and(|p| self.done.is(world.region.id, p, now()))
+    }
+
     /// A pin marked collected (or done), or not any more, by the player's own word (the map's right-click menu, a
     /// checkmark the game shows): kept, on the checklist too, and undone by Undo like the rest.
     pub fn mark(&mut self, world: &World, t: usize, on: bool) {

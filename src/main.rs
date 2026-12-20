@@ -15,6 +15,7 @@ mod place;
 mod route;
 mod settings;
 mod sync;
+mod ticks;
 mod track;
 mod world;
 
@@ -111,7 +112,9 @@ fn main() {
             }
             // marked or unmarked on the map (its right-click menu)
             for (map, key, on) in std::mem::take(&mut *shared.marking.lock().unwrap()) {
-                if let (true, Some(i)) = (map == world.region.id, world.pins.iter().position(|p| p.key == key)) {
+                if let (true, Some(i)) = (map == world.region.id, world.pins.iter().position(|p| p.key == key))
+                    && (!on || !route.is_marked(world, i))
+                {
                     route.mark(world, i, on);
                     alogs_sanctum::settings::log(&format!("marked on the map: {} {}", world.kinds[world.pins[i].kind].name, if on { "done" } else { "not done" }));
                 }

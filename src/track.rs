@@ -124,6 +124,11 @@ impl Track {
         self.shown.map(|t| now.saturating_duration_since(t))
     }
 
+    /// How the minimap is drawn now (Region::zooms).
+    pub fn zoom(&self) -> f64 {
+        self.zoom
+    }
+
     pub fn held(&self) -> f64 {
         self.held
     }
