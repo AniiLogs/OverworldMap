@@ -25,8 +25,6 @@ const STEP: f32 = 2.5;
 const ON: f32 = 3.0;
 /// Out of doors (one can fly): only what lies this far under the ground's top is elsewhere (in a cave).
 const UNDER: f32 = 6.0;
-/// Where a pin lies against the player when the ground can't tell: more than this many metres up or down.
-pub const APART: f32 = 4.0;
 
 /// The heights one can stand at among a spot's `levels` (highest first): out of doors the ground's top; in a cave or a
 /// building under something, so never the top (the ground over a cave, a lakebed, a roof), and within its heights.
@@ -99,8 +97,9 @@ pub fn mark(me: f32, h: f32, reached: Option<&[f32]>, all: &[f32], near: bool, o
         return 0;
     }
     let d = floor.unwrap_or(h) - me;
-    // near by and not walked to: another level, unless about as high (behind a wall: can't be told)
-    if d.abs() > if near { ON } else { APART } { sign(d) } else { 0 }
+    // near by and not walked to: another level, unless about as high (behind a wall: can't be told); further than the
+    // ground is followed: can't be told either
+    if near && d.abs() > ON { sign(d) } else { 0 }
 }
 
 /// One ask: the map followed, the place on it, a height known from something there (a teleport the player came by).
