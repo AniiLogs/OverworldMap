@@ -1,4 +1,4 @@
-//! Overworld Map: a live map of Aniimo's open world over the game, an aLogs plug-in (github.com/AniiLogs/aLogs,
+//! Idyll Helper: a live map of Aniimo's open world over the game, an aLogs plug-in (github.com/AniiLogs/aLogs,
 //! docs/plugin-makers.md). It only looks: the minimap from aLogs' shared picture of the game, and the game's own log for
 //! which world you are in. aLogs starts it with the game and says when to quit.
 //!

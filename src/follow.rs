@@ -569,4 +569,44 @@ mod live {
             crate::draw::picture(&world, &s, game.client, f.at, None, None, &Default::default()).unwrap().save_png(var("OW_OUT").join("drawn.png")).unwrap();
         }
     }
+
+    /// By hand, with the game open: both ways to read the cone on the same live pictures. Keeps no picture.
+    #[test]
+    #[ignore]
+    fn cones_live() {
+        crate::true_pixels();
+        let mut game = GameWindow::default();
+        game.refresh("Aniimo");
+        let mut arrows = Facing::new(Path::new("assets"));
+        let (t0, mut rows) = (Instant::now(), vec![]);
+        let mut near = None;
+        while t0.elapsed() < Duration::from_secs(number_of("OW_SECONDS", 90)) {
+            std::thread::sleep(Duration::from_millis(25));
+            let Some((mm, ui, _)) = minimap(&game) else { continue };
+            arrows.read(&mm, ui);
+            if !arrows.arrow() { continue; }
+            near = place::camera(&mm, near);
+            let old = vision::from_view_cone(&mm, ui);
+            rows.push((old.0.filter(|_| old.1 >= 0.2), near));
+        }
+        let way = |a: f64, b: f64| (a - b + 540.0).rem_euclid(360.0) - 180.0;
+        println!("{} pictures with the arrow; not read: old {}, new {}", rows.len(), rows.iter().filter(|r| r.0.is_none()).count(), rows.iter().filter(|r| r.1.is_none()).count());
+        for (name, v) in [("old", rows.iter().map(|r| r.0).collect::<Vec<_>>()), ("new", rows.iter().map(|r| r.1).collect())] {
+            // there and back within three pictures: no hand turns a camera so
+            let mut back: Vec<f64> = v.windows(3).filter_map(|w| { let (a, b, c) = (w[0]?, w[1]?, w[2]?); let (p, q) = (way(b, a), way(c, b)); Some(if p * q < 0.0 { p.abs().min(q.abs()) } else { 0.0 }) }).collect();
+            back.sort_by(f64::total_cmp);
+            if back.is_empty() { continue; }
+            let q = |p: f64| back[((back.len() - 1) as f64 * p) as usize];
+            println!("{name}: to and fro {:.2} usually, {:.2} for 1 of 20, {:.2} for 1 of 100, {:.2} at most", q(0.5), q(0.95), q(0.99), q(1.0));
+        }
+        let mut apart: Vec<f64> = rows.iter().filter_map(|r| Some(way(r.0?, r.1?).abs())).collect();
+        apart.sort_by(f64::total_cmp);
+        if !apart.is_empty() { println!("apart: {:.2} usually, {:.2} for 1 of 20, {:.2} at most", apart[apart.len() / 2], apart[apart.len() * 95 / 100], apart[apart.len() - 1]); }
+        let new: Vec<f64> = rows.iter().filter_map(|r| r.1).collect();
+        println!("turned about {:.0} degrees in all", new.windows(2).map(|w| way(w[1], w[0]).abs()).sum::<f64>());
+    }
+
+    fn number_of(k: &str, usual: u64) -> u64 {
+        std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(usual)
+    }
 }

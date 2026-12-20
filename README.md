@@ -1,4 +1,4 @@
-# Overworld Map
+# Idyll Helper
 
 A live map of Aniimo's open world over the game, as an [aLogs](https://github.com/AniiLogs/aLogs) plug-in: where you are,
 which way you face, and the pins of the [AniiLogs interactive map](https://aniilogs.app/explorer/) around you. Breezy
@@ -7,7 +7,7 @@ Plains, Whisperwake Isles and Astra.
 > Unofficial fan tool, not affiliated with or endorsed by Pawprint Studio. Map art and icons come from the game and
 > belong to their owners.
 
-**Install:** aLogs › General Settings › Plug-ins › Overworld Map › Install. Its switch is in aLogs' sidebar, its options on its own
+**Install:** aLogs › General Settings › Plug-ins › Idyll Helper › Install. Its switch is in aLogs' sidebar, its options on its own
 page there, under Settings. Move the map shows it over the game to be dragged; in the game it can be dragged any time the
 cursor shows (Alt). Scroll on it to zoom, Shift and scroll to resize it.
 

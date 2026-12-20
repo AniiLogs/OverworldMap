@@ -394,3 +394,53 @@ fn pictures() {
         println!();
     }
 }
+
+/// The cone held still while the player rides: how much the way read shakes. `OW_WORLD`, `OW_COUNT`.
+#[test]
+#[ignore]
+fn cone_shake() {
+    use alogs_sanctum::engine::heading::AngleFilter;
+    let world = load(number("OW_WORLD", 0));
+    let way = |a: f64, b: f64| (a - b + 540.0).rem_euclid(360.0) - 180.0;
+    let mut sums: [Vec<f64>; 4] = Default::default();
+    let mut steps: [Vec<f64>; 4] = Default::default();
+    let mut none = [0usize; 2];
+    let mut jumps = [0usize; 2];
+    for n in 0..number("OW_COUNT", 24) {
+        let mut r = Rnd::new(n + 900_000);
+        let (start, _) = somewhere(&world, &mut r);
+        let how = How { circles: 0, path: false, fog: 0.0, cone: 0.0, ..How::new(&mut r, n, false) };
+        let speed = 8.0 * world.region.metre;
+        let (mut at, mut dir) = (start, r.f() * 360.0);
+        let t0 = Instant::now();
+        let mut f = [AngleFilter::default(), AngleFilter::default()];
+        let mut begun = [false; 2];
+        let mut seen = None;
+        let mut last = [None::<f64>; 4];
+        for k in 1..=240u64 {
+            let now = t0 + Duration::from_millis(33 * k);
+            dir += (r.f() - 0.5) * 8.0;
+            let (s, c) = dir.to_radians().sin_cos();
+            at = ((at.0 + s * speed * 0.033).clamp(60.0, world.art.w as f64 - 60.0), (at.1 - c * speed * 0.033).clamp(60.0, world.art.h as f64 - 60.0));
+            let mm = drawn(&world, at, place::DRAWN, &how);
+            let old = Some(alogs_sanctum::vision::from_view_cone(&mm, how.ui)).filter(|o| o.1 >= 0.2).and_then(|o| o.0);
+            seen = place::camera(&mm, seen);
+            for (i, raw) in [old, seen].into_iter().enumerate() {
+                let Some(raw) = raw else { none[i] += 1; continue };
+                jumps[i] += usize::from(way(raw, 0.0).abs() > 10.0);
+                let smooth = if begun[i] { f[i].next(raw, now) } else { f[i].reset(raw, now) };
+                begun[i] = true;
+                for (j, v) in [(i * 2, raw), (i * 2 + 1, smooth)] {
+                    sums[j].push(way(v, 0.0).abs());
+                    if let Some(l) = last[j] { steps[j].push(way(v, l).abs()); }
+                    last[j] = Some(v);
+                }
+            }
+        }
+    }
+    println!("{}: not read {none:?} (old, new), more than 10 degrees off {jumps:?}", world.region.name);
+    for (j, name) in ["old as read", "old smoothed", "new as read", "new smoothed"].iter().enumerate() {
+        let q = |v: &mut Vec<f64>, p: f64| { v.sort_by(f64::total_cmp); v[((v.len() - 1) as f64 * p) as usize] };
+        println!("  {name:<13} off {:.2} usually, {:.2} for 1 of 20, {:.2} at most; a step of {:.2} usually, {:.2} for 1 of 20", q(&mut sums[j], 0.5), q(&mut sums[j], 0.95), q(&mut sums[j], 1.0), q(&mut steps[j], 0.5), q(&mut steps[j], 0.95));
+    }
+}
