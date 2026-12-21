@@ -580,12 +580,71 @@ fn open(home: &Path, region: &'static Region) -> Result<World, String> {
     Ok(World { region, art, small, pins, icons, kinds, links, floors: vec![], outline: vec![], within: None })
 }
 
-/// The `art.png` kept in `home`, `size` big, as place.rs reads art.
+/// The `art.png` kept in `home`, `size` big, as place.rs reads art. Decoding the PNG takes seconds (Whisperwake's about
+/// 4 s), so its pixels are kept beside it once (`art.bgr`, valid while art.png's size and time are those it was made
+/// from): a world's map then loads in a fraction of a second each time the player goes there.
 pub fn art_of(home: &Path, scene: i64, (w, h): (u32, u32)) -> Result<Arc<Mat>, String> {
+    let png = std::fs::metadata(home.join("art.png")).ok();
+    let made_from = png.as_ref().map(|m| (m.len(), m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis() as u64)));
+    let cache = home.join("art.bgr");
+    if let Some(from) = made_from
+        && let Some(art) = read_bgr(&cache, (w, h), from)
+    {
+        return Ok(Arc::new(art));
+    }
     let layout = Layout { scene, number: scene, kind: "island".into(), image: "art.png".into(), image_size: vec![i64::from(w), i64::from(h)], ..Default::default() };
     let db = LayoutDb { layouts: vec![layout.clone()], root: PathBuf::from(home), ..Default::default() };
     let arts = MapArtCache::new(Arc::new(db));
-    Ok(arts.get(&layout, 0).ok_or("the kept map can't be read")?.bgr())
+    let art = arts.get(&layout, 0).ok_or("the kept map can't be read")?.bgr();
+    if let Some(from) = made_from {
+        // a copy that can't be kept costs only the next load's time
+        let _ = whole(&cache, &bgr_bytes(&art, from));
+    }
+    Ok(art)
+}
+
+/// Every kept world's and floor's pixels made ready (art.bgr) once, on a thread of its own when the plug-in starts, so
+/// that even the first trip to a world after a site update doesn't wait seconds for its map.
+pub fn warm(data: &Path) {
+    for r in &REGIONS {
+        let home = data.join("maps").join(r.id);
+        let floors = std::fs::read_dir(home.join("floors")).into_iter().flatten().flatten().map(|e| e.path());
+        for dir in std::iter::once(home.clone()).chain(floors) {
+            if let Ok(size) = image::image_dimensions(dir.join("art.png")) {
+                let _ = art_of(&dir, r.scene, size);
+            }
+        }
+    }
+}
+
+/// `art.bgr`: "OWBGR1", width, height, channels (u32 LE), the PNG's size and modified time (ms, u64 LE), the pixels.
+const BGR_MAGIC: &[u8; 6] = b"OWBGR1";
+
+fn bgr_bytes(art: &Mat, (len, ms): (u64, u64)) -> Vec<u8> {
+    let mut out = Vec::with_capacity(34 + art.data.len());
+    out.extend_from_slice(BGR_MAGIC);
+    for v in [art.w as u32, art.h as u32, art.c as u32] {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(&ms.to_le_bytes());
+    out.extend_from_slice(&art.data);
+    out
+}
+
+fn read_bgr(file: &Path, (w, h): (u32, u32), from: (u64, u64)) -> Option<Mat> {
+    let mut bytes = std::fs::read(file).ok()?;
+    let u32_at = |i: usize| bytes.get(i..i + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
+    let u64_at = |i: usize| bytes.get(i..i + 8).map(|b| u64::from_le_bytes(b.try_into().unwrap()));
+    if bytes.get(..6)? != BGR_MAGIC || (u32_at(6)?, u32_at(10)?) != (w, h) || (u64_at(18)?, u64_at(26)?) != from {
+        return None;
+    }
+    let c = u32_at(14)? as usize;
+    if bytes.len() != 34 + w as usize * h as usize * c {
+        return None;
+    }
+    bytes.drain(..34);
+    Some(Mat { w: w as usize, h: h as usize, c, data: bytes })
 }
 
 #[cfg(test)]
@@ -604,6 +663,24 @@ mod tests {
         assert_eq!((pins[0].key.as_str(), pins[0].respawn, pins[1].respawn), ("1@C1", Some(900), None));
         assert_eq!(icons, ["a.png"]);
         assert_eq!(pins.iter().map(|p| (p.x, p.y, p.layer.as_str(), p.icon)).collect::<Vec<_>>(), [(100.0, 25.0, "items", 0), (200.0, 100.0, "eggs", 0)]);
+    }
+
+    #[test]
+    fn the_maps_pixels_are_kept_and_read_back_only_for_the_same_png() {
+        let file = std::env::temp_dir().join(format!("ow-art-{}.bgr", std::process::id()));
+        let art = Mat { w: 3, h: 2, c: 3, data: (0..18).collect() };
+        std::fs::write(&file, bgr_bytes(&art, (1234, 99))).unwrap();
+        let back = read_bgr(&file, (3, 2), (1234, 99)).unwrap();
+        assert_eq!((back.w, back.h, back.c, back.data), (3, 2, 3, art.data.clone()));
+        // another art.png (size or time), another size asked, or a cut file: decoded again
+        assert!(read_bgr(&file, (3, 2), (1235, 99)).is_none());
+        assert!(read_bgr(&file, (3, 2), (1234, 100)).is_none());
+        assert!(read_bgr(&file, (2, 3), (1234, 99)).is_none());
+        let mut cut = bgr_bytes(&art, (1234, 99));
+        cut.pop();
+        std::fs::write(&file, cut).unwrap();
+        assert!(read_bgr(&file, (3, 2), (1234, 99)).is_none());
+        let _ = std::fs::remove_file(file);
     }
 
     #[test]

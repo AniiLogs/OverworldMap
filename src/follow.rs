@@ -264,9 +264,47 @@ impl Trace {
     }
 }
 
+/// The worlds the log's unnumbered spaces (Astra's rooms, shared lines) were found in, kept in `spaces.json`: the same
+/// room comes back with the same id, so its world is shown at once. Their ids say nothing of the world: in one evening
+/// two `axp…` rooms were Astra and one Breezy Plains, two `ayi…` ones Whisperwake.
+struct Spaces {
+    file: PathBuf,
+    seen: Vec<(String, i64)>,
+}
+
+impl Spaces {
+    const KEPT: usize = 300;
+
+    fn open(data: &Path) -> Spaces {
+        let file = data.join("spaces.json");
+        let seen = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        Spaces { file, seen }
+    }
+
+    fn world(&self, space: Option<&str>) -> Option<i64> {
+        let space = space?;
+        self.seen.iter().rev().find(|(id, _)| id == space).map(|(_, scene)| *scene)
+    }
+
+    /// The player found in `scene` while in `space` (only unnumbered spaces are kept: a numbered one names its world).
+    fn found(&mut self, space: Option<&str>, scene: i64) {
+        let Some(space) = space.filter(|s| scene_of(Some(s)).is_none()) else { return };
+        if self.seen.last().is_some_and(|(id, s)| id == space && *s == scene) {
+            return;
+        }
+        self.seen.retain(|(id, _)| id != space);
+        self.seen.push((space.to_string(), scene));
+        let over = self.seen.len().saturating_sub(Self::KEPT);
+        self.seen.drain(..over);
+        if let Ok(text) = serde_json::to_string(&self.seen) {
+            let _ = std::fs::write(&self.file, text);
+        }
+    }
+}
+
 /// Which worlds to look for the player in: the one the log names, else (the shared world's spaces have no number) all
-/// of them, the last one found first.
-fn candidates(space: Option<&str>, instance: bool, found: Option<&'static Region>) -> Vec<&'static Region> {
+/// of them: the one this space was found in before first (`known`), then the last one found.
+fn candidates(space: Option<&str>, instance: bool, found: Option<&'static Region>, known: Option<i64>) -> Vec<&'static Region> {
     let scene = scene_of(space);
     if instance || space.is_none() {
         return vec![];
@@ -275,15 +313,13 @@ fn candidates(space: Option<&str>, instance: bool, found: Option<&'static Region
         return world::region(s).into_iter().collect();
     }
     let mut all: Vec<&'static Region> = world::REGIONS.iter().collect();
-    // the shared rooms of Astra have kept ids that begin like this since October, other players' worlds others
-    let astra = space.is_some_and(|s| s.starts_with("axp"));
-    all.sort_by_key(|r| (if r.scene == 501 { !astra } else { astra }, found.is_none_or(|f| f.scene != r.scene)));
+    all.sort_by_key(|r| (known != Some(r.scene), found.is_none_or(|f| f.scene != r.scene)));
     all
 }
 
 /// Whether the map shown (its scene) can stay: it is one of the worlds the player may be in; and just after entering
-/// another space, the likeliest of them (an Astra room is shown Astra's map at once, not the world just left, whose
-/// minimap search would only fail and try the others one by one).
+/// another space, the likeliest of them (a room found in Astra before is shown Astra's map at once, not the world just
+/// left, whose minimap search would only fail first).
 fn map_fits(shown: Option<i64>, wanted: &[&'static Region], new_space: bool) -> bool {
     match (shown, new_space) {
         (Some(s), true) => wanted.first().is_some_and(|r| r.scene == s),
@@ -298,6 +334,14 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
     let (mut log_at, mut log_pos, mut space) = (None::<Instant>, None, None::<String>);
     // just entered another space: its likeliest world (candidates' first) is shown, not the map of the one left
     let mut new_space = false;
+    // the worlds unnumbered spaces were found in; and whether the player was found yet in the space entered last (until
+    // then a search that fails moves on to the next world at once)
+    let mut spaces = Spaces::open(&data);
+    {
+        let data = data.clone();
+        std::thread::spawn(move || world::warm(&data));
+    }
+    let mut found_here = false;
     let mut game = GameWindow::default();
     let mut game_at = None::<Instant>;
     let mut map = Map::None;
@@ -333,7 +377,7 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
             egg.scene_bundles.clear();
             if log.current != space {
                 space.clone_from(&log.current);
-                new_space = true;
+                (new_space, found_here) = (true, false);
                 // another space: looked for again at once
                 track.forget();
                 inside = None;
@@ -349,7 +393,7 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
         // in Egg Heist (the island or a Sanctum, as Sanctum Helper tells them) there is nothing of these worlds to find,
         // and a room's corner can look like one of theirs
         let instance = log.dungeon == Some(true) || matches!(egg.place, alogs_sanctum::game_log::Place::Island | alogs_sanctum::game_log::Place::Sanctum);
-        let wanted = candidates(space.as_deref(), instance, found_in);
+        let wanted = candidates(space.as_deref(), instance, found_in, spaces.world(space.as_deref()));
         // not one of these worlds' map: the first that could be (one at a time; a map still loading is waited for)
         let fits = map_fits(map.region().map(|m| m.scene), &wanted, new_space);
         if !map.busy() && search.is_none() {
@@ -449,7 +493,8 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
                 // the map was right: from here on, whatever was followed before
                 if track.at.is_none_or(|t| (t.0 - p.0).hypot(t.1 - p.1) > 20.0) || !track.going(t1) {
                     track.set(p, at, t1, zoom);
-                    (misses, found_in, search) = (0, Some(top.region), None);
+                    (misses, found_in, search, found_here) = (0, Some(top.region), None, true);
+                    spaces.found(space.as_deref(), top.region.scene);
                 }
                 said = None;
             } else if let Some(p) = said_at(&world, at_said).filter(|p| !track.going(t1) && plain(&mm) && (!Arc::ptr_eq(&world, &top) || !top.floors.iter().any(|f| f.near_outline(*p, 30.0)))) {
@@ -457,7 +502,8 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
                 // for it. Followed for sure somewhere else meanwhile, it was a spot selected on the map.
                 track.set(p, at, t1, place::DRAWN);
                 Trace::map_checked(&world, at_said, "the minimap can't tell, taken at its word", None);
-                (misses, found_in, search, said) = (0, Some(top.region), None, None);
+                (misses, found_in, search, said, found_here) = (0, Some(top.region), None, None, true);
+                spaces.found(space.as_deref(), top.region.scene);
             } else if when.elapsed() > Duration::from_secs(8) {
                 Trace::map_checked(&world, at_said, "not what the minimap shows (a spot selected on the map, or the place followed is right)", None);
                 said = None;
@@ -479,14 +525,18 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
             let answer = if s == world.region.scene || looked.iter().any(|w| Arc::ptr_eq(w, &world)) && found.is_some_and(|f| f.0.sure()) { track.searched(found, taken, t1) } else { Answer::Unsure };
             trace.searched(&world, found, answer, had, t1.saturating_duration_since(taken), t1);
             match answer {
-                Answer::Found => (misses, found_in) = (0, Some(top.region)),
+                Answer::Found => {
+                    (misses, found_in, found_here) = (0, Some(top.region), true);
+                    spaces.found(space.as_deref(), top.region.scene);
+                }
                 Answer::GoesOn => {}
                 other => {
                     misses += 1;
                     // seldom after a while: the player is somewhere these maps don't show
                     next_search = t1 + Duration::from_millis(match misses { 0..=6 => 400, 7..=12 => 1500, _ => 5000 });
                     // nothing like it here, twice (or long nothing sure), and the log doesn't say which world: the next one
-                    if wanted.len() > 1 && misses.is_multiple_of(if other == Answer::Elsewhere { 2 } else { 6 }) {
+                    // (not found yet in this space: at once, a world's map now loads in well under a second)
+                    if wanted.len() > 1 && misses.is_multiple_of(if !found_here { 1 } else if other == Answer::Elsewhere { 2 } else { 6 }) {
                         let i = wanted.iter().position(|r| r.scene == top.region.scene).unwrap_or(0);
                         map = start(&sh, &data, wanted[(i + 1) % wanted.len()]);
                         track.forget();
@@ -739,20 +789,29 @@ mod live {
     }
 
     #[test]
-    fn an_astra_room_shows_astra_at_once() {
-        // from Breezy Plains (found there last) into an Astra room: Astra first, and Breezy's map no longer fits
-        let wanted = candidates(Some("axpLq9JlWLF0nbJR"), false, world::region(3000));
+    fn a_room_found_before_shows_its_world_at_once() {
+        let home = std::env::temp_dir().join(format!("ow-spaces-{}", std::process::id()));
+        std::fs::create_dir_all(&home).unwrap();
+        let mut spaces = Spaces::open(&home);
+        // 21 Dec: from Breezy Plains (found there last) into an Astra room seen before
+        spaces.found(Some("axpLq9JlWLF0nbJR"), 501);
+        spaces.found(Some("100-302000105986-3000"), 3000);
+        let spaces = Spaces::open(&home);
+        assert_eq!((spaces.world(Some("axpLq9JlWLF0nbJR")), spaces.world(Some("100-302000105986-3000"))), (Some(501), None));
+        let wanted = candidates(Some("axpLq9JlWLF0nbJR"), false, world::region(3000), spaces.world(Some("axpLq9JlWLF0nbJR")));
         assert_eq!(wanted.iter().map(|r| r.scene).collect::<Vec<_>>(), [501, 3000, 3003]);
         assert!(!map_fits(Some(3000), &wanted, true));
         assert!(map_fits(Some(501), &wanted, true));
         // once looked at, the others may be tried in turn (a search that fails moves on)
         assert!(map_fits(Some(3000), &wanted, false));
-        // another player's world (no number, not Astra's): the world found last stays
-        let other = candidates(Some("x7Hd0p"), false, world::region(3003));
-        assert!(map_fits(Some(3003), &other, true));
+        // a room never seen (an "axp" id can be Breezy Plains): the world found last first
+        let new = candidates(Some("axpMffjhxY8MugSR"), false, world::region(3000), None);
+        assert_eq!(new.iter().map(|r| r.scene).collect::<Vec<_>>(), [3000, 3003, 501]);
+        assert!(map_fits(Some(3000), &new, true));
         // a numbered space names its world
-        assert!(!map_fits(Some(3000), &candidates(Some("100-302000105986-3003"), false, None), true));
+        assert!(!map_fits(Some(3000), &candidates(Some("100-302000105986-3003"), false, None, None), true));
         assert!(!map_fits(None, &wanted, false));
+        let _ = std::fs::remove_dir_all(home);
     }
 
     /// By hand, with the game open in a cave: the minimap looked for on a floor's map (`OW_FLOOR`: the site's whole
