@@ -688,7 +688,7 @@ pub fn live_spots(data: &Path) -> Option<Value> {
     let pm = alogs_gamedata::gamedata::find_game_data(Some(&crate::follow::player_log()))?;
     let meta = std::fs::metadata(&pm).ok()?;
     let stamp = format!("{}-{}", meta.len(), meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs());
-    let kept = data.join("maps").join(format!("spots-{stamp}.json"));
+    let kept = data.join("maps").join(format!("spots-2-{stamp}.json"));
     if let Some(v) = std::fs::read(&kept).ok().and_then(|b| serde_json::from_slice(&b).ok()) {
         return Some(v);
     }
@@ -720,9 +720,14 @@ pub fn live_spots(data: &Path) -> Option<Value> {
         }
         scenes.insert(scene.to_string(), serde_json::json!({ "collect": collect, "dig": digs }));
     }
-    // a game this reader can't make sense of any more says nothing: the bundled copy is better than none
-    if scenes.values().all(|s| s["collect"].as_array().is_none_or(Vec::is_empty)) {
-        return None;
+    // a world read empty where the bundled copy has something (a table this reader can't make sense of any more): the
+    // bundled copy's, which is better than none
+    let bundled: Value = serde_json::from_str(SPOTS).unwrap_or_default();
+    for (scene, s) in &mut scenes {
+        let empty = |v: &Value| v["collect"].as_array().is_none_or(Vec::is_empty) && v["dig"].as_array().is_none_or(Vec::is_empty);
+        if empty(s) && !empty(&bundled["scenes"][scene.as_str()]) {
+            *s = bundled["scenes"][scene.as_str()].clone();
+        }
     }
     let v = serde_json::json!({ "build": stamp, "scenes": scenes });
     let _ = whole(&kept, v.to_string().as_bytes());
