@@ -647,7 +647,7 @@ fn take_in(top: &World, floor: &mut World) {
 /// the game's tables by a tool kept off this repository): a spawner's own time, else its spawn type's default
 /// (spawner_param_data), else none. The site's lists have no dig spots, and their respawn times are an older build's.
 const SPOTS: &str = include_str!("../assets/spots.json");
-/// A dig spot is dug once: marked, it doesn't come back (and isn't on the site's checklist).
+/// A dig spot is dug once: marked, it doesn't come back (on the site's checklist as `dig_spot`).
 pub const NEVER: u32 = u32::MAX / 2;
 pub const DIG: &str = "Dig Spot";
 
@@ -685,7 +685,11 @@ fn spots(world: &mut World, all: &Value, scene: i64, inside: &dyn Fn(&World, (f6
     let icon = world.icons.len() - 1;
     for (x, z, h) in digs {
         let (ax, ay) = world.region.to_art((x, z));
-        world.pins.push(Pin { x: ax as f32, y: ay as f32, layer: "items".into(), icon, kind, key: format!("dig@{x:.1}_{z:.1}"), respawn: Some(NEVER), check: None, height: Some(h as f32), badge: None });
+        // its id on the site's checklist: `pin:<map>:dig_spot:<key>:collected`, the key as the site's chests' (its own
+        // numbers, two decimals)
+        let (sx, sz) = crate::live::site_frame(scene, (x, z));
+        let check = format!("pin:{}:dig_spot:CURRENT_{}_{}:collected", world.region.id, crate::live::current(sx), crate::live::current(sz));
+        world.pins.push(Pin { x: ax as f32, y: ay as f32, layer: "items".into(), icon, kind, key: format!("dig@{x:.1}_{z:.1}"), respawn: Some(NEVER), check: Some(check), height: Some(h as f32), badge: None });
     }
 }
 
@@ -708,6 +712,13 @@ mod spots_by_hand {
         }
         for f in &w.floors {
             println!("floor {}: {} dig spots", f.region.name, f.pins.iter().filter(|p| f.kinds[p.kind].name == DIG).count());
+        }
+        // beside the site's list of them (`OW_DIGS`, a JSON list with completion_id), when given
+        if let Ok(file) = std::env::var("OW_DIGS") {
+            let site: Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+            let theirs: HashSet<String> = site.as_array().unwrap().iter().filter(|d| d["map_id"] == w.region.id).filter_map(|d| d["completion_id"].as_str().map(str::to_string)).collect();
+            let ours: HashSet<String> = w.pins.iter().filter(|p| w.kinds[p.kind].name == DIG).filter_map(|p| p.check.clone()).collect();
+            println!("dig ids: site {}, here {}, same {}, only site {:?}, only here {:?}", theirs.len(), ours.len(), theirs.intersection(&ours).count(), theirs.difference(&ours).take(5).collect::<Vec<_>>(), ours.difference(&theirs).take(5).collect::<Vec<_>>());
         }
     }
 }

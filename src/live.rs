@@ -117,7 +117,7 @@ impl Thing {
 }
 
 /// How the site writes a place in a coordinate key (its builder's `CURRENT_` keys): "N" for below zero, two decimals.
-fn current(v: f64) -> String {
+pub(crate) fn current(v: f64) -> String {
     let s = format!("{:.2}", v.abs()).replace('.', "_");
     if v < 0.0 { format!("N{s}") } else { s }
 }
@@ -153,6 +153,11 @@ fn key_like(like: &str, scene: &str, t: &Thing, off: (f64, f64)) -> String {
 /// 2048, game z - 2048; the site's lumin-routes.js says so).
 fn frames(scene: &str) -> &'static [(f64, f64)] {
     if scene == "3003" { &[(0.0, 0.0), (2048.0, -2048.0)] } else { &[(0.0, 0.0)] }
+}
+
+/// Where a scene's places are in the site's own numbers (Whisperwake: its map frame), from the game's metres.
+pub(crate) fn site_frame(scene: i64, (x, z): (f64, f64)) -> (f64, f64) {
+    if scene == 3003 { (x + 2048.0, z - 2048.0) } else { (x, z) }
 }
 
 /// How a site pin's key would be written from a thing, in each of the site's ways.
