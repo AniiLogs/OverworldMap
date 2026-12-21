@@ -191,8 +191,6 @@ struct Trace {
     apart: u32,
 }
 
-/// Lost this close to a cave's, interior's or floor's outline (art pixels, about 170 m), its map is searched too.
-const NEAR_FLOOR: f64 = 250.0;
 
 /// The game's map and the place had differ by more than this many metres: counted (the map writes whole metres).
 const APART: f64 = 6.0;
@@ -429,7 +427,7 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
                     (misses, found_in, search) = (0, Some(top.region), None);
                 }
                 said = None;
-            } else if let Some(p) = said_at(&world, at_said).filter(|p| !track.going(t1) && (!Arc::ptr_eq(&world, &top) || !top.floors.iter().any(|f| f.near_outline(*p, 30.0)))) {
+            } else if let Some(p) = said_at(&world, at_said).filter(|p| !track.going(t1) && plain(&mm) && (!Arc::ptr_eq(&world, &top) || !top.floors.iter().any(|f| f.near_outline(*p, 30.0)))) {
                 // the minimap can't say yes or no here (bare ground): the map is taken at its word, as the player asked
                 // for it. Followed for sure somewhere else meanwhile, it was a spot selected on the map.
                 track.set(p, at, t1, place::DRAWN);
@@ -492,7 +490,8 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
                 let mut looked = vec![world.clone()];
                 if !going {
                     if Arc::ptr_eq(&world, &top) {
-                        looked.extend(top.floors.iter().filter(|f| track.at.is_none_or(|p| f.near_outline(p, NEAR_FLOOR))).cloned());
+                        // every floor: where the player was last says little (a teleport, or a spot taken from the game's map)
+                        looked.extend(top.floors.iter().cloned());
                     } else {
                         looked.extend(std::iter::once(top.clone()).chain(top.floors.iter().filter(|f| !Arc::ptr_eq(f, &world)).cloned()));
                     }
@@ -887,6 +886,7 @@ mod checks_by_hand {
         for _ in 0..3 {
             got = t.look(&mm, ui, zoom, &w, f.at);
         }
+        println!("one colour: {}", super::plain(&mm));
         println!("ticked: {:?}", got.iter().map(|k| { let p = w.pins.iter().find(|p| &p.key == k).unwrap(); format!("{} {}", w.kinds[p.kind].name, p.key) }).collect::<Vec<_>>());
     }
 }
@@ -902,4 +902,41 @@ fn ours_in_front() -> bool {
     }
     #[cfg(not(windows))]
     false
+}
+
+/// The minimap is about one colour (open sea, plain ground): nothing in it to tell a place by, so nothing either to say
+/// that a place the game's map gives is wrong. Its grey levels inside the rim spread less than this.
+const PLAIN: f64 = 6.0;
+
+fn plain(mm: &Mat) -> bool {
+    let (cx, cy, r) = (mm.w as f64 / 2.0, mm.h as f64 / 2.0, mm.w.min(mm.h) as f64 * 0.4);
+    let (mut n, mut sum, mut sq) = (0.0, 0.0, 0.0);
+    for y in (0..mm.h).step_by(2) {
+        for x in (0..mm.w).step_by(2) {
+            if (x as f64 - cx).hypot(y as f64 - cy) > r {
+                continue;
+            }
+            let i = (y * mm.w + x) * mm.c;
+            let g = (f64::from(mm.data[i]) + f64::from(mm.data[i + 1]) + f64::from(mm.data[i + 2])) / 3.0;
+            (n, sum, sq) = (n + 1.0, sum + g, sq + g * g);
+        }
+    }
+    n > 0.0 && (sq / n - (sum / n).powi(2)).max(0.0).sqrt() < PLAIN
+}
+
+#[cfg(test)]
+mod plain_tests {
+    /// Open sea is one colour; a cave's walls and floors aren't.
+    #[test]
+    fn one_colour_or_not() {
+        let sea = alogs_sanctum::cv::Mat::filled(200, 200, 3, 90);
+        assert!(super::plain(&sea));
+        let mut cave = sea.clone();
+        for (i, v) in cave.data.iter_mut().enumerate() {
+            if (i / 3 / 200 / 20 + i / 3 % 200 / 20) % 2 == 0 {
+                *v = 40;
+            }
+        }
+        assert!(!super::plain(&cave));
+    }
 }
