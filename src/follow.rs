@@ -468,6 +468,8 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
     let mut pickups = crate::prompt::Pickups::default();
     let (to_read, prompts) = prompt_reader();
     let (mut prompt_asked, mut prompt_busy) = (Instant::now(), false);
+    // the prompts' latest picture not read yet, and when it was taken
+    let mut prompt_pic: Option<(Mat, Instant)> = None;
     // the parts read seldom, each through a reader of its own: the minimap's stays the minimap alone (part.rs)
     let (mut prompts_part, mut words_part) = (crate::part::Part::new(1), crate::part::Part::new(2));
     // what each turn cost, by what it did, and how long each state lasted (cost.rs)
@@ -749,20 +751,31 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
         }
         // a pickup: F on a prompt, the prompt gone: the nearest pin of its name
         if sh.ticks.load(Ordering::Relaxed) {
-            if let Ok(names) = prompts.try_recv() {
-                (prompt_busy, _) = (false, pickups.read(names, t1));
+            if let Ok((names, taken)) = prompts.try_recv() {
+                prompt_busy = false;
+                pickups.read(names, taken);
             }
-            if arrow && !prompt_busy && prompt_asked.elapsed() >= Duration::from_millis(250) {
+            // the prompts' picture four times a second, kept unread
+            if arrow && prompt_asked.elapsed() >= Duration::from_millis(250) {
                 prompt_asked = t1;
                 let (_, _, w, h) = game.client;
-                if let Some(m) = prompts_part.read(game.handle, (w, h), crate::prompt::part((w, h), ui)) {
-                    crate::cost::count("prompts read");
-                    prompt_busy = to_read.send(m).is_ok();
-                } else {
-                    crate::cost::count("prompts not there");
+                match prompts_part.read(game.handle, (w, h), crate::prompt::part((w, h), ui)) {
+                    Some(m) => {
+                        crate::cost::count("prompts' pictures");
+                        prompt_pic = Some((m, t1));
+                    }
+                    None => crate::cost::count("prompts' pictures not there"),
                 }
             }
-            if let Some(p) = pickups.step(crate::prompt::f_down(), track.at.filter(|_| shown), world.region.metre, t1)
+            let picked = pickups.step(crate::prompt::f_down(), track.at.filter(|_| shown), world.region.metre, t1);
+            // read only around a press of F (prompt.rs): the one from just before it, then each new one
+            if !prompt_busy
+                && let Some((m, taken)) = prompt_pic.take_if(|p| pickups.wants(p.1))
+            {
+                crate::cost::count("prompts read");
+                prompt_busy = to_read.send((m, taken)).is_ok();
+            }
+            if let Some(p) = picked
                 && let Some(kind) = crate::prompt::kind_of(&world, &p.name)
             {
                 // which of that kind (the nearest not collected yet) is for the main loop, which knows
@@ -1380,6 +1393,54 @@ mod record_by_hand {
             copy.get(copy.len() / 2).copied().unwrap_or(0.0), copy.get(copy.len() * 9 / 10).copied().unwrap_or(0.0), fps.get(fps.len() / 2).copied().unwrap_or(0.0), mean(&fps), fps.first().copied().unwrap_or(0.0), fps.len());
     }
 
+    /// By hand: what the parts of a look cost on real pictures of play (`OW_PICS`: a folder of whole pictures of the
+    /// game, 16:9): the arrow looked for with nothing known and with the way it faced a moment ago, the camera's cone,
+    /// and the prompts' part read (OCR).
+    #[test]
+    #[ignore]
+    fn look_costs() {
+        let assets = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets");
+        let mut arrows = HeadingDetector::new(&assets.join("player_arrow.png"), &assets);
+        let ocr = alogs_sanctum::ocr::OcrService::new(Some("en-US"));
+        let (mut cold, mut warm, mut cone, mut read, mut seen, mut named) = (vec![], vec![], vec![], vec![], 0, 0);
+        let mut pics: Vec<PathBuf> = std::fs::read_dir(std::env::var("OW_PICS").unwrap()).unwrap().flatten().map(|e| e.path()).collect();
+        pics.sort();
+        let n = std::env::var("OW_COUNT").ok().and_then(|s| s.parse().ok()).unwrap_or(40usize);
+        let step = (pics.len() / n).max(1);
+        for p in pics.iter().step_by(step) {
+            let Ok(pic) = image::open(p) else { continue };
+            let pic = pic.to_rgb8();
+            let (w, h) = (pic.width() as usize, pic.height() as usize);
+            let ui = vision::ui_scale(w, h);
+            let part = |(x, y, pw, ph): (i32, i32, i32, i32)| {
+                let (x, y, pw, ph) = (x as usize, y as usize, (pw as usize).min(w - x as usize), (ph as usize).min(h - y as usize));
+                Mat { w: pw, h: ph, c: 3, data: (0..ph).flat_map(|r| (0..pw).map(move |c| (r, c))).flat_map(|(r, c)| { let q = pic.get_pixel((x + c) as u32, (y + r) as u32).0; [q[2], q[1], q[0]] }).collect() }
+            };
+            let rc = detectors::to_client(MINIMAP, Anchor::TopLeft, w, h);
+            let mm = part((rc.0 as i32, rc.1 as i32, rc.2 as i32, rc.3 as i32));
+            let t = Instant::now();
+            let found = arrows.detect(&mm, ui, None);
+            cold.push(t.elapsed().as_secs_f64() * 1000.0);
+            if let Some(a) = found {
+                seen += 1;
+                let t = Instant::now();
+                let _ = arrows.detect(&mm, ui, Some(a + 5.0));
+                warm.push(t.elapsed().as_secs_f64() * 1000.0);
+                let t = Instant::now();
+                let _ = place::camera(&mm, None);
+                cone.push(t.elapsed().as_secs_f64() * 1000.0);
+            }
+            let prompts = part(crate::prompt::part((w as i32, h as i32), ui));
+            let t = Instant::now();
+            let names = crate::prompt::names(&ocr.read(&prompts));
+            read.push(t.elapsed().as_secs_f64() * 1000.0);
+            named += usize::from(!names.is_empty());
+        }
+        let med = |v: &mut Vec<f64>| { v.sort_by(f64::total_cmp); (v.get(v.len() / 2).copied().unwrap_or(0.0), v.get(v.len() * 9 / 10).copied().unwrap_or(0.0)) };
+        let (c, w, k, r) = (med(&mut cold), med(&mut warm), med(&mut cone), med(&mut read));
+        println!("{} pictures, the arrow in {seen}: looked for with nothing known {:.2} ms (1 in 10: {:.2}), with its last way {:.2} ms ({:.2}), the cone {:.2} ms ({:.2}); the prompts read {:.1} ms ({:.1}), words in {named}", cold.len(), c.0, c.1, w.0, w.1, k.0, k.1, r.0, r.1);
+    }
+
     /// By hand, with the game open: what one look for the player's arrow costs with nothing known (as when the minimap
     /// is covered or gone), on the picture as it is now.
     #[test]
@@ -1461,14 +1522,16 @@ fn words_reader() -> (std::sync::mpsc::Sender<(Mat, f64)>, std::sync::mpsc::Rece
 }
 
 /// Reads the prompts' pictures (prompt.rs) on a thread of its own, one Windows OCR for all of them.
-fn prompt_reader() -> (std::sync::mpsc::Sender<Mat>, std::sync::mpsc::Receiver<Vec<String>>) {
-    let (ask, asks) = std::sync::mpsc::channel::<Mat>();
+#[allow(clippy::type_complexity)]
+fn prompt_reader() -> (std::sync::mpsc::Sender<(Mat, Instant)>, std::sync::mpsc::Receiver<(Vec<String>, Instant)>) {
+    let (ask, asks) = std::sync::mpsc::channel::<(Mat, Instant)>();
     let (tell, told) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         below_normal();
         let ocr = alogs_sanctum::ocr::OcrService::new(Some("en-US"));
-        while let Ok(m) = asks.recv() {
-            if tell.send(crate::cost::spent("prompts", || crate::prompt::names(&ocr.read(&m)))).is_err() {
+        // each picture's names go back with when it was taken
+        while let Ok((m, taken)) = asks.recv() {
+            if tell.send((crate::cost::spent("prompts", || crate::prompt::names(&ocr.read(&m))), taken)).is_err() {
                 break;
             }
         }
