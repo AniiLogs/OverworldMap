@@ -43,7 +43,8 @@ cave entrances, overworld rewards and Aniimo. The website's lists still say how 
 checklist id) and keep the kinds the game's rows can't say (seasonal Prismana, field-boss rewards, area pins).
 
 The Journey Journal's Writings, Landscapes and Curio are pinned where the game gives them (Explore: "Journal: ..."):
-the chest that holds the page's item, or the place of the quest that gives or unlocks it. They are marked here only; the
+the chest that holds the page's item, or the place of the quest that gives or unlocks it (a Landscape taken at one
+thing of the world: that thing's place). They are marked here only; the
 website's checklist has no such entries. Each has the picture the game's own Journal shows for it (a Curio's and a
 Writing's item, a Landscape's picture in a frame), read out of your installed game and kept on your PC. They lie under the pins the game's own map has, and a page given at another
 pin's very place (an Alpha's quest gives one where the Alpha is) is a small mark on that pin's upper left.

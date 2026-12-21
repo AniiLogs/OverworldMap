@@ -1176,7 +1176,7 @@ pub fn live_spots(data: &Path) -> Option<Value> {
 }
 
 /// What the kept copy of the game's data holds: a new one is read when this changes.
-const GAME_FORMAT: u32 = 4;
+const GAME_FORMAT: u32 = 5;
 
 #[cfg(test)]
 mod live_by_hand {
