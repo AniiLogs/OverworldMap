@@ -75,6 +75,8 @@ pub struct Shared {
     pub world: Mutex<Option<Arc<World>>>,
     /// Pins the player marked on the map (its right-click menu): the map's id, the pin's key, collected or not.
     pub marking: Mutex<Vec<(&'static str, String, bool)>>,
+    /// Pins the game's minimap shows as on another level (ticks.rs): the map's id and the pin's key.
+    pub other: Mutex<std::collections::HashSet<(&'static str, String)>>,
     /// The game's ticks on its minimap mark what was collected (the settings' switch).
     pub ticks: AtomicBool,
     /// The game's window: given the keyboard back after the map's menu.
@@ -480,6 +482,9 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
                     for key in ticks.look(&mm, ui, track.zoom(), &world, p) {
                         sh.marking.lock().unwrap().push((world.region.id, key, true));
                     }
+                    if ticks.other.len() != sh.other.lock().unwrap().len() {
+                        sh.other.lock().unwrap().clone_from(&ticks.other);
+                    }
                 }
                 pace.place(t1.elapsed());
             }
@@ -859,7 +864,7 @@ mod checks_by_hand {
                 continue;
             }
             let (bx, by, r) = (x + 9.0 * ui, y + 9.0 * ui, 5.0 * ui);
-            let (mut all, mut green, mut white) = (0, 0, 0);
+            let (mut all, mut green, mut white, mut teal) = (0, 0, 0, 0);
             for yy in (by - r) as i32..=(by + r) as i32 {
                 for xx in (bx - r) as i32..=(bx + r) as i32 {
                     if xx < 0 || yy < 0 || xx >= mm.w as i32 || yy >= mm.h as i32 || (f64::from(xx) - bx).hypot(f64::from(yy) - by) > r { continue }
@@ -867,11 +872,12 @@ mod checks_by_hand {
                     let (b, g, rr) = (i32::from(mm.data[i]), i32::from(mm.data[i + 1]), i32::from(mm.data[i + 2]));
                     all += 1;
                     green += i32::from(g > 140 && g - rr > 25 && g - b > 60);
+                    teal += i32::from(b > 170 && g > 140 && rr < 130 && b - rr > 60);
                     white += i32::from(b > 200 && g > 200 && rr > 200);
                 }
             }
             if p.check.is_none() { continue }
-            println!("  {:>6.1},{:>6.1}  green {:>3}% white {:>3}%  {}  {}", x, y, 100 * green / all.max(1), 100 * white / all.max(1), w.kinds[p.kind].name, p.check.as_deref().unwrap_or("-"));
+            println!("  {:>6.1},{:>6.1}  green {:>3}% white {:>3}% teal {:>3}%  {}  {}", x, y, 100 * green / all.max(1), 100 * white / all.max(1), 100 * teal / all.max(1), w.kinds[p.kind].name, p.check.as_deref().unwrap_or("-"));
             for d in -4i32..=4 {
                 for (px, py) in [(x as i32 + d, y as i32), (x as i32, y as i32 + d)] {
                     if px >= 0 && py >= 0 && (px as u32) < pic.width() && (py as u32) < pic.height() {

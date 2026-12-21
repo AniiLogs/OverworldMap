@@ -17,10 +17,12 @@ const GREEN: f64 = 0.5;
 /// Seen in this many pictures running before it counts.
 const RUNNING: u8 = 3;
 
-/// How much of the disc where a badge would be is the badge's green, with the icon at (x, y) on the minimap.
-pub fn badge(mm: &Mat, ui: f64, (x, y): P2) -> f64 {
+/// How much of the disc where a badge would be is the tick's green, and how much the other-level badge's teal (a
+/// stack of layers on a teal disc, on what lies on another level of a cave or building: RGB about 100, 160-220, 160-220,
+/// measured 20 Dec 2026), with the icon at (x, y) on the minimap.
+pub fn badge(mm: &Mat, ui: f64, (x, y): P2) -> (f64, f64) {
     let (bx, by, r) = (x + OFFSET * ui, y + OFFSET * ui, RADIUS * ui);
-    let (mut all, mut green) = (0u32, 0u32);
+    let (mut all, mut green, mut teal) = (0u32, 0u32, 0u32);
     for yy in (by - r).floor() as i32..=(by + r).ceil() as i32 {
         for xx in (bx - r).floor() as i32..=(bx + r).ceil() as i32 {
             if xx < 0 || yy < 0 || xx >= mm.w as i32 || yy >= mm.h as i32 || (f64::from(xx) - bx).hypot(f64::from(yy) - by) > r {
@@ -30,10 +32,14 @@ pub fn badge(mm: &Mat, ui: f64, (x, y): P2) -> f64 {
             let (b, g, rr) = (i32::from(mm.data[i]), i32::from(mm.data[i + 1]), i32::from(mm.data[i + 2]));
             all += 1;
             green += u32::from(g > 140 && g - rr > 25 && g - b > 60);
+            teal += u32::from(g > 140 && b > 150 && rr < 140 && g - rr > 40 && b - rr > 40);
         }
     }
-    f64::from(green) / f64::from(all.max(1))
+    (f64::from(green) / f64::from(all.max(1)), f64::from(teal) / f64::from(all.max(1)))
 }
+
+/// This much of the disc teal is the other-level badge.
+const TEAL: f64 = 0.35;
 
 #[derive(Default)]
 pub struct Ticks {
@@ -41,6 +47,9 @@ pub struct Ticks {
     running: HashMap<String, u8>,
     /// Told already (the map's id and the pin's key): once a run.
     told: HashSet<(&'static str, String)>,
+    /// Pictures running each pin had the other-level badge, and those that had it: on another level, the game says.
+    higher: HashMap<String, u8>,
+    pub other: HashSet<(&'static str, String)>,
 }
 
 impl Ticks {
@@ -57,7 +66,16 @@ impl Ticks {
             if (x + OFFSET * ui - cx).hypot(y + OFFSET * ui - cy) > inside || self.told.contains(&(world.region.id, p.key.clone())) {
                 continue;
             }
-            if badge(mm, ui, (x, y)) < GREEN {
+            let (green, teal) = badge(mm, ui, (x, y));
+            if teal >= TEAL {
+                seen.insert(format!("other {}", p.key));
+                let n = self.higher.entry(p.key.clone()).or_default();
+                *n = n.saturating_add(1);
+                if *n == RUNNING {
+                    self.other.insert((world.region.id, p.key.clone()));
+                }
+            }
+            if green < GREEN {
                 continue;
             }
             seen.insert(p.key.clone());
@@ -69,6 +87,7 @@ impl Ticks {
             }
         }
         self.running.retain(|k, _| seen.contains(k));
+        self.higher.retain(|k, _| seen.contains(&format!("other {k}")));
         out
     }
 }
@@ -91,8 +110,34 @@ mod tests {
                 }
             }
         }
-        assert!(badge(&mm, ui, icon) > 0.9);
-        assert!(badge(&mm, ui, (icon.0 + 14.0 * ui, icon.1)) < 0.3, "a neighbour 14 px off");
-        assert!(badge(&mm, ui, (40.0, 40.0)) == 0.0);
+        assert!(badge(&mm, ui, icon).0 > 0.9 && badge(&mm, ui, icon).1 == 0.0);
+        assert!(badge(&mm, ui, (icon.0 + 14.0 * ui, icon.1)).0 < 0.3, "a neighbour 14 px off");
+        assert!(badge(&mm, ui, (40.0, 40.0)) == (0.0, 0.0));
+    }
+}
+
+#[cfg(test)]
+mod by_hand {
+    /// By hand: the colours of the badge spot of an icon at `OW_XY` ("x,y", 4K minimap pixels) in a saved minimap
+    /// (`OW_PNG`): how many pixels are which colour, roughly.
+    #[test]
+    #[ignore]
+    fn badge_colours() {
+        let pic = image::open(std::env::var("OW_PNG").unwrap()).unwrap().to_rgb8();
+        let xy: Vec<f64> = std::env::var("OW_XY").unwrap().split(',').map(|v| v.parse().unwrap()).collect();
+        let (bx, by, r) = (xy[0] + 18.0, xy[1] + 18.0, 10.0);
+        let mut seen = std::collections::BTreeMap::new();
+        for y in (by - r) as u32..=(by + r) as u32 {
+            for x in (bx - r) as u32..=(bx + r) as u32 {
+                if (f64::from(x) - bx).hypot(f64::from(y) - by) > r { continue }
+                let p = pic.get_pixel(x, y).0;
+                *seen.entry([p[0] / 32 * 32, p[1] / 32 * 32, p[2] / 32 * 32]).or_insert(0) += 1;
+            }
+        }
+        let mut v: Vec<_> = seen.into_iter().collect();
+        v.sort_by(|a, b| b.1.cmp(&a.1));
+        for (c, n) in v.iter().take(8) {
+            println!("RGB ~{c:?}: {n}");
+        }
     }
 }

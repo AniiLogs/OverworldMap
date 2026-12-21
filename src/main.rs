@@ -142,7 +142,20 @@ fn main() {
                 }));
             // what the player can walk to, worked out for this very map (a newer one is on its way otherwise)
             let lv = heights.step(world, found, hint).clone();
-            let (me, marks, version) = if lv.map == world.region.id { (lv.me, lv.marks, lv.version) } else { (None, Arc::default(), 0) };
+            let (me, mut marks, mut version) = if lv.map == world.region.id { (lv.me, lv.marks, lv.version) } else { (None, Arc::default(), 0) };
+            // what the game's own minimap shows as on another level is (ticks.rs): up or down by its height
+            let other = shared.other.lock().unwrap().clone();
+            let said: Vec<(usize, i8)> = world.pins.iter().enumerate()
+                .filter(|(i, p)| other.contains(&(world.region.id, p.key.clone())) && marks.get(*i).is_none_or(|m| *m == 0))
+                .map(|(i, p)| (i, match (p.height, me) { (Some(h), Some(me)) if h < me => -1, _ => 1 }))
+                .collect();
+            if !said.is_empty() {
+                let mut m = if marks.len() == world.pins.len() { (*marks).clone() } else { vec![0; world.pins.len()] };
+                for (i, v) in &said {
+                    m[*i] = *v;
+                }
+                (marks, version) = (Arc::new(m), version.wrapping_mul(1000).wrapping_add(other.len() as u64));
+            }
             if me.map(f32::round) != level_said.map(f32::round) {
                 level_said = me;
                 let (up, down) = (marks.iter().filter(|m| **m > 0).count(), marks.iter().filter(|m| **m < 0).count());
