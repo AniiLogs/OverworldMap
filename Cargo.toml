@@ -6,14 +6,15 @@ publish = false
 license = "MIT"
 
 # The work is shared, not copied: Sanctum Helper's picture library, minimap tracker, arrow reader and shared-capture
-# reader, and aLogs' overlay window and game log reader. One aLogs commit for both (the one Sanctum Helper pins): the
-# first that reads a world's scene entities (aLogs #455: offsets marked 5 are 4 bytes wide).
+# reader, and aLogs' overlay window and game log reader. One aLogs commit for both (the one Sanctum Helper pins); the
+# game's data tables from a later one, the first that reads a world's scene entities (aLogs #455: offsets marked 5 are
+# 4 bytes wide). Nothing of theirs passes between the two.
 [dependencies]
-alogs-sanctum = { git = "https://github.com/AniiLogs/SanctumHelper", rev = "88ed3b4" }
-alogs-capture = { git = "https://github.com/AniiLogs/aLogs", rev = "45debc03ef98b52b579b94c91548e4d2467f3d1f" }
+alogs-sanctum = { git = "https://github.com/AniiLogs/SanctumHelper", rev = "11f5fec" }
+alogs-capture = { git = "https://github.com/AniiLogs/aLogs", rev = "087a6ddb8a321507cfe55fd3efa6fcb6b0af61cc" }
 alogs-gamedata = { git = "https://github.com/AniiLogs/aLogs", rev = "45debc03ef98b52b579b94c91548e4d2467f3d1f" }   # where the game is installed, and its data tables
 alogs-pyval = { git = "https://github.com/AniiLogs/aLogs", rev = "45debc03ef98b52b579b94c91548e4d2467f3d1f" }
-alogs-gamelog = { git = "https://github.com/AniiLogs/aLogs", rev = "45debc03ef98b52b579b94c91548e4d2467f3d1f" }
+alogs-gamelog = { git = "https://github.com/AniiLogs/aLogs", rev = "087a6ddb8a321507cfe55fd3efa6fcb6b0af61cc" }
 image = { version = "0.25", default-features = false, features = ["png", "webp"] }
 rustfft = "6"
 ruzstd = "0.8"
