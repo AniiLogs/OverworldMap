@@ -61,12 +61,19 @@ impl Ticks {
         let inside = cx - (OFFSET + RADIUS + 4.0) * ui;
         let mut out = vec![];
         let mut seen = HashSet::new();
-        for p in world.pins.iter().filter(|p| p.check.is_some()) {
+        // every pin in view and its badge spot: where two lie close, the badge is the one's whose spot it fills more
+        // (a chest's tick reached a Glintstone's spot beside it, which the minimap doesn't even draw)
+        let near: Vec<(&crate::world::Pin, P2, (f64, f64))> = world.pins.iter().filter(|p| p.check.is_some()).filter_map(|p| {
             let (x, y) = (cx + (f64::from(p.x) - at.0) * k, cy + (f64::from(p.y) - at.1) * k);
-            if (x + OFFSET * ui - cx).hypot(y + OFFSET * ui - cy) > inside || self.told.contains(&(world.region.id, p.key.clone())) {
+            ((x + OFFSET * ui - cx).hypot(y + OFFSET * ui - cy) <= inside).then(|| (p, (x, y), badge(mm, ui, (x, y))))
+        }).collect();
+        let beaten = |a: P2, of: f64, which: fn(&(f64, f64)) -> f64| near.iter().any(|(_, b, f)| *b != a && (a.0 - b.0).hypot(a.1 - b.1) < 2.0 * RADIUS * ui && which(f) > of);
+        for &(p, xy, (green, teal)) in &near {
+            if self.told.contains(&(world.region.id, p.key.clone())) {
                 continue;
             }
-            let (green, teal) = badge(mm, ui, (x, y));
+            let teal = if beaten(xy, teal, |f| f.1) { 0.0 } else { teal };
+            let green = if beaten(xy, green, |f| f.0) { 0.0 } else { green };
             if teal >= TEAL {
                 seen.insert(format!("other {}", p.key));
                 let n = self.higher.entry(p.key.clone()).or_default();

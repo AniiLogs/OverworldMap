@@ -573,6 +573,9 @@ struct Hand {
     through: Option<bool>,
     /// Right-clicked there (screen pixels): the pin under it gets its menu.
     right: Option<(i32, i32)>,
+    /// The pin menu shown (screen pixels: left, top, width, height), and a click on it (true) or elsewhere (false).
+    popup: Option<(i32, i32, i32, i32)>,
+    pick: Option<bool>,
 }
 
 impl Hand {
@@ -593,6 +596,11 @@ impl Hand {
             let (true, Some((sx, sy, side))) = (hwnd == win.hwnd, spot) else { continue };
             match what {
                 _ if locked => {}
+                // the pin menu open: a click on it chooses, one anywhere else closes it
+                Mouse::Down if self.popup.is_some() => {
+                    let (px, py, pw, ph) = self.popup.unwrap();
+                    self.pick = Some((px..px + pw).contains(&x) && (py..py + ph).contains(&y));
+                }
                 Mouse::Down => self.held = Some((x - sx, y - sy)),
                 Mouse::Move if self.held.is_some() => {
                     let (hx, hy) = self.held.unwrap();
@@ -645,30 +653,6 @@ fn pin_under(world: &World, look: &Look, way: &Shown, at: P2, turn: f64, (sx, sy
         .map(|(i, _)| i)
 }
 
-/// A small menu of `items` at (x, y) on the screen, over the map's window: which was chosen.
-fn menu(hwnd: usize, x: i32, y: i32, items: &[String]) -> Option<usize> {
-    #[cfg(windows)]
-    unsafe {
-        use windows_sys::Win32::UI::WindowsAndMessaging::{AppendMenuW, CreatePopupMenu, DestroyMenu, MF_STRING, PostMessageW, SetForegroundWindow, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, WM_NULL};
-        let m = CreatePopupMenu();
-        if m.is_null() {
-            return None;
-        }
-        for (k, item) in items.iter().enumerate() {
-            let wide: Vec<u16> = item.encode_utf16().chain([0]).collect();
-            AppendMenuW(m, MF_STRING, k + 1, wide.as_ptr());
-        }
-        let h = hwnd as windows_sys::Win32::Foundation::HWND;
-        // the menu closes when clicked away from only with its window in front (and a message after it)
-        SetForegroundWindow(h);
-        let chosen = TrackPopupMenu(m, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON, x, y, 0, h, std::ptr::null());
-        PostMessageW(h, WM_NULL, 0, 0);
-        DestroyMenu(m);
-        return usize::try_from(chosen).ok().filter(|c| *c > 0).map(|c| c - 1);
-    }
-    #[cfg(not(windows))]
-    None
-}
 
 /// Where the map's corner goes: its place in percent of the room there is.
 fn place_of(s: &Settings, client: (i32, i32, i32, i32), side: usize, high: usize) -> (i32, i32) {
@@ -740,6 +724,7 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
     let mut next = last;
     let mut spot = (0, 0);
     let mut was = Shown::default();
+    let mut popup: Option<Popup> = None;
     let (mut since, mut frames, mut spent) = (last, 0u32, Duration::ZERO);
     while !sh.quit.load(Ordering::Relaxed) {
         layered::pump();
@@ -842,32 +827,45 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
             // the words' room hangs under the map: the map itself stays where it is, unless it would push them off
             let high = look.side + strip(&way, ui_scale(client.2.max(1) as usize, client.3.max(1) as usize));
             let (x, y) = place_of(&s, client, look.side, high);
+            // the pin menu: opened by a right-click on a pin, chosen by a click on it, gone by one anywhere else
+            let ui = ui_scale(client.2.max(1) as usize, client.3.max(1) as usize);
+            if let Some((cx, cy)) = hand.right.take() {
+                let turn = if look.settings.turn { glide.camera.or(glide.heading).unwrap_or(0.0) } else { 0.0 };
+                popup = pin_under(world, &look, &way, at, turn, (f64::from(cx - spot.0), f64::from(cy - spot.1))).map(|i| {
+                    let p = &world.pins[i];
+                    let done = way.done.contains(&i);
+                    // a Sanctum (the game's own dungeons) or an event is done; the rest is collected
+                    let what = if p.layer == "teleports" || p.layer == "misc" { "completed" } else { "collected" };
+                    let name = &world.kinds[p.kind].name;
+                    let words = if done { format!("{name}: mark as not {what}") } else { format!("{name}: mark as {what}") };
+                    Popup::new(world.region.id, p.key.clone(), !done, words, (cx - spot.0, cy - spot.1), look.side, ui)
+                });
+                moved = true;
+                front(sh.game.load(Ordering::Relaxed));
+            }
+            if let Some(chosen) = hand.pick.take() {
+                if let (true, Some(m)) = (chosen, popup.take()) {
+                    sh.marking.lock().unwrap().push((m.map, m.key, m.on));
+                }
+                popup = None;
+                moved = true;
+                front(sh.game.load(Ordering::Relaxed));
+            }
+            if popup.as_ref().is_some_and(|m| m.since.elapsed() > Duration::from_secs(8) || m.map != world.region.id) {
+                popup = None;
+                moved = true;
+            }
+            hand.popup = popup.as_ref().map(|m| (spot.0 + m.rect.0, spot.1 + m.rect.1, m.rect.2, m.rect.3));
             if moved || parked || spot != (x, y) {
                 let t0 = Instant::now();
                 out.resize(look.side * high * 4, 0);
                 compose(world, h, &mask.2, at, glide.heading, glide.camera, client, &way, &mut out);
+                if let (Some(m), Some(mut to)) = (&popup, PixmapMut::from_bytes(&mut out, look.side as u32, high as u32)) {
+                    m.draw(&mut to, ui as f32);
+                }
                 win.show_premultiplied(&out, look.side as i32, high as i32, x, y);
                 (spot, parked) = ((x, y), false);
                 (frames, spent) = (frames + 1, spent + t0.elapsed());
-            }
-            if let Some((cx, cy)) = hand.right.take() {
-                let turn = if look.settings.turn { glide.camera.or(glide.heading).unwrap_or(0.0) } else { 0.0 };
-                if let Some(i) = pin_under(world, &look, &way, at, turn, (f64::from(cx - spot.0), f64::from(cy - spot.1))) {
-                    let p = &world.pins[i];
-                    let done = way.hidden.contains(&i);
-                    // a Sanctum (the game's own dungeons) or an event is done; the rest is collected
-                    let what = if p.layer == "teleports" || p.layer == "misc" { "completed" } else { "collected" };
-                    let name = &world.kinds[p.kind].name;
-                    let item = if done { format!("{name}: mark as not {what}") } else { format!("{name}: mark as {what}") };
-                    let chose = menu(win.hwnd, cx, cy, &[item]);
-                    // the keyboard back to the game
-                    front(sh.game.load(Ordering::Relaxed));
-                    if chose == Some(0) {
-                        sh.marking.lock().unwrap().push((world.region.id, p.key.clone(), !done));
-                    }
-                } else {
-                    front(sh.game.load(Ordering::Relaxed));
-                }
             }
             let a = (s.opacity * 255.0) as i32;
             if a != alpha {
@@ -1006,6 +1004,79 @@ fn front(hwnd: usize) {
     unsafe {
         if hwnd != 0 {
             windows_sys::Win32::UI::WindowsAndMessaging::SetForegroundWindow(hwnd as windows_sys::Win32::Foundation::HWND);
+        }
+    }
+}
+
+/// The pin menu, drawn on the map itself: a window of a plug-in can't keep a menu of Windows open while the game is
+/// in front. One line: what a click on it does.
+struct Popup {
+    map: &'static str,
+    key: String,
+    /// Marked done by it, or not done.
+    on: bool,
+    words: String,
+    /// Where on the map (pixels from its corner): left, top, width, height.
+    rect: (i32, i32, i32, i32),
+    since: Instant,
+}
+
+impl Popup {
+    /// Beside the spot right-clicked (`at`, from the map's corner), inside a map `side` across.
+    fn new(map: &'static str, key: String, on: bool, words: String, at: (i32, i32), side: usize, ui: f64) -> Popup {
+        let size = 14.0 * ui;
+        let (wide, _) = text::measure(&words, size);
+        let (w, h) = ((wide + 20.0 * ui).min(side as f64 - 8.0) as i32, (28.0 * ui) as i32);
+        let side = side as i32;
+        let x = (at.0 + (10.0 * ui) as i32).min(side - w - 4).max(4);
+        let y = (at.1 - h / 2).clamp(4, (side - h - 4).max(4));
+        Popup { map, key, on, words, rect: (x, y, w, h), since: Instant::now() }
+    }
+
+    fn draw(&self, to: &mut PixmapMut, ui: f32) {
+        let (x, y, w, h) = (self.rect.0 as f32, self.rect.1 as f32, self.rect.2 as f32, self.rect.3 as f32);
+        let Some(rect) = tiny_skia::Rect::from_xywh(x, y, w, h) else { return };
+        let r = 6.0 * ui;
+        let mut b = PathBuilder::new();
+        b.move_to(x + r, y);
+        b.line_to(x + w - r, y);
+        b.quad_to(x + w, y, x + w, y + r);
+        b.line_to(x + w, y + h - r);
+        b.quad_to(x + w, y + h, x + w - r, y + h);
+        b.line_to(x + r, y + h);
+        b.quad_to(x, y + h, x, y + h - r);
+        b.line_to(x, y + r);
+        b.quad_to(x, y, x + r, y);
+        b.close();
+        let Some(path) = b.finish() else { return };
+        to.fill_path(&path, &paint(Color::from_rgba8(24, 22, 30, 240)), FillRule::Winding, Transform::identity(), None);
+        to.stroke_path(&path, &paint(Color::from_rgba8(255, 206, 64, 255)), &Stroke { width: 1.5 * ui, ..Stroke::default() }, Transform::identity(), None);
+        let mut size = 14.0 * f64::from(ui);
+        let (wide, _) = text::measure(&self.words, size);
+        if wide > f64::from(w) - 12.0 {
+            size *= (f64::from(w) - 12.0) / wide;
+        }
+        let Some((words, _, high)) = text::label_path(&self.words, size, false) else { return };
+        let t = Transform::from_translate(rect.x() + w / 2.0, y + (h - high as f32) / 2.0);
+        to.fill_path(&words, &paint(Color::from_rgba8(255, 244, 214, 255)), FillRule::Winding, t, None);
+    }
+}
+
+#[cfg(test)]
+mod popup_tests {
+    use super::*;
+
+    /// The menu stays inside the map, right-clicked near its edge too; by hand (`OW_OUT`) a picture of it.
+    #[test]
+    fn the_menu_stays_on_the_map() {
+        let m = Popup::new("w", "k".into(), true, "Elite Egg: mark as collected".into(), (300, 150), 320, 2.0);
+        assert!(m.rect.0 >= 4 && m.rect.0 + m.rect.2 <= 316 && m.rect.1 >= 4, "{:?}", m.rect);
+        if let Ok(out) = std::env::var("OW_OUT") {
+            let mut p = Pixmap::new(640, 640).unwrap();
+            p.fill(Color::from_rgba8(90, 120, 80, 255));
+            let m = Popup::new("w", "k".into(), true, "Elite Egg: mark as collected".into(), (200, 300), 640, 2.0);
+            m.draw(&mut p.as_mut(), 2.0);
+            p.save_png(std::path::Path::new(&out).join("popup.png")).unwrap();
         }
     }
 }
