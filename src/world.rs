@@ -87,6 +87,11 @@ impl Pin {
     pub fn page(&self) -> bool {
         self.key.starts_with("journal@")
     }
+
+    /// An Alpha or an Omega where it roams: an Aniimo's pin with that badge.
+    pub fn boss(&self) -> bool {
+        self.badge.is_some() && self.layer == "aniimo"
+    }
 }
 
 #[cfg(test)]
@@ -267,6 +272,16 @@ pub fn load(data: &Path, region: &'static Region, said: &dyn Fn(String)) -> Resu
             take_in(&world, &mut w);
             pair_pages(&mut w);
             world.floors.push(Arc::new(w));
+        }
+    }
+    // what each kind is drawn with, into the log: the first time this world is loaded since the plug-in started
+    static TOLD: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+    let first = { let mut told = TOLD.lock().unwrap(); !told.contains(&region.id) && { told.push(region.id); true } };
+    if first {
+        let names: Vec<String> = std::fs::read(home.join("pins.json")).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+            .map(|k| k["icons"].as_array().into_iter().flatten().filter_map(|i| i.as_str().map(str::to_string)).collect()).unwrap_or_default();
+        for line in told(&world, &names) {
+            crate::proof::line(&line);
         }
     }
     Ok(world)
@@ -698,6 +713,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_log_says_which_kind_is_drawn_with_which_picture() {
+        let pin = |layer: &str, icon: usize, kind: usize| Pin { x: 1.0, y: 1.0, layer: layer.into(), icon, kind, key: format!("{kind}@{icon}"), respawn: None, check: None, height: None, badge: None };
+        let kind = |layer: &str, name: &str| Kind { id: format!("{layer}|{name}"), name: name.into(), layer: layer.into() };
+        let mut w = World::of(&REGIONS[0], vec![pin("ambers", 0, 0), pin("ambers", 0, 0), pin("ambers", 1, 1), pin("misc", 2, 2)], vec![kind("ambers", "Lumin Amber"), kind("ambers", "Lumin Marking"), kind("misc", "Journal: Curio")]);
+        // the Marking's picture could not be had; the Journal's is drawn here
+        w.icons = vec![tiny_skia::Pixmap::new(4, 4), None, tiny_skia::Pixmap::new(4, 4)];
+        let names = vec!["5f2c24daf4f6a549".to_string(), "e91f0f38b0065b30".to_string()];
+        assert_eq!(told(&w, &names), vec![
+            "pins of Breezy Plains, ambers (2 kinds): Lumin Amber x2 [5f2c24da]; Lumin Marking x1 [e91f0f38 NOT THERE]".to_string(),
+            "pins of Breezy Plains, misc (1 kinds): Journal: Curio x1 [drawn here]".to_string(),
+        ]);
+        assert_eq!(summed(&w), "4 pins of 3 kinds (1 without a picture: not drawn), 0 floors, 0 Journal pages at another pin's place");
+    }
+
+    #[test]
     fn pins_land_on_the_art_and_share_icons() {
         let data = serde_json::json!({ "items": [{ "item_id": "1", "icon": "a.png", "layer_id": "items" }], "spawns": [
             { "item_id": "1", "layer_id": "items", "coordinate_key": "C1", "respawn_seconds": 900, "normalized": { "x": 0.5, "y": 0.25 } },
@@ -920,6 +950,41 @@ fn journal_pins(world: &mut World, all: &Value, scene: i64) {
         let (ax, ay) = world.region.to_art((x, z));
         world.pins.push(Pin { x: ax as f32, y: ay as f32, layer: "misc".into(), icon, kind, key: format!("journal@{page}@{scene}_{id}"), respawn: Some(NEVER), check: None, height: Some(h as f32), badge: None });
     }
+}
+
+/// A loaded world in a few words, for the log.
+pub fn summed(w: &World) -> String {
+    let bare = w.pins.iter().filter(|p| w.icons.get(p.icon).is_none_or(Option::is_none)).count();
+    format!("{} pins of {} kinds ({bare} without a picture: not drawn), {} floors, {} Journal pages at another pin's place", w.pins.len(), w.kinds.len(), w.floors.len(), w.beside.len())
+}
+
+/// For the log, once each start: what each kind of a world's pins is drawn with, a line a layer. `names`: the kept
+/// icons' file names (pins.json), in World::icons' order; an icon after them is one this plug-in draws itself (a dig
+/// spot's, a Journal page's). A tester saw "purple diamonds where Lumins should be": this says which kind has which
+/// picture, and which picture is not there.
+pub fn told(world: &World, names: &[String]) -> Vec<String> {
+    let mut kinds: std::collections::BTreeMap<usize, (usize, std::collections::BTreeSet<usize>)> = Default::default();
+    for p in &world.pins {
+        let k = kinds.entry(p.kind).or_default();
+        k.0 += 1;
+        k.1.insert(p.icon);
+    }
+    let there = |i: usize| world.icons.get(i).is_some_and(Option::is_some);
+    let icon = |i: usize| match (names.get(i), there(i)) {
+        (Some(n), true) => n.get(..8).unwrap_or(n).to_string(),
+        (Some(n), false) => format!("{} NOT THERE", n.get(..8).unwrap_or(n)),
+        (None, true) => "drawn here".into(),
+        (None, false) => "none".into(),
+    };
+    let mut layers: std::collections::BTreeMap<&str, Vec<String>> = Default::default();
+    for (k, (pins, icons)) in &kinds {
+        let with = match icons.len() {
+            1 | 2 => icons.iter().map(|i| icon(*i)).collect::<Vec<_>>().join(", "),
+            n => format!("{n} icons, {} not there", icons.iter().filter(|i| !there(**i)).count()),
+        };
+        layers.entry(world.kinds[*k].layer.as_str()).or_default().push(format!("{} x{pins} [{with}]", world.kinds[*k].name));
+    }
+    layers.into_iter().map(|(layer, kinds)| format!("pins of {}, {layer} ({} kinds): {}", world.region.name, kinds.len(), kinds.join("; "))).collect()
 }
 
 /// Which of the Journey Journal's pages lie at another pin's very place (World::beside): within a metre and a half, as

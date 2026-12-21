@@ -661,13 +661,20 @@ impl Watch {
                     }
                 }
                 Ok(Err(why)) => {
-                    (self.had, self.steady, self.sent) = (None, None, None);
+                    let looked_at = self.sent.take();
+                    (self.had, self.steady) = (None, None);
                     *full.lock().unwrap() = None;
                     self.misses += 1;
                     // on the game's map, soon again; elsewhere (another menu) seldom: a look there costs most of a second
                     self.next = Some(Instant::now() + Duration::from_millis(if map_said { 150 } else { 1500 }));
                     if map_said && self.misses % 20 == 1 {
                         Trace::write(format!("full map: not lined up ({why:?}, {} times)", self.misses));
+                        // the game's map as it was looked at, kept as proof while Diagnostic mode is on (proof.rs): only
+                        // with the map's own words read, so it is that screen, which shows no name or UID
+                        if let Some((_, mut pic, _)) = looked_at.filter(|_| crate::proof::on()) {
+                            crate::part::to_bgr(&mut pic);
+                            crate::proof::keep("full-map-not-lined-up", format!("the game's map of {} as it was when our pins could not be lined up with it ({why:?})", world.region.name), &pic);
+                        }
                     }
                 }
                 Err(_) => (self.had, self.steady, self.sent) = (None, None, None),

@@ -239,7 +239,7 @@ fn pins(to: &mut PixmapMut, world: &World, look: &Look, hidden: &HashSet<usize>,
     let faint = PixmapPaint { opacity: 0.4, ..paint };
     // what is being collected shows whatever its layer's switch says; collected ones don't
     let chosen: Vec<bool> = world.kinds.iter().map(|k| look.settings.kinds().contains(&k.id)).collect();
-    let shows = |i: usize| !hidden.contains(&i) && (look.settings.layer(&world.pins[i].layer) || chosen[world.pins[i].kind]);
+    let shows = |i: usize| !hidden.contains(&i) && (look.settings.shows(&world.pins[i]) || chosen[world.pins[i].kind]);
     let on = pages_on(world, shows);
     let on_sheet = |x: f64, y: f64| x >= -r && y >= -r && x <= w + r && y <= h + r;
     // the Journal's pages first: they are ours, and what the game's own map pins (a Lumin Amber a few metres off) lies
@@ -715,7 +715,7 @@ fn pin_under(world: &World, look: &Look, way: &Shown, at: P2, turn: f64, (sx, sy
     let c = look.side as f64 / 2.0;
     let (sin, cos) = turn.to_radians().sin_cos();
     let chosen = look.settings.kinds();
-    let shows = |i: usize| !way.hidden.contains(&i) && (look.settings.layer(&world.pins[i].layer) || chosen.contains(&world.kinds[world.pins[i].kind].id));
+    let shows = |i: usize| !way.hidden.contains(&i) && (look.settings.shows(&world.pins[i]) || chosen.contains(&world.kinds[world.pins[i].kind].id));
     let on = pages_on(world, shows);
     let drawn = |p: &Pin| {
         let (x, y) = ((f64::from(p.x) - at.0) * look.scale, (f64::from(p.y) - at.1) * look.scale);
@@ -799,6 +799,8 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
     let mut hand = Hand::default();
     let mut placing = false;
     let mut excluded = None;
+    // aLogs was seen copying the screen
+    let mut copied = false;
     let mut glide = Glide::default();
     let mut sheet: Option<Sheet> = None;
     let mut making: Option<JoinHandle<Sheet>> = None;
@@ -810,8 +812,9 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
     let mut next = last;
     let mut spot = (0, 0);
     let mut was = Shown::default();
-    // the size and zoom of the frame last shown
+    // the size and zoom of the frame last shown; since when another is asked for whose sharp sheet is not there yet
     let mut drew: Option<(usize, f64)> = None;
+    let mut turned: Option<Instant> = None;
     let mut popup: Option<Popup> = None;
     let (mut since, mut frames, mut spent) = (last, 0u32, Duration::ZERO);
     let mut over = Over::default();
@@ -840,11 +843,23 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
         }
         let s = settings.lock().unwrap().clone();
         let seen = sh.seen.lock().unwrap().clone();
-        // the copy of the screen other readers use must not have this map in it; a window's own picture never does
-        let hide = !s.recordable || seen.screen_copy || alogs_sanctum::shared_capture::clean_now();
+        // The copy of the screen other readers use must not have this map in it; a window's own picture never does.
+        // aLogs lists no place for this window that readers could cover (shared-capture.md: the meter, Sanctum Helper
+        // and the app's button only), so it stays out itself. That aLogs copies the screen is known from the first
+        // such picture read, a frame or two after it began: once it did, the map stays out for as long as the plug-in
+        // runs, so that no later change back and forth (Windows 10: every time the game comes to the front) leaves it
+        // in a copy for those frames.
+        copied |= seen.screen_copy;
+        let hide = !s.recordable || copied || alogs_sanctum::shared_capture::clean_now();
         if excluded != Some(hide) {
             win.hide_from_capture(hide);
             excluded = Some(hide);
+            crate::proof::line(match (hide, s.recordable, copied) {
+                (false, ..) => "the map is in screenshots and recordings",
+                (true, false, _) => "the map is out of screenshots and recordings: its setting is off",
+                (true, true, true) => "the map is out of screenshots and recordings: aLogs copies the screen to read the game",
+                (true, true, false) => "the map is out of screenshots and recordings for a moment: the meter takes a proof",
+            });
         }
         // the pins over the game's own full map, in a window of their own
         {
@@ -878,6 +893,7 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
             if !parked {
                 win.park();
                 parked = true;
+                crate::proof::line(&format!("the map is taken off: {}", if !s.show { "switched off" } else if seen.client.is_none() { "the game is not in front" } else if seen.world.is_none() { "no world's map yet" } else { "no place" }));
             }
             // hidden for a while: the big pictures go
             if making.as_ref().is_some_and(JoinHandle::is_finished) {
@@ -909,6 +925,13 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
         // the wheel turned (closer, further, bigger, smaller): shown in this frame, from the sheet there is
         if drew != Some((look.side, look.scale)) {
             moved = true;
+            if drew.is_some() {
+                turned.get_or_insert(now);
+            }
+        }
+        if let Some(since) = turned.filter(|_| sheet.as_ref().is_some_and(|h| h.holds(&look, at))) {
+            turned = None;
+            crate::proof::line(&format!("the map's zoom or size changed (zoom {:.2}, {} px): shown in the same frame, sharp {} ms later", s.zoom, look.side, since.elapsed().as_millis()));
         }
         if !sheet.as_ref().is_some_and(|h| h.holds(&look, at)) && making.is_none() {
             let (world, look) = (world.clone(), look.clone());
@@ -971,6 +994,9 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
                 }
                 // through one kept bitmap (surface.rs), not a new one a frame
                 surface.show(win.hwnd, &out, look.side as i32, high as i32, x, y);
+                if parked {
+                    crate::proof::line(&format!("the map is shown: {} at zoom {:.2}, {} px, at {x},{y} of the screen", world.region.name, s.zoom, look.side));
+                }
                 (spot, parked, drew) = ((x, y), false, Some((look.side, look.scale)));
                 (frames, spent) = (frames + 1, spent + t0.elapsed());
                 did = "drawing: a frame";
