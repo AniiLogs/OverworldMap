@@ -100,18 +100,21 @@ struct Facing {
     /// The way the camera looks in the last picture itself.
     seen: Option<f64>,
     retry: Instant,
+    /// When the arrow was last looked for and not seen.
+    missed: Option<Instant>,
 }
 
 impl Facing {
     fn new(assets: &Path) -> Facing {
         Facing { arrows: HeadingDetector::new(&assets.join("player_arrow.png"), assets), smooth: HeadingSmoother::default(), cone: AngleFilter::default(),
-            heading: None, camera: None, seen: None, retry: Instant::now() }
+            heading: None, camera: None, seen: None, retry: Instant::now(), missed: None }
     }
 
     fn read(&mut self, mm: &Mat, ui: f64) {
         let now = Instant::now();
         let fresh = self.heading.filter(|h| h.1.elapsed() < Duration::from_millis(500));
-        // without a hint it looks at every direction, which costs more: twice a second then
+        // without a hint it looks at every direction: 2.3 ms at 4K (arrow_cost, 21 Dec 2026), so every other picture.
+        // (Twice a second before 0.5.6: the minimap back after a loading screen was noticed up to half a second late.)
         if now >= self.retry {
             match self.arrows.detect(mm, ui, fresh.map(|h| h.0)) {
                 Some(h) => {
@@ -120,7 +123,10 @@ impl Facing {
                     }
                     self.heading = Some((self.smooth.next(h, now, 0.06), now));
                 }
-                None => self.retry = now + Duration::from_millis(if fresh.is_some() { 60 } else { 500 }),
+                None => {
+                    self.retry = now + Duration::from_millis(60);
+                    self.missed = Some(now);
+                }
             }
         }
         self.seen = place::camera(mm, self.seen);
@@ -302,15 +308,20 @@ impl Spaces {
     }
 }
 
-/// Which worlds to look for the player in: the one the log names, else (the shared world's spaces have no number) all
-/// of them: the one this space was found in before first (`known`), then the last one found.
-fn candidates(space: Option<&str>, instance: bool, found: Option<&'static Region>, known: Option<i64>) -> Vec<&'static Region> {
+/// Which worlds to look for the player in: the one the log names by number, else the one its bundle of scenes holds
+/// (`told`), else (neither said) all of them: the one this space was found in before first (`known`), then the last one
+/// found.
+fn candidates(space: Option<&str>, instance: bool, found: Option<&'static Region>, known: Option<i64>, told: Option<&'static Region>) -> Vec<&'static Region> {
     let scene = scene_of(space);
     if instance || space.is_none() {
         return vec![];
     }
     if let Some(s) = scene {
         return world::region(s).into_iter().collect();
+    }
+    // the game's own bundle of scenes for this space (scenes.rs): that world and no other
+    if let Some(r) = told {
+        return vec![r];
     }
     let mut all: Vec<&'static Region> = world::REGIONS.iter().collect();
     all.sort_by_key(|r| (known != Some(r.scene), found.is_none_or(|f| f.scene != r.scene)));
@@ -328,6 +339,65 @@ fn map_fits(shown: Option<i64>, wanted: &[&'static Region], new_space: bool) -> 
     }
 }
 
+/// A load-in timed for log.txt: from the minimap coming back (after a loading screen, or any menu that covered it for a
+/// while) to the place shown again, and what that time went on. One line each, in milliseconds since the minimap's
+/// return.
+#[derive(Default)]
+struct LoadIn {
+    /// Since when the player's arrow is not seen.
+    gone: Option<Instant>,
+    /// Another space was entered meanwhile, and how its world was known.
+    entered: Option<Instant>,
+    how: &'static str,
+    /// The world's map was ready (loaded).
+    ready: Option<Instant>,
+    /// The arrow seen again after being gone, and the last look that didn't see it (it came back between the two).
+    back: Option<(Instant, Option<Instant>)>,
+    steps: Vec<(Instant, &'static str)>,
+}
+
+impl LoadIn {
+    /// Shorter than this without the arrow is no load-in (a menu opened and closed, a hit).
+    const GONE: Duration = Duration::from_millis(1500);
+
+    fn entered(&mut self, now: Instant) {
+        (self.entered, self.ready, self.back) = (Some(now), None, None);
+        self.steps.clear();
+    }
+
+    fn minimap(&mut self, arrow: bool, missed: Option<Instant>, now: Instant) {
+        if !arrow {
+            self.gone.get_or_insert(now);
+            if self.back.take().is_some() {
+                self.steps.clear();
+            }
+        } else if self.back.is_none()
+            && let Some(gone) = self.gone.take()
+            && (now.saturating_duration_since(gone) >= Self::GONE || self.entered.is_some())
+        {
+            self.back = Some((now, missed.filter(|m| *m >= gone)));
+            self.steps.clear();
+        }
+    }
+
+    fn step(&mut self, now: Instant, what: &'static str) {
+        if self.back.is_some() && self.steps.len() < 12 {
+            self.steps.push((now, what));
+        }
+    }
+
+    fn shown(&mut self, world: &World, now: Instant) {
+        let Some((back, missed)) = self.back.take() else { return };
+        let ms = |t: Instant| t.saturating_duration_since(back).as_millis();
+        let before = |t: Instant| back.saturating_duration_since(t).as_millis();
+        let steps: Vec<String> = self.steps.drain(..).map(|(t, what)| format!("{what} +{}", ms(t))).collect();
+        let entered = self.entered.take().map_or(String::new(), |e| {
+            format!("; a new space {} ms before, its world from {}, its map ready {}", before(e), self.how, self.ready.map_or("?".to_string(), |r| if r <= back { format!("{} ms before", before(r)) } else { format!("{} ms after", ms(r)) }))
+        });
+        Trace::write(format!("load-in {}: shown {} ms after the minimap came back (seen back within {} ms){entered}; {}", world.region.scene, ms(now), missed.map_or("?".to_string(), |m| before(m).to_string()), steps.join(", ")));
+    }
+}
+
 pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
     let mut log = LogWatcher::new(player_log(), Box::new(SystemClock));
     let mut egg = alogs_sanctum::game_log::GameLog::new(Some(player_log()));
@@ -342,6 +412,11 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
         std::thread::spawn(move || world::warm(&data));
     }
     let mut found_here = false;
+    // the world of the space entered, as the game's bundles say it (scenes.rs)
+    let mut named = crate::scenes::Named::new(player_log());
+    let mut bundles = crate::scenes::Bundles::new(alogs_gamedata::gamedata::find_game_data(Some(&player_log())).and_then(|pm| crate::scenes::Bundles::game_data(&pm)));
+    let mut told: Option<&'static Region> = None;
+    let mut load_in = LoadIn::default();
     let mut game = GameWindow::default();
     let mut game_at = None::<Instant>;
     let mut map = Map::None;
@@ -375,14 +450,23 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
             egg.poll();
             egg.changes.clear();
             egg.scene_bundles.clear();
+            named.poll();
+            let now_told = if named.space == log.current { bundles.world(&named.bundles) } else { None };
             if log.current != space {
                 space.clone_from(&log.current);
                 (new_space, found_here) = (true, false);
+                load_in.entered(t0);
                 // another space: looked for again at once
                 track.forget();
                 inside = None;
                 (misses, next_search) = (0, t0);
                 clear(&sh);
+            }
+            if now_told.map(|r| r.scene) != told.map(|r| r.scene) {
+                told = now_told;
+                if let (Some(r), Some(b)) = (told, named.bundles.last()) {
+                    Trace::write(format!("space {}: {} as the game's bundle {b} says", space.as_deref().unwrap_or("-"), r.name));
+                }
             }
         }
         if game_at.is_none_or(|t| t.elapsed() >= Duration::from_millis(250)) || !game.is_valid() {
@@ -393,7 +477,8 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
         // in Egg Heist (the island or a Sanctum, as Sanctum Helper tells them) there is nothing of these worlds to find,
         // and a room's corner can look like one of theirs
         let instance = log.dungeon == Some(true) || matches!(egg.place, alogs_sanctum::game_log::Place::Island | alogs_sanctum::game_log::Place::Sanctum);
-        let wanted = candidates(space.as_deref(), instance, found_in, spaces.world(space.as_deref()));
+        let wanted = candidates(space.as_deref(), instance, found_in, spaces.world(space.as_deref()), told);
+        load_in.how = if scene_of(space.as_deref()).is_some() { "the log's number" } else if told.is_some() { "the game's bundle" } else if spaces.world(space.as_deref()).is_some() { "this room before" } else { "a guess" };
         // not one of these worlds' map: the first that could be (one at a time; a map still loading is waited for)
         let fits = map_fits(map.region().map(|m| m.scene), &wanted, new_space);
         if !map.busy() && search.is_none() {
@@ -410,6 +495,7 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
                 Ok(w) => {
                     note(&sh, |r| (r.loading, r.error) = (None, None));
                     next_search = Instant::now();
+                    load_in.ready = Some(next_search);
                     let w = Arc::new(w);
                     *sh.world.lock().unwrap() = Some(w.clone());
                     Map::Ready(w)
@@ -463,6 +549,7 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
         facing.read(&mm, ui);
         // the player's arrow is on the minimap and on no menu that covers it
         let arrow = facing.arrow();
+        load_in.minimap(arrow, facing.missed, Instant::now());
         // the game's map open: its coordinates, about once a second, on a thread of their own
         if let Some(h) = reading.take_if(|h| h.is_finished())
             && let Ok(Some(at)) = h.join()
@@ -493,6 +580,7 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
                 // the map was right: from here on, whatever was followed before
                 if track.at.is_none_or(|t| (t.0 - p.0).hypot(t.1 - p.1) > 20.0) || !track.going(t1) {
                     track.set(p, at, t1, zoom);
+                    load_in.step(t1, "the game's map's place fits");
                     (misses, found_in, search, found_here) = (0, Some(top.region), None, true);
                     spaces.found(space.as_deref(), top.region.scene);
                 }
@@ -524,6 +612,7 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
             let had = track.at.filter(|_| track.going(t1));
             let answer = if s == world.region.scene || looked.iter().any(|w| Arc::ptr_eq(w, &world)) && found.is_some_and(|f| f.0.sure()) { track.searched(found, taken, t1) } else { Answer::Unsure };
             trace.searched(&world, found, answer, had, t1.saturating_duration_since(taken), t1);
+            load_in.step(t1, match answer { Answer::Found => "found", Answer::GoesOn => "goes on", Answer::Unsure => "not sure", Answer::Elsewhere => "not here" });
             match answer {
                 Answer::Found => {
                     (misses, found_in, found_here) = (0, Some(top.region), true);
@@ -563,6 +652,7 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
             }
             if search.is_none() && if going { track.followed(at) && track.asks(t1) } else { t1 >= next_search } {
                 track.asked(t1);
+                load_in.step(t1, "asked");
                 // lost: the floors the player may have gone into (near the place had), or the world and its other
                 // floors from inside one
                 let mut looked = vec![world.clone()];
@@ -602,6 +692,9 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
         let shown = track.shows(arrow, t1);
         note(&sh, |r| r.at = track.at.filter(|_| shown).map(|p| metres(&world, p)));
         trace.shown(&world, track.at.filter(|_| shown), &track, t1);
+        if shown {
+            load_in.shown(&world, t1);
+        }
         // a pickup: F on a prompt, the prompt gone: the nearest pin of its name
         if sh.ticks.load(Ordering::Relaxed) {
             if let Ok(names) = prompts.try_recv() {
@@ -798,20 +891,72 @@ mod live {
         spaces.found(Some("100-302000105986-3000"), 3000);
         let spaces = Spaces::open(&home);
         assert_eq!((spaces.world(Some("axpLq9JlWLF0nbJR")), spaces.world(Some("100-302000105986-3000"))), (Some(501), None));
-        let wanted = candidates(Some("axpLq9JlWLF0nbJR"), false, world::region(3000), spaces.world(Some("axpLq9JlWLF0nbJR")));
+        let wanted = candidates(Some("axpLq9JlWLF0nbJR"), false, world::region(3000), spaces.world(Some("axpLq9JlWLF0nbJR")), None);
         assert_eq!(wanted.iter().map(|r| r.scene).collect::<Vec<_>>(), [501, 3000, 3003]);
         assert!(!map_fits(Some(3000), &wanted, true));
         assert!(map_fits(Some(501), &wanted, true));
         // once looked at, the others may be tried in turn (a search that fails moves on)
         assert!(map_fits(Some(3000), &wanted, false));
         // a room never seen (an "axp" id can be Breezy Plains): the world found last first
-        let new = candidates(Some("axpMffjhxY8MugSR"), false, world::region(3000), None);
+        let new = candidates(Some("axpMffjhxY8MugSR"), false, world::region(3000), None, None);
         assert_eq!(new.iter().map(|r| r.scene).collect::<Vec<_>>(), [3000, 3003, 501]);
         assert!(map_fits(Some(3000), &new, true));
         // a numbered space names its world
-        assert!(!map_fits(Some(3000), &candidates(Some("100-302000105986-3003"), false, None, None), true));
+        assert!(!map_fits(Some(3000), &candidates(Some("100-302000105986-3003"), false, None, None, None), true));
         assert!(!map_fits(None, &wanted, false));
         let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn the_games_bundle_names_a_rooms_world_and_no_other_is_tried() {
+        let scenes = |v: Vec<&'static Region>| v.iter().map(|r| r.scene).collect::<Vec<_>>();
+        // 21 Dec, 00:35: from Breezy Plains into a Whisperwake room never seen (its id is new each time)
+        let room = Some("ayi6ozvP8FnNF_nZ");
+        assert_eq!(scenes(candidates(room, false, world::region(3000), None, None)), [3000, 3003, 501], "before: the world just left first");
+        let told = candidates(room, false, world::region(3000), None, world::region(3003));
+        assert_eq!(scenes(told.clone()), [3003]);
+        // the map of the world just left goes at once, and with one world there is none to move on to
+        assert!(!map_fits(Some(3000), &told, true) && !map_fits(Some(3000), &told, false) && map_fits(Some(3003), &told, false));
+        // what the room was found in before gives way to what the game says
+        assert_eq!(scenes(candidates(room, false, None, Some(501), world::region(3003))), [3003]);
+        // a numbered space is its number's, and an instance none of ours
+        assert_eq!(scenes(candidates(Some("100-302000105986-3000"), false, None, None, world::region(501))), [3000]);
+        assert!(candidates(room, true, None, None, world::region(3003)).is_empty());
+        assert!(candidates(Some("100-302000105986-550"), false, None, None, None).is_empty());
+    }
+
+    #[test]
+    fn a_load_in_is_timed_from_the_minimaps_return() {
+        let t = Instant::now();
+        let at = |ms: u64| t + Duration::from_millis(ms);
+        let mut l = LoadIn::default();
+        // followed, then the map opened and a teleport: the arrow gone for 9 s
+        l.minimap(true, None, at(0));
+        l.minimap(false, Some(at(100)), at(100));
+        l.step(at(200), "asked");
+        assert!(l.steps.is_empty(), "nothing counts before the minimap is back");
+        l.minimap(false, Some(at(9000)), at(9000));
+        l.minimap(true, Some(at(9000)), at(9060));
+        assert_eq!(l.back, Some((at(9060), Some(at(9000)))));
+        l.step(at(9065), "asked");
+        l.step(at(9200), "found");
+        assert_eq!(l.steps.len(), 2);
+        // gone again before it was shown: begun anew at its next return
+        l.minimap(false, Some(at(9300)), at(9300));
+        assert!(l.back.is_none() && l.steps.is_empty());
+        l.minimap(true, Some(at(12000)), at(12060));
+        assert!(l.back.is_some());
+        // a menu opened and closed in a moment is no load-in
+        let mut l = LoadIn::default();
+        l.minimap(false, None, at(0));
+        l.minimap(true, None, at(400));
+        assert!(l.back.is_none());
+        // ...unless another space was entered meanwhile
+        let mut l = LoadIn::default();
+        l.minimap(false, None, at(0));
+        l.entered(at(100));
+        l.minimap(true, None, at(900));
+        assert!(l.back.is_some());
     }
 
     /// By hand, with the game open in a cave: the minimap looked for on a floor's map (`OW_FLOOR`: the site's whole
@@ -1069,6 +1214,30 @@ mod plain_tests {
 #[cfg(test)]
 mod record_by_hand {
     use super::*;
+
+    /// By hand, with the game open: what one look for the player's arrow costs with nothing known (as when the minimap
+    /// is covered or gone), on the picture as it is now.
+    #[test]
+    #[ignore]
+    fn arrow_cost() {
+        crate::true_pixels();
+        let assets = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets");
+        let mut game = GameWindow::default();
+        game.refresh("Aniimo");
+        let until = Instant::now() + Duration::from_secs(5);
+        let (mm, ui, _) = loop {
+            if let Some(m) = minimap(&game) { break m; }
+            assert!(Instant::now() < until, "no picture");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let mut arrows = HeadingDetector::new(&assets.join("player_arrow.png"), &assets);
+        let t = Instant::now();
+        let mut seen = 0;
+        for _ in 0..50 {
+            seen += usize::from(arrows.detect(&mm, ui, None).is_some());
+        }
+        println!("{}x{} ui {ui}: {:.2} ms a look with nothing known, the arrow seen in {seen} of 50", mm.w, mm.h, t.elapsed().as_secs_f64() * 20.0);
+    }
 
     /// By hand, with the game open: the whole game picture every half second for `OW_SECONDS` (60), a third of its
     /// size, into `OW_OUT` (for finding where the game tells what was picked up). Delete the pictures after.

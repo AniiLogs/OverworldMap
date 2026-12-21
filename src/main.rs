@@ -16,6 +16,7 @@ mod measure;
 mod place;
 mod prompt;
 mod route;
+mod scenes;
 mod settings;
 mod sync;
 mod ticks;

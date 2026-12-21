@@ -24,6 +24,8 @@ here are marked on the site for the character you play, and the other way round 
 - **Reads:** the minimap, and the coordinates on the game's full map when it is open (the map is put right by them), in the picture of the game aLogs already takes (its shared capture), and the game's own text log,
   to know when you change worlds. Never the game's memory or network traffic, and it never presses anything. While you are
   collecting, it watches its two keys (only with the map following you in the game).
+- **Reads, when you enter a space:** the bundle of scenes the game's log names for it, in the game's installed files, to know
+  which world it is before the loading screen ends. It is only read.
 - **Reads, while you collect:** the ground in the game's installed files (`AssetsExtra\Voxel`), to lead you around cliffs and
   water. They are only read.
 - **Writes:** its own data folder (`%LOCALAPPDATA%\aLogs\plugin-data\overworld-map`): settings, status, what you
@@ -49,7 +51,8 @@ website's checklist has no such entries.
 | Part | Does | Shares |
 | --- | --- | --- |
 | `mapcoord.rs` | the coordinates the game's full map shows | Windows' text reader, through Sanctum Helper |
-| `follow.rs` | 30 pictures of the minimap a second, the world, the arrow | aLogs' shared capture and log reader; Sanctum Helper's arrow reader |
+| `follow.rs` | 30 pictures of the minimap a second, the world, the arrow; each load-in timed in `log.txt` | aLogs' shared capture and log reader; Sanctum Helper's arrow reader |
+| `scenes.rs` | which world a space is, from the bundle of scenes the game's log names for it | aLogs' reader of the game's bundles |
 | `track.rs` | following from picture to picture, the whole map asked now and then | |
 | `place.rs` | the place on the map: about 1 ms when following with the camera's way, 0.1 to 0.2 s for a search of a whole world | Sanctum Helper's picture library |
 | `route.rs` | collecting: a short way through the nearest (nearest next, then shortened), what is done | |

@@ -1396,4 +1396,24 @@ mod site_update {
         }
         if out.is_empty() { "- unchanged\n".into() } else { out }
     }
+
+    /// By hand (`OW_DATA`): what a load of each world costs, twice over, and the site's index and the game's data alone.
+    #[test]
+    #[ignore]
+    fn load_times() {
+        let data = PathBuf::from(std::env::var("OW_DATA").unwrap());
+        for round in 0..2 {
+            let t = std::time::Instant::now();
+            let index = get("data/map_site_data.json", 20_000_000).map(|b| b.len());
+            let got = t.elapsed();
+            let t = std::time::Instant::now();
+            let game = live_spots(&data).is_some();
+            println!("round {round}: the site's index {:?} in {got:?}; the game's data {game} in {:?}", index, t.elapsed());
+            for r in &REGIONS {
+                let t = std::time::Instant::now();
+                let w = load(&data, r, &|_| {}).unwrap();
+                println!("  {}: {:?} ({} floors)", r.name, t.elapsed(), w.floors.len());
+            }
+        }
+    }
 }
