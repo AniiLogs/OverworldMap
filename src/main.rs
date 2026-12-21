@@ -20,6 +20,7 @@ mod prompt;
 mod route;
 mod scenes;
 mod settings;
+mod surface;
 mod sync;
 mod ticks;
 mod track;

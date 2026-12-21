@@ -727,6 +727,7 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
     let mut popup: Option<Popup> = None;
     let (mut since, mut frames, mut spent) = (last, 0u32, Duration::ZERO);
     let (mut turns, mut did) = (crate::cost::Turns::default(), "drawing: nothing shown");
+    let mut surface = crate::surface::Surface::new();
     while !sh.quit.load(Ordering::Relaxed) {
         turns.turn(did);
         did = "drawing: nothing shown";
@@ -866,7 +867,8 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
                 if let (Some(m), Some(mut to)) = (&popup, PixmapMut::from_bytes(&mut out, look.side as u32, high as u32)) {
                     m.draw(&mut to, ui as f32);
                 }
-                win.show_premultiplied(&out, look.side as i32, high as i32, x, y);
+                // through one kept bitmap (surface.rs), not a new one a frame
+                surface.show(win.hwnd, &out, look.side as i32, high as i32, x, y);
                 (spot, parked) = ((x, y), false);
                 (frames, spent) = (frames + 1, spent + t0.elapsed());
                 did = "drawing: a frame";
@@ -1065,6 +1067,77 @@ impl Popup {
         let Some((words, _, high)) = text::label_path(&self.words, size, false) else { return };
         let t = Transform::from_translate(rect.x() + w / 2.0, y + (h - high as f32) / 2.0);
         to.fill_path(&words, &paint(Color::from_rgba8(255, 244, 214, 255)), FillRule::Winding, t, None);
+    }
+}
+
+#[cfg(test)]
+mod cost_by_hand {
+    use super::*;
+    use alogs_capture::shared::SharedCapture;
+    use alogs_sanctum::capture::GameWindow;
+
+    /// By hand, with the game open: what the map's window costs the game, by how it is shown, for `OW_SECONDS` (12).
+    /// `OW_CASE`: `none`; `60` (a 640 x 680 window at the map's usual place, a new picture 60 times a second, kept out
+    /// of screen copies as the map is); `60seen` (the same, not kept out); `60kept` (through surface.rs's kept bitmap);
+    /// `30`; `still` (shown once). The game's frames
+    /// a second are read off Steam's counter (top right) once a second.
+    #[test]
+    #[ignore]
+    fn window_cost() {
+        crate::true_pixels();
+        let case = std::env::var("OW_CASE").unwrap_or_else(|_| "60".into());
+        let secs: u64 = std::env::var("OW_SECONDS").ok().and_then(|s| s.parse().ok()).unwrap_or(12);
+        let mut game = GameWindow::default();
+        game.refresh("Aniimo");
+        let (gx, gy, _, gh) = game.client;
+        let ocr = alogs_sanctum::ocr::OcrService::new(Some("en-US"));
+        let mut counter = SharedCapture::new(2);
+        let win = Layered::new().unwrap();
+        win.click_through(true);
+        win.hide_from_capture(case != "60seen");
+        let (w, h) = (640usize, 680usize);
+        let mut out = vec![0u8; w * h * 4];
+        let every = match case.as_str() { "60" | "60seen" | "60kept" => Some(Duration::from_secs_f64(1.0 / 60.0)), "30" => Some(Duration::from_secs_f64(1.0 / 30.0)), _ => None };
+        let mut kept = crate::surface::Surface::new();
+        let t0 = Instant::now();
+        let (mut frames, mut fps, mut said, mut spent) = (0u32, vec![], Instant::now(), Duration::ZERO);
+        while t0.elapsed() < Duration::from_secs(secs) {
+            let t = Instant::now();
+            layered::pump();
+            if case != "none" && (every.is_some() || frames == 0) {
+                // a picture that differs each time, as the map does while the player moves
+                let k = frames as usize;
+                for (i, p) in out.chunks_exact_mut(4).enumerate() {
+                    let v = ((i % w + i / w + k * 3) & 0xFF) as u8;
+                    p.copy_from_slice(&[v, 255 - v, 90, 255]);
+                }
+                let shown = Instant::now();
+                if case == "60kept" {
+                    kept.show(win.hwnd, &out, w as i32, h as i32, gx + 96, gy + gh * 55 / 100);
+                } else {
+                    win.show_premultiplied(&out, w as i32, h as i32, gx + 96, gy + gh * 55 / 100);
+                }
+                frames += 1;
+                spent += shown.elapsed();
+            }
+            if said.elapsed() >= Duration::from_secs(1) {
+                said = Instant::now();
+                if let Some(im) = counter.read_area(game.handle, (0.82, 0.0, 0.94, 0.03), 0) {
+                    let m = Mat { w: im.width, h: im.height, c: 3, data: im.data.chunks_exact(3).flat_map(|p| [p[2], p[1], p[0]]).collect() };
+                    let text = ocr.read(&m);
+                    if let Some(v) = text.split("FPS").nth(1).and_then(|r| r.split_whitespace().next()).filter(|n| (2..=3).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_digit())).and_then(|n| n.parse::<f64>().ok()) {
+                        fps.push(v);
+                    }
+                }
+            }
+            std::thread::sleep(every.unwrap_or(Duration::from_millis(16)).saturating_sub(t.elapsed()));
+        }
+        win.park();
+        fps.drain(..fps.len().min(2));
+        fps.sort_by(f64::total_cmp);
+        let mean = if fps.is_empty() { 0.0 } else { fps.iter().sum::<f64>() / fps.len() as f64 };
+        println!("{case}: {frames} pictures shown ({:.2} ms each); the game {:.0} frames a second usually (mean {mean:.1}, lowest {:.0}, {} readings)",
+            spent.as_secs_f64() * 1000.0 / f64::from(frames.max(1)), fps.get(fps.len() / 2).copied().unwrap_or(0.0), fps.first().copied().unwrap_or(0.0), fps.len());
     }
 }
 
