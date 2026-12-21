@@ -281,10 +281,23 @@ fn candidates(space: Option<&str>, instance: bool, found: Option<&'static Region
     all
 }
 
+/// Whether the map shown (its scene) can stay: it is one of the worlds the player may be in; and just after entering
+/// another space, the likeliest of them (an Astra room is shown Astra's map at once, not the world just left, whose
+/// minimap search would only fail and try the others one by one).
+fn map_fits(shown: Option<i64>, wanted: &[&'static Region], new_space: bool) -> bool {
+    match (shown, new_space) {
+        (Some(s), true) => wanted.first().is_some_and(|r| r.scene == s),
+        (Some(s), false) => wanted.iter().any(|r| r.scene == s),
+        (None, _) => false,
+    }
+}
+
 pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
     let mut log = LogWatcher::new(player_log(), Box::new(SystemClock));
     let mut egg = alogs_sanctum::game_log::GameLog::new(Some(player_log()));
     let (mut log_at, mut log_pos, mut space) = (None::<Instant>, None, None::<String>);
+    // just entered another space: its likeliest world (candidates' first) is shown, not the map of the one left
+    let mut new_space = false;
     let mut game = GameWindow::default();
     let mut game_at = None::<Instant>;
     let mut map = Map::None;
@@ -320,6 +333,7 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
             egg.scene_bundles.clear();
             if log.current != space {
                 space.clone_from(&log.current);
+                new_space = true;
                 // another space: looked for again at once
                 track.forget();
                 inside = None;
@@ -337,12 +351,15 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
         let instance = log.dungeon == Some(true) || matches!(egg.place, alogs_sanctum::game_log::Place::Island | alogs_sanctum::game_log::Place::Sanctum);
         let wanted = candidates(space.as_deref(), instance, found_in);
         // not one of these worlds' map: the first that could be (one at a time; a map still loading is waited for)
-        let fits = map.region().is_some_and(|m| wanted.iter().any(|r| r.scene == m.scene));
-        if !fits && !map.busy() && search.is_none() && !(wanted.is_empty() && matches!(map, Map::None)) {
-            track.forget();
-            inside = None;
-            clear(&sh);
-            map = wanted.first().map_or(Map::None, |r| start(&sh, &data, r));
+        let fits = map_fits(map.region().map(|m| m.scene), &wanted, new_space);
+        if !map.busy() && search.is_none() {
+            if !fits && !(wanted.is_empty() && matches!(map, Map::None)) {
+                track.forget();
+                inside = None;
+                clear(&sh);
+                map = wanted.first().map_or(Map::None, |r| start(&sh, &data, r));
+            }
+            new_space = false;
         }
         map = match map {
             Map::Loading(r, h) if h.is_finished() => match h.join().unwrap_or_else(|_| Err("loading the map stopped".into())) {
@@ -719,6 +736,23 @@ mod live {
             }
             std::thread::sleep(Duration::from_millis(1500));
         }
+    }
+
+    #[test]
+    fn an_astra_room_shows_astra_at_once() {
+        // from Breezy Plains (found there last) into an Astra room: Astra first, and Breezy's map no longer fits
+        let wanted = candidates(Some("axpLq9JlWLF0nbJR"), false, world::region(3000));
+        assert_eq!(wanted.iter().map(|r| r.scene).collect::<Vec<_>>(), [501, 3000, 3003]);
+        assert!(!map_fits(Some(3000), &wanted, true));
+        assert!(map_fits(Some(501), &wanted, true));
+        // once looked at, the others may be tried in turn (a search that fails moves on)
+        assert!(map_fits(Some(3000), &wanted, false));
+        // another player's world (no number, not Astra's): the world found last stays
+        let other = candidates(Some("x7Hd0p"), false, world::region(3003));
+        assert!(map_fits(Some(3003), &other, true));
+        // a numbered space names its world
+        assert!(!map_fits(Some(3000), &candidates(Some("100-302000105986-3003"), false, None), true));
+        assert!(!map_fits(None, &wanted, false));
     }
 
     /// By hand, with the game open in a cave: the minimap looked for on a floor's map (`OW_FLOOR`: the site's whole

@@ -193,6 +193,9 @@ pub fn load(data: &Path, region: &'static Region, said: &dyn Fn(String)) -> Resu
     let index = get("data/map_site_data.json", 20_000_000).and_then(|b| serde_json::from_slice::<Value>(&b).map_err(|e| e.to_string()));
     // the game installed: where its things are now (live.rs), its dig spots and respawn times
     let game = live_spots(data);
+    if let Ok(i) = &index {
+        keep_data_links(&home, i);
+    }
     if let Err(why) = index.clone().and_then(|i| fetch(&i, &home, region, game.as_ref(), said)) {
         if !home.join("version.txt").is_file() {
             return Err(why);
@@ -227,6 +230,9 @@ pub fn load(data: &Path, region: &'static Region, said: &dyn Fn(String)) -> Resu
             continue;
         }
         // one that can't be had costs only itself
+        if let Ok(i) = &index {
+            keep_data_links(&fhome, i);
+        }
         if let Ok(i) = &index
             && let Err(why) = fetch(i, &fhome, r, None, said)
         {
@@ -360,7 +366,8 @@ fn keep_list(home: &Path, data_url: &str) -> Result<(), String> {
 /// live_spots) when there is one; remade when the list or the game's data changes. Icons not kept yet are fetched.
 fn make_pins(home: &Path, region: &Region, game: Option<&Value>, said: &dyn Fn(String)) -> Result<(), String> {
     let url = std::fs::read_to_string(home.join("site-url.txt")).map_err(|e| e.to_string())?;
-    let made = key(&format!("3 {url} {}", game.map_or("site".to_string(), |g| g["build"].to_string())));
+    let data_links: Value = std::fs::read(home.join("lumin-data.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    let made = key(&format!("3 {url} {} {}", game.map_or("site".to_string(), |g| g["build"].to_string()), if data_links.is_null() { String::new() } else { data_links.to_string() }));
     let kept: Option<Value> = std::fs::read(home.join("pins.json")).ok().and_then(|b| serde_json::from_slice(&b).ok());
     if kept.is_some_and(|k| k["made"] == made.as_str()) {
         return Ok(());
@@ -369,6 +376,7 @@ fn make_pins(home: &Path, region: &Region, game: Option<&Value>, said: &dyn Fn(S
     let mut pins: Value = serde_json::from_slice(&std::fs::read(home.join("site.json")).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
     let lumin_kept: Value = std::fs::read(home.join("lumin.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
     let mut lumin = Lumin { links: serde_json::from_value(lumin_kept["links"].clone()).unwrap_or_default(), sanctums: serde_json::from_value(lumin_kept["sanctums"].clone()).unwrap_or_default() };
+    lumin.add_data_links(&data_links);
     if let Some(things) = game.and_then(|g| g["scenes"][region.scene.to_string()]["things"].as_array()).filter(|t| !t.is_empty()) {
         // the game's rows this list left out when it was first laid over the game: the site's choice, not new
         let kept: Option<Value> = std::fs::read(home.join("left-out.json")).ok().and_then(|b| serde_json::from_slice(&b).ok());
@@ -417,6 +425,18 @@ fn make_pins(home: &Path, region: &Region, game: Option<&Value>, said: &dyn Fn(S
     whole(&home.join("pins.json"), kept.to_string().as_bytes())
 }
 
+/// The site's index's Lumin links (map_site_data.json `lumin_links`: a puzzle's id -> its Amber's ids, written by the
+/// map update with each game build), kept beside a map's pins: make_pins joins them to lumin-routes.js's.
+fn keep_data_links(home: &Path, index: &Value) {
+    let links = &index["lumin_links"];
+    let file = home.join("lumin-data.json");
+    if links.is_object() {
+        let _ = whole(&file, links.to_string().as_bytes());
+    } else {
+        let _ = std::fs::remove_file(file);
+    }
+}
+
 /// The website's list of Lumin puzzles (its map page's own script, written as data).
 const LUMIN: &str = "https://aniilogs.app/explorer/lumin-routes.js";
 
@@ -428,6 +448,22 @@ struct Lumin {
 }
 
 impl Lumin {
+    /// Links the map data carries (map_site_data.json `lumin_links`), both ways, as the site's explorer adds them
+    /// (app.js addLuminLinks): a puzzle and its Amber are one find.
+    fn add_data_links(&mut self, links: &Value) {
+        let Some(links) = links.as_object() else { return };
+        for (id, linked) in links {
+            for other in linked.as_array().into_iter().flatten().filter_map(Value::as_str).filter(|o| !o.is_empty() && *o != id) {
+                for (a, b) in [(id.as_str(), other), (other, id.as_str())] {
+                    let to = self.links.entry(a.to_string()).or_default();
+                    if !to.iter().any(|t| t == b) {
+                        to.push(b.to_string());
+                    }
+                }
+            }
+        }
+    }
+
     fn read(script: &str) -> Lumin {
         // `window.NAME = Object.freeze(<data>);`, the data JSON but for lines of comment and a comma after the last entry
         let part = |name: &str, end: &str| -> Option<Value> {
@@ -576,6 +612,30 @@ mod tests {
         assert_eq!(l.links["amber:event:a:collected"], ["amber:overworld:b:collected"]);
         assert!(l.sanctums.contains("3003:C9"));
         assert!(Lumin::read("something else").links.is_empty());
+    }
+
+    #[test]
+    fn puzzles_linked_in_the_map_data_join_the_scripts_both_ways() {
+        let mut l = Lumin::read("window.ANIILOGS_LUMIN_LINKS = Object.freeze({\n  \"amber:event:a:collected\": [\"amber:overworld:b:collected\"],\n});\n");
+        l.add_data_links(&serde_json::json!({
+            "amber:event:c:collected": ["amber:overworld:d:collected"],
+            "amber:event:a:collected": ["amber:overworld:b:collected", 7],
+            "bad": "not a list",
+        }));
+        l.add_data_links(&Value::Null);
+        assert_eq!(l.links["amber:event:c:collected"], ["amber:overworld:d:collected"]);
+        assert_eq!(l.links["amber:overworld:d:collected"], ["amber:event:c:collected"]);
+        assert_eq!(l.links["amber:event:a:collected"], ["amber:overworld:b:collected"]);
+        assert_eq!(l.links["amber:overworld:b:collected"], ["amber:event:a:collected"]);
+        assert!(!l.links.contains_key("bad"));
+        // kept beside a map's pins, and gone again when the index has none
+        let home = std::env::temp_dir().join(format!("ow-data-links-{}", std::process::id()));
+        std::fs::create_dir_all(&home).unwrap();
+        keep_data_links(&home, &serde_json::json!({ "lumin_links": { "amber:event:c:collected": ["amber:overworld:d:collected"] } }));
+        assert!(home.join("lumin-data.json").is_file());
+        keep_data_links(&home, &serde_json::json!({}));
+        assert!(!home.join("lumin-data.json").exists());
+        let _ = std::fs::remove_dir_all(home);
     }
 
     /// By hand: the ids of every pin of the kept maps (`OW_DATA`), to set beside the website's own.
@@ -1183,7 +1243,8 @@ mod site_update {
                     by_sandbox.entry(sb).or_default().push((kind.to_string(), id));
                 }
             }
-            let lumin = get(LUMIN, 10_000_000).ok().and_then(|b| String::from_utf8(b).ok()).map(|t| Lumin::read(&t)).unwrap_or_default();
+            let mut lumin = get(LUMIN, 10_000_000).ok().and_then(|b| String::from_utf8(b).ok()).map(|t| Lumin::read(&t)).unwrap_or_default();
+            lumin.add_data_links(&index["lumin_links"]);
             let mut unlinked = Vec::new();
             for (sb, pins) in &by_sandbox {
                 for (_, a) in pins.iter().filter(|p| p.0 == "lumin_amber") {
