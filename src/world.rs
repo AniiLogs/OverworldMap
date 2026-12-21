@@ -358,7 +358,7 @@ fn keep_list(home: &Path, data_url: &str) -> Result<(), String> {
 /// live_spots) when there is one; remade when the list or the game's data changes. Icons not kept yet are fetched.
 fn make_pins(home: &Path, region: &Region, game: Option<&Value>, said: &dyn Fn(String)) -> Result<(), String> {
     let url = std::fs::read_to_string(home.join("site-url.txt")).map_err(|e| e.to_string())?;
-    let made = key(&format!("1 {url} {}", game.map_or("site".to_string(), |g| g["build"].to_string())));
+    let made = key(&format!("2 {url} {}", game.map_or("site".to_string(), |g| g["build"].to_string())));
     let kept: Option<Value> = std::fs::read(home.join("pins.json")).ok().and_then(|b| serde_json::from_slice(&b).ok());
     if kept.is_some_and(|k| k["made"] == made.as_str()) {
         return Ok(());

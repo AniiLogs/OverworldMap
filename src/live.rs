@@ -214,9 +214,11 @@ pub struct Tally {
 /// same mark three times...). `left_out`: the rows it lacked when this list was first laid over the game (`row_id`);
 /// a row the site lacks that isn't one of them came with a later game update, and is added. None: this is that first
 /// time, and only rows newer than every one the list knows are added (the game hands out its ids in blocks that grow,
-/// so one above them all came after the list; one in an older block can't be told from the site's choice). Returned: the tally; the rows this list lacks now; and Lumin puzzles and Ambers that are
-/// one find (`amber:` completion ids, both ways), for the pins added here: the site's own list (lumin-routes.js) has
-/// the others, and an added puzzle and an added Amber in one sandbox of the game's are one.
+/// so one above them all came after the list; one in an older block can't be told from the site's choice).
+///
+/// Returned: the tally; the rows this list lacks now; and the Lumin puzzles and Ambers that are one find (`amber:`
+/// completion ids, both ways): a puzzle and the Amber it gives are in one sandbox of the game's. That is the game's own
+/// tie; on Breezy Plains it gives exactly the site's 54 links (lumin-routes.js) that weren't hand-made, and no others.
 pub fn merge(data: &mut Value, things: &[Value], region: &Region, w: f64, h: f64, left_out: Option<&HashSet<String>>) -> Merged {
     let things: Vec<Thing> = things.iter().filter_map(Thing::of).collect();
     let scene = region.scene.to_string();
@@ -369,11 +371,11 @@ pub fn merge(data: &mut Value, things: &[Value], region: &Region, w: f64, h: f64
     let mut lacks: HashSet<String> = HashSet::new();
     // the newest row the site's list knows
     let newest = used.iter().map(|&i| things[i].id).max().unwrap_or(i64::MAX);
-    // the Lumin pins by the game's sandbox: (the pin, an Amber, added here)
-    let mut lumin: HashMap<i64, Vec<(usize, bool, bool)>> = HashMap::new();
-    let mut note_lumin = |kind: &str, n: usize, th: &Thing, new: bool| {
+    // the Lumin pins by the game's sandbox: (the pin, an Amber)
+    let mut lumin: HashMap<i64, Vec<(usize, bool)>> = HashMap::new();
+    let mut note_lumin = |kind: &str, n: usize, th: &Thing| {
         if th.sandbox != 0 && ["lumin_amber", "lumin_event", "lumin_marking"].contains(&kind) {
-            lumin.entry(th.sandbox).or_default().push((n, kind == "lumin_amber", new));
+            lumin.entry(th.sandbox).or_default().push((n, kind == "lumin_amber"));
         }
     };
     // 3. the new list: the site's pins of a live kind at their thing's place, without the gone ones; then the new things
@@ -390,7 +392,7 @@ pub fn merge(data: &mut Value, things: &[Value], region: &Region, w: f64, h: f64
         s["normalized"] = json!({ "x": nx, "y": ny });
         s["height_y"] = json!(th.h);
         rename(&kind, &mut s, th, false);
-        note_lumin(&kind, out.len(), th, false);
+        note_lumin(&kind, out.len(), th);
         out.push(s);
     }
     for (i, th) in things.iter().enumerate() {
@@ -444,7 +446,7 @@ pub fn merge(data: &mut Value, things: &[Value], region: &Region, w: f64, h: f64
         s["height_y"] = json!(th.h);
         s["source_record_id"] = json!(th.id.to_string());
         rename(kind, &mut s, th, true);
-        note_lumin(kind, out.len(), th, true);
+        note_lumin(kind, out.len(), th);
         out.push(s);
     }
     for t in tallies.values_mut() {
@@ -452,13 +454,11 @@ pub fn merge(data: &mut Value, things: &[Value], region: &Region, w: f64, h: f64
     }
     let mut links: Vec<(String, String)> = Vec::new();
     for pins in lumin.values() {
-        for &(a, _, a_new) in pins.iter().filter(|p| p.1) {
-            for &(p, _, p_new) in pins.iter().filter(|p| !p.1) {
-                if a_new || p_new {
-                    let (Some(x), Some(y)) = (crate::world::check_id(&out[a], None, &HashSet::new()), crate::world::check_id(&out[p], None, &HashSet::new())) else { continue };
-                    links.push((x.clone(), y.clone()));
-                    links.push((y, x));
-                }
+        for &(a, _) in pins.iter().filter(|p| p.1) {
+            for &(p, _) in pins.iter().filter(|p| !p.1) {
+                let (Some(x), Some(y)) = (crate::world::check_id(&out[a], None, &HashSet::new()), crate::world::check_id(&out[p], None, &HashSet::new())) else { continue };
+                links.push((x.clone(), y.clone()));
+                links.push((y, x));
             }
         }
     }
@@ -481,6 +481,20 @@ fn row_id(t: &Thing) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A Lumin Marking and the Amber in its sandbox are one find; an Amber of another sandbox isn't.
+    #[test]
+    fn a_puzzle_and_its_amber_are_one_find() {
+        let r = &crate::world::REGIONS[0];
+        let (w, h) = (4256.0, 3264.0);
+        let norm = |x: f64, z: f64| { let (a, b) = r.to_art((x, z)); json!({ "x": a / w, "y": b / h }) };
+        let pin = |kind: &str, item: &str, key: &str, x: f64| json!({ "item_id": item, "marker_type": kind, "scene_id": "3000", "map_id": "country-of-time", "coordinate_key": key, "normalized": norm(x, 0.0) });
+        let mut data = json!({ "spawns": [pin("lumin_marking", "current-poi-10401", "M", 0.0), pin("lumin_amber", "current-poi-10505", "A", 20.0), pin("lumin_amber", "current-poi-10505", "B", 40.0)] });
+        let things = vec![json!(["m", 1, 10401, 0.0, 0.0, 0.0, "", 7]), json!(["Chest", 2, 11042, 20.0, 0.0, 0.0, "", 7]), json!(["Chest", 3, 11042, 40.0, 0.0, 0.0, "", 8])];
+        let links = merge(&mut data, &things, r, w, h, None).links;
+        assert_eq!(links, [("amber:overworld:country-of-time:3000:A:collected".to_string(), "amber:lumin_marking:country-of-time:3000:M:collected".to_string()),
+            ("amber:lumin_marking:country-of-time:3000:M:collected".to_string(), "amber:overworld:country-of-time:3000:A:collected".to_string())]);
+    }
 
     #[test]
     fn keys_are_written_as_the_site_writes_them() {
