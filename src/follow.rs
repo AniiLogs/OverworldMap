@@ -75,6 +75,10 @@ pub struct Shared {
     pub world: Mutex<Option<Arc<World>>>,
     /// Pins the player marked on the map (its right-click menu): the map's id, the pin's key, collected or not.
     pub marking: Mutex<Vec<(&'static str, String, bool)>>,
+    /// The game's ticks on its minimap mark what was collected (the settings' switch).
+    pub ticks: AtomicBool,
+    /// The game's window: given the keyboard back after the map's menu.
+    pub game: std::sync::atomic::AtomicUsize,
 }
 
 pub fn player_log() -> PathBuf {
@@ -351,7 +355,9 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
             Map::Failed(r, at) if at.elapsed() > Duration::from_secs(60) => start(&sh, &data, r),
             m => m,
         };
-        let front = game.is_valid() && (game.is_foreground() || sh.behind.load(Ordering::Relaxed));
+        // the map's own window in front (right-clicked, its menu open) is the game in front too
+        let front = game.is_valid() && (game.is_foreground() || ours_in_front() || sh.behind.load(Ordering::Relaxed));
+        sh.game.store(game.handle, Ordering::Relaxed);
         note(&sh, |r| {
             (r.game, r.capture) = (game.is_valid(), shared_capture::app_present());
             r.region = if track.at.is_some() { map.region().map(|m| m.name) } else { None };
@@ -472,7 +478,7 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
             if going {
                 place = track.step(&mm, ui, cone, &world, at, t1);
                 // the game's checkmarks on what was collected (one-time finds)
-                if let Some(p) = place {
+                if let (true, Some(p)) = (sh.ticks.load(Ordering::Relaxed), place) {
                     for key in ticks.look(&mm, ui, track.zoom(), &world, p) {
                         sh.marking.lock().unwrap().push((world.region.id, key, true));
                     }
@@ -883,4 +889,17 @@ mod checks_by_hand {
         }
         println!("ticked: {:?}", got.iter().map(|k| { let p = w.pins.iter().find(|p| &p.key == k).unwrap(); format!("{} {}", w.kinds[p.kind].name, p.key) }).collect::<Vec<_>>());
     }
+}
+
+/// A window of this plug-in (the map, its menu) is the one in front.
+fn ours_in_front() -> bool {
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(GetForegroundWindow(), &mut pid);
+        return pid == std::process::id();
+    }
+    #[cfg(not(windows))]
+    false
 }

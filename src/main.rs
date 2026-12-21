@@ -93,6 +93,7 @@ fn main() {
         }
         placing = placing.filter(|t| t.elapsed() < Duration::from_secs(8));
         shared.placing.store(placing.is_some(), Ordering::Relaxed);
+        shared.ticks.store(file.now.ticks, Ordering::Relaxed);
         if file.reload() {
             *settings.lock().unwrap() = file.now.clone();
         }

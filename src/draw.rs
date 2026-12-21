@@ -551,9 +551,13 @@ struct Hand {
 impl Hand {
     /// `spot`: where the map is now and its side, when it shows. What changed is in `s` at once and in the file once the
     /// hand rests.
-    fn step(&mut self, win: &Layered, s: &mut Settings, client: (i32, i32, i32, i32), spot: Option<(i32, i32, i32)>, save: &dyn Fn(&Settings)) {
+    fn step(&mut self, win: &Layered, s: &mut Settings, client: (i32, i32, i32, i32), spot: Option<(i32, i32, i32)>, locked: bool, save: &dyn Fn(&Settings)) {
         let reach = spot.is_some_and(|(x, y, side)| cursor().is_some_and(|(cx, cy)| (x..x + side).contains(&cx) && (y..y + side).contains(&cy)));
-        let through = self.held.is_none() && !reach;
+        // locked (settings): the mouse always goes through to the game
+        let through = locked || self.held.is_none() && !reach;
+        if locked {
+            self.held = None;
+        }
         if self.through != Some(through) {
             win.click_through(through);
             self.through = Some(through);
@@ -561,6 +565,7 @@ impl Hand {
         for (hwnd, what, x, y) in layered::take_events() {
             let (true, Some((sx, sy, side))) = (hwnd == win.hwnd, spot) else { continue };
             match what {
+                _ if locked => {}
                 Mouse::Down => self.held = Some((x - sx, y - sy)),
                 Mouse::Move if self.held.is_some() => {
                     let (hx, hy) = self.held.unwrap();
@@ -569,7 +574,7 @@ impl Hand {
                     self.changed = Some(Instant::now());
                 }
                 Mouse::Up => self.held = None,
-                Mouse::Right => self.right = Some((x, y)),
+                Mouse::Right if s.menu => self.right = Some((x, y)),
                 Mouse::WheelUp | Mouse::WheelDown => {
                     let up = what == Mouse::WheelUp;
                     if shift() {
@@ -724,7 +729,8 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
         if let Some(client) = window {
             let mut s = settings.lock().unwrap();
             let side = (s.size * ui_scale(client.2.max(1) as usize, client.3.max(1) as usize)).round() as i32;
-            hand.step(&win, &mut s, client, (!parked).then_some((spot.0, spot.1, side)), &save);
+            let locked = s.locked && !unlocked;
+            hand.step(&win, &mut s, client, (!parked).then_some((spot.0, spot.1, side)), locked, &save);
         }
         let s = settings.lock().unwrap().clone();
         let seen = sh.seen.lock().unwrap().clone();
@@ -826,9 +832,14 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
                     let what = if p.layer == "teleports" || p.layer == "misc" { "completed" } else { "collected" };
                     let name = &world.kinds[p.kind].name;
                     let item = if done { format!("{name}: mark as not {what}") } else { format!("{name}: mark as {what}") };
-                    if menu(win.hwnd, cx, cy, &[item]) == Some(0) {
+                    let chose = menu(win.hwnd, cx, cy, &[item]);
+                    // the keyboard back to the game
+                    front(sh.game.load(Ordering::Relaxed));
+                    if chose == Some(0) {
                         sh.marking.lock().unwrap().push((world.region.id, p.key.clone(), !done));
                     }
+                } else {
+                    front(sh.game.load(Ordering::Relaxed));
                 }
             }
             let a = (s.opacity * 255.0) as i32;
@@ -959,5 +970,15 @@ mod tests {
     #[test]
     fn distances_are_said_as_people_say_them() {
         assert_eq!([2.0, 47.4, 143.0, 1240.0].map(distance), ["here", "47 m", "145 m", "1.2 km"]);
+    }
+}
+
+/// That window to the front (the game, after the map's menu).
+fn front(hwnd: usize) {
+    #[cfg(windows)]
+    unsafe {
+        if hwnd != 0 {
+            windows_sys::Win32::UI::WindowsAndMessaging::SetForegroundWindow(hwnd as windows_sys::Win32::Foundation::HWND);
+        }
     }
 }
