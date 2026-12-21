@@ -48,6 +48,18 @@ pub struct Settings {
     /// Windows key codes: this one is collected; not this one now. 0: none. Two keys the game itself doesn't use.
     pub key_done: i32,
     pub key_skip: i32,
+    /// The map stays where it is: no dragging, zooming or resizing in the game, and the mouse goes through to the game.
+    pub locked: bool,
+    /// Right-clicking a pin offers to mark it collected (or completed), or not.
+    pub menu: bool,
+    /// What the game ticks on its minimap as collected is marked (ticks.rs).
+    pub ticks: bool,
+    /// Done ones stay on the map with a tick, by layer (off: they go); Aniimo can't be done.
+    pub keep_travel: bool,
+    pub keep_lumin: bool,
+    pub keep_eggs: bool,
+    pub keep_explore: bool,
+    pub keep_items: bool,
 }
 
 impl Default for Settings {
@@ -55,7 +67,7 @@ impl Default for Settings {
         Settings {
             show: true, shape: "square".into(), size: 320.0, x: 3.0, y: 67.0, zoom: 0.5, opacity: 0.95, turn: false, cone: true, fps: 60,
             recordable: false, travel: true, lumin: true, eggs: true, explore: true, items: false, aniimo: false, pin_size: 16.0,
-            collecting: false, collect: vec![], way: true, walk: true, sync: true, key_done: 0xDD, key_skip: 0xDB,
+            collecting: false, collect: vec![], way: true, walk: true, sync: true, key_done: 0xDD, key_skip: 0xDB, locked: false, menu: true, ticks: true, keep_travel: true, keep_lumin: true, keep_eggs: true, keep_explore: true, keep_items: true,
         }
     }
 }
@@ -97,6 +109,18 @@ impl Settings {
             "misc" => self.explore,
             "items" => self.items,
             "aniimo" => self.aniimo,
+            _ => false,
+        }
+    }
+
+    /// Done ones of this layer stay on the map, ticked.
+    pub fn keep(&self, id: &str) -> bool {
+        match id {
+            "teleports" => self.keep_travel,
+            "ambers" => self.keep_lumin,
+            "eggs" => self.keep_eggs,
+            "misc" => self.keep_explore,
+            "items" => self.keep_items,
             _ => false,
         }
     }

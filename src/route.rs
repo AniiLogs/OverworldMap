@@ -1,4 +1,4 @@
-//! Collecting: the player picks kinds of things, and is taken from one to the next. What is marked done is kept in
+//! Collecting: the layer picks kinds of things, and is taken from one to the next. What is marked done is kept in
 //! `done.json` in the plug-in's data folder, by world; a thing whose respawn time the game's files tell comes back on the
 //! route by itself when that has passed.
 
@@ -73,6 +73,15 @@ pub struct Shown {
     /// How high the target lies, and whether that is below the ground there (ground.rs).
     pub height: Option<f32>,
     pub below: bool,
+    /// How high the player is (height.rs), when that is known.
+    pub me: Option<f32>,
+    /// Where the target lies for the player (height.rs mark): 0 can be walked to, 1 above, -1 below.
+    pub level: i8,
+    /// The same for every pin, and its version (it goes up whenever they change).
+    pub marks: std::sync::Arc<Vec<i8>>,
+    pub marks_version: u64,
+    /// Pins collected (or done) and not back yet: those not hidden get a tick.
+    pub done: std::sync::Arc<HashSet<usize>>,
     pub left: usize,
     pub all: usize,
     /// Goes up whenever the pins to draw change.
@@ -90,7 +99,7 @@ pub struct Route {
     stops: Vec<usize>,
     skipped: HashMap<String, Instant>,
     /// The last ones marked, to take back.
-    marked: Vec<(&'static str, Vec<(String, Option<u64>)>, Vec<String>)>,
+    marked: Vec<(&'static str, Vec<(String, Option<u64>)>, Vec<String>, bool)>,
     hidden: std::sync::Arc<HashSet<usize>>,
     version: u64,
     looked: Option<Instant>,
@@ -108,7 +117,7 @@ impl Route {
     }
 
     /// The route as it stands with the player at `at`; `kinds`: what is collected (none: no route).
-    pub fn step(&mut self, world: &World, at: Option<P2>, kinds: &[String]) -> Shown {
+    pub fn step(&mut self, world: &World, at: Option<P2>, kinds: &[String], marks: &std::sync::Arc<Vec<i8>>) -> Shown {
         if self.world != world.region.id || self.kinds.len() != kinds.len() || !kinds.iter().all(|k| self.kinds.contains(k)) {
             (self.world, self.kinds) = (world.region.id, kinds.iter().cloned().collect());
             self.again();
@@ -138,6 +147,13 @@ impl Route {
                 self.skipped.clear(); // only skipped ones are left: they are offered again
                 open.clone_from(&left);
             }
+            // where the player can walk to first (height.rs): a pin right above or below is a long way round
+            {
+                let level: Vec<usize> = open.iter().copied().filter(|&i| marks.get(i).is_none_or(|m| *m == 0)).collect();
+                if !level.is_empty() {
+                    open = level;
+                }
+            }
             self.stops = order(at, &open.iter().map(|&i| (i, place(&world.pins[i]))).collect::<Vec<_>>());
             self.target = self.stops.first().copied();
             self.version += 1;
@@ -146,6 +162,11 @@ impl Route {
             path: vec![],
             height: self.target.and_then(|t| world.pins[t].height),
             below: false,
+            me: None,
+            done: self.hidden.clone(),
+            level: self.target.and_then(|t| marks.get(t).copied()).unwrap_or(0),
+            marks: marks.clone(),
+            marks_version: 0,
             stops: if self.target.is_some() { self.stops.iter().take(SHOWN).map(|&i| place(&world.pins[i])).collect() } else { vec![] },
             name: self.target.map_or(String::new(), |t| world.kinds[world.pins[t].kind].name.clone()),
             left: left.len(), all: all.len(), version: self.version, hidden: self.hidden.clone(),
@@ -155,13 +176,28 @@ impl Route {
     /// The target is collected: kept, and on to the next.
     pub fn collect(&mut self, world: &World) {
         let Some(t) = self.target.filter(|_| self.world == world.region.id) else { return };
+        self.mark(world, t, true);
+    }
+
+    /// Whether a pin is marked collected (or done) and not back yet.
+    pub fn is_marked(&self, world: &World, i: usize) -> bool {
+        world.pins.get(i).is_some_and(|p| self.done.is(world.region.id, p, now()))
+    }
+
+    /// A pin marked collected (or done), or not any more, by the player's own word (the map's right-click menu, a
+    /// checkmark the game shows): kept, on the checklist too, and undone by Undo like the rest.
+    pub fn mark(&mut self, world: &World, t: usize, on: bool) {
+        if t >= world.pins.len() {
+            return;
+        }
+        let here = world.region.id;
         // a Lumin puzzle and its Amber are one find
         let ids: Vec<String> = world.pins[t].check.iter().flat_map(|id| std::iter::once(id).chain(world.links.get(id).into_iter().flatten())).cloned().collect();
         let keys: Vec<String> = world.pins.iter().enumerate().filter(|(i, p)| *i == t || p.check.as_ref().is_some_and(|c| ids.contains(c))).map(|(_, p)| p.key.clone()).collect();
-        let of = self.done.worlds.entry(self.world.into()).or_default();
-        let before = keys.into_iter().map(|k| { let was = of.insert(k.clone(), now()); (k, was) }).collect();
-        self.done.site.change(&ids, true);
-        self.marked.push((self.world, before, ids));
+        let of = self.done.worlds.entry(here.into()).or_default();
+        let before = keys.into_iter().map(|k| { let was = if on { of.insert(k.clone(), now()) } else { of.remove(&k) }; (k, was) }).collect();
+        self.done.site.change(&ids, on);
+        self.marked.push((here, before, ids, on));
         if self.marked.len() > 50 {
             self.marked.remove(0);
         }
@@ -179,7 +215,7 @@ impl Route {
 
     /// The last one marked wasn't: it is the target again (the nearest then, where the player stands).
     pub fn undo(&mut self) {
-        let Some((world, before, ids)) = self.marked.pop() else { return };
+        let Some((world, before, ids, on)) = self.marked.pop() else { return };
         let of = self.done.worlds.entry(world.into()).or_default();
         for (key, was) in before {
             match was {
@@ -187,7 +223,7 @@ impl Route {
                 None => of.remove(&key),
             };
         }
-        self.done.site.change(&ids, false);
+        self.done.site.change(&ids, !on);
         self.error = self.done.save().err();
         self.again();
     }
@@ -275,8 +311,28 @@ mod tests {
 
     fn world() -> World {
         let kind = |id: &str| Kind { id: id.into(), name: id.to_uppercase(), layer: "items".into() };
-        let pin = |x: f32, kind: usize, respawn: Option<u32>| Pin { x, y: 0.0, layer: "items".into(), icon: 0, kind, key: format!("k{x}"), respawn, check: respawn.is_none().then(|| format!("pin:w:{x}:collected")), height: None };
+        let pin = |x: f32, kind: usize, respawn: Option<u32>| Pin { x, y: 0.0, layer: "items".into(), icon: 0, kind, key: format!("k{x}"), respawn, check: respawn.is_none().then(|| format!("pin:w:{x}:collected")), height: None, badge: None };
         World::of(&REGIONS[0], vec![pin(10.0, 0, None), pin(20.0, 0, Some(900)), pin(-15.0, 0, None), pin(5.0, 1, None)], vec![kind("egg"), kind("daisy")])
+    }
+
+    /// Marked on the map (right-click): gone at once, on the checklist, and Undo puts it back; marked as not done, back.
+    #[test]
+    fn marked_from_the_map() {
+        let (w, kinds) = (world(), vec!["egg".to_string()]);
+        let (mut r, file) = route("marked");
+        r.done.site.test_state("c", &[]);
+        r.step(&w, Some((0.0, 0.0)), &kinds, &Default::default());
+        r.mark(&w, 0, true);
+        let s = r.step(&w, Some((0.0, 0.0)), &kinds, &Default::default());
+        assert!(s.hidden.contains(&0) && s.left == 2);
+        assert_eq!(r.done.site.test_changes(), [(vec!["pin:w:10:collected".to_string()], true)]);
+        r.mark(&w, 0, false);
+        assert!(!r.step(&w, Some((0.0, 0.0)), &kinds, &Default::default()).hidden.contains(&0));
+        assert_eq!(r.done.site.test_changes(), [(vec!["pin:w:10:collected".to_string()], false)]);
+        r.undo();
+        assert!(r.step(&w, Some((0.0, 0.0)), &kinds, &Default::default()).hidden.contains(&0), "undoing the unmark marks it again");
+        assert_eq!(r.done.site.test_changes(), [(vec!["pin:w:10:collected".to_string()], true)]);
+        let _ = std::fs::remove_file(file);
     }
 
     fn route(name: &str) -> (Route, PathBuf) {
@@ -289,28 +345,28 @@ mod tests {
     fn from_one_to_the_next_until_all_are_done() {
         let (w, kinds) = (world(), vec!["egg".to_string()]);
         let (mut r, file) = route("next");
-        let s = r.step(&w, Some((0.0, 0.0)), &kinds);
+        let s = r.step(&w, Some((0.0, 0.0)), &kinds, &Default::default());
         assert_eq!((s.left, s.all, s.name.as_str(), s.stops.len()), (3, 3, "EGG", 3));
         assert_eq!(s.stops[0], (-15.0, 0.0), "15 back first, then both ahead: shorter than leaving it for last");
         // the target stays while the player walks past others
-        assert_eq!(r.step(&w, Some((12.0, 0.0)), &kinds).stops[0], (-15.0, 0.0));
+        assert_eq!(r.step(&w, Some((12.0, 0.0)), &kinds, &Default::default()).stops[0], (-15.0, 0.0));
         r.collect(&w);
-        let s = r.step(&w, Some((-15.0, 0.0)), &kinds);
+        let s = r.step(&w, Some((-15.0, 0.0)), &kinds, &Default::default());
         assert_eq!((s.left, s.stops[0]), (2, (10.0, 0.0)));
         assert!(s.hidden.contains(&2));
         r.undo();
-        assert_eq!(r.step(&w, Some((-15.0, 0.0)), &kinds).stops[0], (-15.0, 0.0));
+        assert_eq!(r.step(&w, Some((-15.0, 0.0)), &kinds, &Default::default()).stops[0], (-15.0, 0.0));
         for _ in 0..3 {
             r.collect(&w);
-            r.step(&w, Some((0.0, 0.0)), &kinds);
+            r.step(&w, Some((0.0, 0.0)), &kinds, &Default::default());
         }
-        let s = r.step(&w, Some((0.0, 0.0)), &kinds);
+        let s = r.step(&w, Some((0.0, 0.0)), &kinds, &Default::default());
         assert_eq!((s.left, s.stops.len()), (0, 0));
         // kept for the next start
         let again = Done::open(file.clone());
         assert!(again.is(w.region.id, &w.pins[0], now()));
         r.reset(&w);
-        assert_eq!(r.step(&w, Some((0.0, 0.0)), &kinds).left, 3);
+        assert_eq!(r.step(&w, Some((0.0, 0.0)), &kinds, &Default::default()).left, 3);
         let _ = std::fs::remove_file(file);
     }
 
@@ -318,7 +374,7 @@ mod tests {
     fn what_respawns_comes_back_and_the_rest_stays_done() {
         let (w, kinds) = (world(), vec!["egg".to_string()]);
         let (mut r, file) = route("back");
-        r.step(&w, Some((20.0, 0.0)), &kinds);
+        r.step(&w, Some((20.0, 0.0)), &kinds, &Default::default());
         r.target = Some(1);
         r.collect(&w);
         r.target = Some(0);
@@ -333,14 +389,14 @@ mod tests {
     fn a_skipped_one_waits_unless_nothing_else_is_left() {
         let (w, kinds) = (world(), vec!["daisy".to_string()]);
         let (mut r, _) = route("skip");
-        assert_eq!(r.step(&w, Some((0.0, 0.0)), &kinds).stops, [(5.0, 0.0)]);
+        assert_eq!(r.step(&w, Some((0.0, 0.0)), &kinds, &Default::default()).stops, [(5.0, 0.0)]);
         r.skip(&w);
-        assert_eq!(r.step(&w, Some((0.0, 0.0)), &kinds).stops, [(5.0, 0.0)], "the only one");
+        assert_eq!(r.step(&w, Some((0.0, 0.0)), &kinds, &Default::default()).stops, [(5.0, 0.0)], "the only one");
         let kinds = vec!["egg".to_string()];
-        let first = r.step(&w, Some((0.0, 0.0)), &kinds).stops[0];
+        let first = r.step(&w, Some((0.0, 0.0)), &kinds, &Default::default()).stops[0];
         r.skip(&w);
-        assert_ne!(r.step(&w, Some((0.0, 0.0)), &kinds).stops[0], first);
-        assert_eq!(r.step(&w, Some((0.0, 0.0)), &[]).stops.len(), 0);
+        assert_ne!(r.step(&w, Some((0.0, 0.0)), &kinds, &Default::default()).stops[0], first);
+        assert_eq!(r.step(&w, Some((0.0, 0.0)), &[], &Default::default()).stops.len(), 0);
     }
 
     #[test]
@@ -360,15 +416,15 @@ mod tests {
         w.links.insert("pin:w:10:collected".into(), vec!["pin:w:5:collected".into()]);
         let (mut r, file) = route("site");
         r.done.site.test_state("me", &["pin:w:-15:collected"]);
-        let s = r.step(&w, Some((0.0, 0.0)), &kinds);
+        let s = r.step(&w, Some((0.0, 0.0)), &kinds, &Default::default());
         assert_eq!((s.left, s.stops[0]), (2, (10.0, 0.0)), "marked on the site: off the route");
         r.collect(&w);
         assert_eq!(r.done.site.test_changes(), [(vec!["pin:w:10:collected".to_string(), "pin:w:5:collected".into()], true)]);
         r.looked = None;
-        assert!(r.step(&w, Some((0.0, 0.0)), &kinds).hidden.contains(&3), "its other half too");
+        assert!(r.step(&w, Some((0.0, 0.0)), &kinds, &Default::default()).hidden.contains(&3), "its other half too");
         r.undo();
         assert_eq!(r.done.site.test_changes().len(), 1);
-        assert_eq!(r.step(&w, Some((0.0, 0.0)), &kinds).left, 2);
+        assert_eq!(r.step(&w, Some((0.0, 0.0)), &kinds, &Default::default()).left, 2);
         let _ = std::fs::remove_file(file);
     }
 }

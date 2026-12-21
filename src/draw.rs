@@ -106,14 +106,16 @@ struct Look {
     settings: Settings,
     /// The route's version: which pins are collected and left out.
     route: u64,
+    /// The version of the pins' marks (height.rs): those the player can't walk to are drawn faint, marked up or down.
+    marks: u64,
 }
 
 impl Look {
-    fn new(s: &Settings, world: &World, client: (i32, i32, i32, i32), route: u64) -> Look {
+    fn new(s: &Settings, world: &World, client: (i32, i32, i32, i32), route: u64, marks: u64) -> Look {
         let ui = ui_scale(client.2.max(1) as usize, client.3.max(1) as usize);
         let side = (s.size * ui).round().clamp(80.0, 1600.0) as usize;
         // a smaller art (Astra's) covers more world a pixel: the same zoom shows as much of each world as its own minimap
-        Look { scene: world.region.scene, side, scale: s.zoom * ui, pin: s.pin_size * ui, settings: s.clone(), route }
+        Look { scene: world.region.scene, side, scale: s.zoom * ui, pin: s.pin_size * ui, settings: s.clone(), route, marks }
     }
 }
 
@@ -126,7 +128,7 @@ pub struct Sheet {
 }
 
 impl Sheet {
-    fn make(world: &World, look: Look, centre: P2, hidden: &HashSet<usize>) -> Sheet {
+    fn make(world: &World, look: Look, centre: P2, hidden: &HashSet<usize>, done: &HashSet<usize>, marks: &[i8]) -> Sheet {
         let reach = if look.settings.turn { look.side as f64 * std::f64::consts::SQRT_2 } else { look.side as f64 };
         let side = (reach + look.side as f64 * 0.6).ceil() as usize + 4;
         let mut data = vec![0u8; side * side * 4];
@@ -134,7 +136,7 @@ impl Sheet {
         if !look.settings.turn
             && let Some(mut to) = PixmapMut::from_bytes(&mut data, side as u32, side as u32)
         {
-            pins(&mut to, world, &look, hidden, |x, y| ((x - centre.0) * look.scale + side as f64 / 2.0, (y - centre.1) * look.scale + side as f64 / 2.0));
+            pins(&mut to, world, &look, hidden, done, marks, |x, y| ((x - centre.0) * look.scale + side as f64 / 2.0, (y - centre.1) * look.scale + side as f64 / 2.0));
         }
         Sheet { look, centre, side, data }
     }
@@ -186,7 +188,7 @@ fn sample(m: &Mat, x: f64, y: f64) -> [u32; 3] {
     })
 }
 
-fn pins(to: &mut PixmapMut, world: &World, look: &Look, hidden: &HashSet<usize>, place: impl Fn(f64, f64) -> P2) {
+fn pins(to: &mut PixmapMut, world: &World, look: &Look, hidden: &HashSet<usize>, done: &HashSet<usize>, marks: &[i8], place: impl Fn(f64, f64) -> P2) {
     let (w, h, r) = (f64::from(to.width()), f64::from(to.height()), look.pin / 2.0);
     let paint = PixmapPaint { quality: FilterQuality::Bilinear, ..PixmapPaint::default() };
     // what is being collected shows whatever its layer's switch says; collected ones don't
@@ -202,8 +204,57 @@ fn pins(to: &mut PixmapMut, world: &World, look: &Look, hidden: &HashSet<usize>,
         let Some(icon) = world.icons.get(p.icon).and_then(Option::as_ref) else { continue };
         let k = (look.pin / f64::from(icon.width().max(icon.height()))) as f32;
         let at = Transform::from_translate((x - f64::from(icon.width()) * f64::from(k) / 2.0) as f32, (y - f64::from(icon.height()) * f64::from(k) / 2.0) as f32).pre_scale(k, k);
-        to.draw_pixmap(0, 0, icon.as_ref(), &paint, at, None);
+        // where the player can't walk to (a cave below, a ledge above; height.rs): faint, with which way
+        let other = marks.get(i).copied().filter(|m| *m != 0);
+        let faint = PixmapPaint { opacity: 0.4, ..paint };
+        to.draw_pixmap(0, 0, icon.as_ref(), if other.is_some() { &faint } else { &paint }, at, None);
+        // an Alpha's or an Omega's badge, at its lower left as on the game's map
+        if let Some(b) = p.badge.and_then(|b| world.icons.get(b)).and_then(Option::as_ref) {
+            let kb = (look.pin * 0.55 / f64::from(b.width().max(b.height()))) as f32;
+            let at = Transform::from_translate((x - r * 1.05) as f32, (y + r * 0.45 - f64::from(b.height()) * f64::from(kb) / 2.0) as f32).pre_scale(kb, kb);
+            to.draw_pixmap(0, 0, b.as_ref(), if other.is_some() { &faint } else { &paint }, at, None);
+        }
+        if let Some(d) = other {
+            updown(to, x + r * 0.62, y - r * 0.62, r * 0.42, d > 0);
+        }
+        // done and kept on the map: the game's green tick at its lower right
+        if done.contains(&i) {
+            tick(to, x + r * 0.62, y + r * 0.62, r * 0.42);
+        }
     }
+}
+
+/// A green disc with a tick, like the game's on what was collected.
+fn tick(to: &mut PixmapMut, x: f64, y: f64, r: f64) {
+    let (x, y, r) = (x as f32, y as f32, r as f32);
+    let Some(disc) = PathBuilder::from_circle(x, y, r) else { return };
+    let fill = Paint { shader: tiny_skia::Shader::SolidColor(Color::from_rgba8(122, 205, 70, 255)), anti_alias: true, ..Paint::default() };
+    to.fill_path(&disc, &fill, FillRule::Winding, Transform::identity(), None);
+    let edge = Paint { shader: tiny_skia::Shader::SolidColor(Color::from_rgba8(20, 40, 20, 230)), anti_alias: true, ..Paint::default() };
+    to.stroke_path(&disc, &edge, &Stroke { width: (r * 0.18).max(1.0), ..Stroke::default() }, Transform::identity(), None);
+    let mut b = PathBuilder::new();
+    b.move_to(x - r * 0.5, y);
+    b.line_to(x - r * 0.12, y + r * 0.4);
+    b.line_to(x + r * 0.52, y - r * 0.38);
+    let Some(path) = b.finish() else { return };
+    let white = Paint { shader: tiny_skia::Shader::SolidColor(Color::from_rgba8(255, 255, 255, 255)), anti_alias: true, ..Paint::default() };
+    to.stroke_path(&path, &white, &Stroke { width: (r * 0.3).max(1.2), line_cap: tiny_skia::LineCap::Round, line_join: tiny_skia::LineJoin::Round, ..Stroke::default() }, Transform::identity(), None);
+}
+
+/// A small triangle at (x, y): sky blue pointing up for above the player, brown pointing down for below.
+fn updown(to: &mut PixmapMut, x: f64, y: f64, r: f64, up: bool) {
+    let (x, y, r) = (x as f32, y as f32, r as f32);
+    let s = if up { -1.0 } else { 1.0 };
+    let mut b = PathBuilder::new();
+    b.move_to(x, y + s * r);
+    b.line_to(x - r * 0.95, y - s * r * 0.65);
+    b.line_to(x + r * 0.95, y - s * r * 0.65);
+    b.close();
+    let Some(path) = b.finish() else { return };
+    let fill = Paint { shader: tiny_skia::Shader::SolidColor(if up { Color::from_rgba8(125, 205, 255, 255) } else { Color::from_rgba8(150, 96, 52, 255) }), anti_alias: true, ..Paint::default() };
+    to.fill_path(&path, &fill, FillRule::Winding, Transform::identity(), None);
+    let edge = Paint { shader: tiny_skia::Shader::SolidColor(Color::from_rgba8(20, 20, 20, 230)), anti_alias: true, ..Paint::default() };
+    to.stroke_path(&path, &edge, &Stroke { width: (r * 0.22).max(1.0), ..Stroke::default() }, Transform::identity(), None);
 }
 
 /// The map's shape: how much of each pixel is in it.
@@ -351,8 +402,8 @@ fn marks(to: &mut PixmapMut, look: &Look, ui: f32, turn: f64, heading: Option<f6
 /// A whole frame as it goes on the screen.
 #[cfg(test)]
 pub(crate) fn picture(world: &World, s: &Settings, client: (i32, i32, i32, i32), at: P2, heading: Option<f64>, camera: Option<f64>, route: &Shown) -> Option<Pixmap> {
-    let look = Look::new(s, world, client, route.version);
-    let sheet = Sheet::make(world, look.clone(), at, &route.hidden);
+    let look = Look::new(s, world, client, route.version, route.marks_version);
+    let sheet = Sheet::make(world, look.clone(), at, &route.hidden, &route.done, &route.marks);
     let mask = shape(look.side, s.shape != "square");
     let ui = ui_scale(client.2 as usize, client.3 as usize);
     let mut out = Pixmap::new(look.side as u32, (look.side + strip(route, ui)) as u32)?;
@@ -380,7 +431,7 @@ fn compose(world: &World, sheet: &Sheet, mask: &[u8], at: P2, heading: Option<f6
         if let Some(over) = &mut over {
             let (sin, cos) = turn.to_radians().sin_cos();
             let c = f64::from(side) / 2.0;
-            pins(&mut over.as_mut(), world, look, &route.hidden, |x, y| {
+            pins(&mut over.as_mut(), world, look, &route.hidden, &route.done, &route.marks, |x, y| {
                 let (x, y) = ((x - at.0) * look.scale, (y - at.1) * look.scale);
                 (c + x * cos + y * sin, c - x * sin + y * cos)
             });
@@ -404,7 +455,14 @@ fn compose(world: &World, sheet: &Sheet, mask: &[u8], at: P2, heading: Option<f6
         // along the way when there is one
         let on = if route.path.is_empty() { std::slice::from_ref(&stop) } else { &route.path[..] };
         let metres = on.iter().fold((0.0, at), |(far, from), &p| (far + (p.0 - from.0).hypot(p.1 - from.1), p)).0 / world.region.metre;
-        label(&mut to, ui, &format!("{} · {}{}", route.name, distance(metres), if route.below { " · underground" } else { "" }));
+        // up or down from the player when that is known (height.rs), else whether it lies under the ground
+        let rise = route.height.zip(route.me).map(|(h, me)| h - me).filter(|_| route.level != 0);
+        let level = match rise {
+            Some(d) => format!(" · {:.0} m {}", d.abs(), if route.level > 0 { "above" } else { "below" }),
+            None if route.below && route.me.is_none() => " · underground".to_string(),
+            None => String::new(),
+        };
+        label(&mut to, ui, &format!("{} · {}{level}", route.name, distance(metres)));
     }
 }
 
@@ -513,14 +571,23 @@ struct Hand {
     /// Changed, and not in the file yet, since.
     changed: Option<Instant>,
     through: Option<bool>,
+    /// Right-clicked there (screen pixels): the pin under it gets its menu.
+    right: Option<(i32, i32)>,
+    /// The pin menu shown (screen pixels: left, top, width, height), and a click on it (true) or elsewhere (false).
+    popup: Option<(i32, i32, i32, i32)>,
+    pick: Option<bool>,
 }
 
 impl Hand {
     /// `spot`: where the map is now and its side, when it shows. What changed is in `s` at once and in the file once the
     /// hand rests.
-    fn step(&mut self, win: &Layered, s: &mut Settings, client: (i32, i32, i32, i32), spot: Option<(i32, i32, i32)>, save: &dyn Fn(&Settings)) {
+    fn step(&mut self, win: &Layered, s: &mut Settings, client: (i32, i32, i32, i32), spot: Option<(i32, i32, i32)>, locked: bool, save: &dyn Fn(&Settings)) {
         let reach = spot.is_some_and(|(x, y, side)| cursor().is_some_and(|(cx, cy)| (x..x + side).contains(&cx) && (y..y + side).contains(&cy)));
-        let through = self.held.is_none() && !reach;
+        // locked (settings): the mouse always goes through to the game
+        let through = locked || self.held.is_none() && !reach;
+        if locked {
+            self.held = None;
+        }
         if self.through != Some(through) {
             win.click_through(through);
             self.through = Some(through);
@@ -528,6 +595,12 @@ impl Hand {
         for (hwnd, what, x, y) in layered::take_events() {
             let (true, Some((sx, sy, side))) = (hwnd == win.hwnd, spot) else { continue };
             match what {
+                _ if locked => {}
+                // the pin menu open: a click on it chooses, one anywhere else closes it
+                Mouse::Down if self.popup.is_some() => {
+                    let (px, py, pw, ph) = self.popup.unwrap();
+                    self.pick = Some((px..px + pw).contains(&x) && (py..py + ph).contains(&y));
+                }
                 Mouse::Down => self.held = Some((x - sx, y - sy)),
                 Mouse::Move if self.held.is_some() => {
                     let (hx, hy) = self.held.unwrap();
@@ -536,6 +609,7 @@ impl Hand {
                     self.changed = Some(Instant::now());
                 }
                 Mouse::Up => self.held = None,
+                Mouse::Right if s.menu => self.right = Some((x, y)),
                 Mouse::WheelUp | Mouse::WheelDown => {
                     let up = what == Mouse::WheelUp;
                     if shift() {
@@ -561,6 +635,24 @@ impl Hand {
         }
     }
 }
+
+/// The pin drawn under a spot of the map (pixels from its corner), of those the player can mark: one-time finds and what
+/// comes back, not where an Aniimo lives.
+fn pin_under(world: &World, look: &Look, way: &Shown, at: P2, turn: f64, (sx, sy): P2) -> Option<usize> {
+    let c = look.side as f64 / 2.0;
+    let (sin, cos) = turn.to_radians().sin_cos();
+    let chosen = look.settings.kinds();
+    world.pins.iter().enumerate()
+        .filter(|(i, p)| !way.hidden.contains(i) && (p.check.is_some() || p.respawn.is_some()) && (look.settings.layer(&p.layer) || chosen.contains(&world.kinds[p.kind].id)))
+        .map(|(i, p)| {
+            let (x, y) = ((f64::from(p.x) - at.0) * look.scale, (f64::from(p.y) - at.1) * look.scale);
+            (i, (c + x * cos + y * sin - sx).hypot(c - x * sin + y * cos - sy))
+        })
+        .filter(|(_, d)| *d <= look.pin * 0.7)
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(i, _)| i)
+}
+
 
 /// Where the map's corner goes: its place in percent of the room there is.
 fn place_of(s: &Settings, client: (i32, i32, i32, i32), side: usize, high: usize) -> (i32, i32) {
@@ -601,7 +693,7 @@ fn example(s: &Settings, side: usize, mask: &[u8], ui: f32, out: &mut [u8]) {
         p.copy_from_slice(&[(c[0] * m / 255) as u8, (c[1] * m / 255) as u8, (c[2] * m / 255) as u8, m as u8]);
     }
     if let Some(mut to) = PixmapMut::from_bytes(out, side as u32, side as u32) {
-        let look = Look { scene: 0, side, scale: 1.0, pin: 0.0, settings: s.clone(), route: 0 };
+        let look = Look { scene: 0, side, scale: 1.0, pin: 0.0, settings: s.clone(), route: 0, marks: 0 };
         marks(&mut to, &look, ui, 0.0, Some(0.0), None);
     }
     let high = (26.0 * ui) as usize;
@@ -632,6 +724,7 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
     let mut next = last;
     let mut spot = (0, 0);
     let mut was = Shown::default();
+    let mut popup: Option<Popup> = None;
     let (mut since, mut frames, mut spent) = (last, 0u32, Duration::ZERO);
     while !sh.quit.load(Ordering::Relaxed) {
         layered::pump();
@@ -648,7 +741,8 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
         if let Some(client) = window {
             let mut s = settings.lock().unwrap();
             let side = (s.size * ui_scale(client.2.max(1) as usize, client.3.max(1) as usize)).round() as i32;
-            hand.step(&win, &mut s, client, (!parked).then_some((spot.0, spot.1, side)), &save);
+            let locked = s.locked && !unlocked;
+            hand.step(&win, &mut s, client, (!parked).then_some((spot.0, spot.1, side)), locked, &save);
         }
         let s = settings.lock().unwrap().clone();
         let seen = sh.seen.lock().unwrap().clone();
@@ -703,7 +797,7 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
             was.clone_from(&way);
             moved = true;
         }
-        let look = Look::new(&s, world, client, way.version);
+        let look = Look::new(&s, world, client, way.version, way.marks_version);
         if let Some(h) = making.take_if(|h| h.is_finished())
             && let Ok(made) = h.join()
             && made.look == look
@@ -716,10 +810,10 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
             // a little ahead along the player's way, so it lasts longer
             let to = (at.0 + glide.speed.0 * 0.3, at.1 + glide.speed.1 * 0.3);
             let to = if (to.0 - at.0).hypot(to.1 - at.1) * look.scale < look.side as f64 * 0.15 { to } else { at };
-            let hidden = way.hidden.clone();
+            let (hidden, done, marks) = (way.hidden.clone(), way.done.clone(), way.marks.clone());
             making = Some(std::thread::spawn(move || {
                 below_normal();
-                Sheet::make(&world, look, to, &hidden)
+                Sheet::make(&world, look, to, &hidden, &done, &marks)
             }));
         }
         // the old sheet serves until the new one is there, unless it is for another look or too far behind
@@ -733,10 +827,42 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
             // the words' room hangs under the map: the map itself stays where it is, unless it would push them off
             let high = look.side + strip(&way, ui_scale(client.2.max(1) as usize, client.3.max(1) as usize));
             let (x, y) = place_of(&s, client, look.side, high);
+            // the pin menu: opened by a right-click on a pin, chosen by a click on it, gone by one anywhere else
+            let ui = ui_scale(client.2.max(1) as usize, client.3.max(1) as usize);
+            if let Some((cx, cy)) = hand.right.take() {
+                let turn = if look.settings.turn { glide.camera.or(glide.heading).unwrap_or(0.0) } else { 0.0 };
+                popup = pin_under(world, &look, &way, at, turn, (f64::from(cx - spot.0), f64::from(cy - spot.1))).map(|i| {
+                    let p = &world.pins[i];
+                    let done = way.done.contains(&i);
+                    // a Sanctum (the game's own dungeons) or an event is done; the rest is collected
+                    let what = if p.layer == "teleports" || p.layer == "misc" { "completed" } else { "collected" };
+                    let name = &world.kinds[p.kind].name;
+                    let words = if done { format!("{name}: mark as not {what}") } else { format!("{name}: mark as {what}") };
+                    Popup::new(world.region.id, p.key.clone(), !done, words, (cx - spot.0, cy - spot.1), look.side, ui)
+                });
+                moved = true;
+                front(sh.game.load(Ordering::Relaxed));
+            }
+            if let Some(chosen) = hand.pick.take() {
+                if let (true, Some(m)) = (chosen, popup.take()) {
+                    sh.marking.lock().unwrap().push((m.map, m.key, m.on));
+                }
+                popup = None;
+                moved = true;
+                front(sh.game.load(Ordering::Relaxed));
+            }
+            if popup.as_ref().is_some_and(|m| m.since.elapsed() > Duration::from_secs(8) || m.map != world.region.id) {
+                popup = None;
+                moved = true;
+            }
+            hand.popup = popup.as_ref().map(|m| (spot.0 + m.rect.0, spot.1 + m.rect.1, m.rect.2, m.rect.3));
             if moved || parked || spot != (x, y) {
                 let t0 = Instant::now();
                 out.resize(look.side * high * 4, 0);
                 compose(world, h, &mask.2, at, glide.heading, glide.camera, client, &way, &mut out);
+                if let (Some(m), Some(mut to)) = (&popup, PixmapMut::from_bytes(&mut out, look.side as u32, high as u32)) {
+                    m.draw(&mut to, ui as f32);
+                }
                 win.show_premultiplied(&out, look.side as i32, high as i32, x, y);
                 (spot, parked) = ((x, y), false);
                 (frames, spent) = (frames + 1, spent + t0.elapsed());
@@ -794,7 +920,7 @@ mod tests {
         let side = 200;
         let settings = Settings { turn, ..Settings::default() };
         let data = (0..side * side).flat_map(|i| [(i % side) as u8, (i / side) as u8, 0, 255]).collect();
-        Sheet { look: Look { scene: 1, side: 100, scale: 2.0, pin: 10.0, settings, route: 0 }, centre: (500.0, 500.0), side, data }
+        Sheet { look: Look { scene: 1, side: 100, scale: 2.0, pin: 10.0, settings, route: 0, marks: 0 }, centre: (500.0, 500.0), side, data }
     }
 
     #[test]
@@ -840,7 +966,7 @@ mod tests {
             if i == 0 {
                 let kinds = vec!["items|Chest".to_string()];
                 let mut r = crate::route::Route::new(crate::route::Done::open(out.join("none.json")));
-                route = r.step(&world, Some(at), &kinds);
+                route = r.step(&world, Some(at), &kinds, &Default::default());
                 let l = crate::ground::folder(world.region.ground).map(crate::ground::Level::new);
                 if let (Some(mut l), Some(&to)) = (l, route.stops.get(2)) {
                     route.stops.drain(..2);
@@ -852,9 +978,9 @@ mod tests {
             }
             let p = picture(&world, &settings, client, at, Some(60.0), Some(35.0), &route).unwrap();
             p.save_png(out.join(format!("map-{i}-{}.png", settings.turn))).unwrap();
-            let look = Look::new(&settings, &world, client, route.version);
+            let look = Look::new(&settings, &world, client, route.version, 0);
             let t = Instant::now();
-            let sheet = Sheet::make(&world, look.clone(), at, &route.hidden);
+            let sheet = Sheet::make(&world, look.clone(), at, &route.hidden, &route.done, &route.marks);
             let made = t.elapsed();
             let mask = shape(look.side, settings.shape != "square");
             let mut buf = vec![0; look.side * (look.side + strip(&route, 2.0)) * 4];
@@ -869,5 +995,88 @@ mod tests {
     #[test]
     fn distances_are_said_as_people_say_them() {
         assert_eq!([2.0, 47.4, 143.0, 1240.0].map(distance), ["here", "47 m", "145 m", "1.2 km"]);
+    }
+}
+
+/// That window to the front (the game, after the map's menu).
+fn front(hwnd: usize) {
+    #[cfg(windows)]
+    unsafe {
+        if hwnd != 0 {
+            windows_sys::Win32::UI::WindowsAndMessaging::SetForegroundWindow(hwnd as windows_sys::Win32::Foundation::HWND);
+        }
+    }
+}
+
+/// The pin menu, drawn on the map itself: a window of a plug-in can't keep a menu of Windows open while the game is
+/// in front. One line: what a click on it does.
+struct Popup {
+    map: &'static str,
+    key: String,
+    /// Marked done by it, or not done.
+    on: bool,
+    words: String,
+    /// Where on the map (pixels from its corner): left, top, width, height.
+    rect: (i32, i32, i32, i32),
+    since: Instant,
+}
+
+impl Popup {
+    /// Beside the spot right-clicked (`at`, from the map's corner), inside a map `side` across.
+    fn new(map: &'static str, key: String, on: bool, words: String, at: (i32, i32), side: usize, ui: f64) -> Popup {
+        let size = 14.0 * ui;
+        let (wide, _) = text::measure(&words, size);
+        let (w, h) = ((wide + 20.0 * ui).min(side as f64 - 8.0) as i32, (28.0 * ui) as i32);
+        let side = side as i32;
+        let x = (at.0 + (10.0 * ui) as i32).min(side - w - 4).max(4);
+        let y = (at.1 - h / 2).clamp(4, (side - h - 4).max(4));
+        Popup { map, key, on, words, rect: (x, y, w, h), since: Instant::now() }
+    }
+
+    fn draw(&self, to: &mut PixmapMut, ui: f32) {
+        let (x, y, w, h) = (self.rect.0 as f32, self.rect.1 as f32, self.rect.2 as f32, self.rect.3 as f32);
+        let Some(rect) = tiny_skia::Rect::from_xywh(x, y, w, h) else { return };
+        let r = 6.0 * ui;
+        let mut b = PathBuilder::new();
+        b.move_to(x + r, y);
+        b.line_to(x + w - r, y);
+        b.quad_to(x + w, y, x + w, y + r);
+        b.line_to(x + w, y + h - r);
+        b.quad_to(x + w, y + h, x + w - r, y + h);
+        b.line_to(x + r, y + h);
+        b.quad_to(x, y + h, x, y + h - r);
+        b.line_to(x, y + r);
+        b.quad_to(x, y, x + r, y);
+        b.close();
+        let Some(path) = b.finish() else { return };
+        to.fill_path(&path, &paint(Color::from_rgba8(24, 22, 30, 240)), FillRule::Winding, Transform::identity(), None);
+        to.stroke_path(&path, &paint(Color::from_rgba8(255, 206, 64, 255)), &Stroke { width: 1.5 * ui, ..Stroke::default() }, Transform::identity(), None);
+        let mut size = 14.0 * f64::from(ui);
+        let (wide, _) = text::measure(&self.words, size);
+        if wide > f64::from(w) - 12.0 {
+            size *= (f64::from(w) - 12.0) / wide;
+        }
+        let Some((words, _, high)) = text::label_path(&self.words, size, false) else { return };
+        let t = Transform::from_translate(rect.x() + w / 2.0, y + (h - high as f32) / 2.0);
+        to.fill_path(&words, &paint(Color::from_rgba8(255, 244, 214, 255)), FillRule::Winding, t, None);
+    }
+}
+
+#[cfg(test)]
+mod popup_tests {
+    use super::*;
+
+    /// The menu stays inside the map, right-clicked near its edge too; by hand (`OW_OUT`) a picture of it.
+    #[test]
+    fn the_menu_stays_on_the_map() {
+        let m = Popup::new("w", "k".into(), true, "Elite Egg: mark as collected".into(), (300, 150), 320, 2.0);
+        assert!(m.rect.0 >= 4 && m.rect.0 + m.rect.2 <= 316 && m.rect.1 >= 4, "{:?}", m.rect);
+        if let Ok(out) = std::env::var("OW_OUT") {
+            let mut p = Pixmap::new(640, 640).unwrap();
+            p.fill(Color::from_rgba8(90, 120, 80, 255));
+            let m = Popup::new("w", "k".into(), true, "Elite Egg: mark as collected".into(), (200, 300), 640, 2.0);
+            m.draw(&mut p.as_mut(), 2.0);
+            p.save_png(std::path::Path::new(&out).join("popup.png")).unwrap();
+        }
     }
 }

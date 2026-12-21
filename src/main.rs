@@ -7,13 +7,17 @@
 mod draw;
 mod follow;
 mod ground;
+mod live;
+mod height;
 mod mapcoord;
 #[cfg(test)]
 mod measure;
 mod place;
+mod prompt;
 mod route;
 mod settings;
 mod sync;
+mod ticks;
 mod track;
 mod world;
 
@@ -65,6 +69,8 @@ fn main() {
         std::thread::spawn(move || keys(&sh, &s, &p));
     }
     let mut walker = ground::Walker::new();
+    let mut heights = height::Heights::new();
+    let mut level_said: Option<f32> = None;
     let mut sync = sync::Sync::new(&data);
     let mut route = route::Route::new(route::Done::open(data.join("done.json")));
 
@@ -89,12 +95,15 @@ fn main() {
         }
         placing = placing.filter(|t| t.elapsed() < Duration::from_secs(8));
         shared.placing.store(placing.is_some(), Ordering::Relaxed);
+        shared.ticks.store(file.now.ticks, Ordering::Relaxed);
         if file.reload() {
             *settings.lock().unwrap() = file.now.clone();
         }
-        let world = shared.world.lock().unwrap().clone();
+        // the map the player is followed on (a cave's or a floor's in one) with the place on it, taken together; the
+        // world's own before the first place
+        let (followed, found) = { let s = shared.seen.lock().unwrap(); (s.world.clone(), s.place) };
+        let world = followed.or_else(|| shared.world.lock().unwrap().clone());
         if let Some(world) = &world {
-            let found = shared.seen.lock().unwrap().place;
             for c in &asked {
                 match c["command"].as_str() {
                     Some("collected") => route.collect(world),
@@ -102,6 +111,24 @@ fn main() {
                     Some("undo") => route.undo(),
                     Some("start-over") => route.reset(world),
                     _ => {}
+                }
+            }
+            // picked up in the game (prompt.rs): the nearest of that kind not collected yet, within reach, and only it
+            for (map, kind, at) in std::mem::take(&mut *shared.picked.lock().unwrap()) {
+                let reach = prompt::REACH * world.region.metre;
+                let far = |i: usize| (f64::from(world.pins[i].x) - at.0).hypot(f64::from(world.pins[i].y) - at.1);
+                if let Some(i) = (0..world.pins.len()).filter(|&i| map == world.region.id && world.pins[i].kind == kind && far(i) <= reach && !route.is_marked(world, i)).min_by(|a, b| far(*a).total_cmp(&far(*b))) {
+                    route.mark(world, i, true);
+                    alogs_sanctum::settings::log(&format!("marked on the map: {} picked up", world.kinds[kind].name));
+                }
+            }
+            // marked or unmarked on the map (its right-click menu)
+            for (map, key, on) in std::mem::take(&mut *shared.marking.lock().unwrap()) {
+                if let (true, Some(i)) = (map == world.region.id, world.pins.iter().position(|p| p.key == key))
+                    && (!on || !route.is_marked(world, i))
+                {
+                    route.mark(world, i, on);
+                    alogs_sanctum::settings::log(&format!("marked on the map: {} {}", world.kinds[world.pins[i].kind].name, if on { "done" } else { "not done" }));
                 }
             }
             if pressed.done.swap(0, Ordering::Relaxed) > 0 {
@@ -115,7 +142,40 @@ fn main() {
                 let here = route.done.checked(world);
                 sync.raise(world.region.id, here, &mut route.done.site);
             }
-            let mut now = route.step(world, found, file.now.kinds());
+            // how high the player is (height.rs); a teleport they stand by says so at once
+            let near = |p: (f64, f64), q: &world::Pin, m: f64| (f64::from(q.x) - p.0).hypot(f64::from(q.y) - p.1) <= m * world.region.metre;
+            let hint = found.and_then(|p| world.pins.iter().filter(|q| q.layer == "teleports" && near(p, q, 6.0)).find_map(|q| q.height))
+                // in a cave or a building nothing else known: the level most of its pins near by lie on
+                .or_else(|| found.filter(|_| world.within.is_some()).and_then(|p| {
+                    let mut hs: Vec<f32> = world.pins.iter().filter(|q| near(p, q, 40.0)).filter_map(|q| q.height).collect();
+                    hs.sort_by(f32::total_cmp);
+                    hs.get(hs.len() / 2).copied()
+                }));
+            // what the player can walk to, worked out for this very map (a newer one is on its way otherwise)
+            let lv = heights.step(world, found, hint).clone();
+            let (me, mut marks, mut version) = if lv.map == world.region.id { (lv.me, lv.marks, lv.version) } else { (None, Arc::default(), 0) };
+            // what the game's own minimap shows as on another level is (ticks.rs): up or down by its height
+            let other = shared.other.lock().unwrap().clone();
+            let said: Vec<(usize, i8)> = world.pins.iter().enumerate()
+                .filter(|(i, p)| other.contains(&(world.region.id, p.key.clone())) && marks.get(*i).is_none_or(|m| *m == 0))
+                .map(|(i, p)| (i, match (p.height, me) { (Some(h), Some(me)) if h < me => -1, _ => 1 }))
+                .collect();
+            if !said.is_empty() {
+                let mut m = if marks.len() == world.pins.len() { (*marks).clone() } else { vec![0; world.pins.len()] };
+                for (i, v) in &said {
+                    m[*i] = *v;
+                }
+                (marks, version) = (Arc::new(m), version.wrapping_mul(1000).wrapping_add(other.len() as u64));
+            }
+            if me.map(f32::round) != level_said.map(f32::round) {
+                level_said = me;
+                let (up, down) = (marks.iter().filter(|m| **m > 0).count(), marks.iter().filter(|m| **m < 0).count());
+                alogs_sanctum::settings::log(&format!("height on {}: {}; pins above {up}, below {down}", world.region.name, me.map_or("not known".into(), |h| format!("{h:.1} m"))));
+            }
+            let mut now = route.step(world, found, file.now.kinds(), &marks);
+            (now.me, now.marks_version) = (me, version);
+            // done ones stay, ticked, where the settings keep them; the others go
+            now.hidden = Arc::new(now.done.iter().copied().filter(|i| world.pins.get(*i).is_none_or(|p| !file.now.keep(&p.layer))).collect());
             if file.now.walk {
                 now.path = walker.step(world.region, found, now.stops.first().copied(), now.height).unwrap_or_default();
                 now.below = walker.below;

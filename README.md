@@ -35,6 +35,11 @@ here are marked on the site for the character you play, and the other way round 
 
 Pins show where things can be, not which of them are there right now: a picture of the minimap can't tell.
 
+Where the pins lie comes from the game installed (its `pmdata.bin`), read again by itself after a game update: chests,
+gatherables, dig spots, eggs, Lumin Ambers, Markings and puzzles, travel points, Sanctums, field-boss and other marks,
+cave entrances, overworld rewards and Aniimo. The website's lists still say how each is filed (its legend, icon and
+checklist id) and keep the kinds the game's rows can't say (seasonal Prismana, field-boss rewards, area pins).
+
 ## How it works
 
 | Part | Does | Shares |
@@ -48,6 +53,7 @@ Pins show where things can be, not which of them are there right now: a picture 
 | `sync.rs` | the marks and the player's checklist as one | aLogs' checklist service |
 | `draw.rs` | the map over the game, up to 60 frames a second (about 1 ms each at 4K), none while nothing moves | aLogs' overlay window |
 | `world.rs` | the maps and pins from the website, kept on the PC | the website's map data |
+| `live.rs` | the pins where the installed game puts them: each site pin at its game row's place, gone ones out, new ones in, the checklist ids the site's | the game's data tables, through aLogs' reader |
 
 More frames never mean more pictures of the game: the map glides between the places read, on a critically damped spring, as
 [Genshin-helper](https://github.com/tuanminh26596/Genshin-helper)'s radar does (MIT; the idea and its formula, not its code).
@@ -57,11 +63,27 @@ More frames never mean more pictures of the game: the map glides between the pla
 The minimap is the map's art at 70% strength with an even veil over it, the same by day and night, in rain and in every
 world, and the white view cone on it is always the same picture. So the art's own colours are worked back from the minimap,
 the cone taken off, and you are where the art differs least: by about 2 grey levels of 255 at the right place in 4K, by 5 or
-more anywhere else. Over open sea or sky the game's minimap shows nothing to go by; the map hides there until it does.
+more anywhere else.
+
+A place counts only when it **holds**: the art must fit worse a few pixels away, whichever way, and no stretch of road or
+coast close by may fit as well. That is what tells a right place from a wrong one (a wrong one fits no worse next door),
+and it is asked of every look while you are followed, not only when you are found. Where it fails, over open sea or sky
+and along a single straight edge, the game's minimap shows nothing to tell where you are, and the map hides until it
+does: a place is drawn for a fifth of a second after the picture it was read from and no longer. Fog, a quest's circle or
+a tracked path over part of the minimap: the whole map is then searched slice by slice of the minimap, so what is covered
+spoils its own slices only.
+
+The plug-in's `log.txt` (in its data folder, on your PC only) keeps numbers for looking into a wrong place afterwards:
+what each search of the whole map said, each jump of the place shown, and the coordinates of the game's own map (M)
+against the place it had, with a count of how often they were more than 6 m apart. Places in the game's metres; no
+names, nothing of your account, no pictures.
 
 `src/measure.rs` measures it by hand: `OW_DATA=<data folder> OW_WORLD=0 OW_COUNT=1000 cargo test --release whole_world -- --ignored
---nocapture` draws minimaps as the game does at places all over a world and looks for them, `rides` follows made-up rides with
-teleports, and `pictures` places real ones (`OW_PICTURES`). What matters most is that none is found wrong.
+--nocapture` draws minimaps as the game does at places all over a world and looks for them, `margins` does so with every
+third one from another world (which must never be found) and writes what each search said, for choosing the limits,
+`rides` follows made-up rides with teleports and counts what would be drawn, `nothing_to_see` says how much of each world
+shows nothing, and `pictures` places real ones (`OW_PICTURES`). `OW_SET` picks other places and rides: the limits were
+chosen on sets 0 to 2 and checked on set 9. What matters most is that none is found wrong.
 
 ## Building
 

@@ -326,9 +326,14 @@ impl Look {
 
     /// As `off`, from every third point and by colour alone: enough to choose where to look closely.
     fn roughly_off(&self, p: &Patch, x: i32, y: i32) -> f32 {
+        self.roughly(p, x, y, 3)
+    }
+
+    /// ...from every `nth` point.
+    fn roughly(&self, p: &Patch, x: i32, y: i32, nth: usize) -> f32 {
         let shift = (y * p.side + x) * 3;
         let mut sum = 0.0f32;
-        for (&i, v) in p.at.iter().zip(&self.points).step_by(3) {
+        for (&i, v) in p.at.iter().zip(&self.points).step_by(nth) {
             let c = &p.data[(i + shift) as usize..][..3];
             let d = [0, 1, 2].map(|k| f32::from(c[k]) - v.art[k]);
             sum += ((d[0] * d[0] + d[1] * d[1] + d[2] * d[2]) * v.part * v.part).min(3.0 * MOST * MOST);
@@ -411,6 +416,55 @@ impl Look {
         Fit { at: (f64::from(cx + x) + 0.5 + fx, f64::from(cy + y) + 0.5 + fy), off: f64::from(off).sqrt(), held: f64::from(held), shift: [0.0; 3] }
     }
 
+    /// How far off the art is at the best other place close by, 7 to RIVAL pixels from `at`: a whole search takes places
+    /// this close for one, yet under fog a stretch of coast or a row of houses can fit as well a few metres on.
+    fn rival(&self, art: &Mat, at: P2) -> f64 {
+        self.rival_under(art, at, None)
+    }
+
+    /// As `rival`, when all that is asked is whether one is off by less than `under`: looked for with fewer points, and
+    /// one far above it is not followed downhill. Half the work, for every fourth look while following.
+    fn rival_under(&self, art: &Mat, at: P2, under: Option<f32>) -> f64 {
+        let (nth, kept) = if under.is_some() { (6, 12) } else { (3, 8) };
+        let (cx, cy) = ((at.0 - 0.5).round() as i32, (at.1 - 0.5).round() as i32);
+        let patch = &self.patch(art, (cx, cy), RIVAL);
+        let mut rough: Vec<(f32, i32, i32)> = (-RIVAL..=RIVAL).step_by(3).flat_map(|y| (-RIVAL..=RIVAL).step_by(3).map(move |x| (x, y)))
+            .filter(|(x, y)| (49..=RIVAL * RIVAL).contains(&(x * x + y * y))).map(|(x, y)| (self.roughly(patch, x, y, nth), x, y)).collect();
+        rough.sort_by(|a, b| a.0.total_cmp(&b.0));
+        // the few best of them closely, each downhill as far as it stays away
+        let mut least = f32::MAX;
+        for &(_, x, y) in rough.iter().take(kept) {
+            let mut best = (self.off(patch, x, y), x, y);
+            let far = under.is_some_and(|u| best.0.sqrt() > u * 1.5);
+            for _ in 0..if far { 0 } else { 4 } {
+                let (b, bx, by) = best;
+                for (dx, dy) in [(0, -1), (-1, 0), (1, 0), (0, 1)] {
+                    let (x, y) = (bx + dx, by + dy);
+                    if x * x + y * y >= 49 && x.abs() <= RIVAL && y.abs() <= RIVAL {
+                        let s = self.off(patch, x, y);
+                        if s < best.0 {
+                            best = (s, x, y);
+                        }
+                    }
+                }
+                if best.0 >= b {
+                    break;
+                }
+            }
+            least = least.min(best.0);
+            if under.is_some_and(|u| least.sqrt() < u) {
+                break;
+            }
+        }
+        least.sqrt().into()
+    }
+
+    /// No other place close by fits as well as this one (`rival`, FOUND).
+    pub fn alone(&self, art: &Mat, fit: &Fit) -> bool {
+        let least = fit.off * FOUND.1;
+        self.rival_under(art, fit.at, Some(least as f32)) >= least
+    }
+
     /// The same seen on a screen whose colours are off by this much (`shift`).
     fn shifted(&self, by: [f32; 3]) -> Look {
         let points = self.points.iter().map(|p| Point { art: [0, 1, 2].map(|c| p.art[c] - by[c]), ..*p }).collect();
@@ -456,6 +510,9 @@ impl Tone {
     }
 }
 
+/// How far a rival close by is looked for (`rival`), in art pixels: as far as a whole search takes for one place.
+const RIVAL: i32 = 30;
+
 /// While following, a place is worth this much less a pixel away from where the player is expected: on bare ground,
 /// where everything looks alike, the map then keeps still instead of jumping about.
 const HOLD: f32 = 0.03;
@@ -480,6 +537,11 @@ pub struct Fit {
 }
 
 impl Fit {
+    /// The ground pins the place down (HOLDS).
+    pub fn holds(&self) -> bool {
+        self.held >= HOLDS.0 + HOLDS.1 * (self.off - 2.0).max(0.0)
+    }
+
     /// Still the player's place.
     pub fn followed(&self) -> bool {
         self.off <= FOLLOWED
@@ -488,11 +550,16 @@ impl Fit {
 
 /// Followed while the art is no further off than this: half the minimap may be covered (fog over land not yet explored).
 pub const FOLLOWED: f64 = 8.5;
-/// A place found by a whole search is taken when the art is no further off than this, and the next best place further by
-/// this many times and levels.
-const FOUND: (f64, f64, f64) = (8.5, 1.42, 1.1);
+/// A place found by a whole search is taken when the art is no further off than this, the next best place further by this
+/// many times, and the place holds (HOLDS) by this many times what it must.
+const FOUND: (f64, f64, f64) = (8.5, 1.06, 1.0);
 /// ...or by this much, when two searches a little way apart agree (Found::again).
-const LIKELY: (f64, f64, f64) = (9.0, 1.15, 0.4);
+const LIKELY: (f64, f64, f64) = (9.0, 1.06, 0.6);
+/// A place holds when the art is further off a few pixels away (Fit::held) by this much, and this much more for each
+/// level it is off beyond 2. This is what tells a right place from a wrong one: of 8,400 minimaps looked for on the three
+/// worlds (2,400 of them another world's; measure.rs `margins`, 20 Dec 2026) every wrong place held by 0.16 at most, by
+/// 0.04 where the art was off by less than 5; the right ones hold by 1 to 4, by less only along a single straight edge.
+const HOLDS: (f64, f64) = (0.2, 0.03);
 
 /// The small copy for a whole search is this many times smaller.
 const QUARTER: usize = 4;
@@ -538,8 +605,11 @@ impl Grid {
         out
     }
 
+    /// (A look is a few rows of the grid: the empty ones stay empty.)
     fn forward(&self, mut a: Vec<Complex32>) -> Vec<Complex32> {
-        self.rows[0].process(&mut a);
+        for row in a.chunks_exact_mut(self.w).filter(|r| r.iter().any(|v| v.re != 0.0 || v.im != 0.0)) {
+            self.rows[0].process(row);
+        }
         let mut t = Grid::over(&a, self.w, self.h);
         self.columns[0].process(&mut t);
         t
@@ -585,12 +655,14 @@ pub struct Found {
     pub off: f64,
     pub next: f64,
     /// As Fit's.
+    pub held: f64,
+    /// As Fit's.
     pub shift: [f32; 3],
 }
 
 impl Found {
-    fn over(&self, (off, times, more): (f64, f64, f64)) -> bool {
-        self.off <= off && self.next >= self.off * times && self.next >= self.off + more
+    fn over(&self, (off, times, holds): (f64, f64, f64)) -> bool {
+        self.off <= off && self.next >= self.off * times && self.held >= holds * (HOLDS.0 + HOLDS.1 * (self.off - 2.0).max(0.0))
     }
 
     pub fn sure(&self) -> bool {
@@ -609,53 +681,102 @@ impl Found {
 const APART: f64 = 10.0;
 pub const FASTEST: f64 = 60.0;
 
-/// Over the whole map: the places that fit best, the best first (`look` from Look::whole).
-pub fn places(look: &Look, art: &Mat, small: &Small) -> Vec<Fit> {
-    let g = &small.grid;
-    if look.quarter.len() < 60 || !look.useful() {
-        return vec![];
-    }
-    // off(place) = sum of part² (seen - art - shift)², the shift of the colours free but dear: what is needed of the art
-    // at every place are sums of it under the look's points, which are correlations
-    let (mut a, mut b, mut m) = (vec![Complex32::default(); g.w * g.h], vec![Complex32::default(); g.w * g.h], vec![Complex32::default(); g.w * g.h]);
-    let (mut n, mut sum, mut power) = (0.0f32, [0.0f32; 3], 0.0f32);
-    for p in &look.quarter {
-        let w = p.part * p.part;
-        let v = p.art.map(|v| (v - MIDDLE) / SCALE);
-        let i = p.y.rem_euclid(g.h as i32) as usize * g.w + p.x.rem_euclid(g.w as i32) as usize;
-        a[i] = Complex32::new(v[0], v[1]) * w;
-        // red with red, and the squares with the points alone
-        b[i] = Complex32::new(v[2], -0.5) * w;
-        m[i] = Complex32::new(w, 0.0);
-        n += w;
-        (0..3).for_each(|c| sum[c] += w * v[c]);
-        power += w * v.iter().map(|v| v * v).sum::<f32>();
-    }
-    let (a, b, m) = (g.forward(a), g.forward(b), g.forward(m));
-    let k = 1.0 / (g.w * g.h) as f32;
-    let cross = g.back(small.bg.iter().zip(&a).zip(small.rs.iter().zip(&b)).map(|((x, a), (y, b))| (x * a.conj() + y * b.conj()) * k).collect());
-    let bg = g.back(small.bg.iter().zip(&m).map(|(x, m)| x * m.conj() * k).collect());
-    let r = g.back(small.rs.iter().zip(&m).map(|(x, m)| x * m.conj() * k).collect());
-    let mut off = vec![0.0f32; small.w * small.h];
-    for y in 0..small.h {
-        for x in 0..small.w {
-            let i = (y + PAD) * g.w + x + PAD;
-            let by = [bg[i].re, bg[i].im, r[i].re];
-            let shifted = (0..3).map(|c| (sum[c] - by[c]).powi(2)).sum::<f32>() / n;
-            off[y * small.w + x] = power - 2.0 * cross[i].re - shifted * SHIFTED;
+/// A whole search's sums over the art for some of the look's points, at every place of the small copy.
+struct Sums {
+    /// Each place's sum of part² (seen - art)², in the small copy's own units.
+    plain: Vec<f32>,
+    /// The art's colours summed under the points, and the points' own.
+    by: Vec<[f32; 3]>,
+    sum: [f32; 3],
+    n: f32,
+    count: usize,
+}
+
+impl Sums {
+    /// off(place) = sum of part² (seen - art - shift)², the shift of the colours free but dear: what is needed of the art
+    /// at every place are sums of it under the look's points, which are correlations.
+    fn new(points: &mut dyn Iterator<Item = &Point>, small: &Small, shifts: bool) -> Sums {
+        let g = &small.grid;
+        let size = g.w * g.h;
+        let (mut a, mut b, mut m) = (vec![Complex32::default(); size], vec![Complex32::default(); size], vec![Complex32::default(); size]);
+        let (mut n, mut sum, mut power, mut count) = (0.0f32, [0.0f32; 3], 0.0f32, 0);
+        for p in points {
+            let w = p.part * p.part;
+            let v = p.art.map(|v| (v - MIDDLE) / SCALE);
+            let i = p.y.rem_euclid(g.h as i32) as usize * g.w + p.x.rem_euclid(g.w as i32) as usize;
+            a[i] = Complex32::new(v[0], v[1]) * w;
+            // red with red, and the squares with the points alone
+            b[i] = Complex32::new(v[2], -0.5) * w;
+            m[i] = Complex32::new(w, 0.0);
+            n += w;
+            count += 1;
+            (0..3).for_each(|c| sum[c] += w * v[c]);
+            power += w * v.iter().map(|v| v * v).sum::<f32>();
         }
+        let (a, b) = (g.forward(a), g.forward(b));
+        let k = 1.0 / size as f32;
+        let cross = g.back(small.bg.iter().zip(&a).zip(small.rs.iter().zip(&b)).map(|((x, a), (y, b))| (x * a.conj() + y * b.conj()) * k).collect());
+        let at = |o: usize| (o / small.w + PAD) * g.w + o % small.w + PAD;
+        let plain = (0..small.w * small.h).map(|o| power - 2.0 * cross[at(o)].re).collect();
+        // the sums for a shift cost as much again: left out where it is not forgiven
+        let by = if shifts {
+            let m = g.forward(m);
+            let bg = g.back(small.bg.iter().zip(&m).map(|(x, m)| x * m.conj() * k).collect());
+            let r = g.back(small.rs.iter().zip(&m).map(|(x, m)| x * m.conj() * k).collect());
+            (0..small.w * small.h).map(|o| { let i = at(o); [bg[i].re, bg[i].im, r[i].re] }).collect()
+        } else {
+            vec![]
+        };
+        Sums { plain, by, sum, n, count }
     }
-    let mut out: Vec<Fit> = vec![];
+
+    /// How far off each place is, a shift of all the colours forgiven by `forgiven` of it.
+    fn off(&self, forgiven: f32) -> Vec<f32> {
+        self.plain.iter().zip(&self.by).map(|(p, by)| p - (0..3).map(|c| (self.sum[c] - by[c]).powi(2)).sum::<f32>() / self.n.max(1e-6) * forgiven).collect()
+    }
+}
+
+/// The places of the small copy that fit best: with the minimap as one, or (`sliced`) in PARTS slices like a cake's, a
+/// slice off by CAPPED at most. Fog or a quest's circle over some of it then spoils those slices alone; as one, the right
+/// place can be worse than a wrong one.
+fn spots(look: &Look, small: &Small, sliced: bool) -> Vec<P2> {
+    let mut off = if sliced {
+        let mut all = vec![0.0f32; small.w * small.h];
+        for part in 0..PARTS {
+            let s = Sums::new(&mut look.quarter.iter().filter(|p| {
+                let way = f64::from(p.x).atan2(f64::from(p.y)).to_degrees().rem_euclid(360.0);
+                (way / (360.0 / PARTS as f64)) as usize % PARTS == part
+            }), small, false);
+            if s.count < 8 {
+                continue;
+            }
+            let most = CAPPED * CAPPED * 3.0 * s.count as f32 / (SCALE * SCALE);
+            all.iter_mut().zip(&s.plain).for_each(|(a, o)| *a += o.min(most));
+        }
+        all
+    } else {
+        Sums::new(&mut look.quarter.iter(), small, true).off(SHIFTED)
+    };
+    let mut out = vec![];
     for _ in 0..KEPT {
         let Some((i, _)) = off.iter().enumerate().filter(|v| *v.1 < f32::MAX).min_by(|a, b| a.1.total_cmp(b.1)) else { break };
         let (x, y) = (i % small.w, i / small.w);
         let q = QUARTER as f64;
-        out.push(look.around(art, ((x as f64 + 0.5) * q, (y as f64 + 0.5) * q), 5));
+        out.push(((x as f64 + 0.5) * q, (y as f64 + 0.5) * q));
         // the next one from another part of the map
         for y in y.saturating_sub(5)..(y + 6).min(small.h) {
             off[y * small.w + x.saturating_sub(5)..y * small.w + (x + 6).min(small.w)].fill(f32::MAX);
         }
     }
+    out
+}
+
+/// Over the whole map: the places that fit best, the best first (`look` from Look::whole). `sliced`: see `spots`.
+pub fn places(look: &Look, art: &Mat, small: &Small, sliced: bool) -> Vec<Fit> {
+    if look.quarter.len() < 60 || !look.useful() {
+        return vec![];
+    }
+    let mut out: Vec<Fit> = spots(look, small, sliced).into_iter().map(|at| look.around(art, at, 5)).collect();
     // nothing fits: the screen or the capture may change the colours; each place is given the shift it would need
     if out.iter().all(|f| f.off > UNFIT) {
         for f in &mut out {
@@ -679,13 +800,28 @@ const MOST_SHIFT: f32 = 45.0;
 const KEPT: usize = 24;
 /// How much of a shift of all the colours (Tone off) is forgiven.
 const SHIFTED: f32 = 0.5;
+/// The slices a whole search takes the minimap in, and how far off a slice counts at most (grey levels).
+const PARTS: usize = 6;
+const CAPPED: f32 = 8.0;
 
 /// Over the whole map: the best place and how it stands against the others.
 pub fn search(look: &Look, art: &Mat, small: &Small) -> Option<Found> {
-    let all = places(look, art, small);
-    let best = all.first()?;
-    let next = all.iter().find(|s| (s.at.0 - best.at.0).hypot(s.at.1 - best.at.1) > 24.0);
-    Some(Found { at: best.at, off: best.off, shift: best.shift, next: next.map_or(f64::from(MOST), |n| n.off) })
+    let found = |all: &[Fit]| {
+        let best = all.first()?;
+        let next = all.iter().find(|s| (s.at.0 - best.at.0).hypot(s.at.1 - best.at.1) > 24.0);
+        Some(Found { at: best.at, off: best.off, held: best.held, shift: best.shift, next: next.map_or(f64::from(MOST), |n| n.off) })
+    };
+    // what is sure so far must also be the one place of its kind close by
+    let alone = |f: Found| if f.sure() { Found { next: f.next.min(look.shifted(f.shift).rival(art, f.at)), ..f } } else { f };
+    let mut all = places(look, art, small, false);
+    let first = alone(found(&all)?);
+    if first.sure() {
+        return Some(first);
+    }
+    // not sure: something may lie over part of the minimap, and the right place not be among these at all
+    all.extend(places(look, art, small, true));
+    all.sort_by(|a, b| a.off.total_cmp(&b.off));
+    found(&all).map(alone)
 }
 
 /// The cone's shape, for drawing minimaps as the game does (measure.rs): how white it is there.
@@ -696,11 +832,11 @@ pub fn cone_white(d: f64, off: f64) -> f64 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// A made-up world: soft hills of colour, no two places alike.
-    fn world() -> Mat {
+    pub(crate) fn world() -> Mat {
         let (w, h) = (900usize, 700usize);
         // values at the corners of a grid, the same each time, with soft ground between
         let corner = |x: i64, y: i64, k: i64| f64::from((((x * 73_856_093) ^ (y * 19_349_663) ^ (k * 83_492_791)).wrapping_mul(2_654_435_761) >> 13) as u8) / 127.5 - 1.0;
@@ -717,7 +853,7 @@ mod tests {
     }
 
     /// The minimap the game would draw of it at a place, with the camera's cone.
-    fn minimap(art: &Mat, at: P2, ui: f64, tone: &Tone, cone: f64) -> Mat {
+    pub(crate) fn minimap(art: &Mat, at: P2, ui: f64, tone: &Tone, cone: f64) -> Mat {
         let side = (210.0 * ui) as usize;
         let half = side as f64 / 2.0;
         let mut m = Mat::new(side, side, 3);
@@ -788,10 +924,63 @@ mod tests {
     /// Two searches agree only when the player went from one place to the other.
     #[test]
     fn two_unsure_searches_agree_a_little_way_apart() {
-        let f = |x: f64, next: f64| Found { at: (x, 100.0), off: 3.0, next, shift: [0.0; 3] };
+        // neither holds enough to be sure by itself
+        let f = |x: f64, next: f64| Found { at: (x, 100.0), off: 3.0, next, held: 0.18, shift: [0.0; 3] };
         assert!(!f(100.0, 3.6).sure() && f(125.0, 3.6).again(&f(100.0, 3.6), 0.6));
-        // standing still it is the same picture once more; too far, another look-alike; hardly better than the next, nothing
-        assert!(!f(103.0, 3.6).again(&f(100.0, 3.6), 0.6) && !f(300.0, 3.6).again(&f(100.0, 3.6), 0.6) && !f(125.0, 3.2).again(&f(100.0, 3.6), 0.6));
+        // standing still it is the same picture once more; too far, another look-alike; no better than the next, nothing
+        assert!(!f(103.0, 3.6).again(&f(100.0, 3.6), 0.6) && !f(300.0, 3.6).again(&f(100.0, 3.6), 0.6) && !f(125.0, 3.1).again(&f(100.0, 3.6), 0.6));
+    }
+
+    /// What makes a search sure: the place holds, the more the further off the art is, and no other fits as well.
+    #[test]
+    fn a_place_is_sure_when_it_holds_and_stands_alone() {
+        let f = |off: f64, next: f64, held: f64| Found { at: (0.0, 0.0), off, next, held, shift: [0.0; 3] };
+        assert!(f(3.0, 6.0, 1.5).sure() && f(3.0, 3.3, 0.3).sure() && f(7.0, 7.6, 0.4).sure());
+        // a wrong place fits as well a few pixels on (measured: it holds by 0.16 at most), whatever the next best one
+        assert!(!f(3.0, 6.0, 0.16).sure() && !f(7.0, 9.0, 0.3).sure());
+        // another place as good, or nothing like the minimap at all
+        assert!(!f(3.0, 3.1, 1.5).sure() && !f(9.0, 12.0, 2.0).sure());
+    }
+
+    /// Fog over land not yet explored, a quest's circle: the place under what is left of the minimap is found.
+    #[test]
+    fn a_place_is_found_with_a_third_of_the_minimap_covered() {
+        let art = world();
+        let (small, tone) = (Small::new(&art), Tone::default());
+        for (ui, cone, at) in [(1.0, 200.0, (412.0, 305.0)), (2.0, 20.0, (233.0, 471.0)), (4.0 / 3.0, 300.0, (640.0, 180.0))] {
+            let mut mm = minimap(&art, at, ui, &tone, cone);
+            let side = mm.w;
+            for (i, p) in mm.data.chunks_exact_mut(3).enumerate() {
+                let (x, y) = ((i % side) as f64 / side as f64, (i / side) as f64 / side as f64);
+                if x + y > 1.25 {
+                    // fog
+                    p.copy_from_slice(&[150, 140, 132]);
+                } else if (x - 0.3).hypot(y - 0.35) < 0.18 {
+                    // a tint
+                    p.iter_mut().zip([230.0, 170.0, 60.0]).for_each(|(v, c)| *v = (f32::from(*v) * 0.7 + c * 0.3) as u8);
+                }
+            }
+            let found = search(&Look::whole(&mm, ui, DRAWN, camera(&mm, None), &tone), &art, &small).unwrap();
+            assert!(found.sure() && near(found.at, at), "{ui}: {found:?}");
+        }
+    }
+
+    /// Ground that repeats a few metres on (a row of houses, a fence): fits there as well, so it is not sure.
+    #[test]
+    fn a_place_with_its_like_close_by_is_not_sure() {
+        let mut art = world();
+        let w = art.w;
+        // stripes every 18 pixels over nearly all of the hills
+        for (i, p) in art.data.chunks_exact_mut(3).enumerate() {
+            let stripe = 100.0 + 55.0 * ((i % w) as f64 * std::f64::consts::TAU / 18.0).sin();
+            p.iter_mut().for_each(|v| *v = (stripe * 0.94 + f64::from(*v) * 0.06) as u8);
+        }
+        let (small, tone) = (Small::new(&art), Tone::default());
+        let mm = minimap(&art, (412.0, 305.0), 2.0, &tone, 80.0);
+        let look = Look::whole(&mm, 2.0, DRAWN, Some(80.0), &tone);
+        let here = look.around(&art, (412.0, 305.0), 4);
+        assert!(look.rival(&art, here.at) < here.off * 1.06, "{here:?} {}", look.rival(&art, here.at));
+        assert!(!search(&look, &art, &small).unwrap().sure());
     }
 
     /// By hand, what it costs: `cargo test --release -- --ignored --nocapture cost`.
@@ -812,6 +1001,10 @@ mod tests {
             let look_us = time(&mut || { std::hint::black_box(Look::new(&mm, ui, DRAWN, Some(40.0), &tone)); });
             let look = Look::new(&mm, ui, DRAWN, Some(40.0), &tone);
             let place_us = time(&mut || { std::hint::black_box(look.expected(&art, (413.0, 303.0), 14)); });
+            let rival_us = time(&mut || { std::hint::black_box(look.rival(&art, (412.0, 305.0))); });
+            let here = look.around(&art, (412.0, 305.0), 4);
+            let alone_us = time(&mut || { std::hint::black_box(look.alone(&art, &here)); });
+            println!("ui {ui}: a rival {rival_us} us, alone {alone_us} us");
             let t = std::time::Instant::now();
             std::hint::black_box(search(&Look::whole(&mm, ui, DRAWN, Some(40.0), &tone), &art, &small));
             println!("ui {ui}: the camera {camera_us} us, a look {look_us} us, {} points, a place {place_us} us; this small world {} ms", look.points.len(), t.elapsed().as_millis());

@@ -645,6 +645,7 @@ dependencies = [
  "alogs-capture",
  "alogs-gamedata",
  "alogs-gamelog",
+ "alogs-pyval",
  "alogs-sanctum",
  "image",
  "rustfft",
