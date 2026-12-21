@@ -1,0 +1,519 @@
+//! The world's pins as the game installed on this PC places them, laid over the website's lists.
+//!
+//! The game's own rows say where each thing is, whether it is still there and, for its map marks, what it is called;
+//! the website's lists say how the site files it: its legend item, its icon and the ids on the player's checklist on
+//! aniilogs.app. Every site pin is tied to the game row it was made from (by that row's id, by the coordinate key the
+//! site made from its place, else the nearest one of the same sort within 2 m), each sort of row goes to the site kind
+//! most of its rows went to, and then:
+//! - a site pin whose row is there: kept as it is (its ids too), at the row's place;
+//! - a row of such a sort the site doesn't have (new in the game): a pin like its sort's others, its key made the way
+//!   the site makes it;
+//! - a site pin of a kind read live whose row is gone: left out.
+//!
+//! Kinds the game's rows can't say (seasonal Prismana, field-boss rewards, the site's area pins) stay as the site has
+//! them.
+
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use crate::world::Region;
+
+/// The site's kinds read from the game's rows.
+pub const LIVE: [&str; 12] = ["treasure_chest", "lumin_amber", "lumin_marking", "lumin_event", "teleport", "misc", "underground_entrance", "elite_egg", "alpha_egg",
+    "collect_item", "physical_reward_source", "aniimo_spawn"];
+/// Of those, the ones named on the map by the game's mark (its title).
+const MARKS: [&str; 5] = ["lumin_marking", "lumin_event", "teleport", "misc", "underground_entrance"];
+/// Metres: a site pin and a game row this near are the same thing.
+const NEAR: f64 = 2.0;
+
+/// A thing of the game's: `[source, id, sort, x, z, height, name, sandbox]`, source "m" a map mark (sort its markConfigId) or
+/// the entity's subType (sort its idInType); x and z the game's metres.
+pub fn read_scene(pm: &mut alogs_gamedata::pmdata::PmData, text: Option<&alogs_gamedata::gamedata::GameText>, scene: i64) -> Vec<Value> {
+    use alogs_pyval::Value as V;
+    let int = |v: &V| v.as_i64().or_else(|| v.as_str()?.trim().parse().ok());
+    let num = |v: &V, i: i64| v.as_dict().and_then(|d| d.get(&V::Int(i))).and_then(V::as_f64);
+    let say = |v: &V| -> String {
+        let (Some(t), Some(id)) = (text, int(v)) else { return String::new() };
+        let s = t.en(&V::Int(id)).unwrap_or_default();
+        plain(&s)
+    };
+    let round = |v: f64| (v * 100.0).round() / 100.0;
+    let mut out = Vec::new();
+    // what an entity of a sort is called: its chest's or gatherable's name
+    let names = |table: &str, pm: &mut alogs_gamedata::pmdata::PmData| -> HashMap<i64, i64> {
+        pm.table(table).ok().and_then(|t| t.as_dict().map(|d| d.iter().filter_map(|(k, v)| Some((int(k)?, int(v.get("name"))?))).collect())).unwrap_or_default()
+    };
+    let chest_names = names("chest_data", pm);
+    let collect_names = names("collect_item_data", pm);
+    if let Ok(marks) = pm.table(&format!("Scene.{scene}.scene_mark_point_data")) {
+        for (k, m) in marks.as_dict().into_iter().flat_map(|d| d.iter()) {
+            let p = m.get("markPosition");
+            let (Some(id), Some(x), Some(h), Some(z)) = (int(k), num(p, 1), num(p, 2), num(p, 3)) else { continue };
+            let mut name = say(m.get("infoTitle"));
+            if name.is_empty() {
+                name = say(m.get("infoTitleNot"));
+            }
+            out.push(json!(["m", id, int(m.get("markConfigId")).unwrap_or(0), round(x), round(z), round(h), name, int(m.get("sandboxId")).unwrap_or(0)]));
+        }
+    }
+    if let Ok(ents) = pm.table(&format!("Scene.{scene}.scene_entity_data")) {
+        for (k, e) in ents.as_dict().into_iter().flat_map(|d| d.iter()) {
+            let Some(sub) = e.get("subType").as_str().filter(|s| ["Chest", "CollectItem", "Puppet", "EnvObject"].contains(s)) else { continue };
+            let p = e.get("position");
+            let (Some(id), Some(x), Some(h), Some(z)) = (int(k), num(p, 1), num(p, 2), num(p, 3)) else { continue };
+            let sort = int(e.get("idInType")).unwrap_or(0);
+            let name = match sub {
+                "Chest" => chest_names.get(&sort).map(|n| say(&V::Int(*n))).unwrap_or_default(),
+                "CollectItem" => collect_names.get(&sort).map(|n| say(&V::Int(*n))).unwrap_or_default(),
+                _ => String::new(),
+            };
+            out.push(json!([sub, id, sort, round(x), round(z), round(h), name, int(e.get("sandboxId")).unwrap_or(0)]));
+        }
+    }
+    out
+}
+
+/// The game's text without its style tags.
+fn plain(s: &str) -> String {
+    let mut out = String::new();
+    let mut tag = false;
+    for c in s.chars() {
+        match c {
+            '<' => tag = true,
+            '>' if tag => tag = false,
+            _ if !tag => out.push(c),
+            _ => {}
+        }
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+#[derive(Clone, Debug)]
+struct Thing {
+    src: String,
+    id: i64,
+    sort: i64,
+    x: f64,
+    z: f64,
+    h: f64,
+    name: String,
+    /// The game's sandbox it belongs to: a Lumin puzzle and the Amber it gives share one.
+    sandbox: i64,
+}
+
+impl Thing {
+    fn of(v: &Value) -> Option<Thing> {
+        Some(Thing { src: v[0].as_str()?.to_string(), id: v[1].as_i64()?, sort: v[2].as_i64()?, x: v[3].as_f64()?, z: v[4].as_f64()?, h: v[5].as_f64()?, name: v[6].as_str().unwrap_or("").to_string(), sandbox: v[7].as_i64().unwrap_or(0) })
+    }
+
+    fn mark(&self) -> bool {
+        self.src == "m"
+    }
+}
+
+/// How the site writes a place in a coordinate key (its builder's `CURRENT_` keys): "N" for below zero, two decimals.
+fn current(v: f64) -> String {
+    let s = format!("{:.2}", v.abs()).replace('.', "_");
+    if v < 0.0 { format!("N{s}") } else { s }
+}
+
+/// The padded one (its overworld rewards): N or P, four digits, two decimals.
+fn padded(v: f64) -> String {
+    let a = format!("{:07.2}", v.abs()).replace('.', "_");
+    format!("{}{a}", if v < 0.0 { 'N' } else { 'P' })
+}
+
+/// Its `MAPCOORDINATE_` keys: whole metres, half away from zero, four digits.
+fn whole(v: f64) -> String {
+    let r = if v >= 0.0 { (v + 0.5).floor() } else { (v - 0.5).ceil() } as i64;
+    if r < 0 { format!("-{:04}", -r) } else { format!("{r:04}") }
+}
+
+/// A key for a thing at (x, z), written as `like` is (the site's key of another of its sort): `off` is added to the
+/// game's metres first (Whisperwake's map frame, which some of the site's keys use).
+fn key_like(like: &str, scene: &str, t: &Thing, off: (f64, f64)) -> String {
+    let (x, z) = (t.x + off.0, t.z + off.1);
+    if like.starts_with("MAPCOORDINATE_") {
+        format!("MAPCOORDINATE_{}_{}", whole(x), whole(z))
+    } else if like.starts_with("ENTITY_") {
+        format!("ENTITY_{scene}_{}", t.id)
+    } else if like.starts_with("CURRENT_") && (like.contains("_P") || like.starts_with("CURRENT_N0") || like.starts_with("CURRENT_P")) {
+        format!("CURRENT_{}_{}", padded(x), padded(z))
+    } else {
+        format!("CURRENT_{}_{}", current(x), current(z))
+    }
+}
+
+/// The frames the site writes a scene's places in: the game's metres, and for Whisperwake also its map's (game x +
+/// 2048, game z - 2048; the site's lumin-routes.js says so).
+fn frames(scene: &str) -> &'static [(f64, f64)] {
+    if scene == "3003" { &[(0.0, 0.0), (2048.0, -2048.0)] } else { &[(0.0, 0.0)] }
+}
+
+/// How a site pin's key would be written from a thing, in each of the site's ways.
+fn keys_of(scene: &str, t: &Thing) -> Vec<String> {
+    let mut out = Vec::new();
+    for &off in frames(scene) {
+        for like in ["CURRENT_1", "CURRENT_P", "MAPCOORDINATE_", "ENTITY_"] {
+            out.push(key_like(like, scene, t, off));
+        }
+    }
+    out
+}
+
+/// Where a kind's things come from: the game's map marks ("m"), or its entities of a subType.
+fn sources(kind: &str) -> &'static [&'static str] {
+    match kind {
+        "treasure_chest" | "elite_egg" | "alpha_egg" => &["Chest"],
+        // an Amber's chest, or a map mark of its own where the chest isn't
+        "lumin_amber" => &["Chest", "m"],
+        "collect_item" => &["CollectItem"],
+        "physical_reward_source" => &["EnvObject"],
+        "aniimo_spawn" => &["Puppet"],
+        _ => &["m"],
+    }
+}
+
+/// Per site kind: what was found, for the by-hand comparison.
+#[derive(Default, Debug, Clone)]
+pub struct Tally {
+    pub site: usize,
+    pub live: usize,
+    /// Site pins tied to a game row: by its id, by its key, by the nearest within 2 m.
+    pub by_id: usize,
+    pub by_key: usize,
+    pub by_near: usize,
+    /// Of those tied, how many lie more than 2 m from where the site has them (moved in the game).
+    pub moved: usize,
+    /// Tied, and the key the site gave is the one its row's place makes now.
+    pub same_key: usize,
+    /// Tied, and its name is the game's.
+    pub same_name: usize,
+    /// Site pins with no row (gone from the game): left out.
+    pub missing: usize,
+    /// Rows of the kind the site lacks: newer than the site's list (added), or older (the site's choice: not added).
+    pub added: usize,
+    pub older: usize,
+    /// More than a fifth of the site's pins of the kind have no row: the game's data isn't read right (a reader that
+    /// can't make sense of a table, a changed format), so the kind is left as the site has it.
+    pub kept_site: bool,
+    pub missing_list: Vec<String>,
+    pub added_list: Vec<String>,
+    pub older_list: Vec<String>,
+}
+
+/// The site's pins for `region` with the kinds in LIVE read from the game's `things` (that scene's), on art `w` x `h`.
+/// The site's data is changed in place; the tally says, kind by kind, how the two compared.
+///
+/// The site leaves some of the game's rows out on purpose, by rules of its own (an NPC's Aniimo, a quest's chest, the
+/// same mark three times...). `left_out`: the rows it lacked when this list was first laid over the game (`row_id`);
+/// a row the site lacks that isn't one of them came with a later game update, and is added. None: this is that first
+/// time, and only rows newer than every one the list knows are added (the game hands out its ids in blocks that grow,
+/// so one above them all came after the list; one in an older block can't be told from the site's choice). Returned: the tally; the rows this list lacks now; and Lumin puzzles and Ambers that are
+/// one find (`amber:` completion ids, both ways), for the pins added here: the site's own list (lumin-routes.js) has
+/// the others, and an added puzzle and an added Amber in one sandbox of the game's are one.
+pub fn merge(data: &mut Value, things: &[Value], region: &Region, w: f64, h: f64, left_out: Option<&HashSet<String>>) -> Merged {
+    let things: Vec<Thing> = things.iter().filter_map(Thing::of).collect();
+    let scene = region.scene.to_string();
+    let metre = region.metre;
+    let at = |t: &Thing| { let (x, y) = region.to_art((t.x, t.z)); (x / w, y / h) };
+    let spawns: Vec<Value> = data["spawns"].as_array().cloned().unwrap_or_default();
+    let place = |s: &Value| -> Option<(f64, f64)> { Some((s["normalized"]["x"].as_f64()? * w, s["normalized"]["y"].as_f64()? * h)) };
+    // the things by id and by key, and on a grid of 8 m for the nearest
+    let mut by_id: HashMap<i64, Vec<usize>> = HashMap::new();
+    let mut by_key: HashMap<String, Vec<usize>> = HashMap::new();
+    let cell = 8.0;
+    let mut grid: HashMap<(i64, i64), Vec<usize>> = HashMap::new();
+    for (i, t) in things.iter().enumerate() {
+        by_id.entry(t.id).or_default().push(i);
+        for k in keys_of(&scene, t) {
+            by_key.entry(k).or_default().push(i);
+        }
+        grid.entry(((t.x / cell).floor() as i64, (t.z / cell).floor() as i64)).or_default().push(i);
+    }
+    let live_kind = |s: &Value| -> Option<String> {
+        let t = s["marker_type"].as_str()?;
+        if !LIVE.contains(&t) || s["scene_id"].as_str().is_some_and(|sc| sc != scene) {
+            return None;
+        }
+        // Aniimo: those the site places by their entity only (its seasonal and boss ones are its own)
+        if t == "aniimo_spawn" && !s["coordinate_key"].as_str().is_some_and(|k| k.starts_with("ENTITY_")) {
+            return None;
+        }
+        Some(t.to_string())
+    };
+    // 1. each site pin of a live kind tied to its thing: by id, by key, by the nearest; of its kind's sources only
+    let mut tie: Vec<Option<(usize, u8)>> = vec![None; spawns.len()];
+    let mut used: HashSet<usize> = HashSet::new();
+    for pass in 0..3u8 {
+        for (n, s) in spawns.iter().enumerate() {
+            let Some(kind) = live_kind(s) else { continue };
+            if tie[n].is_some() {
+                continue;
+            }
+            let from = sources(&kind);
+            let fits = |i: &usize| !used.contains(i) && from.contains(&things[*i].src.as_str());
+            // the first source of the kind first
+            let first = |l: &[usize]| -> Option<usize> {
+                let free: Vec<usize> = l.iter().copied().filter(fits).collect();
+                from.iter().find_map(|src| free.iter().copied().find(|&i| things[i].src == *src))
+            };
+            let found = match pass {
+                0 => {
+                    let rid = s["source_record_id"].as_str().map(str::to_string).or_else(|| s["source_record_id"].as_i64().map(|i| i.to_string()))
+                        .or_else(|| s["coordinate_key"].as_str().and_then(|k| k.strip_prefix(&format!("ENTITY_{scene}_"))).map(str::to_string));
+                    rid.and_then(|r| r.parse::<i64>().ok()).and_then(|id| by_id.get(&id)).and_then(|l| first(l))
+                }
+                1 => s["coordinate_key"].as_str().and_then(|k| by_key.get(k)).and_then(|l| first(l)),
+                _ => {
+                    let Some((px, py)) = place(s) else { continue };
+                    let (gx, gz) = region.to_game((px, py));
+                    let (cx, cz) = ((gx / cell).floor() as i64, (gz / cell).floor() as i64);
+                    let mut best: Option<(usize, f64, usize)> = None;
+                    for dx in -1..=1 {
+                        for dz in -1..=1 {
+                            for &i in grid.get(&(cx + dx, cz + dz)).into_iter().flatten().filter(|i| fits(i)) {
+                                let t = &things[i];
+                                let d = (t.x - gx).hypot(t.z - gz);
+                                let rank = from.iter().position(|s| *s == t.src).unwrap_or(9);
+                                if d <= NEAR && best.is_none_or(|(br, bd, _)| (rank, d) < (br, bd)) {
+                                    best = Some((rank, d, i));
+                                }
+                            }
+                        }
+                    }
+                    best.map(|b| b.2)
+                }
+            };
+            if let Some(i) = found {
+                used.insert(i);
+                tie[n] = Some((i, pass));
+            }
+        }
+    }
+    // 2. each sort of thing goes to the kind most of its tied pins are
+    let sort_of = |t: &Thing| (t.src.clone(), t.sort);
+    let mut votes: HashMap<(String, i64), BTreeMap<String, usize>> = HashMap::new();
+    for (n, s) in spawns.iter().enumerate() {
+        if let (Some((i, _)), Some(kind)) = (tie[n], live_kind(s)) {
+            *votes.entry(sort_of(&things[i])).or_default().entry(kind).or_default() += 1;
+        }
+    }
+    let owner: HashMap<(String, i64), String> = votes.iter().map(|(k, v)| (k.clone(), v.iter().max_by_key(|(_, c)| **c).map(|(k, _)| k.clone()).unwrap())).collect();
+    // a pin each sort's new things are made like: the sort's commonest legend item, its first pin
+    let mut like: HashMap<(String, i64), usize> = HashMap::new();
+    {
+        let mut items: HashMap<(String, i64), BTreeMap<String, (usize, usize)>> = HashMap::new();
+        for (n, s) in spawns.iter().enumerate() {
+            let (Some((i, _)), Some(kind)) = (tie[n], live_kind(s)) else { continue };
+            let sort = sort_of(&things[i]);
+            if owner.get(&sort) != Some(&kind) {
+                continue;
+            }
+            let e = items.entry(sort).or_default().entry(s["item_id"].as_str().unwrap_or("").to_string()).or_insert((0, n));
+            e.0 += 1;
+        }
+        for (sort, v) in items {
+            if let Some((_, (_, n))) = v.into_iter().max_by_key(|(_, (c, _))| *c) {
+                like.insert(sort, n);
+            }
+        }
+    }
+    let mut tallies: BTreeMap<String, Tally> = BTreeMap::new();
+    for (n, s) in spawns.iter().enumerate() {
+        let Some(kind) = live_kind(s) else { continue };
+        let t = tallies.entry(kind).or_default();
+        t.site += 1;
+        let Some((i, pass)) = tie[n] else {
+            t.missing += 1;
+            t.missing_list.push(format!("{} {} {}", s["item_id"].as_str().unwrap_or(""), s["coordinate_key"].as_str().unwrap_or(""), s["display_name"].as_str().unwrap_or("")));
+            continue;
+        };
+        let th = &things[i];
+        match pass {
+            0 => t.by_id += 1,
+            1 => t.by_key += 1,
+            _ => t.by_near += 1,
+        }
+        if let Some((px, py)) = place(s) {
+            let (ax, ay) = region.to_art((th.x, th.z));
+            if (ax - px).hypot(ay - py) > NEAR * metre {
+                t.moved += 1;
+            }
+        }
+        let key = s["coordinate_key"].as_str().unwrap_or("");
+        if frames(&scene).iter().any(|&off| key == key_like(key, &scene, th, off)) {
+            t.same_key += 1;
+        }
+        if !th.name.is_empty() && s["display_name"].as_str().is_some_and(|d| d.trim() == th.name) {
+            t.same_name += 1;
+        }
+    }
+    for t in tallies.values_mut() {
+        t.kept_site = t.missing * 5 > t.site;
+    }
+    let untrusted: HashSet<String> = tallies.iter().filter(|(_, t)| t.kept_site).map(|(k, _)| k.clone()).collect();
+    let trusted = |kind: &str| !untrusted.contains(kind);
+    // a kind whose site names are the game's (nine in ten): the game's are used, so a renamed thing follows
+    let named: HashSet<String> = tallies.iter().filter(|(_, t)| t.same_name * 10 >= (t.by_id + t.by_key + t.by_near) * 9).map(|(k, _)| k.clone()).collect();
+    let rename = |kind: &str, s: &mut Value, th: &Thing, new: bool| {
+        if !th.name.is_empty() && s["display_type_label"] != "Lumin Marking" && (named.contains(kind) || (new && MARKS.contains(&kind))) {
+            s["display_name"] = json!(th.name);
+        }
+    };
+    let mut lacks: HashSet<String> = HashSet::new();
+    // the newest row the site's list knows
+    let newest = used.iter().map(|&i| things[i].id).max().unwrap_or(i64::MAX);
+    // the Lumin pins by the game's sandbox: (the pin, an Amber, added here)
+    let mut lumin: HashMap<i64, Vec<(usize, bool, bool)>> = HashMap::new();
+    let mut note_lumin = |kind: &str, n: usize, th: &Thing, new: bool| {
+        if th.sandbox != 0 && ["lumin_amber", "lumin_event", "lumin_marking"].contains(&kind) {
+            lumin.entry(th.sandbox).or_default().push((n, kind == "lumin_amber", new));
+        }
+    };
+    // 3. the new list: the site's pins of a live kind at their thing's place, without the gone ones; then the new things
+    let mut out: Vec<Value> = Vec::with_capacity(spawns.len());
+    for (n, s) in spawns.iter().enumerate() {
+        let Some(kind) = live_kind(s).filter(|k| trusted(k)) else {
+            out.push(s.clone());
+            continue;
+        };
+        let Some((i, _)) = tie[n] else { continue };
+        let th = &things[i];
+        let mut s = s.clone();
+        let (nx, ny) = at(th);
+        s["normalized"] = json!({ "x": nx, "y": ny });
+        s["height_y"] = json!(th.h);
+        rename(&kind, &mut s, th, false);
+        note_lumin(&kind, out.len(), th, false);
+        out.push(s);
+    }
+    for (i, th) in things.iter().enumerate() {
+        if used.contains(&i) {
+            continue;
+        }
+        let sort = sort_of(th);
+        let (Some(kind), Some(&n)) = (owner.get(&sort), like.get(&sort)) else { continue };
+        if !trusted(kind) {
+            continue;
+        }
+        // a map mark that is a chest's or an Amber's own mark, where that entity is: the entity's pin is it
+        if th.mark() && !MARKS.contains(&kind.as_str()) && things.iter().any(|o| !o.mark() && owner.get(&sort_of(o)) == Some(kind) && (o.x - th.x).hypot(o.z - th.z) <= NEAR) {
+            continue;
+        }
+        let t = tallies.entry(kind.clone()).or_default();
+        let line = format!("{} {} {} ({:.1}, {:.1}) {}", th.src, th.id, th.sort, th.x, th.z, th.name);
+        let new = match left_out {
+            Some(l) => !l.contains(&row_id(th)),
+            None => th.id > newest,
+        };
+        if !new {
+            lacks.insert(row_id(th));
+            t.older += 1;
+            t.older_list.push(line);
+            continue;
+        }
+        t.added += 1;
+        t.added_list.push(line);
+        let mut s = spawns[n].clone();
+        // its key as its sort's others are written, in their frame
+        let like_key = s["coordinate_key"].as_str().unwrap_or("").to_string();
+        let off = tie[n].and_then(|(ti, _)| frames(&scene).iter().copied().find(|&off| key_like(&like_key, &scene, &things[ti], off) == like_key)).unwrap_or((0.0, 0.0));
+        let (nx, ny) = at(th);
+        if let Some(o) = s.as_object_mut() {
+            for gone in ["completion_id", "respawn_seconds", "respawn_label", "source_record_id", "description", "event_ends_at", "x", "y"] {
+                o.remove(gone);
+            }
+        }
+        s["coordinate_key"] = json!(key_like(&like_key, &scene, th, off));
+        s["normalized"] = json!({ "x": nx, "y": ny });
+        s["height_y"] = json!(th.h);
+        s["source_record_id"] = json!(th.id.to_string());
+        rename(kind, &mut s, th, true);
+        note_lumin(kind, out.len(), th, true);
+        out.push(s);
+    }
+    for t in tallies.values_mut() {
+        t.live = if t.kept_site { t.site } else { t.site - t.missing + t.added };
+    }
+    let mut links: Vec<(String, String)> = Vec::new();
+    for pins in lumin.values() {
+        for &(a, _, a_new) in pins.iter().filter(|p| p.1) {
+            for &(p, _, p_new) in pins.iter().filter(|p| !p.1) {
+                if a_new || p_new {
+                    let (Some(x), Some(y)) = (crate::world::check_id(&out[a], None, &HashSet::new()), crate::world::check_id(&out[p], None, &HashSet::new())) else { continue };
+                    links.push((x.clone(), y.clone()));
+                    links.push((y, x));
+                }
+            }
+        }
+    }
+    data["spawns"] = Value::Array(out);
+    Merged { tallies, lacks, links }
+}
+
+/// What merge found: see there.
+pub struct Merged {
+    pub tallies: BTreeMap<String, Tally>,
+    pub lacks: HashSet<String>,
+    pub links: Vec<(String, String)>,
+}
+
+/// A row's own name across map marks and entities (a chest and its mark share an id).
+fn row_id(t: &Thing) -> String {
+    format!("{}:{}", if t.mark() { "m" } else { "e" }, t.id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keys_are_written_as_the_site_writes_them() {
+        let t = Thing { src: "Chest".into(), id: 7, sort: 1, x: -18.87, z: 775.25, h: 0.0, name: String::new(), sandbox: 0 };
+        assert_eq!(key_like("CURRENT_N0018_87_P0775_25", "3000", &t, (0.0, 0.0)), "CURRENT_N0018_87_P0775_25");
+        assert_eq!(key_like("CURRENT_N2_70_599_47", "3000", &t, (0.0, 0.0)), "CURRENT_N18_87_775_25");
+        assert_eq!(key_like("MAPCOORDINATE_-0058_1751", "3000", &Thing { x: -58.07, z: 1751.41, ..t.clone() }, (0.0, 0.0)), "MAPCOORDINATE_-0058_1751");
+        assert_eq!(key_like("ENTITY_3000_1", "3000", &t, (0.0, 0.0)), "ENTITY_3000_7");
+        assert_eq!(whole(-0.5), "-0001");
+        // Whisperwake's chests are keyed in its map's frame
+        assert_eq!(key_like("CURRENT_1873_60_N1219_65", "3003", &Thing { x: -174.4, z: 828.35, ..t.clone() }, frames("3003")[1]), "CURRENT_1873_60_N1219_65");
+        assert_eq!(plain("<color=#fff>Lumin</color>  Marking"), "Lumin Marking");
+    }
+
+    /// A site pin is moved to its thing's place; one gone is dropped; a new one of a known sort is added like the
+    /// others, one the site left out isn't; the first time, none is added.
+    #[test]
+    fn site_pins_follow_the_game() {
+        let r = &crate::world::REGIONS[0];
+        let (w, h) = (4256.0, 3264.0);
+        let norm = |x: f64, z: f64| { let (a, b) = r.to_art((x, z)); json!({ "x": a / w, "y": b / h }) };
+        let mut data = json!({ "spawns": [
+            { "item_id": "chest:treasure", "marker_type": "treasure_chest", "scene_id": "3000", "coordinate_key": "CURRENT_10_00_10_00", "source_record_id": "1", "normalized": norm(10.0, 10.0), "display_name": "Chest" },
+            { "item_id": "chest:treasure", "marker_type": "treasure_chest", "scene_id": "3000", "coordinate_key": "CURRENT_50_00_50_00", "source_record_id": "2", "normalized": norm(50.0, 50.0), "display_name": "Chest" },
+            { "item_id": "x", "marker_type": "item_pickup", "scene_id": "3000", "coordinate_key": "COVERAGE_1", "normalized": norm(0.0, 0.0) }] });
+        // three more that stay where they are (with one of five gone, the game's data is still believed)
+        for i in 4..7 {
+            data["spawns"].as_array_mut().unwrap().push(json!({ "item_id": "chest:treasure", "marker_type": "treasure_chest", "scene_id": "3000", "coordinate_key": format!("K{i}"), "source_record_id": i.to_string(), "normalized": norm(f64::from(i) * 100.0, 0.0) }));
+        }
+        let things = vec![json!(["Chest", 1, 11001, 11.0, 10.0, 5.0, "Chest"]), json!(["Chest", 10, 11001, 90.0, -20.0, 6.0, "Chest"]), json!(["Chest", 0, 11001, 300.0, 300.0, 6.0, "Chest"]),
+            json!(["Chest", 4, 11001, 400.0, 0.0, 0.0, "Chest"]), json!(["Chest", 5, 11001, 500.0, 0.0, 0.0, "Chest"]), json!(["Chest", 6, 11001, 600.0, 0.0, 0.0, "Chest"])];
+        // the first time: 10 is newer than all the site knows (1, 4, 5, 6), so added; 0 is older, the site's choice
+        let first = merge(&mut data.clone(), &things, r, w, h, None);
+        assert_eq!((first.lacks, first.tallies["treasure_chest"].added), (HashSet::from(["e:0".to_string()]), 1));
+        let t = merge(&mut data, &things, r, w, h, Some(&HashSet::from(["e:0".to_string()]))).tallies;
+        let s = data["spawns"].as_array().unwrap();
+        assert_eq!(s.len(), 6);
+        assert_eq!(s[0]["coordinate_key"], "CURRENT_10_00_10_00");
+        assert_eq!(s[0]["height_y"], 5.0);
+        assert_eq!(s[1]["marker_type"], "item_pickup");
+        assert_eq!((s[5]["coordinate_key"].as_str(), s[5]["source_record_id"].as_str()), (Some("CURRENT_90_00_N20_00"), Some("10")));
+        let c = &t["treasure_chest"];
+        assert_eq!((c.site, c.by_id, c.missing, c.added, c.older, c.live, c.kept_site), (5, 4, 1, 1, 1, 5, false));
+        // half of them gone: the game's data isn't read right, the site's pins stay
+        let mut data2 = json!({ "spawns": (0..4).map(|i| json!({ "item_id": "chest:treasure", "marker_type": "treasure_chest", "scene_id": "3000", "coordinate_key": format!("K{i}"), "source_record_id": i.to_string(), "normalized": norm(f64::from(i) * 40.0, 0.0) })).collect::<Vec<_>>() });
+        let m = merge(&mut data2, &[json!(["Chest", 0, 11001, 0.0, 0.0, 0.0, ""]), json!(["Chest", 1, 11001, 40.0, 0.0, 0.0, ""])], r, w, h, None);
+        assert!(m.tallies["treasure_chest"].kept_site);
+        assert_eq!(data2["spawns"].as_array().unwrap().len(), 4);
+    }
+}

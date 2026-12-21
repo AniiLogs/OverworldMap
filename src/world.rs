@@ -191,15 +191,23 @@ pub fn load(data: &Path, region: &'static Region, said: &dyn Fn(String)) -> Resu
     let home = data.join("maps").join(region.id);
     std::fs::create_dir_all(home.join("icons")).map_err(|e| e.to_string())?;
     let index = get("data/map_site_data.json", 20_000_000).and_then(|b| serde_json::from_slice::<Value>(&b).map_err(|e| e.to_string()));
-    if let Err(why) = index.clone().and_then(|i| fetch(&i, &home, region, said)) {
+    // the game installed: where its things are now (live.rs), its dig spots and respawn times
+    let game = live_spots(data);
+    if let Err(why) = index.clone().and_then(|i| fetch(&i, &home, region, game.as_ref(), said)) {
         if !home.join("version.txt").is_file() {
             return Err(why);
         }
         said(format!("{}: the kept map is used ({why})", region.name));
     }
+    // the site's pins laid over the game's of this build, once a build (and a site's list)
+    if home.join("version.txt").is_file()
+        && let Err(why) = make_pins(&home, region, game.as_ref(), said)
+    {
+        said(format!("{}: the kept pins are used ({why})", region.name));
+    }
     let mut world = open(&home, region)?;
     // the dig spots and respawn times: read from the game installed, else as they were at our last look (bundled)
-    let game_spots = live_spots(data).unwrap_or_else(|| serde_json::from_str(SPOTS).unwrap_or_default());
+    let game_spots = game.unwrap_or_else(|| serde_json::from_str(SPOTS).unwrap_or_default());
     spots(&mut world, &game_spots, region.scene, &|_, _, _| true);
     // its caves, interiors and floors: as the site lists them now, else as it did last time
     let list = match &index {
@@ -218,7 +226,7 @@ pub fn load(data: &Path, region: &'static Region, said: &dyn Fn(String)) -> Resu
         }
         // one that can't be had costs only itself
         if let Ok(i) = &index
-            && let Err(why) = fetch(i, &fhome, r, said)
+            && let Err(why) = fetch(i, &fhome, r, None, said)
         {
             said(format!("{}: {why}", r.name));
         }
@@ -290,14 +298,22 @@ fn kx_ok(l: &[f64]) -> bool {
     l.len() == 4 && l.iter().all(|v| v.is_finite()) && l[1] > 0.1 && l[3] > 0.1
 }
 
-fn fetch(index: &Value, home: &Path, region: &Region, said: &dyn Fn(String)) -> Result<(), String> {
+fn fetch(index: &Value, home: &Path, region: &Region, game: Option<&Value>, said: &dyn Fn(String)) -> Result<(), String> {
     let map = index["maps"].as_array().and_then(|l| l.iter().find(|m| m["id"] == region.id)).ok_or("the site has no such map")?;
     let tiles = map["tiles"].as_array().filter(|t| !t.is_empty() && t.len() <= 200).ok_or("the site's map has no tiles")?;
     let data_url = map["data_url"].as_str().ok_or("the site's map has no pins")?;
     let names: Vec<&str> = tiles.iter().filter_map(|t| t["image"].as_str()).collect();
     let version = key(&format!("6 {} {} {data_url}", region.art, names.join(" ")));
+    // the site's list as it was when the pins were made (kept since this plug-in lays the game's over them)
+    let have_list = std::fs::read_to_string(home.join("site-url.txt")).is_ok_and(|u| u == data_url) && home.join("site.json").is_file();
     if std::fs::read_to_string(home.join("version.txt")).is_ok_and(|v| v == version) {
-        return Ok(());
+        if have_list {
+            return Ok(());
+        }
+        // a copy kept before the site's list was: only the list is fetched
+        said(format!("Getting the pins of {}", region.name));
+        keep_list(home, data_url)?;
+        return make_pins(home, region, game, said);
     }
     let side = |v: &Value| v.as_u64().filter(|n| *n > 0 && *n <= 12_000).map(|n| n as u32).ok_or("the site's map has no size");
     let (w, h) = (side(&map["width"])?, side(&map["height"])?);
@@ -318,9 +334,62 @@ fn fetch(index: &Value, home: &Path, region: &Region, said: &dyn Fn(String)) -> 
     if (aw, ah) != (w, h) {
         art = image::imageops::resize(&art, aw, ah, image::imageops::FilterType::Triangle);
     }
+    keep_list(home, data_url)?;
+    let mut out = std::io::Cursor::new(Vec::new());
+    art.write_to(&mut out, image::ImageFormat::Png).map_err(|e| e.to_string())?;
+    let _ = std::fs::remove_file(home.join("version.txt"));
+    whole(&home.join("art.png"), out.get_ref())?;
+    make_pins(home, region, game, said)?;
+    whole(&home.join("version.txt"), version.as_bytes())
+}
+
+/// The site's list of pins for a map and its Lumin puzzles, kept as they are.
+fn keep_list(home: &Path, data_url: &str) -> Result<(), String> {
+    let list = get(data_url, 60_000_000)?;
+    serde_json::from_slice::<Value>(&list).map_err(|e| e.to_string())?;
     // without this file the pins are all there, a puzzle and its Amber are just marked one by one
     let lumin = get(LUMIN, 10_000_000).ok().and_then(|b| String::from_utf8(b).ok()).map(|t| Lumin::read(&t)).unwrap_or_default();
-    let pins: Value = serde_json::from_slice(&get(data_url, 60_000_000)?).map_err(|e| e.to_string())?;
+    whole(&home.join("lumin.json"), serde_json::json!({ "links": lumin.links, "sanctums": lumin.sanctums }).to_string().as_bytes())?;
+    whole(&home.join("site.json"), &list)?;
+    whole(&home.join("site-url.txt"), data_url.as_bytes())
+}
+
+/// The kept pins (pins.json) from the site's list, with the kinds in live.rs read from the game's data (`game`, from
+/// live_spots) when there is one; remade when the list or the game's data changes. Icons not kept yet are fetched.
+fn make_pins(home: &Path, region: &Region, game: Option<&Value>, said: &dyn Fn(String)) -> Result<(), String> {
+    let url = std::fs::read_to_string(home.join("site-url.txt")).map_err(|e| e.to_string())?;
+    let made = key(&format!("1 {url} {}", game.map_or("site".to_string(), |g| g["build"].to_string())));
+    let kept: Option<Value> = std::fs::read(home.join("pins.json")).ok().and_then(|b| serde_json::from_slice(&b).ok());
+    if kept.is_some_and(|k| k["made"] == made.as_str()) {
+        return Ok(());
+    }
+    let (aw, ah) = image::image_dimensions(home.join("art.png")).map_err(|e| e.to_string())?;
+    let mut pins: Value = serde_json::from_slice(&std::fs::read(home.join("site.json")).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    let lumin_kept: Value = std::fs::read(home.join("lumin.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    let mut lumin = Lumin { links: serde_json::from_value(lumin_kept["links"].clone()).unwrap_or_default(), sanctums: serde_json::from_value(lumin_kept["sanctums"].clone()).unwrap_or_default() };
+    if let Some(things) = game.and_then(|g| g["scenes"][region.scene.to_string()]["things"].as_array()).filter(|t| !t.is_empty()) {
+        // the game's rows this list left out when it was first laid over the game: the site's choice, not new
+        let kept: Option<Value> = std::fs::read(home.join("left-out.json")).ok().and_then(|b| serde_json::from_slice(&b).ok());
+        let left_out: Option<HashSet<String>> = kept.filter(|k| k["list"] == url.as_str()).and_then(|k| serde_json::from_value(k["rows"].clone()).ok());
+        let merged = crate::live::merge(&mut pins, things, region, f64::from(aw), f64::from(ah), left_out.as_ref());
+        let (added, gone): (usize, usize) = merged.tallies.values().filter(|t| !t.kept_site).fold((0, 0), |(a, g), t| (a + t.added, g + t.missing));
+        let kept: Vec<&str> = merged.tallies.iter().filter(|(_, t)| t.kept_site).map(|(k, _)| k.as_str()).collect();
+        if !kept.is_empty() {
+            said(format!("{}: the game's data doesn't fit the site's for {}; the site's pins are used there", region.name, kept.join(", ")));
+        }
+        if added + gone > 0 {
+            said(format!("{}: {added} new in the game, {gone} gone from it", region.name));
+        }
+        if left_out.is_none() {
+            whole(&home.join("left-out.json"), serde_json::json!({ "list": url, "rows": merged.lacks }).to_string().as_bytes())?;
+        }
+        for (a, b) in merged.links {
+            let to = lumin.links.entry(a).or_default();
+            if !to.contains(&b) {
+                to.push(b);
+            }
+        }
+    }
     let (pins, icons, kinds) = take_pins(&pins, f64::from(aw), f64::from(ah), &lumin.sanctums);
     for (i, icon) in icons.iter().enumerate() {
         let file = home.join("icons").join(format!("{}.png", key(icon)));
@@ -340,15 +409,10 @@ fn fetch(index: &Value, home: &Path, region: &Region, said: &dyn Fn(String)) -> 
             }
         }
     }
-    let mut out = std::io::Cursor::new(Vec::new());
-    art.write_to(&mut out, image::ImageFormat::Png).map_err(|e| e.to_string())?;
-    let _ = std::fs::remove_file(home.join("version.txt"));
-    whole(&home.join("art.png"), out.get_ref())?;
-    let kept = serde_json::json!({ "pins": pins.iter().map(|p| serde_json::json!([p.x, p.y, p.layer, p.icon, p.kind, p.key, p.respawn, p.check, p.height, p.badge])).collect::<Vec<_>>(), "icons": icons.iter().map(|i| key(i)).collect::<Vec<_>>(),
+    let kept = serde_json::json!({ "made": made, "pins": pins.iter().map(|p| serde_json::json!([p.x, p.y, p.layer, p.icon, p.kind, p.key, p.respawn, p.check, p.height, p.badge])).collect::<Vec<_>>(), "icons": icons.iter().map(|i| key(i)).collect::<Vec<_>>(),
         "links": lumin.links.iter().filter(|(id, _)| pins.iter().any(|p| p.check.as_ref() == Some(id))).collect::<HashMap<_, _>>(),
         "kinds": kinds.iter().map(|k| serde_json::json!([k.id, k.name, k.layer])).collect::<Vec<_>>() });
-    whole(&home.join("pins.json"), kept.to_string().as_bytes())?;
-    whole(&home.join("version.txt"), version.as_bytes())
+    whole(&home.join("pins.json"), kept.to_string().as_bytes())
 }
 
 /// The website's list of Lumin puzzles (its map page's own script, written as data).
@@ -380,7 +444,7 @@ impl Lumin {
 
 /// A pin's id on the player's checklist, as the website names it (explorer/app.js, spawnCompletionId): one-time finds
 /// only, not what respawns and not where an Aniimo lives.
-fn check_id(s: &Value, respawn: Option<u32>, sanctums: &HashSet<String>) -> Option<String> {
+pub(crate) fn check_id(s: &Value, respawn: Option<u32>, sanctums: &HashSet<String>) -> Option<String> {
     let text = |k: &str| s[k].as_str().map(str::trim).unwrap_or("");
     let (marker, map, scene, key, item) = (text("marker_type"), text("map_id"), text("scene_id"), text("coordinate_key"), text("item_id"));
     let sanctum = marker == "teleport" && text("teleport_type") == "sanctum" && (scene == "3000" || sanctums.contains(&format!("{scene}:{key}")));
@@ -656,11 +720,13 @@ pub fn live_spots(data: &Path) -> Option<Value> {
     let pm = alogs_gamedata::gamedata::find_game_data(Some(&crate::follow::player_log()))?;
     let meta = std::fs::metadata(&pm).ok()?;
     let stamp = format!("{}-{}", meta.len(), meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs());
-    let kept = data.join("maps").join(format!("spots-2-{stamp}.json"));
+    let kept = data.join("maps").join(format!("game-{GAME_FORMAT}-{stamp}.json"));
     if let Some(v) = std::fs::read(&kept).ok().and_then(|b| serde_json::from_slice(&b).ok()) {
         return Some(v);
     }
     let mut pm_data = alogs_gamedata::pmdata::PmData::open(&pm).ok()?;
+    // the game's English text, for what its marks and things are called (without it they keep the site's names)
+    let text = alogs_gamedata::gamedata::GameText::open(&pm).ok();
     let chests = pm_data.table("chest_data").ok()?;
     let dig: HashSet<i64> = chests.as_dict()?.iter().filter(|(_, v)| v.get("editorName").as_str().is_some_and(|n| n.contains("挖掘")) || v.get("model").as_str().is_some_and(|m| m.contains("Mound")))
         .filter_map(|(k, _)| k.as_i64().or_else(|| k.as_str()?.parse().ok())).collect();
@@ -686,7 +752,8 @@ pub fn live_spots(data: &Path) -> Option<Value> {
                 _ => {}
             }
         }
-        scenes.insert(scene.to_string(), serde_json::json!({ "collect": collect, "dig": digs }));
+        let things = crate::live::read_scene(&mut pm_data, text.as_ref(), scene);
+        scenes.insert(scene.to_string(), serde_json::json!({ "collect": collect, "dig": digs, "things": things }));
     }
     // a world read empty where the bundled copy has something (a table this reader can't make sense of any more): the
     // bundled copy's, which is better than none
@@ -694,13 +761,26 @@ pub fn live_spots(data: &Path) -> Option<Value> {
     for (scene, s) in &mut scenes {
         let empty = |v: &Value| v["collect"].as_array().is_none_or(Vec::is_empty) && v["dig"].as_array().is_none_or(Vec::is_empty);
         if empty(s) && !empty(&bundled["scenes"][scene.as_str()]) {
+            // its things (map marks still read where the entities aren't) stay; live.rs keeps a kind they don't fit
+            let things = s["things"].take();
             *s = bundled["scenes"][scene.as_str()].clone();
+            s["things"] = things;
         }
     }
     let v = serde_json::json!({ "build": stamp, "scenes": scenes });
+    // the copies of older game data go
+    for old in std::fs::read_dir(data.join("maps")).into_iter().flatten().flatten() {
+        let name = old.file_name().to_string_lossy().to_string();
+        if (name.starts_with("spots-") || name.starts_with("game-")) && name.ends_with(".json") {
+            let _ = std::fs::remove_file(old.path());
+        }
+    }
     let _ = whole(&kept, v.to_string().as_bytes());
     Some(v)
 }
+
+/// What the kept copy of the game's data holds: a new one is read when this changes.
+const GAME_FORMAT: u32 = 2;
 
 #[cfg(test)]
 mod live_by_hand {
@@ -779,5 +859,50 @@ mod dig_icon_by_hand {
         sheet.draw_pixmap(0, 0, icon.as_ref(), &tiny_skia::PixmapPaint::default(), tiny_skia::Transform::from_scale(2.2, 2.2), None);
         sheet.draw_pixmap(0, 0, icon.as_ref(), &tiny_skia::PixmapPaint { quality: tiny_skia::FilterQuality::Bilinear, ..Default::default() }, tiny_skia::Transform::from_translate(190.0, 60.0).pre_scale(0.53, 0.53), None);
         sheet.save_png(std::path::Path::new(&std::env::var("OW_OUT").unwrap()).join("dig-icon.png")).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod live_compare {
+    use super::*;
+
+    /// By hand: kind by kind and world by world, the site's pins beside the game's (`OW_DATA` a data folder, where
+    /// the game's data is kept read; `OW_LIST` shows that many of the missing, added and left-out ones a kind).
+    #[test]
+    #[ignore]
+    fn site_beside_game() {
+        let data = PathBuf::from(std::env::var("OW_DATA").unwrap());
+        std::fs::create_dir_all(data.join("maps")).unwrap();
+        let list: usize = std::env::var("OW_LIST").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+        let t0 = std::time::Instant::now();
+        let game = live_spots(&data).expect("the game's data");
+        println!("game data {} read in {} ms", game["build"], t0.elapsed().as_millis());
+        let index: Value = serde_json::from_slice(&get("data/map_site_data.json", 20_000_000).unwrap()).unwrap();
+        for r in &REGIONS {
+            let map = index["maps"].as_array().unwrap().iter().find(|m| m["id"] == r.id).unwrap();
+            let (w, h) = (map["width"].as_f64().unwrap() * r.art, map["height"].as_f64().unwrap() * r.art);
+            let things = game["scenes"][r.scene.to_string()]["things"].as_array().cloned().unwrap_or_default();
+            let mut site: Value = serde_json::from_slice(&get(map["data_url"].as_str().unwrap(), 60_000_000).unwrap()).unwrap();
+            let before = site.clone();
+            let tallies = crate::live::merge(&mut site, &things, r, w, h, None).tallies;
+            // the checklist ids: the same set, pin for pin
+            let ids = |d: &Value| { let (pins, _, _) = take_pins(d, w, h, &HashSet::new()); pins.iter().filter_map(|p| p.check.clone()).collect::<std::collections::BTreeSet<_>>() };
+            let (was, now) = (ids(&before), ids(&site));
+            println!("checklist ids: site {}, live {}, only site {:?}, only live {:?}", was.len(), now.len(), was.difference(&now).take(5).collect::<Vec<_>>(), now.difference(&was).take(5).collect::<Vec<_>>());
+            println!("\n== {} ({} game rows)", r.name, things.len());
+            println!("{:<24} {:>6} {:>6} | {:>6} {:>6} {:>6} | {:>6} {:>6} {:>6} | {:>7} {:>6} {:>6} | {}", "kind", "site", "live", "by id", "by key", "near", "moved", "keys=", "names=", "missing", "added", "older", "from");
+            for (k, t) in &tallies {
+                println!("{k:<24} {:>6} {:>6} | {:>6} {:>6} {:>6} | {:>6} {:>6} {:>6} | {:>7} {:>6} {:>6} | {}", t.site, t.live, t.by_id, t.by_key, t.by_near, t.moved, t.same_key, t.same_name, t.missing, t.added, t.older, if t.kept_site { "site" } else { "game" });
+                for m in t.missing_list.iter().take(list) {
+                    println!("    missing {m}");
+                }
+                for m in t.added_list.iter().take(list) {
+                    println!("    added   {m}");
+                }
+                for m in t.older_list.iter().take(list) {
+                    println!("    older   {m}");
+                }
+            }
+        }
     }
 }
