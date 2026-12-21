@@ -7,6 +7,7 @@
 mod draw;
 mod follow;
 mod ground;
+mod journal;
 mod live;
 mod height;
 mod mapcoord;

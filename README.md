@@ -40,6 +40,10 @@ gatherables, dig spots, eggs, Lumin Ambers, Markings and puzzles, travel points,
 cave entrances, overworld rewards and Aniimo. The website's lists still say how each is filed (its legend, icon and
 checklist id) and keep the kinds the game's rows can't say (seasonal Prismana, field-boss rewards, area pins).
 
+The Journey Journal's Writings, Landscapes and Curio are pinned where the game gives them (Explore: "Journal: ..."):
+the chest that holds the page's item, or the place of the quest that gives or unlocks it. They are marked here only; the
+website's checklist has no such entries.
+
 ## How it works
 
 | Part | Does | Shares |
@@ -54,6 +58,7 @@ checklist id) and keep the kinds the game's rows can't say (seasonal Prismana, f
 | `draw.rs` | the map over the game, up to 60 frames a second (about 1 ms each at 4K), none while nothing moves | aLogs' overlay window |
 | `world.rs` | the maps and pins from the website, kept on the PC | the website's map data |
 | `live.rs` | the pins where the installed game puts them: each site pin at its game row's place, gone ones out, new ones in, the checklist ids the site's | the game's data tables, through aLogs' reader |
+| `journal.rs` | the Journey Journal's pages where the open world gives them: a chest, a quest's place | the game's data tables, through aLogs' reader |
 
 More frames never mean more pictures of the game: the map glides between the places read, on a critically damped spring, as
 [Genshin-helper](https://github.com/tuanminh26596/Genshin-helper)'s radar does (MIT; the idea and its formula, not its code).
