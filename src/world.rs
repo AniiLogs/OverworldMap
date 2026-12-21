@@ -198,7 +198,9 @@ pub fn load(data: &Path, region: &'static Region, said: &dyn Fn(String)) -> Resu
         said(format!("{}: the kept map is used ({why})", region.name));
     }
     let mut world = open(&home, region)?;
-    spots(&mut world, region.scene, &|_, _, _| true);
+    // the dig spots and respawn times: read from the game installed, else as they were at our last look (bundled)
+    let game_spots = live_spots(data).unwrap_or_else(|| serde_json::from_str(SPOTS).unwrap_or_default());
+    spots(&mut world, &game_spots, region.scene, &|_, _, _| true);
     // its caves, interiors and floors: as the site lists them now, else as it did last time
     let list = match &index {
         Ok(i) => {
@@ -227,7 +229,7 @@ pub fn load(data: &Path, region: &'static Region, said: &dyn Fn(String)) -> Resu
             w.outline = f["outline"].as_array().into_iter().flatten().filter_map(|p| Some((p[0].as_f64()?, p[1].as_f64()?))).collect();
             w.within = f["low"].as_f64().zip(f["high"].as_f64()).map(|(l, h)| (l as f32, h as f32));
             // the floor's own pins get the game's respawn times; its dig spots come from the world's, with the rest
-            spots(&mut w, region.scene, &|_, _, _| false);
+            spots(&mut w, &game_spots, region.scene, &|_, _, _| false);
             take_in(&world, &mut w);
             world.floors.push(Arc::new(w));
         }
@@ -587,8 +589,7 @@ pub const DIG: &str = "Dig Spot";
 
 /// Puts the game's dig spots and respawn times on a world's (or a floor's) pins: `scene` the game's scene, `inside`
 /// which places count (a floor: its outline and heights).
-fn spots(world: &mut World, scene: i64, inside: &dyn Fn(&World, (f64, f64), f64) -> bool) {
-    let Ok(all) = serde_json::from_str::<Value>(SPOTS) else { return };
+fn spots(world: &mut World, all: &Value, scene: i64, inside: &dyn Fn(&World, (f64, f64), f64) -> bool) {
     let here = &all["scenes"][scene.to_string()];
     let metre = world.region.metre;
     // the respawn times: onto the site's pin of that item in that place (within 1.5 m)
@@ -675,6 +676,73 @@ mod spots_by_hand {
         }
         for f in &w.floors {
             println!("floor {}: {} dig spots", f.region.name, f.pins.iter().filter(|p| f.kinds[p.kind].name == DIG).count());
+        }
+    }
+}
+
+/// The dig spots and respawn times read from the game installed on this PC (its pmdata.bin), as `spots` takes them:
+/// kept in the data folder until the game's data changes (its size and time), so an update of the game is followed by
+/// itself. None where the game or a table can't be read (the bundled copy is used then).
+pub fn live_spots(data: &Path) -> Option<Value> {
+    use alogs_pyval::Value as V;
+    let pm = alogs_gamedata::gamedata::find_game_data(Some(&crate::follow::player_log()))?;
+    let meta = std::fs::metadata(&pm).ok()?;
+    let stamp = format!("{}-{}", meta.len(), meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs());
+    let kept = data.join("maps").join(format!("spots-{stamp}.json"));
+    if let Some(v) = std::fs::read(&kept).ok().and_then(|b| serde_json::from_slice(&b).ok()) {
+        return Some(v);
+    }
+    let mut pm_data = alogs_gamedata::pmdata::PmData::open(&pm).ok()?;
+    let chests = pm_data.table("chest_data").ok()?;
+    let dig: HashSet<i64> = chests.as_dict()?.iter().filter(|(_, v)| v.get("editorName").as_str().is_some_and(|n| n.contains("挖掘")) || v.get("model").as_str().is_some_and(|m| m.contains("Mound")))
+        .filter_map(|(k, _)| k.as_i64().or_else(|| k.as_str()?.parse().ok())).collect();
+    let params = pm_data.table("spawner_param_data").ok()?;
+    let default_of = |kind: i64| params.as_dict().and_then(|d| d.get(&V::Int(kind))).and_then(|p| p.get("diedRefreshInterval").as_i64());
+    let num = |v: &V, i: i64| v.as_dict().and_then(|d| d.get(&V::Int(i))).and_then(V::as_f64);
+    let round = |v: f64| (v * 100.0).round() / 100.0;
+    let mut scenes = serde_json::Map::new();
+    for scene in [3000, 3003, 501] {
+        let (Ok(ents), Ok(spawners)) = (pm_data.table(&format!("Scene.{scene}.scene_entity_data")), pm_data.table(&format!("Scene.{scene}.scene_spawner_data"))) else { continue };
+        let (mut collect, mut digs) = (vec![], vec![]);
+        for (_, e) in ents.as_dict().into_iter().flat_map(|d| d.iter()) {
+            let p = e.get("position");
+            let (Some(x), Some(h), Some(z)) = (num(p, 1), num(p, 2), num(p, 3)) else { continue };
+            let id = e.get("idInType").as_i64().unwrap_or(0);
+            match e.get("subType").as_str() {
+                Some("CollectItem") => {
+                    let s = e.get("spawnerId").as_i64().and_then(|sid| spawners.as_dict()?.get(&V::Int(sid)));
+                    let seconds = s.and_then(|s| if s.get("overrideDiedRefreshInterval").truthy() { s.get("diedRefreshInterval").as_i64() } else { default_of(s.get("spawnType").as_i64().unwrap_or(-1)) });
+                    collect.push(serde_json::json!([round(x), round(z), round(h), id, seconds]));
+                }
+                Some("Chest") if dig.contains(&id) => digs.push(serde_json::json!([round(x), round(z), round(h), id])),
+                _ => {}
+            }
+        }
+        scenes.insert(scene.to_string(), serde_json::json!({ "collect": collect, "dig": digs }));
+    }
+    // a game this reader can't make sense of any more says nothing: the bundled copy is better than none
+    if scenes.values().all(|s| s["collect"].as_array().is_none_or(Vec::is_empty)) {
+        return None;
+    }
+    let v = serde_json::json!({ "build": stamp, "scenes": scenes });
+    let _ = whole(&kept, v.to_string().as_bytes());
+    Some(v)
+}
+
+#[cfg(test)]
+mod live_by_hand {
+    /// By hand: whether the game's scene tables can be read here, and how big they come out.
+    #[test]
+    #[ignore]
+    fn scene_tables() {
+        let pm = alogs_gamedata::gamedata::find_game_data(Some(&crate::follow::player_log())).unwrap();
+        let mut d = alogs_gamedata::pmdata::PmData::open(&pm).unwrap();
+        for t in ["Scene.3000.scene_entity_data", "Scene.3000.scene_spawner_data", "Scene.3003.scene_entity_data"] {
+            let t0 = std::time::Instant::now();
+            match d.table(t) {
+                Ok(v) => println!("{t}: {} rows, {} ms", v.as_dict().map_or(0, |x| x.len()), t0.elapsed().as_millis()),
+                Err(e) => println!("{t}: {e}"),
+            }
         }
     }
 }
