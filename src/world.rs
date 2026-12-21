@@ -231,7 +231,8 @@ pub fn load(data: &Path, region: &'static Region, said: &dyn Fn(String)) -> Resu
     let game_spots = game.unwrap_or_else(|| serde_json::from_str(SPOTS).unwrap_or_default());
     spots(&mut world, &game_spots, region.scene, &|_, _, _| true);
     // the Journey Journal's pages, where the game gives them (read from the game installed only)
-    journal_pins(&mut world, &game_spots, region.scene);
+    crate::pictures::ensure(data, &game_spots);
+    journal_pins(&mut world, &game_spots, region.scene, &crate::pictures::home(data));
     pair_pages(&mut world);
     // its caves, interiors and floors: as the site lists them now, else as it did last time
     let list = match &index {
@@ -722,7 +723,7 @@ mod tests {
         let names = vec!["5f2c24daf4f6a549".to_string(), "e91f0f38b0065b30".to_string()];
         assert_eq!(told(&w, &names), vec![
             "pins of Breezy Plains, ambers (2 kinds): Lumin Amber x2 [5f2c24da]; Lumin Marking x1 [e91f0f38 NOT THERE]".to_string(),
-            "pins of Breezy Plains, misc (1 kinds): Journal: Curio x1 [drawn here]".to_string(),
+            "pins of Breezy Plains, misc (1 kinds): Journal: Curio x1 [the game's own or drawn here]".to_string(),
         ]);
         assert_eq!(summed(&w), "4 pins of 3 kinds (1 without a picture: not drawn), 0 floors, 0 Journal pages at another pin's place");
     }
@@ -930,7 +931,10 @@ fn spots(world: &mut World, all: &Value, scene: i64, inside: &dyn Fn(&World, (f6
 /// one kind a part: "Journal: Writings" and "Journal: Curio" where a chest gives the page, "... (quest)" where a quest
 /// does (the pin: the quest's first place). Found once; kept here by its key (`journal@<page>@<scene>_<row>`, its
 /// first page the journal's own id for it), not on the site's checklist, which has no such entries.
-fn journal_pins(world: &mut World, all: &Value, scene: i64) {
+///
+/// Each has the picture the game's own Journal shows for it, taken out of the installed game (pictures.rs: `pictures`
+/// the folder they are kept in); until that is there, this plug-in's drawing of its part.
+fn journal_pins(world: &mut World, all: &Value, scene: i64, pictures: &Path) {
     let mut icon_of: HashMap<String, usize> = HashMap::new();
     for r in all["journal"].as_array().into_iter().flatten() {
         let (Some(part), Some(how), Some(id), Some(x), Some(z), Some(h)) = (r[0].as_str(), r[1].as_str(), r[3].as_i64(), r[4].as_f64(), r[5].as_f64(), r[6].as_f64()) else { continue };
@@ -943,10 +947,17 @@ fn journal_pins(world: &mut World, all: &Value, scene: i64) {
             world.kinds.push(Kind { id: format!("misc|{name}"), name: name.clone(), layer: "misc".into() });
             world.kinds.len() - 1
         });
-        let icon = *icon_of.entry(part.to_string()).or_insert_with(|| {
-            world.icons.push(journal_icon(part));
-            world.icons.len() - 1
-        });
+        let picture = r[9].as_str().and_then(|name| Some((name, crate::pictures::kept(pictures, name)?)));
+        let icon = match picture {
+            Some((name, p)) => *icon_of.entry(name.to_string()).or_insert_with(|| {
+                world.icons.push(Some(p));
+                world.icons.len() - 1
+            }),
+            None => *icon_of.entry(format!("drawn {part}")).or_insert_with(|| {
+                world.icons.push(journal_icon(part));
+                world.icons.len() - 1
+            }),
+        };
         let (ax, ay) = world.region.to_art((x, z));
         world.pins.push(Pin { x: ax as f32, y: ay as f32, layer: "misc".into(), icon, kind, key: format!("journal@{page}@{scene}_{id}"), respawn: Some(NEVER), check: None, height: Some(h as f32), badge: None });
     }
@@ -959,8 +970,8 @@ pub fn summed(w: &World) -> String {
 }
 
 /// For the log, once each start: what each kind of a world's pins is drawn with, a line a layer. `names`: the kept
-/// icons' file names (pins.json), in World::icons' order; an icon after them is one this plug-in draws itself (a dig
-/// spot's, a Journal page's). A tester saw "purple diamonds where Lumins should be": this says which kind has which
+/// icons' file names (pins.json), in World::icons' order; an icon after them is a Journal page's from the installed game
+/// (pictures.rs) or one this plug-in draws itself (a dig spot's, a page's whose picture is not there). A tester saw "purple diamonds where Lumins should be": this says which kind has which
 /// picture, and which picture is not there.
 pub fn told(world: &World, names: &[String]) -> Vec<String> {
     let mut kinds: std::collections::BTreeMap<usize, (usize, std::collections::BTreeSet<usize>)> = Default::default();
@@ -973,7 +984,7 @@ pub fn told(world: &World, names: &[String]) -> Vec<String> {
     let icon = |i: usize| match (names.get(i), there(i)) {
         (Some(n), true) => n.get(..8).unwrap_or(n).to_string(),
         (Some(n), false) => format!("{} NOT THERE", n.get(..8).unwrap_or(n)),
-        (None, true) => "drawn here".into(),
+        (None, true) => "the game's own or drawn here".into(),
         (None, false) => "none".into(),
     };
     let mut layers: std::collections::BTreeMap<&str, Vec<String>> = Default::default();
@@ -1001,7 +1012,8 @@ pub fn pair_pages(world: &mut World) {
     }).collect();
 }
 
-/// A journal page's pin: a book (Writings), a framed picture (Landscapes), a gem (Curio), outlined dark.
+/// A journal page's pin while its own picture is not there (pictures.rs): a book (Writings), a framed picture
+/// (Landscapes), a gem (Curio), outlined dark.
 fn journal_icon(part: &str) -> Option<tiny_skia::Pixmap> {
     use tiny_skia::{Color, FillRule, PathBuilder, Rect, Stroke, Transform};
     let mut p = tiny_skia::Pixmap::new(64, 64)?;
@@ -1164,7 +1176,7 @@ pub fn live_spots(data: &Path) -> Option<Value> {
 }
 
 /// What the kept copy of the game's data holds: a new one is read when this changes.
-const GAME_FORMAT: u32 = 3;
+const GAME_FORMAT: u32 = 4;
 
 #[cfg(test)]
 mod live_by_hand {

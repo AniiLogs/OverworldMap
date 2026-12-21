@@ -88,6 +88,9 @@ pub struct Find {
     pub how: &'static str,
     pub quest: i64,
     pub place: Place,
+    /// The page's picture as the game's Journal shows it (pictures.rs `name_of`): a Curio's and a Writing's is its
+    /// item's (item_data.icon), a Landscape's the picture itself (knowledge_assets_data.resLink).
+    pub picture: Option<String>,
 }
 
 /// Every journal page the open world gives, with where (one Find a place; a page a chest gives in several places has
@@ -187,6 +190,17 @@ pub fn finds(table: &mut dyn FnMut(&str) -> Option<V>, scenes: &[i64]) -> Vec<Fi
         book.entry((part, list)).or_default().extend(items_of[&page].iter().copied());
     }
     let wanted: HashSet<i64> = items_of.values().flatten().copied().chain(book.values().flatten().copied()).collect();
+    // each page's picture: its item's (a book's later pages their book's first item's), or the picture it is
+    let (item_data, assets) = (get("item_data"), get("knowledge_assets_data"));
+    let list_of: HashMap<i64, (usize, i64)> = pages.iter().map(|&(part, list, page)| (page, (part, list))).collect();
+    let picture_of = |page: i64| -> Option<String> {
+        let written = match kind_of(page).0 {
+            4 => at(&assets, page).get("resLink").as_str().map(str::to_string),
+            _ => items_of.get(&page).into_iter().flatten().chain(list_of.get(&page).and_then(|l| book.get(l)).into_iter().flatten())
+                .find_map(|item| at(&item_data, *item).get("icon").as_str().map(str::to_string)),
+        };
+        written.as_deref().and_then(crate::pictures::name_of)
+    };
     // 3. the drops that give them, the chests and quests that give the drops
     let mut drops_of: HashMap<i64, Vec<i64>> = HashMap::new();
     for (drop, d) in rows(&get("drop_data")) {
@@ -359,28 +373,35 @@ pub fn finds(table: &mut dyn FnMut(&str) -> Option<V>, scenes: &[i64]) -> Vec<Fi
             qs.extend(trigger_quests.get(&page).into_iter().flatten());
         }
         if !chests.is_empty() {
-            out.extend(chests.into_iter().map(|place| Find { part, page, how: "chest", quest: 0, place }));
+            out.extend(chests.into_iter().map(|place| Find { part, page, how: "chest", quest: 0, place, picture: picture_of(page) }));
             continue;
         }
         if let Some((q, place)) = qs.into_iter().filter(|q| is_quest(*q)).find_map(|q| Some((q, quest_place(q)?))) {
-            out.push(Find { part, page, how: "quest", quest: q, place });
+            out.push(Find { part, page, how: "quest", quest: q, place, picture: picture_of(page) });
         }
     }
     out
 }
 
 /// The finds as kept with the game's data (live_spots): one row a part and place, its pages together,
-/// `[part, how, scene, id, x, z, height, [pages], quest]`.
+/// `[part, how, scene, id, x, z, height, [pages], quest, picture]`: the picture its first page's that has one.
 pub fn rows_of(finds: &[Find]) -> Vec<Value> {
     /// Part, how, scene, row.
     type At<'a> = (usize, &'a str, i64, i64);
     let round = |v: f64| (v * 100.0).round() / 100.0;
     let mut by: BTreeMap<At, (Place, BTreeSet<i64>, i64)> = BTreeMap::new();
+    let mut pictures: HashMap<i64, &str> = HashMap::new();
     for f in finds {
         let e = by.entry((f.part, f.how, f.place.0, f.place.1)).or_insert((f.place, BTreeSet::new(), f.quest));
         e.1.insert(f.page);
+        if let Some(p) = &f.picture {
+            pictures.insert(f.page, p);
+        }
     }
-    by.into_iter().map(|((part, how, scene, id), (p, pages, quest))| json!([PARTS[part], how, scene, id, round(p.2), round(p.3), round(p.4), pages, quest])).collect()
+    by.into_iter().map(|((part, how, scene, id), (p, pages, quest))| {
+        let picture = pages.iter().find_map(|page| pictures.get(page));
+        json!([PARTS[part], how, scene, id, round(p.2), round(p.3), round(p.4), pages, quest, picture])
+    }).collect()
 }
 
 #[cfg(test)]
@@ -401,6 +422,8 @@ mod tests {
                 "3": { "5005": { "1004": { "300": { "pageId": 1 } } } } }))),
             ("knowledge_index_data", v(json!({ "100": { "id": 14, "type": 2 }, "101": { "id": 15, "type": 2 }, "200": { "type": 4 }, "201": { "id": 300, "type": 2 }, "300": { "id": 913120, "type": 1 } }))),
             ("item_viewer_data", v(json!({}))),
+            ("item_data", v(json!({ "913064": { "icon": "$UI_Item_913064.png" }, "913120": { "icon": "$ui_item_400001.png" } }))),
+            ("knowledge_assets_data", v(json!({ "200": { "resLink": "$UI_Img_ItemView_Mural01.png", "resType": 1 } }))),
             ("sys_event_data", v(json!({ "80118": { "eventParam": { "1": 14 }, "eventType": "showContent" },
                 "9": { "context": { "1": 7000 }, "eventParam": { "1": 200 }, "eventType": "knowledgeUnlock" } }))),
             ("item_effect_data", v(json!({ "913064": { "eventId": 80118, "id": 913064 } }))),
@@ -420,7 +443,10 @@ mod tests {
         assert_eq!(got, [(100, "chest", 88286088, 0), (101, "chest", 88286088, 0), (200, "quest", 77, 7000), (300, "quest", 55, 3502147)]);
         assert_eq!((f[0].place.2, f[0].place.3, f[0].place.4), (-978.53, 1147.14, 94.5));
         let rows = rows_of(&f);
-        assert_eq!(rows[0], json!(["Writings", "chest", 3000, 88286088, -978.53, 1147.14, 94.5, [100, 101], 0]));
+        // each with its picture: a Writing's and a Curio's their item's (a book's second page its book's), a
+        // Landscape's the picture itself
+        assert_eq!(f.iter().map(|f| f.picture.as_deref()).collect::<Vec<_>>(), [Some("ui_item_913064"), Some("ui_item_913064"), Some("ui_img_itemview_mural01"), Some("ui_item_400001")]);
+        assert_eq!(rows[0], json!(["Writings", "chest", 3000, 88286088, -978.53, 1147.14, 94.5, [100, 101], 0, "ui_item_913064"]));
         assert_eq!(rows.len(), 3);
         // the journal's own table unread: the same, from the index
         assert_eq!(finds(&mut |t| (t != "knowledge_total_data").then(|| tables.get(t).cloned()).flatten(), &[3000]), f);

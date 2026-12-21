@@ -15,6 +15,7 @@ mod mapcoord;
 #[cfg(test)]
 mod measure;
 mod part;
+mod pictures;
 mod place;
 mod prompt;
 mod proof;

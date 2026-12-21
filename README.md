@@ -44,7 +44,8 @@ checklist id) and keep the kinds the game's rows can't say (seasonal Prismana, f
 
 The Journey Journal's Writings, Landscapes and Curio are pinned where the game gives them (Explore: "Journal: ..."):
 the chest that holds the page's item, or the place of the quest that gives or unlocks it. They are marked here only; the
-website's checklist has no such entries. They lie under the pins the game's own map has, and a page given at another
+website's checklist has no such entries. Each has the picture the game's own Journal shows for it (a Curio's and a
+Writing's item, a Landscape's picture in a frame), read out of your installed game and kept on your PC. They lie under the pins the game's own map has, and a page given at another
 pin's very place (an Alpha's quest gives one where the Alpha is) is a small mark on that pin's upper left.
 
 ## How it works
@@ -56,6 +57,7 @@ pin's very place (an Alpha's quest gives one where the Alpha is) is a small mark
 | `part.rs` | the parts of the game's picture read seldom (the prompts, the full map's coordinates), each through a reader of its own, so that the minimap alone is copied 30 times a second | aLogs' shared capture |
 | `surface.rs` | the map's picture handed to its window through one kept bitmap (0.4 to 0.6 ms a frame at 4K where a new bitmap each frame took 1.0 to 1.5) | |
 | `cost.rs` | what the plug-in costs: each thread's processor time by kind of work, the pictures asked for, the memory held, one line of `log.txt` a minute | |
+| `pictures.rs` | the Journal pages' own pictures out of the installed game's bundles (64 of them in 1.2 s, once a build of the game), kept small in the data folder | aLogs' reader of the game's bundles |
 | `proof.rs` | for a problem report: every decision as a line of `log.txt` (turned over to `log.txt.1` at 1.5 MB), and, only while aLogs' Diagnostic mode is on, the minimap as it was when the place was lost or refused, the newest 10 in `report\` | aLogs' Diagnostic mode switch |
 | `scenes.rs` | which world a space is, from the bundle of scenes the game's log names for it | aLogs' reader of the game's bundles |
 | `track.rs` | following from picture to picture, the whole map asked now and then | |
