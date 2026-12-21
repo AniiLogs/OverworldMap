@@ -943,7 +943,9 @@ mod site_update {
     /// made from or just after, for Breezy Plains and Whisperwake: their rows it lacks are the site's choice; Astra's
     /// list is older than any dump, so only rows newer than all it knows are added there). Writes data/maps/<map>.json
     /// and site-update.md; nothing is sent anywhere. `OW_SKIP`: rows to leave off all the same. `OW_SITE_DIR`: start from
-/// kept copies of the site's map files instead of the site's.
+    /// kept copies of the site's files (data/map_site_data.json and the maps) instead of the site's. Also writes
+    /// data/map_site_data.json: each map's counts as its file now has them, and its data_url under the tag `OW_TAG`.
+    /// The report sets each file beside the one started from, pin by pin.
     #[test]
     #[ignore]
     fn site_files_from_the_game() {
@@ -951,7 +953,17 @@ mod site_update {
         let (data, out, build, seen) = (PathBuf::from(env("OW_DATA")), PathBuf::from(env("OW_OUT")), env("OW_BUILD"), PathBuf::from(env("OW_SEEN")));
         std::fs::create_dir_all(out.join("data").join("maps")).unwrap();
         let game = live_spots(&data).expect("the game's data");
-        let index: Value = serde_json::from_slice(&get("data/map_site_data.json", 20_000_000).unwrap()).unwrap();
+        // the site's files to start from: the site's now, or kept copies (`OW_SITE_DIR`, the site's folder layout)
+        let site_dir = std::env::var("OW_SITE_DIR").ok().map(PathBuf::from);
+        let read = |path: &str, most: u64| -> Value {
+            let bytes = match &site_dir {
+                Some(dir) => std::fs::read(dir.join(path.split('?').next().unwrap())).unwrap(),
+                None => get(path, most).unwrap(),
+            };
+            serde_json::from_slice(&bytes).unwrap()
+        };
+        let index: Value = read("data/map_site_data.json", 20_000_000);
+        let mut new_index = index.clone();
         let mut report = format!("# Site map data from game build {build}\n\nWritten by overworld-map's `world::site_update` (by hand). Not uploaded.\n");
         for r in &REGIONS {
             let map = index["maps"].as_array().unwrap().iter().find(|m| m["id"] == r.id).unwrap();
@@ -959,11 +971,8 @@ mod site_update {
             let here = &game["scenes"][r.scene.to_string()];
             let things = here["things"].as_array().cloned().unwrap_or_default();
             let url = map["data_url"].as_str().unwrap();
-            // the site's file to start from: the site's now, or one kept (`OW_SITE_DIR`, the site's folder layout)
-            let mut site: Value = match std::env::var("OW_SITE_DIR") {
-                Ok(dir) => serde_json::from_slice(&std::fs::read(Path::new(&dir).join(url.split('?').next().unwrap())).unwrap()).unwrap(),
-                Err(_) => serde_json::from_slice(&get(url, 60_000_000).unwrap()).unwrap(),
-            };
+            let mut site: Value = read(url, 60_000_000);
+            let start = site.clone();
             // and rows to keep off on purpose (`OW_SKIP`, "e:<id>,m:<id>": a placeholder chest, say)
             let skip: HashSet<String> = std::env::var("OW_SKIP").unwrap_or_default().split(',').filter(|s| !s.is_empty()).map(str::to_string).collect();
             let left_out = (r.scene != 501).then(|| rows_of(&seen, r.scene).union(&skip).cloned().collect::<HashSet<_>>());
@@ -1014,6 +1023,31 @@ mod site_update {
             site["patch_build"] = serde_json::json!(build.parse::<i64>().unwrap_or(0));
             let file = url.split('?').next().unwrap().trim_start_matches("./");
             std::fs::write(out.join(file), serde_json::to_string(&site).unwrap()).unwrap();
+            report += &changes(&start, &site, w, h);
+            // the site's index: this map's file under a new tag (`OW_TAG`), and its counts as the file now has them
+            if let Some(m) = new_index["maps"].as_array_mut().and_then(|l| l.iter_mut().find(|m| m["id"] == r.id)) {
+                if let Ok(tag) = std::env::var("OW_TAG") {
+                    m["data_url"] = serde_json::json!(format!("{file}?v={tag}"));
+                }
+                let layers = |d: &Value| -> BTreeMap<String, i64> {
+                    let mut by = BTreeMap::new();
+                    for s in d["spawns"].as_array().into_iter().flatten() {
+                        *by.entry(s["layer_id"].as_str().unwrap_or("").to_string()).or_insert(0) += 1;
+                    }
+                    by
+                };
+                let (was, now) = (layers(&start), layers(&site));
+                let counts = &mut m["counts"];
+                if counts.is_object() {
+                    counts["spawns"] = serde_json::json!(site["spawns"].as_array().map_or(0, Vec::len));
+                    for layer in was.keys().chain(now.keys()).collect::<std::collections::BTreeSet<_>>() {
+                        let delta = now.get(layer).copied().unwrap_or(0) - was.get(layer).copied().unwrap_or(0);
+                        if delta != 0 && let Some(n) = counts[layer.as_str()].as_i64() {
+                            counts[layer.as_str()] = serde_json::json!(n + delta);
+                        }
+                    }
+                }
+            }
             // Lumin puzzles and Ambers in one sandbox of the game's that the site's list doesn't link (lumin-routes.js)
             let mut by_sandbox: BTreeMap<i64, Vec<(String, String)>> = BTreeMap::new();
             let sandbox: HashMap<String, i64> = things.iter().filter_map(|t| Some((format!("{}", t[1].as_i64()?), t[7].as_i64()?))).collect();
@@ -1041,6 +1075,66 @@ mod site_update {
             }
             report += &format!("\nLumin puzzle and Amber in one sandbox, not linked on the site: {}\n{}\n", unlinked.len(), unlinked.join("\n"));
         }
+        // the index's own copy of the first map (its top-level "map") follows that map's entry
+        if let Some(first) = new_index["maps"].as_array().and_then(|l| l.iter().find(|m| m["id"] == new_index["map"]["id"])).cloned() {
+            for k in ["data_url", "counts"] {
+                if !new_index["map"][k].is_null() {
+                    new_index["map"][k] = first[k].clone();
+                }
+            }
+        }
+        std::fs::write(out.join("data").join("map_site_data.json"), serde_json::to_string(&new_index).unwrap()).unwrap();
+        report += &format!("\n## Index (`data/map_site_data.json`)\n\n{}\n", index_changes(&index, &new_index));
         std::fs::write(out.join("site-update.md"), report).unwrap();
+    }
+
+    /// What a map file's pins changed from `was` to `now`, pin by pin (by item and key): ids gone or new, names, the
+    /// site's x/y, and places (`normalized`, on art `w` x `h`) that moved more than 0.3 m without x/y.
+    fn changes(was: &Value, now: &Value, w: f64, h: f64) -> String {
+        let by = |d: &Value| -> BTreeMap<(String, String), Value> {
+            d["spawns"].as_array().into_iter().flatten().map(|s| ((s["item_id"].as_str().unwrap_or("").to_string(), s["coordinate_key"].as_str().unwrap_or("").to_string()), s.clone())).collect()
+        };
+        let (a, b) = (by(was), by(now));
+        let mut out = String::from("\nPin by pin, against the file started from:\n");
+        let gone: Vec<_> = a.keys().filter(|k| !b.contains_key(*k)).collect();
+        let new: Vec<_> = b.keys().filter(|k| !a.contains_key(*k)).collect();
+        out += &format!("- ids: {} gone, {} new {:?}\n", gone.len(), new.len(), gone.iter().chain(new.iter()).take(20).collect::<Vec<_>>());
+        let (mut names, mut xy, mut quiet) = (vec![], vec![], vec![]);
+        let metre = 1.5;
+        for (k, s) in &a {
+            let Some(t) = b.get(k) else { continue };
+            if s["display_name"] != t["display_name"] {
+                names.push(format!("{} {}: {} -> {}", k.0, k.1, s["display_name"], t["display_name"]));
+            }
+            let moved_xy = s["x"] != t["x"] || s["y"] != t["y"];
+            if moved_xy {
+                xy.push(format!("{} {}: ({}, {}) -> ({}, {})", k.0, k.1, s["x"], s["y"], t["x"], t["y"]));
+            }
+            let at = |v: &Value| (v["normalized"]["x"].as_f64().unwrap_or(0.0) * w, v["normalized"]["y"].as_f64().unwrap_or(0.0) * h);
+            let ((x0, y0), (x1, y1)) = (at(s), at(t));
+            if !moved_xy && s["x"].is_number() && (x1 - x0).hypot(y1 - y0) > 0.3 * metre {
+                quiet.push(format!("{} {}", k.0, k.1));
+            }
+        }
+        out += &format!("- names changed: {} {:?}\n", names.len(), names);
+        out += &format!("- x/y moved: {} {:?}\n", xy.len(), xy);
+        out += &format!("- places moved more than 0.3 m with x/y unchanged: {} {:?}\n", quiet.len(), quiet);
+        out
+    }
+
+    /// What changed in the index: each map's data_url and counts.
+    fn index_changes(was: &Value, now: &Value) -> String {
+        let mut out = String::new();
+        for (a, b) in was["maps"].as_array().into_iter().flatten().zip(now["maps"].as_array().into_iter().flatten()) {
+            for k in ["data_url", "counts"] {
+                if a[k] != b[k] {
+                    out += &format!("- {} {k}: {} -> {}\n", a["id"].as_str().unwrap_or(""), a[k], b[k]);
+                }
+            }
+        }
+        if was["map"] != now["map"] {
+            out += "- the top-level map follows its entry\n";
+        }
+        if out.is_empty() { "- unchanged\n".into() } else { out }
     }
 }
