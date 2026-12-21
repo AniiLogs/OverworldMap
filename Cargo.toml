@@ -34,4 +34,3 @@ opt-level = 2
 
 [dev-dependencies]
 image = { version = "0.25", default-features = false, features = ["png", "webp", "jpeg"] }
-serde_json = { version = "1", features = ["preserve_order"] }   # the site's files written back in their own order (world.rs, by hand)
