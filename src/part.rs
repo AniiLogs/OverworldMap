@@ -1,12 +1,15 @@
-//! A part of the game's picture that is read seldom (the prompts beside the player, the full map's coordinates), each
-//! through a reader of its own in aLogs' shared capture. The app copies for each reader the box around all that reader
+//! A part of the game's picture that is read seldom (the prompts beside the player, the full map's coordinates, the
+//! full map itself), each through a reader of its own in aLogs' shared capture. The app copies for each reader the box around all that reader
 //! asked for in the last two seconds, at the pace it reads. Read through the minimap's reader, as up to 0.5.5, these
 //! parts made that box span most of the picture, 30 times a second: 2.0 to 3.2 ms a copy at 4K where the minimap alone
 //! takes 0.1 (capture_cost, 21 Dec 2026), the app's processor share five times as much, and one minimap picture in ten
-//! not there in time. A reader of its own costs its own small part at its own slow pace.
+//! not there in time. A reader of its own costs its own small part at its own slow pace. The full map's reader wants
+//! the whole picture, but a quarter of its size at 4K is all a look at it uses: the app has the graphics card average it
+//! down before it is copied (`whole`), a sixteenth of the bytes.
 
 use alogs_capture::shared::SharedCapture;
 use alogs_sanctum::cv::Mat;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub struct Part {
     reader: SharedCapture,
@@ -22,12 +25,29 @@ impl Part {
     /// the app has no fresh picture of it (the first time asked, for one: asked again a moment later it is there).
     pub fn read(&mut self, hwnd: usize, size: (i32, i32), sub: (i32, i32, i32, i32)) -> Option<Mat> {
         let im = self.reader.read_area(hwnd, shares(size, sub)?, 0)?;
-        (im.width > 0 && im.height > 0 && im.data.len() == im.width * im.height * 3).then(|| {
-            let mut data = im.data;
-            data.chunks_exact_mut(3).for_each(|p| p.swap(0, 2));
-            Mat { w: im.width, h: im.height, c: 3, data }
-        })
+        bgr(im.width, im.height, im.data)
     }
+
+    /// The whole picture as BGR, averaged down `shrink` times each way (2 or 4; 0 for as it is) by the graphics card
+    /// before the app copies it. An app that cannot gives it whole: what comes is to be measured, not assumed.
+    pub fn whole(&mut self, hwnd: usize, shrink: u8) -> Option<Mat> {
+        let im = self.reader.read_area(hwnd, (0.0, 0.0, 1.0, 1.0), shrink)?;
+        bgr(im.width, im.height, im.data)
+    }
+
+    /// How old the picture last read is: since the app copied it.
+    pub fn age(&self) -> Duration {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
+        Duration::from_secs_f64((now - self.reader.picture_time).clamp(0.0, 1.5))
+    }
+}
+
+/// The app's picture (RGB) as ours (BGR); None for one that isn't whole.
+fn bgr(w: usize, h: usize, mut data: Vec<u8>) -> Option<Mat> {
+    (w > 0 && h > 0 && data.len() == w * h * 3).then(|| {
+        data.chunks_exact_mut(3).for_each(|p| p.swap(0, 2));
+        Mat { w, h, c: 3, data }
+    })
 }
 
 /// A part of the picture as shares of it, left, top, right and bottom; None when none of it is on the picture.

@@ -9,7 +9,7 @@ use crate::follow::Trace;
 use crate::world::World;
 use alogs_sanctum::capture::GameWindow;
 use alogs_sanctum::features::{self, Desc};
-use alogs_sanctum::shared_capture;
+use crate::part::Part;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -200,14 +200,22 @@ pub struct Picture {
 }
 
 impl Picture {
+    /// Of a whole picture of the game at its own size (the measures' and the tests').
+    #[cfg(test)]
     pub fn of(game: &Mat) -> Picture {
-        let f = LOOK_W as f64 / game.w as f64;
-        let h = (game.h as f64 * f).round() as usize;
-        // straight to a quarter of 4K, then gray (four times fewer pixels to make gray)
+        Picture::sized(game, (game.w, game.h))
+    }
+
+    /// Of a picture of the whole game that came smaller than the game is (`size`), as the watch's reader asks for it.
+    pub fn sized(game: &Mat, size: (usize, usize)) -> Picture {
+        let f = LOOK_W as f64 / size.0 as f64;
+        let h = (size.1 as f64 * f).round() as usize;
+        // straight to a quarter of 4K, then gray (four times fewer pixels to make gray); one that came at that size is
+        // taken as it is
         let small = cv::resize(game, LOOK_W, h, 0.0, 0.0, Interp::Area);
         let gray = if small.c == 1 { small } else { cv::bgr2gray(&small) };
         let half = cv::resize(&gray, LOOK_W / 2, h / 2, 0.0, 0.0, Interp::Area);
-        Picture { size: (game.w, game.h), f, gray, half, keys: std::sync::OnceLock::new() }
+        Picture { size, f, gray, half, keys: std::sync::OnceLock::new() }
     }
 
     /// Key points, none of the interface's.
@@ -216,6 +224,11 @@ impl Picture {
             let (k, desc) = features::orb(&cv2::clahe(&self.gray), 3000);
             k.iter().map(|p| (f64::from(p.x) / self.f, f64::from(p.y) / self.f)).zip(desc).filter(|(p, _)| !covered(*p, self.size)).unzip()
         })
+    }
+
+    #[cfg(test)]
+    pub fn gray_data(&self) -> &[u8] {
+        &self.gray.data
     }
 
     /// Game pixels a pixel of `half`.
@@ -512,6 +525,20 @@ pub struct Watch {
     next: Option<Instant>,
     misses: usize,
     said: Option<Instant>,
+    /// The watch's own reader of the game's picture (part.rs), and the last picture a view was had from.
+    reader: Option<Part>,
+    last: Option<Vec<u8>>,
+}
+
+/// How many times smaller each way the watch asks for the game's picture, `w` across: as small as still gives a look
+/// its `LOOK_W` (a quarter at 4K, half at 1080p and 1440p), which is all it uses of it.
+pub fn shrink(w: usize) -> u8 {
+    [4u8, 2].into_iter().find(|&s| w / usize::from(s) >= LOOK_W).unwrap_or(0)
+}
+
+/// Whether a picture `got` across and down is the whole of a game `size` across and down, the same or evenly smaller.
+fn whole((gw, gh): (usize, usize), (w, h): (usize, usize)) -> bool {
+    [1, 2, 4].iter().any(|s| (gw, gh) == (w / s, h / s))
 }
 
 impl Watch {
@@ -567,15 +594,29 @@ impl Watch {
             return;
         }
         let (_, _, w, h) = game.client;
-        shared_capture::keep_pace();
-        let Some(m) = shared_capture::try_grab(game.handle, w, h, (0, 0, w, h), false, true) else { return };
-        let age = shared_capture::LAST_AGE_MS.with(std::cell::Cell::get).clamp(0, 1500) as u64;
-        let taken = Instant::now() - Duration::from_millis(age);
-        let (near, full, world) = (self.had, full.clone(), world.clone());
+        let size = (w.max(0) as usize, h.max(0) as usize);
+        // through a reader of its own, as small as a look uses it (part.rs): not the whole picture through the
+        // minimap's, which had the app copy all of it 30 times a second (its processor share 10% of a core with the
+        // map open at 4K, and 1 to 4% so; small_reader and the two builds side by side, 21 Dec 2026)
+        let reader = self.reader.get_or_insert_with(|| Part::new(3));
+        let Some(m) = reader.whole(game.handle, shrink(size.0)) else { return };
+        if !whole((m.w, m.h), size) {
+            return;
+        }
+        crate::cost::count("full map pictures");
+        let taken = Instant::now() - reader.age();
         let _ = kid;
+        // the very same picture as the one the view was had from shows the same view: nothing is looked for again
+        if let (Some(view), true) = (self.had, self.last.as_ref().is_some_and(|l| *l == m.data)) {
+            crate::cost::count("full map unchanged");
+            *full.lock().unwrap() = Some(Shown { world: world.clone(), view, size, taken });
+            return;
+        }
+        self.last = Some(m.data.clone());
+        let (near, full, world) = (self.had, full.clone(), world.clone());
         self.looking = Some(std::thread::spawn(move || {
             crate::follow::below_normal();
-            let pic = Picture::of(&m);
+            let pic = Picture::sized(&m, size);
             let got = match near.and_then(|v| follow(&pic, &keys, v)) {
                 Some(s) => Ok(s),
                 None => {
@@ -678,6 +719,43 @@ mod tests {
     }
 
     #[test]
+    fn the_picture_is_asked_for_as_small_as_a_look_uses_it() {
+        assert_eq!([3840, 5120, 2560, 3440, 1920, 1600, 1280].map(shrink), [4, 4, 2, 2, 2, 0, 0]);
+        // what comes is the whole game, as it is or evenly smaller, or it is not looked at
+        assert!(whole((960, 540), (3840, 2160)) && whole((1920, 1080), (3840, 2160)) && whole((3840, 2160), (3840, 2160)));
+        assert!(whole((860, 360), (3440, 1440)) && whole((341, 192), (1366, 768)));
+        assert!(!whole((960, 540), (2560, 1440)) && !whole((1920, 1080), (2560, 1080)) && !whole((0, 0), (1920, 1080)));
+    }
+
+    /// The picture averaged down four times each way before it comes (as the app's card does it) is the picture a look
+    /// made of the whole one itself: the same gray, the same view.
+    #[test]
+    fn a_picture_that_came_a_quarter_its_size_is_looked_at_as_the_whole_one_was() {
+        let k = keys(4000, 3000);
+        let truth = View { by: 0.6, at: (900.0, 700.0) };
+        let big = picture(truth, (3840, 2160));
+        let small = Mat { w: 960, h: 540, c: 1, data: (0..960 * 540).map(|i| {
+            let (x, y) = (i % 960 * 4, i / 960 * 4);
+            let sum: u32 = (0..16).map(|j| u32::from(big.data[(y + j / 4) * 3840 + x + j % 4])).sum();
+            ((sum + 8) / 16) as u8
+        }).collect() };
+        let (a, b) = (Picture::of(&big), Picture::sized(&small, (3840, 2160)));
+        assert_eq!((a.size, a.gray.w, a.gray.h, a.half.w), (b.size, b.gray.w, b.gray.h, b.half.w));
+        let off = a.gray.data.iter().zip(&b.gray.data).map(|(x, y)| x.abs_diff(*y)).max().unwrap();
+        assert!(off <= 1, "gray off by {off}");
+        let had = View { by: 0.6, at: (960.0, 655.0) };
+        let (sa, sb) = (follow(&a, &k, had).unwrap(), follow(&b, &k, had).unwrap());
+        // half a pixel of the game at most between them (the gray is rounded once more on the way)
+        for q in [(0.0, 0.0), (3840.0, 2160.0)] {
+            let (va, vb, t) = (sa.view.to_art(q), sb.view.to_art(q), truth.to_art(q));
+            assert!((va.0 - vb.0).hypot(va.1 - vb.1) <= 0.6 * 0.5, "{:?} and {:?}", sa.view, sb.view);
+            // and from the truth a pixel at most of the picture a look uses (four of the game's at 4K)
+            assert!((vb.0 - t.0).hypot(vb.1 - t.1) <= 0.6 * 4.0, "{truth:?}: {:?}", sb.view);
+        }
+        assert!((sa.alike - sb.alike).abs() < 0.01 && sb.alike > 0.9, "{sa:?} {sb:?}");
+    }
+
+    #[test]
     fn a_view_turns_both_ways() {
         let v = View { by: 1.5, at: (100.0, 50.0) };
         assert_eq!(v.to_art((10.0, 20.0)), (115.0, 80.0));
@@ -689,13 +767,13 @@ mod tests {
 mod record_by_hand {
     use alogs_sanctum::capture::GameWindow;
     use alogs_sanctum::cv::{self, Interp, Mat};
-    use alogs_sanctum::shared_capture;
     use std::path::PathBuf;
     use std::time::{Duration, Instant};
 
-    /// By hand, with the game open: the whole game picture at half its size into `OW_OUT` for `OW_SECONDS` (600),
-    /// only while the full map is open (its title, top left, as in `OW_TITLE`, a picture of it at half size) and only
-    /// when it changed. Never commit the pictures.
+    /// By hand, with the game open: the whole game picture at 1920 across into `OW_OUT` for `OW_SECONDS` (600),
+    /// through a reader of its own and at half its size from the app where that is enough (part.rs), so that the app
+    /// does not copy the whole picture for the minimap's reader meanwhile; only while the full map is open (its title,
+    /// top left, as in `OW_TITLE`, a picture of it at 1920 across) and only when it changed. Never commit the pictures.
     #[test]
     #[ignore]
     fn record_full_map() {
@@ -704,14 +782,14 @@ mod record_by_hand {
         let secs: u64 = std::env::var("OW_SECONDS").ok().and_then(|s| s.parse().ok()).unwrap_or(600);
         let title = image::open(std::env::var("OW_TITLE").unwrap()).unwrap().to_rgb8();
         let mut game = GameWindow::default();
+        let mut reader = crate::part::Part::new(4);
         let t0 = Instant::now();
         let (mut n, mut last): (usize, Option<Mat>) = (0, None);
         let differs = |a: &Mat, b: &Mat| a.data.iter().zip(&b.data).map(|(x, y)| x.abs_diff(*y) as u64).sum::<u64>() as f64 / a.data.len() as f64;
         while t0.elapsed() < Duration::from_secs(secs) {
             game.refresh("Aniimo");
-            let (_, _, w, h) = game.client;
-            shared_capture::keep_pace();
-            if let Some(m) = shared_capture::try_grab(game.handle, w, h, (0, 0, w, h), false, true) {
+            let (_, _, w, _) = game.client;
+            if let Some(m) = reader.whole(game.handle, if w >= 3840 { 2 } else { 0 }) {
                 let small = cv::resize(&m, 1920, 1080, 0.0, 0.0, Interp::Area);
                 // the title's white letters and icon, as in the picture of it: (nearly) all of them white here too
                 let (mut white, mut kept) = (0, 0);
@@ -870,5 +948,100 @@ mod measure_by_hand {
         }
         let mean = |f: fn(&(f64, f64, f64)) -> f64| times.iter().map(f).sum::<f64>() / times.len().max(1) as f64 * 1000.0;
         println!("ms: picture {:.0}, following {:.0}, every world {:.0}", mean(|t| t.0), mean(|t| t.1), mean(|t| t.2));
+    }
+
+    /// By hand, with the game open on its full map: the picture the watch's reader brings (averaged down by the card)
+    /// beside the whole one made small here, as up to now: how far the gray a look uses is off and where, the view
+    /// found in each, and how far each puts the player's arrow from the place the game writes. The two are the app's
+    /// copies for two readers and need not be of the same moment (the map's icons move a little): the whole one read
+    /// again 40 ms later being the same tells only that the map was not being dragged. `OW_DATA`, `OW_WORLD` (a
+    /// world's id), `OW_SECONDS` (20). Astra at 4K, 21 Dec 2026: 17 pairs, a view in both each time, 2.5 game pixels
+    /// apart at the corners usually and 5.7 at most; the arrow 26.4 game pixels from the written place by the whole
+    /// picture's view and 26.0 by the small one's; the picture made ready in 2.6 ms where the whole one took 101.
+    #[test]
+    #[ignore]
+    fn small_reader() {
+        use alogs_sanctum::capture::GameWindow;
+        crate::true_pixels();
+        let var = |k: &str| std::env::var(k).ok();
+        let secs: u64 = var("OW_SECONDS").and_then(|s| s.parse().ok()).unwrap_or(20);
+        let data = PathBuf::from(var("OW_DATA").unwrap());
+        let region = world::REGIONS.iter().find(|r| r.id == var("OW_WORLD").unwrap()).unwrap();
+        let world = world::load(&data, region, &|_| {}).unwrap();
+        let keys = Keys::load_or_make(&data.join("maps").join(region.id), &world.art);
+        let ocr = alogs_sanctum::ocr::OcrService::new(Some("en-US"));
+        let mut game = GameWindow::default();
+        game.refresh("Aniimo");
+        let (_, _, w, h) = game.client;
+        let size = (w as usize, h as usize);
+        let ui = size.1 as f64 / 1080.0;
+        let (mut big, mut small) = (crate::part::Part::new(5), crate::part::Part::new(6));
+        let corners = |a: View, b: View| [(0.0, 0.0), (size.0 as f64, size.1 as f64)].iter().map(|&q| { let p = a.to_screen(b.to_art(q)); (p.0 - q.0).hypot(p.1 - q.1) }).fold(0.0, f64::max);
+        let truth = |m: &Mat, v: View| {
+            let a = arrow(m)?;
+            let (x, y, pw, ph) = crate::mapcoord::part((m.w as i32, m.h as i32), ui);
+            let said = crate::mapcoord::read(&ocr, &m.roi(x as usize, y as usize, pw as usize, ph as usize), ui).and_then(|c| crate::follow::said_at(&world, c))?;
+            let s = v.to_screen(said);
+            Some((s.0 - a.0).hypot(s.1 - a.1))
+        };
+        let t0 = Instant::now();
+        let (mut came, mut pairs, mut same, mut mean, mut over2, mut over8, mut worst) = ((0, 0), 0u32, 0u32, 0.0, 0.0, 0.0, 0u8);
+        let (mut apart, mut off_whole, mut off_small, mut moved, mut one_only) = (vec![], vec![], vec![], vec![], 0);
+        let mut first = true;
+        while t0.elapsed() < Duration::from_secs(secs) {
+            std::thread::sleep(Duration::from_millis(120));
+            let (Some(a), Some(b)) = (big.whole(game.handle, 0), small.whole(game.handle, shrink(size.0))) else { continue };
+            std::thread::sleep(Duration::from_millis(40));
+            let Some(a2) = big.whole(game.handle, 0) else { continue };
+            let pa = Picture::of(&a);
+            let va = find(&pa, &keys, None);
+            if a.data != a2.data {
+                // not the same moment: what a moment does to the view of the whole picture
+                if let (Ok(x), Ok(y)) = (&va, find(&Picture::of(&a2), &keys, None)) {
+                    moved.push(corners(x.view, y.view));
+                }
+                continue;
+            }
+            came = (b.w, b.h);
+            let pb = Picture::sized(&b, size);
+            let (ga, gb) = (pa.gray_data(), pb.gray_data());
+            pairs += 1;
+            same += u32::from(ga == gb);
+            let n = ga.len() as f64;
+            let d: Vec<u8> = ga.iter().zip(gb).map(|(x, y)| x.abs_diff(*y)).collect();
+            mean += d.iter().map(|&v| f64::from(v)).sum::<f64>() / n;
+            over2 += d.iter().filter(|&&v| v > 2).count() as f64 / n;
+            over8 += d.iter().filter(|&&v| v > 8).count() as f64 / n;
+            worst = worst.max(*d.iter().max().unwrap());
+            if first {
+                first = false;
+                let big8: Vec<(usize, usize)> = d.iter().enumerate().filter(|(_, v)| **v > 8).map(|(i, _)| (i % LOOK_W, i / LOOK_W)).collect();
+                if !big8.is_empty() {
+                    println!("off by more than 8 in {} pixels of the first pair, within x {}..{} y {}..{} of {}x{}", big8.len(), big8.iter().map(|p| p.0).min().unwrap(), big8.iter().map(|p| p.0).max().unwrap(),
+                        big8.iter().map(|p| p.1).min().unwrap(), big8.iter().map(|p| p.1).max().unwrap(), LOOK_W, ga.len() / LOOK_W);
+                }
+            }
+            match (va, find(&pb, &keys, None)) {
+                (Ok(x), Ok(y)) => {
+                    apart.push(corners(x.view, y.view));
+                    if let (Some(ta), Some(tb)) = (truth(&a, x.view), truth(&a, y.view)) {
+                        off_whole.push(ta);
+                        off_small.push(tb);
+                    }
+                }
+                (Err(_), Err(_)) => {}
+                (x, y) => {
+                    one_only += 1;
+                    println!("one only: whole {x:?}, small {y:?}");
+                }
+            }
+        }
+        let n = f64::from(pairs.max(1));
+        let say = |v: &mut Vec<f64>| { v.sort_by(f64::total_cmp); if v.is_empty() { "none".to_string() } else { format!("{:.1} usually, {:.1} at most ({})", v[v.len() / 2], v[v.len() - 1], v.len()) } };
+        println!("{}x{} game, the small picture came {}x{}: {pairs} still pairs", size.0, size.1, came.0, came.1);
+        println!("the gray a look uses: the same in {same}; off by {:.3} of 255 on average, by more than 2 in {:.3}% of it, by more than 8 in {:.3}%, {worst} at most", mean / n, over2 / n * 100.0, over8 / n * 100.0);
+        println!("the views of the whole and the small picture, game pixels apart at the corners: {}; a view in one only: {one_only}", say(&mut apart));
+        println!("the views of two whole pictures a moment apart: {}", say(&mut moved));
+        println!("the arrow from the place the game writes, game pixels: by the whole picture's view {}; by the small one's {}", say(&mut off_whole), say(&mut off_small));
     }
 }
