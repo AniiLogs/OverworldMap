@@ -639,3 +639,48 @@ fn floors() {
         }
     }
 }
+
+/// What a search of a whole map costs after a load-in, one at a time as the follower does: the right world alone, its
+/// caves and floors, and the other worlds (where nothing may be sure). `OW_COUNT` places a world.
+#[test]
+#[ignore]
+fn searches() {
+    let worlds: Vec<World> = (0..3).map(load).collect();
+    let count = number("OW_COUNT", 40);
+    for (wi, w) in worlds.iter().enumerate() {
+        let (mut top, mut floors, mut others) = (vec![], vec![], vec![]);
+        let (mut found, mut wrong) = (0, 0);
+        for n in 0..count {
+            let mut r = Rnd::new(n + 900_000);
+            let (at, _) = somewhere(w, &mut r);
+            let how = How::new(&mut r, n, false);
+            let mm = drawn(w, at, place::DRAWN, &how);
+            let cone = place::camera(&mm, None);
+            let t = Instant::now();
+            let f = track::find(&mm, how.ui, cone, w, &Tone::default());
+            top.push(t.elapsed().as_secs_f64());
+            found += usize::from(f.is_some_and(|f| f.0.sure() && apart(f.0.at, at) < WRONG));
+            let t = Instant::now();
+            for fl in &w.floors {
+                let _ = track::find(&mm, how.ui, cone, fl, &Tone::default());
+            }
+            floors.push(t.elapsed().as_secs_f64());
+            for (vi, v) in worlds.iter().enumerate().filter(|(vi, _)| *vi != wi) {
+                let t = Instant::now();
+                let g = track::find(&mm, how.ui, cone, v, &Tone::default());
+                others.push((vi, t.elapsed().as_secs_f64()));
+                wrong += usize::from(g.is_some_and(|g| g.0.sure()));
+            }
+        }
+        let med = |v: &mut Vec<f64>| { v.sort_by(f64::total_cmp); (v[v.len() / 2] * 1000.0, v[v.len() * 9 / 10] * 1000.0) };
+        let (t50, t90) = med(&mut top);
+        let (f50, f90) = med(&mut floors);
+        println!("{}: alone {t50:.0} ms (90%: {t90:.0}), right {found} of {count}; its {} floors {f50:.0} ms (90%: {f90:.0})", w.region.name, w.floors.len());
+        for vi in (0..3).filter(|v| *v != wi) {
+            let mut o: Vec<f64> = others.iter().filter(|x| x.0 == vi).map(|x| x.1).collect();
+            let (o50, o90) = med(&mut o);
+            println!("  searched in {}: {o50:.0} ms (90%: {o90:.0})", worlds[vi].region.name);
+        }
+        println!("  sure on another world: {wrong}");
+    }
+}
