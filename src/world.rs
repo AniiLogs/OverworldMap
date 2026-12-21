@@ -942,7 +942,8 @@ mod site_update {
     /// they go, `OW_BUILD` the game's build number, `OW_SEEN` a dump's tables folder of the build the site's lists were
     /// made from or just after, for Breezy Plains and Whisperwake: their rows it lacks are the site's choice; Astra's
     /// list is older than any dump, so only rows newer than all it knows are added there). Writes data/maps/<map>.json
-    /// and site-update.md; nothing is sent anywhere. `OW_SKIP`: rows to leave off all the same.
+    /// and site-update.md; nothing is sent anywhere. `OW_SKIP`: rows to leave off all the same. `OW_SITE_DIR`: start from
+/// kept copies of the site's map files instead of the site's.
     #[test]
     #[ignore]
     fn site_files_from_the_game() {
@@ -958,7 +959,11 @@ mod site_update {
             let here = &game["scenes"][r.scene.to_string()];
             let things = here["things"].as_array().cloned().unwrap_or_default();
             let url = map["data_url"].as_str().unwrap();
-            let mut site: Value = serde_json::from_slice(&get(url, 60_000_000).unwrap()).unwrap();
+            // the site's file to start from: the site's now, or one kept (`OW_SITE_DIR`, the site's folder layout)
+            let mut site: Value = match std::env::var("OW_SITE_DIR") {
+                Ok(dir) => serde_json::from_slice(&std::fs::read(Path::new(&dir).join(url.split('?').next().unwrap())).unwrap()).unwrap(),
+                Err(_) => serde_json::from_slice(&get(url, 60_000_000).unwrap()).unwrap(),
+            };
             // and rows to keep off on purpose (`OW_SKIP`, "e:<id>,m:<id>": a placeholder chest, say)
             let skip: HashSet<String> = std::env::var("OW_SKIP").unwrap_or_default().split(',').filter(|s| !s.is_empty()).map(str::to_string).collect();
             let left_out = (r.scene != 501).then(|| rows_of(&seen, r.scene).union(&skip).cloned().collect::<HashSet<_>>());

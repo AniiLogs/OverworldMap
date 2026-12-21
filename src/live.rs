@@ -265,31 +265,35 @@ pub fn merge(data: &mut Value, things: &[Value], region: &Region, w: f64, h: f64
             }
             let from = sources(&kind);
             let fits = |i: &usize| !used.contains(i) && from.contains(&things[*i].src.as_str());
-            // the first source of the kind first
-            let first = |l: &[usize]| -> Option<usize> {
-                let free: Vec<usize> = l.iter().copied().filter(fits).collect();
-                from.iter().find_map(|src| free.iter().copied().find(|&i| things[i].src == *src))
-            };
+            // a row of another thing than the pin's: another sort than its item (a gatherable's item is its sort), so
+            // two gatherables side by side don't take each other's (names say less: the site files some under its own)
+            let item = s["item_id"].as_str().and_then(|i| i.parse::<i64>().ok());
+            let other = |t: &Thing| u8::from(item.is_some_and(|i| i != t.sort));
+            let rank = |t: &Thing| (other(t), from.iter().position(|s| *s == t.src).unwrap_or(9));
+            // the pin's own thing first, then the kind's first source
+            let first = |l: &[usize]| -> Option<usize> { l.iter().copied().filter(fits).min_by_key(|&i| rank(&things[i])) };
             let found = match pass {
                 0 => {
                     let rid = s["source_record_id"].as_str().map(str::to_string).or_else(|| s["source_record_id"].as_i64().map(|i| i.to_string()))
                         .or_else(|| s["coordinate_key"].as_str().and_then(|k| k.strip_prefix(&format!("ENTITY_{scene}_"))).map(str::to_string));
                     rid.and_then(|r| r.parse::<i64>().ok()).and_then(|id| by_id.get(&id)).and_then(|l| first(l))
                 }
-                1 => s["coordinate_key"].as_str().and_then(|k| by_key.get(k)).and_then(|l| first(l)),
+                // a key in whole metres (MAPCOORDINATE_) doesn't tie: two things may share it, and one made from an
+                // older place may be another's now; the pin's own place says
+                1 => s["coordinate_key"].as_str().filter(|k| !k.starts_with("MAPCOORDINATE_")).and_then(|k| by_key.get(k)).and_then(|l| first(l)),
                 _ => {
                     let Some((px, py)) = place(s) else { continue };
                     let (gx, gz) = region.to_game((px, py));
                     let (cx, cz) = ((gx / cell).floor() as i64, (gz / cell).floor() as i64);
-                    let mut best: Option<(usize, f64, usize)> = None;
+                    let mut best: Option<((u8, usize), f64, usize)> = None;
                     for dx in -1..=1 {
                         for dz in -1..=1 {
                             for &i in grid.get(&(cx + dx, cz + dz)).into_iter().flatten().filter(|i| fits(i)) {
                                 let t = &things[i];
                                 let d = (t.x - gx).hypot(t.z - gz);
-                                let rank = from.iter().position(|s| *s == t.src).unwrap_or(9);
-                                if d <= NEAR && best.is_none_or(|(br, bd, _)| (rank, d) < (br, bd)) {
-                                    best = Some((rank, d, i));
+                                let r = rank(t);
+                                if d <= NEAR && best.is_none_or(|(br, bd, _)| (r, d) < (br, bd)) {
+                                    best = Some((r, d, i));
                                 }
                             }
                         }
@@ -366,11 +370,21 @@ pub fn merge(data: &mut Value, things: &[Value], region: &Region, w: f64, h: f64
     }
     let untrusted: HashSet<String> = tallies.iter().filter(|(_, t)| t.kept_site).map(|(k, _)| k.clone()).collect();
     let trusted = |kind: &str| !untrusted.contains(kind);
-    // a kind whose site names are the game's (nine in ten): the game's are used, so a renamed thing follows
-    let named: HashSet<String> = tallies.iter().filter(|(_, t)| t.same_name * 10 >= (t.by_id + t.by_key + t.by_near) * 9).map(|(k, _)| k.clone()).collect();
-    let rename = |kind: &str, s: &mut Value, th: &Thing, new: bool| {
-        if !th.name.is_empty() && s["display_type_label"] != "Lumin Marking" && (named.contains(kind) || (new && MARKS.contains(&kind))) {
+    // names: the site's stay (it files some under its own: "Runaway Amber: Mountain Chase" for the game's "Mountain
+    // Chase"); a new mark takes the game's, other new things their sort's
+    let rename = |kind: &str, s: &mut Value, th: &Thing| {
+        if !th.name.is_empty() && s["display_type_label"] != "Lumin Marking" && MARKS.contains(&kind) {
             s["display_name"] = json!(th.name);
+        }
+    };
+    // the site's own numbers for a place (x, y), where a pin has them: moved with it, in the frame they were in
+    let site_xy = |s: &mut Value, th: &Thing| {
+        let (Some(sx), Some(sy)) = (s["x"].as_f64(), s["y"].as_f64()) else { return };
+        let Some(off) = frames(&scene).iter().copied().min_by(|a, b| (sx - th.x - a.0).hypot(sy - th.z - a.1).total_cmp(&(sx - th.x - b.0).hypot(sy - th.z - b.1))) else { return };
+        let (nx, ny) = (((th.x + off.0) * 100.0).round() / 100.0, ((th.z + off.1) * 100.0).round() / 100.0);
+        if (nx - sx).abs() > 0.005 || (ny - sy).abs() > 0.005 {
+            s["x"] = json!(nx);
+            s["y"] = json!(ny);
         }
     };
     let mut lacks: HashSet<String> = HashSet::new();
@@ -396,7 +410,7 @@ pub fn merge(data: &mut Value, things: &[Value], region: &Region, w: f64, h: f64
         let (nx, ny) = at(th);
         s["normalized"] = json!({ "x": nx, "y": ny });
         s["height_y"] = json!(th.h);
-        rename(&kind, &mut s, th, false);
+        site_xy(&mut s, th);
         note_lumin(&kind, out.len(), th);
         out.push(s);
     }
@@ -450,7 +464,7 @@ pub fn merge(data: &mut Value, things: &[Value], region: &Region, w: f64, h: f64
         s["normalized"] = json!({ "x": nx, "y": ny });
         s["height_y"] = json!(th.h);
         s["source_record_id"] = json!(th.id.to_string());
-        rename(kind, &mut s, th, true);
+        rename(kind, &mut s, th);
         note_lumin(kind, out.len(), th);
         out.push(s);
     }
@@ -486,6 +500,30 @@ fn row_id(t: &Thing) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Two gatherables at one rounded place each keep their own row (not the other's place), and a site name stays.
+    #[test]
+    fn two_things_at_one_key_keep_their_own() {
+        let r = &crate::world::REGIONS[0];
+        let (w, h) = (4256.0, 3264.0);
+        let norm = |x: f64, z: f64| { let (a, b) = r.to_art((x, z)); json!({ "x": a / w, "y": b / h }) };
+        let pin = |item: &str, name: &str, x: f64, z: f64| json!({ "item_id": item, "display_name": name, "marker_type": "collect_item", "scene_id": "3000", "coordinate_key": "MAPCOORDINATE_0010_0010", "x": x, "y": z, "normalized": norm(x, z) });
+        let daisy = |key: &str, x: f64| json!({ "item_id": "14001", "display_name": "Sunny Daisy", "marker_type": "collect_item", "scene_id": "3000", "coordinate_key": key, "x": x, "y": 100.0, "normalized": norm(x, 100.0) });
+        let mut data = json!({ "spawns": [pin("14004", "Red Cap", 10.2, 10.2), pin("14005", "Orange Cap", 10.4, 9.8),
+            { "item_id": "current-poi-10413", "display_name": "Runaway Amber: Mountain Chase", "marker_type": "lumin_event", "scene_id": "3000", "coordinate_key": "CURRENT_50_00_50_00", "normalized": norm(50.0, 50.0) }] });
+        // the game's rows in the other order, a little moved
+        let things = vec![json!(["CollectItem", 2, 14005, 10.45, 9.8, 0.0, "Orange Cap", 0]), json!(["CollectItem", 1, 14004, 10.25, 10.2, 0.0, "Red Cap", 0]),
+            json!(["m", 3, 10413, 50.0, 50.0, 0.0, "Mountain Chase", 0]),
+            // two daisies whose site keys (made from older places) are each the other's now
+            json!(["CollectItem", 4, 14001, 16.5, 100.0, 0.0, "Sunny Daisy", 0]), json!(["CollectItem", 5, 14001, 18.09, 100.0, 0.0, "Sunny Daisy", 0])];
+        data["spawns"].as_array_mut().unwrap().extend([daisy("MAPCOORDINATE_0016_0100", 16.5), daisy("MAPCOORDINATE_0017_0100", 18.09)]);
+        merge(&mut data, &things, r, w, h, None);
+        let s = data["spawns"].as_array().unwrap();
+        assert_eq!((s[3]["x"].as_f64(), s[4]["x"].as_f64()), (Some(16.5), Some(18.09)));
+        assert_eq!((s[0]["display_name"].as_str(), s[0]["x"].as_f64(), s[0]["normalized"].clone()), (Some("Red Cap"), Some(10.25), norm(10.25, 10.2)));
+        assert_eq!((s[1]["display_name"].as_str(), s[1]["x"].as_f64(), s[1]["normalized"].clone()), (Some("Orange Cap"), Some(10.45), norm(10.45, 9.8)));
+        assert_eq!(s[2]["display_name"], "Runaway Amber: Mountain Chase");
+    }
 
     /// A Lumin Marking and the Amber in its sandbox are one find; an Amber of another sandbox isn't.
     #[test]
