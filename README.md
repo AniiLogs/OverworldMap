@@ -52,6 +52,8 @@ website's checklist has no such entries.
 | --- | --- | --- |
 | `mapcoord.rs` | the coordinates the game's full map shows | Windows' text reader, through Sanctum Helper |
 | `follow.rs` | 30 pictures of the minimap a second, the world, the arrow; each load-in timed in `log.txt` | aLogs' shared capture and log reader; Sanctum Helper's arrow reader |
+| `part.rs` | the parts of the game's picture read seldom (the prompts, the full map's coordinates), each through a reader of its own, so that the minimap alone is copied 30 times a second | aLogs' shared capture |
+| `cost.rs` | what the plug-in costs: each thread's processor time by kind of work, the pictures asked for, the memory held, one line of `log.txt` a minute | |
 | `scenes.rs` | which world a space is, from the bundle of scenes the game's log names for it | aLogs' reader of the game's bundles |
 | `track.rs` | following from picture to picture, the whole map asked now and then | |
 | `place.rs` | the place on the map: about 1 ms when following with the camera's way, 0.1 to 0.2 s for a search of a whole world | Sanctum Helper's picture library |
