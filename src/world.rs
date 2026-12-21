@@ -714,6 +714,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_journal_page_the_sites_map_lists_is_that_pin_and_not_a_second_one() {
+        let site = Pin { x: 5.0, y: 5.0, layer: "misc".into(), icon: 0, kind: 0, key: "journal_curio@CURRENT_N10_00_20_00".into(), respawn: None,
+            check: Some("pin:country-of-time:journal_curio:CURRENT_N10_00_20_00:collected".into()), height: None, badge: None };
+        let mut w = World::of(&REGIONS[0], vec![site], vec![Kind { id: "misc|Journal: Curio".into(), name: "Journal: Curio".into(), layer: "misc".into() }]);
+        // a Curio the site lists, another quest's Curio at the very same place (one pin on the site), and a Writing it doesn't list
+        let game = serde_json::json!({ "journal": [["Curio", "chest", 3000, 5, -10.0, 20.0, 3.0, [100], 0, null], ["Curio", "quest", 3000, 6, -10.0, 20.0, 3.0, [101], 9, null],
+            ["Writings", "chest", 3000, 7, 30.0, 40.0, 1.0, [200], 0, null], ["Writings", "chest", 3003, 8, 1.0, 2.0, 1.0, [300], 0, null]] });
+        journal_pins(&mut w, &game, 3000, Path::new("no such folder"));
+        let got: Vec<(&str, Option<&str>, bool)> = w.pins.iter().map(|p| (p.key.as_str(), p.check.as_deref(), p.page())).collect();
+        assert_eq!(got, [("journal@100@3000_5", Some("pin:country-of-time:journal_curio:CURRENT_N10_00_20_00:collected"), true),
+            ("journal@200@3000_7", Some("pin:country-of-time:journal_writings:CURRENT_30_00_40_00:collected"), true)]);
+        // the site's pin stays where the site has it, found once
+        assert_eq!((w.pins[0].x, w.pins[0].respawn), (5.0, Some(NEVER)));
+        // Whisperwake's places are written in its map's own numbers (x + 2048, z - 2048)
+        let mut isles = World::of(&REGIONS[1], vec![], vec![]);
+        journal_pins(&mut isles, &game, 3003, Path::new("no such folder"));
+        assert_eq!(isles.pins[0].check.as_deref(), Some("pin:whisperwake-isles:journal_writings:CURRENT_2049_00_N2046_00:collected"));
+    }
+
+    #[test]
     fn the_log_says_which_kind_is_drawn_with_which_picture() {
         let pin = |layer: &str, icon: usize, kind: usize| Pin { x: 1.0, y: 1.0, layer: layer.into(), icon, kind, key: format!("{kind}@{icon}"), respawn: None, check: None, height: None, badge: None };
         let kind = |layer: &str, name: &str| Kind { id: format!("{layer}|{name}"), name: name.into(), layer: layer.into() };
@@ -930,7 +950,10 @@ fn spots(world: &mut World, all: &Value, scene: i64, inside: &dyn Fn(&World, (f6
 /// The Journey Journal's pages a world gives (live_spots' `journal`, from journal.rs) as pins of the Explore layer,
 /// one kind a part: "Journal: Writings" and "Journal: Curio" where a chest gives the page, "... (quest)" where a quest
 /// does (the pin: the quest's first place). Found once; kept here by its key (`journal@<page>@<scene>_<row>`, its
-/// first page the journal's own id for it), not on the site's checklist, which has no such entries.
+/// first page the journal's own id for it). Its id on the site's checklist is the one the site's map gives such a pin
+/// (`pin:<map>:journal_<part>:CURRENT_<x>_<z>:collected`, the place in the site's numbers): where the site's list has
+/// that pin (its map update pins the same rows: map_rules.py), that pin is it, drawn once and ticked on both; where it
+/// hasn't, the pin made here carries the id all the same, as a dig spot's does.
 ///
 /// Each has the picture the game's own Journal shows for it, taken out of the installed game (pictures.rs: `pictures`
 /// the folder they are kept in); until that is there, this plug-in's drawing of its part.
@@ -940,6 +963,16 @@ fn journal_pins(world: &mut World, all: &Value, scene: i64, pictures: &Path) {
         let (Some(part), Some(how), Some(id), Some(x), Some(z), Some(h)) = (r[0].as_str(), r[1].as_str(), r[3].as_i64(), r[4].as_f64(), r[5].as_f64(), r[6].as_f64()) else { continue };
         let Some(page) = r[7].as_array().and_then(|p| p.first()).and_then(Value::as_i64) else { continue };
         if r[2].as_i64() != Some(scene) {
+            continue;
+        }
+        let (sx, sz) = crate::live::site_frame(scene, (x, z));
+        let check = format!("pin:{}:journal_{}:CURRENT_{}_{}:collected", world.region.id, part.to_lowercase(), crate::live::current(sx), crate::live::current(sz));
+        let key = format!("journal@{page}@{scene}_{id}");
+        if let Some(p) = world.pins.iter_mut().find(|p| p.check.as_deref() == Some(check.as_str())) {
+            // the site's pin, or the one made for another row at this very place (the site has one pin for both)
+            if !p.page() {
+                (p.key, p.respawn) = (key, Some(NEVER));
+            }
             continue;
         }
         let name = if how == "chest" { format!("Journal: {part}") } else { format!("Journal: {part} (quest)") };
@@ -959,7 +992,7 @@ fn journal_pins(world: &mut World, all: &Value, scene: i64, pictures: &Path) {
             }),
         };
         let (ax, ay) = world.region.to_art((x, z));
-        world.pins.push(Pin { x: ax as f32, y: ay as f32, layer: "misc".into(), icon, kind, key: format!("journal@{page}@{scene}_{id}"), respawn: Some(NEVER), check: None, height: Some(h as f32), badge: None });
+        world.pins.push(Pin { x: ax as f32, y: ay as f32, layer: "misc".into(), icon, kind, key, respawn: Some(NEVER), check: Some(check), height: Some(h as f32), badge: None });
     }
 }
 
