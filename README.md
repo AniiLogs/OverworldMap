@@ -50,7 +50,8 @@ checklist id) and keep the kinds the game's rows can't say (seasonal Prismana, f
 
 The Journey Journal's Writings, Landscapes and Curio are pinned where the game gives them (Explore: "Journal: ..."):
 the chest that holds the page's item, or the place of the quest that gives or unlocks it. They are marked here only; the
-website's checklist has no such entries.
+website's checklist has no such entries. They lie under the pins the game's own map has, and a page given at another
+pin's very place (an Alpha's quest gives one where the Alpha is) is a small mark on that pin's upper left.
 
 ## How it works
 
@@ -68,7 +69,7 @@ website's checklist has no such entries.
 | `route.rs` | collecting: a short way through the nearest (nearest next, then shortened), what is done | |
 | `ground.rs` | the way over the ground to the target: A* on 2 m cells, easy walking first, climbing and swimming at a price | finding the game's folder |
 | `sync.rs` | the marks and the player's checklist as one | aLogs' checklist service |
-| `draw.rs` | the map over the game, up to 60 frames a second (about 1 ms each at 4K), none while nothing moves | aLogs' overlay window |
+| `draw.rs` | the map over the game, up to 60 frames a second (about 1 ms each at 4K), none while nothing moves; a turn of the wheel shown in the same frame | aLogs' overlay window |
 | `world.rs` | the maps and pins from the website, kept on the PC | the website's map data |
 | `live.rs` | the pins where the installed game puts them: each site pin at its game row's place, gone ones out, new ones in, the checklist ids the site's | the game's data tables, through aLogs' reader |
 | `journal.rs` | the Journey Journal's pages where the open world gives them: a chest, a quest's place | the game's data tables, through aLogs' reader |
