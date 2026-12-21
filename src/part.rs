@@ -30,9 +30,18 @@ impl Part {
 
     /// The whole picture as BGR, averaged down `shrink` times each way (2 or 4; 0 for as it is) by the graphics card
     /// before the app copies it. An app that cannot gives it whole: what comes is to be measured, not assumed.
+    #[cfg(test)]
     pub fn whole(&mut self, hwnd: usize, shrink: u8) -> Option<Mat> {
+        let mut m = self.whole_rgb(hwnd, shrink)?;
+        to_bgr(&mut m);
+        Some(m)
+    }
+
+    /// The same as the app gives it, red first: for telling one picture from the next, which needs no turning of it
+    /// (`to_bgr` when it is to be looked at after all).
+    pub fn whole_rgb(&mut self, hwnd: usize, shrink: u8) -> Option<Mat> {
         let im = self.reader.read_area(hwnd, (0.0, 0.0, 1.0, 1.0), shrink)?;
-        bgr(im.width, im.height, im.data)
+        (im.width > 0 && im.height > 0 && im.data.len() == im.width * im.height * 3).then(|| Mat { w: im.width, h: im.height, c: 3, data: im.data })
     }
 
     /// How old the picture last read is: since the app copied it.
@@ -40,6 +49,11 @@ impl Part {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
         Duration::from_secs_f64((now - self.reader.picture_time).clamp(0.0, 1.5))
     }
+}
+
+/// A picture as the app gives it (RGB) made ours (BGR), or back.
+pub fn to_bgr(m: &mut Mat) {
+    m.data.chunks_exact_mut(3).for_each(|p| p.swap(0, 2));
 }
 
 /// The app's picture (RGB) as ours (BGR); None for one that isn't whole.

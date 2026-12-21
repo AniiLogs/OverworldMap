@@ -525,9 +525,99 @@ pub struct Watch {
     next: Option<Instant>,
     misses: usize,
     said: Option<Instant>,
-    /// The watch's own reader of the game's picture (part.rs), and the last picture a view was had from.
+    /// The watch's own reader of the game's picture (part.rs).
     reader: Option<Part>,
-    last: Option<Vec<u8>>,
+    /// The picture the view was had from, for telling a later one that shows the same view; and the look on its way:
+    /// its world, its picture and the squares of it that had changed.
+    steady: Option<Steady>,
+    sent: Option<(&'static str, Mat, Vec<bool>)>,
+    /// When the last picture read showed the view standing.
+    stood: Option<Instant>,
+}
+
+/// Squares across the picture for telling what changed in it (nine down at 16:9).
+const ACROSS: usize = 16;
+/// A sample of the picture has changed when it is off by more than this (of 255).
+const OFF: u8 = 16;
+/// Looks in a row that must have given the same view before pictures are told apart without one.
+const SAME: u32 = 2;
+/// A look this often all the same, while the view stands.
+const STEADY: Duration = Duration::from_secs(1);
+/// While the view stands the picture is read again only after this long (every other turn of the follower's loop,
+/// 120 ms); every turn again from the first picture that wants a look. A read is 2.2 ms of the follower's thread and
+/// telling it from the last 0.3 (read_cost, 21 Dec 2026).
+const REST: Duration = Duration::from_millis(100);
+
+/// The picture a view was had from. The map's picture is never the same twice (its icons move), so a look at every
+/// one lined the art up 16 times a second for a view that stood still: half a processor core at 4K (the two builds side
+/// by side, 21 Dec 2026). But what moves on a map that stands is a few icons, always in the same squares (10 of 144
+/// on Astra's, in each of 191 pictures), where a drag of one game pixel at 4K changes 91 squares (look_parts). So a
+/// picture is looked at only when it has changed in a square that does not change on its own, and once a second.
+pub struct Steady {
+    world: &'static str,
+    pic: Mat,
+    pub view: View,
+    /// The squares that change on their own: those changed in the pictures whose look gave this same view again.
+    lively: Vec<bool>,
+    same: u32,
+    looked: Instant,
+}
+
+/// The squares of the picture (`ACROSS` across) in which `b` is not `a`: one of its samples (every second pixel each
+/// way, the green of it) off by more than `OFF`. Every square, when they are not of one size.
+pub fn changed(a: &Mat, b: &Mat) -> Vec<bool> {
+    let side = (a.w / ACROSS).max(1);
+    let (across, down) = (a.w.div_ceil(side), a.h.div_ceil(side));
+    if (a.w, a.h, a.c) != (b.w, b.h, b.c) {
+        return vec![true; across * down];
+    }
+    let mut squares = vec![false; across * down];
+    let green = usize::from(a.c > 1);
+    for y in (0..a.h).step_by(2) {
+        let row = y * a.w;
+        for x in (0..a.w).step_by(2) {
+            let i = (row + x) * a.c + green;
+            if a.data[i].abs_diff(b.data[i]) > OFF {
+                squares[y / side * across + x / side] = true;
+            }
+        }
+    }
+    squares
+}
+
+impl Steady {
+    /// Whether the picture `m` wants a look: the squares of it that changed then, or None while the view stands.
+    pub fn asks(&self, world: &'static str, m: &Mat, now: Instant) -> Option<Vec<bool>> {
+        if self.world != world {
+            return Some(vec![]);
+        }
+        let touched = changed(&self.pic, m);
+        let new = touched.iter().zip(&self.lively).any(|(t, l)| *t && !*l);
+        // where most of the picture changes on its own, the squares tell nothing
+        let telling = self.lively.iter().filter(|l| **l).count() * 2 <= self.lively.len();
+        (new || !telling || self.same < SAME || now.duration_since(self.looked) >= STEADY).then_some(touched)
+    }
+
+    /// After a look at `pic` (of `world`, changed in `touched`) gave `seen`: the same view again, and its squares
+    /// change on their own; or another view, to be told from this picture on.
+    pub fn after(had: Option<Steady>, world: &'static str, pic: Mat, touched: &[bool], seen: &Seen, now: Instant) -> Steady {
+        match had {
+            Some(mut st) if st.world == world && seen.followed && seen.view == st.view && touched.len() == st.lively.len() => {
+                st.lively.iter_mut().zip(touched).for_each(|(l, t)| *l |= *t);
+                (st.same, st.looked) = (st.same + 1, now);
+                st
+            }
+            _ => Steady { world, lively: vec![false; changed(&pic, &pic).len()], pic, view: seen.view, same: 0, looked: now },
+        }
+    }
+}
+
+/// Whether the view a look followed to is the view it came from: the same zoom, and moved by less than half a pixel
+/// of the picture a look uses (two of the game's at 4K), which is within what lining up tells. It is kept as it was
+/// then, so that pins on a map that stands do not tremble.
+pub fn stands(had: View, now: View, size: (usize, usize)) -> bool {
+    let half = 0.5 * size.0 as f64 / LOOK_W as f64 * had.by;
+    (now.by / had.by - 1.0).abs() < 1e-9 && (now.at.0 - had.at.0).hypot(now.at.1 - had.at.1) <= half
 }
 
 /// How many times smaller each way the watch asks for the game's picture, `w` across: as small as still gives a look
@@ -564,13 +654,14 @@ impl Watch {
                 Ok(Ok(seen)) => {
                     self.had = Some(seen.view);
                     self.misses = 0;
+                    self.steady = self.sent.take().map(|(of, pic, touched)| Steady::after(self.steady.take(), of, pic, &touched, &seen, Instant::now()));
                     if self.said.is_none_or(|t| t.elapsed() > Duration::from_secs(5)) {
                         self.said = Some(Instant::now());
                         Trace::write(format!("full map: {} at x{:.2}, {}", world.region.name, 1.0 / seen.view.by, if seen.followed { "followed" } else { "found" }));
                     }
                 }
                 Ok(Err(why)) => {
-                    self.had = None;
+                    (self.had, self.steady, self.sent) = (None, None, None);
                     *full.lock().unwrap() = None;
                     self.misses += 1;
                     // on the game's map, soon again; elsewhere (another menu) seldom: a look there costs most of a second
@@ -579,18 +670,18 @@ impl Watch {
                         Trace::write(format!("full map: not lined up ({why:?}, {} times)", self.misses));
                     }
                 }
-                Err(_) => self.had = None,
+                Err(_) => (self.had, self.steady, self.sent) = (None, None, None),
             }
         }
         if !(on && open) {
-            self.had = None;
+            (self.had, self.steady, self.stood) = (None, None, None);
             if full.lock().unwrap().take().is_some() {
                 Trace::write("full map: closed".into());
             }
             return;
         }
         let Some((kid, keys)) = self.keys.clone().filter(|k| k.0 == id) else { return };
-        if self.looking.is_some() || self.next.is_some_and(|t| Instant::now() < t && !map_said) {
+        if self.looking.is_some() || self.next.is_some_and(|t| Instant::now() < t && !map_said) || self.stood.is_some_and(|t| t.elapsed() < REST) {
             return;
         }
         let (_, _, w, h) = game.client;
@@ -599,26 +690,36 @@ impl Watch {
         // minimap's, which had the app copy all of it 30 times a second (its processor share 10% of a core with the
         // map open at 4K, and 1 to 4% so; small_reader and the two builds side by side, 21 Dec 2026)
         let reader = self.reader.get_or_insert_with(|| Part::new(3));
-        let Some(m) = reader.whole(game.handle, shrink(size.0)) else { return };
+        // as the app gives it (red first): told from the last so, and turned only for a look
+        let Some(m) = reader.whole_rgb(game.handle, shrink(size.0)) else { return };
         if !whole((m.w, m.h), size) {
             return;
         }
         crate::cost::count("full map pictures");
         let taken = Instant::now() - reader.age();
-        let _ = kid;
-        // the very same picture as the one the view was had from shows the same view: nothing is looked for again
-        if let (Some(view), true) = (self.had, self.last.as_ref().is_some_and(|l| *l == m.data)) {
-            crate::cost::count("full map unchanged");
-            *full.lock().unwrap() = Some(Shown { world: world.clone(), view, size, taken });
-            return;
-        }
-        self.last = Some(m.data.clone());
+        // a picture changed nowhere but where the map's icons move shows the view it showed: no look (Steady)
+        let touched = match self.steady.as_ref().map(|st| (st.view, st.asks(kid, &m, Instant::now()))) {
+            Some((view, None)) => {
+                crate::cost::count("full map pictures: the view stands");
+                *full.lock().unwrap() = Some(Shown { world: world.clone(), view, size, taken });
+                self.stood = Some(Instant::now());
+                return;
+            }
+            Some((_, Some(touched))) => touched,
+            None => vec![],
+        };
+        crate::cost::count("full map looks");
+        self.stood = None;
+        self.sent = Some((kid, m.clone(), touched));
         let (near, full, world) = (self.had, full.clone(), world.clone());
         self.looking = Some(std::thread::spawn(move || {
             crate::follow::below_normal();
+            let mut m = m;
+            crate::part::to_bgr(&mut m);
             let pic = Picture::sized(&m, size);
             let got = match near.and_then(|v| follow(&pic, &keys, v)) {
-                Some(s) => Ok(s),
+                // where it was: the view is kept as it was
+                Some(s) => Ok(Seen { view: near.filter(|n| stands(*n, s.view, size)).unwrap_or(s.view), ..s }),
                 None => {
                     // not where it was: nothing is drawn while it is looked for
                     if near.is_some() {
@@ -753,6 +854,64 @@ mod tests {
             assert!((vb.0 - t.0).hypot(vb.1 - t.1) <= 0.6 * 4.0, "{truth:?}: {:?}", sb.view);
         }
         assert!((sa.alike - sb.alike).abs() < 0.01 && sb.alike > 0.9, "{sa:?} {sb:?}");
+    }
+
+    /// A map that stands, one of its icons blinking: looked at until its view came twice more, then only when it is
+    /// dragged, and once a second.
+    #[test]
+    fn a_map_that_stands_is_not_lined_up_again_until_it_moves() {
+        let view = View { by: 1.2, at: (900.0, 700.0) };
+        let seen = |v: View| Seen { view: v, followed: true, agree: 0, matched: 0, alike: 1.0, parts: 100 };
+        // the picture at a view, with what a map has and the made-up ground has not (roads and shores: sharp lines),
+        // and an icon lit or not in its seventh square across, third down
+        let pic = |v: View, lit: bool| {
+            let mut m = picture(v, (960, 540));
+            for i in 0..960 * 540 {
+                let a = v.to_art(((i % 960) as f64 + 0.5, (i / 960) as f64 + 0.5));
+                if a.0.rem_euclid(97.0) < 3.0 || a.1.rem_euclid(131.0) < 3.0 {
+                    m.data[i] = 30;
+                }
+            }
+            if lit {
+                (150..170).flat_map(|y| (380..400).map(move |x| y * 960 + x)).for_each(|i| m.data[i] = 250);
+            }
+            m
+        };
+        let t = Instant::now();
+        let mut st = Steady::after(None, "a", pic(view, false), &[], &seen(view), t);
+        // the icon lights: a look, the same view; again, and from then the icon's square is known to change
+        for lit in [true, false] {
+            let m = pic(view, lit);
+            let touched = st.asks("a", &m, t).expect("looked at until the view came twice more");
+            assert_eq!(touched.iter().filter(|c| **c).count(), usize::from(lit), "the icon's square alone");
+            st = Steady::after(Some(st), "a", m, &touched, &seen(view), t);
+        }
+        assert!(st.asks("a", &pic(view, true), t).is_none() && st.asks("a", &pic(view, false), t).is_none(), "the view stands");
+        // dragged by a pixel of the picture, by half of one, zoomed: a look
+        for (by, dx) in [(1.2, 1.2), (1.2, 0.6), (1.25, 0.0)] {
+            let moved = View { by, at: (900.0 + dx, 700.0) };
+            assert!(st.asks("a", &pic(moved, false), t).is_some(), "{moved:?} not seen to have moved");
+        }
+        // once a second all the same; another world's picture always
+        assert!(st.asks("a", &pic(view, false), t + STEADY).is_some());
+        assert!(st.asks("b", &pic(view, false), t).is_some());
+        // a look that gave another view starts anew from its picture
+        let moved = View { by: 1.2, at: (912.0, 700.0) };
+        let st = Steady::after(Some(st), "a", pic(moved, false), &[], &seen(moved), t);
+        assert_eq!(st.view, moved);
+        assert!(st.asks("a", &pic(moved, false), t).is_some(), "not steady until its view came again");
+        // pictures not of one size are changed all over
+        assert!(changed(&pic(view, false), &picture(view, (480, 270))).iter().all(|c| *c));
+    }
+
+    #[test]
+    fn a_view_within_half_a_pixel_of_the_last_is_the_last() {
+        let had = View { by: 0.6, at: (900.0, 700.0) };
+        // at 4K a look's pixel is four of the game's: half of one is 1.2 of the art's at this zoom
+        assert!(stands(had, View { by: 0.6, at: (901.0, 700.5) }, (3840, 2160)));
+        assert!(!stands(had, View { by: 0.6, at: (901.3, 700.0) }, (3840, 2160)));
+        assert!(stands(had, View { by: 0.6, at: (900.5, 700.0) }, (1920, 1080)) && !stands(had, View { by: 0.6, at: (900.7, 700.0) }, (1920, 1080)), "half of that at 1080p");
+        assert!(!stands(had, View { by: 0.75, at: (900.0, 700.0) }, (3840, 2160)), "zoomed");
     }
 
     #[test]
@@ -931,7 +1090,8 @@ mod measure_by_hand {
                     let s = v.to_screen(said);
                     let off = (s.0 - a.0).hypot(s.1 - a.1) / ui;
                     errs.push(off);
-                    truth = format!(" | arrow off by {off:.1} px (1080p)");
+                    let c = crate::mapcoord::read(&ocr, &words, ui).unwrap();
+                    truth = format!(" | arrow off by {off:.1} px (1080p): the place written {c:?} is {:.1} right and {:.1} below the arrow at ({:.0}, {:.0}) of {}x{}", (s.0 - a.0) / ui, (s.1 - a.1) / ui, a.0, a.1, m.w, m.h);
                 } else {
                     truth = format!(" | arrow at {a:?}, no place read");
                 }
@@ -1043,5 +1203,140 @@ mod measure_by_hand {
         println!("the views of the whole and the small picture, game pixels apart at the corners: {}; a view in one only: {one_only}", say(&mut apart));
         println!("the views of two whole pictures a moment apart: {}", say(&mut moved));
         println!("the arrow from the place the game writes, game pixels: by the whole picture's view {}; by the small one's {}", say(&mut off_whole), say(&mut off_small));
+    }
+
+    /// By hand, with the game open on its full map, nothing dragged: what the parts of a look cost, how much the
+    /// picture changes from read to read on its own (the map's icons move), and how much a drag of 1, 2 and 4 game
+    /// pixels changes it (the whole picture moved that much and made small here). `OW_DATA`, `OW_WORLD`.
+    #[test]
+    #[ignore]
+    fn look_parts() {
+        use alogs_sanctum::capture::GameWindow;
+        crate::true_pixels();
+        let var = |k: &str| std::env::var(k).ok();
+        let data = PathBuf::from(var("OW_DATA").unwrap());
+        let region = world::REGIONS.iter().find(|r| r.id == var("OW_WORLD").unwrap()).unwrap();
+        let world = world::load(&data, region, &|_| {}).unwrap();
+        let keys = Keys::load_or_make(&data.join("maps").join(region.id), &world.art);
+        let mut game = GameWindow::default();
+        game.refresh("Aniimo");
+        let (_, _, w, h) = game.client;
+        let size = (w as usize, h as usize);
+        let (mut big, mut small) = (crate::part::Part::new(5), crate::part::Part::new(6));
+        let read = |p: &mut crate::part::Part, s: u8| loop {
+            if let Some(m) = p.whole(game.handle, s) { break m; }
+            std::thread::sleep(Duration::from_millis(30));
+        };
+        let first = read(&mut small, shrink(size.0));
+        let ms = |t: Instant, n: u32| t.elapsed().as_secs_f64() * 1000.0 / f64::from(n);
+        const N: u32 = 30;
+        let t = Instant::now();
+        for _ in 0..N { std::hint::black_box(Picture::sized(&first, size)); }
+        let made = ms(t, N);
+        let pic = Picture::sized(&first, size);
+        let seen0 = find(&pic, &keys, None).expect("no view of the full map");
+        let v = seen0.view;
+        let (pw, ph) = (pic.half.w, pic.half.h);
+        let t = Instant::now();
+        for _ in 0..N { std::hint::black_box(cv2::hanning(pw, ph)); }
+        let hann = ms(t, N);
+        let window = cv2::hanning(pw, ph);
+        let seen = {
+            let mut m = MatF::new(pw, ph, 1);
+            let mean = pic.half.data.iter().map(|&v| f64::from(v)).sum::<f64>() / (pw * ph) as f64;
+            for (i, v) in pic.half.data.iter().enumerate() { m.data[i] = ((f64::from(*v) - mean) * f64::from(window.data[i])) as f32; }
+            m
+        };
+        let t = Instant::now();
+        for _ in 0..N { std::hint::black_box(art_at(&keys, v, (pw, ph), pic.per(), &window)); }
+        let art = ms(t, N);
+        let drawn = art_at(&keys, v, (pw, ph), pic.per(), &window);
+        let t = Instant::now();
+        for _ in 0..N { std::hint::black_box(cv2::phase_correlate(&drawn, &seen, None)); }
+        let phase = ms(t, N);
+        let t = Instant::now();
+        for _ in 0..N { std::hint::black_box(check(&pic, &keys, v)); }
+        let checked = ms(t, N);
+        let t = Instant::now();
+        for _ in 0..N { std::hint::black_box(follow(&pic, &keys, v)); }
+        let all = ms(t, N);
+        println!("a look, {pw}x{ph}: the picture made ready {made:.2} ms, the window {hann:.2}, the art drawn {art:.2}, lined up {phase:.2}, checked {checked:.2}; following in all {all:.2} ms");
+        // read to read, nothing dragged: samples (every second pixel each way, green) off by more than 8, 16, 32
+        let over = |a: &Mat, b: &Mat| {
+            let mut n = [0usize; 3];
+            let mut squares = std::collections::BTreeSet::new();
+            for y in (0..a.h).step_by(2) {
+                for x in (0..a.w).step_by(2) {
+                    let i = (y * a.w + x) * 3 + 1;
+                    let d = a.data[i].abs_diff(b.data[i]);
+                    n[0] += usize::from(d > 8);
+                    n[1] += usize::from(d > 16);
+                    n[2] += usize::from(d > 32);
+                    if d > 16 { squares.insert((x / 60, y / 60)); }
+                }
+            }
+            (n, squares.len())
+        };
+        let mut still: Vec<([usize; 3], usize)> = vec![];
+        let t0 = Instant::now();
+        while t0.elapsed() < Duration::from_secs(12) {
+            std::thread::sleep(Duration::from_millis(60));
+            if let Some(m) = small.whole(game.handle, shrink(size.0)) { still.push(over(&first, &m)); }
+        }
+        still.sort();
+        let at = |q: usize| still[(still.len() - 1) * q / 100];
+        println!("read to read, {} pictures against the first, of {} samples: off by more than 8/16/32 in {:?} usually, {:?} for 1 in 10, {:?} at most (squares of 60 touched)", still.len(), first.w * first.h / 4, at(50), at(90), at(100));
+        // a drag: the whole picture moved by so many of the game's pixels, made small the same way
+        let whole = read(&mut big, 0);
+        let f = (whole.w / first.w).max(1);
+        let boxed = |dx: usize| {
+            let (sw, sh) = (whole.w / f - 2, whole.h / f - 2);
+            let mut data = vec![0u8; sw * sh * 3];
+            for y in 0..sh {
+                for x in 0..sw {
+                    for c in 0..3 {
+                        let sum: u32 = (0..f * f).map(|j| u32::from(whole.data[((y * f + j / f + dx) * whole.w + x * f + j % f + dx) * 3 + c])).sum();
+                        data[(y * sw + x) * 3 + c] = ((sum + (f * f / 2) as u32) / (f * f) as u32) as u8;
+                    }
+                }
+            }
+            Mat { w: sw, h: sh, c: 3, data }
+        };
+        let base = boxed(0);
+        for dx in [1usize, 2, 4, 8] {
+            println!("dragged {dx} game pixels each way: {:?}", over(&base, &boxed(dx)));
+        }
+    }
+
+    /// By hand, with the game open: what reading the watch's picture costs this thread, and telling it from the last.
+    #[test]
+    #[ignore]
+    fn read_cost() {
+        use alogs_sanctum::capture::GameWindow;
+        crate::true_pixels();
+        let mut game = GameWindow::default();
+        game.refresh("Aniimo");
+        let (_, _, w, _) = game.client;
+        let mut reader = crate::part::Part::new(5);
+        let (mut last, mut reads, mut tells, mut got) = (None::<Mat>, vec![], vec![], 0);
+        for _ in 0..150 {
+            std::thread::sleep(Duration::from_millis(60));
+            let (t, c) = (Instant::now(), crate::cost::thread_time());
+            let m = reader.whole(game.handle, shrink(w as usize));
+            let (dt, dc) = (t.elapsed(), crate::cost::thread_time() - c);
+            let Some(m) = m else { continue };
+            got += 1;
+            reads.push((dt.as_secs_f64() * 1000.0, dc));
+            if let Some(l) = &last {
+                let t = Instant::now();
+                std::hint::black_box(changed(l, &m));
+                tells.push(t.elapsed().as_secs_f64() * 1000.0);
+            }
+            last = Some(m);
+        }
+        reads.sort_by(|a, b| a.0.total_cmp(&b.0));
+        tells.sort_by(f64::total_cmp);
+        println!("{got} of 150 read: {:.2} ms usually, {:.2} for 1 in 10 ({:?} cycles usually); told from the last in {:.3} ms usually, {:.3} for 1 in 10",
+            reads[reads.len() / 2].0, reads[reads.len() * 9 / 10].0, reads[reads.len() / 2].1, tells[tells.len() / 2], tells[tells.len() * 9 / 10]);
     }
 }
