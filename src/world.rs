@@ -651,6 +651,45 @@ fn read_bgr(file: &Path, (w, h): (u32, u32), from: (u64, u64)) -> Option<Mat> {
 mod tests {
     use super::*;
 
+    /// By hand (`OW_DATA`): each world's Journal pins with the site's list as it is now: how many are the site's own
+    /// pin, how many were made here beside it, and how many places have more than one.
+    #[test]
+    #[ignore]
+    fn journal_pins_beside_the_sites() {
+        let data = PathBuf::from(std::env::var("OW_DATA").unwrap());
+        for r in &REGIONS {
+            let w = load(&data, r, &|_| {}).unwrap();
+            let journal: Vec<&Pin> = w.pins.iter().filter(|p| w.kinds[p.kind].name.starts_with("Journal: ")).collect();
+            let of_site = journal.iter().filter(|p| w.icons.get(p.icon).is_some_and(Option::is_some) && p.check.as_ref().is_some_and(|c| c.contains(":journal_")) && p.key.starts_with("journal@")).count();
+            let unmatched_site = journal.iter().filter(|p| !p.key.starts_with("journal@")).count();
+            let mut places: HashMap<(i32, i32, usize), usize> = HashMap::new();
+            for p in &journal {
+                *places.entry((p.x.round() as i32, p.y.round() as i32, p.kind)).or_default() += 1;
+            }
+            println!("{}: {} Journal pins, {of_site} with the site's id, {unmatched_site} of the site's that no row here matched, {} places with more than one of a kind", r.name, journal.len(), places.values().filter(|n| **n > 1).count());
+        }
+    }
+
+    #[test]
+    fn a_journal_page_the_sites_map_lists_is_that_pin_and_not_a_second_one() {
+        let site = Pin { x: 5.0, y: 5.0, layer: "misc".into(), icon: 0, kind: 0, key: "journal_curio@CURRENT_N10_00_20_00".into(), respawn: None,
+            check: Some("pin:country-of-time:journal_curio:CURRENT_N10_00_20_00:collected".into()), height: None, badge: None };
+        let mut w = World::of(&REGIONS[0], vec![site], vec![Kind { id: "misc|Journal: Curio".into(), name: "Journal: Curio".into(), layer: "misc".into() }]);
+        // a Curio the site lists, another quest's Curio at the very same place (one pin on the site), and a Writing it doesn't list
+        let game = serde_json::json!({ "journal": [["Curio", "chest", 3000, 5, -10.0, 20.0, 3.0, [100], 0], ["Curio", "quest", 3000, 6, -10.0, 20.0, 3.0, [101], 9],
+            ["Writings", "chest", 3000, 7, 30.0, 40.0, 1.0, [200], 0], ["Writings", "chest", 3003, 8, 1.0, 2.0, 1.0, [300], 0]] });
+        journal_pins(&mut w, &game, 3000);
+        let got: Vec<(&str, Option<&str>)> = w.pins.iter().map(|p| (p.key.as_str(), p.check.as_deref())).collect();
+        assert_eq!(got, [("journal@100@3000_5", Some("pin:country-of-time:journal_curio:CURRENT_N10_00_20_00:collected")),
+            ("journal@200@3000_7", Some("pin:country-of-time:journal_writings:CURRENT_30_00_40_00:collected"))]);
+        // the site's pin stays where the site has it, found once
+        assert_eq!((w.pins[0].x, w.pins[0].respawn), (5.0, Some(NEVER)));
+        // Whisperwake's places are written in its map's own numbers (x + 2048, z - 2048)
+        let mut isles = World::of(&REGIONS[1], vec![], vec![]);
+        journal_pins(&mut isles, &game, 3003);
+        assert_eq!(isles.pins[0].check.as_deref(), Some("pin:whisperwake-isles:journal_writings:CURRENT_2049_00_N2046_00:collected"));
+    }
+
     #[test]
     fn pins_land_on_the_art_and_share_icons() {
         let data = serde_json::json!({ "items": [{ "item_id": "1", "icon": "a.png", "layer_id": "items" }], "spawns": [
@@ -862,6 +901,19 @@ fn journal_pins(world: &mut World, all: &Value, scene: i64) {
         if r[2].as_i64() != Some(scene) {
             continue;
         }
+        // Its id on the site's checklist, as the site's map gives it to such a pin (the place in the site's numbers).
+        // The site's map lists the Journal's pages too since 21 Dec 2026 (the same rows, by its map update): where its
+        // list has a pin of this id, that pin is the page, drawn once and ticked on both, under the key marks here
+        // were made by. Two rows at one very place are one pin there, and here.
+        let (sx, sz) = crate::live::site_frame(scene, (x, z));
+        let check = format!("pin:{}:journal_{}:CURRENT_{}_{}:collected", world.region.id, part.to_lowercase(), crate::live::current(sx), crate::live::current(sz));
+        let key = format!("journal@{page}@{scene}_{id}");
+        if let Some(p) = world.pins.iter_mut().find(|p| p.check.as_deref() == Some(check.as_str())) {
+            if !p.key.starts_with("journal@") {
+                (p.key, p.respawn) = (key, Some(NEVER));
+            }
+            continue;
+        }
         let name = if how == "chest" { format!("Journal: {part}") } else { format!("Journal: {part} (quest)") };
         let kind = world.kinds.iter().position(|k| k.name == name).unwrap_or_else(|| {
             world.kinds.push(Kind { id: format!("misc|{name}"), name: name.clone(), layer: "misc".into() });
@@ -872,7 +924,7 @@ fn journal_pins(world: &mut World, all: &Value, scene: i64) {
             world.icons.len() - 1
         });
         let (ax, ay) = world.region.to_art((x, z));
-        world.pins.push(Pin { x: ax as f32, y: ay as f32, layer: "misc".into(), icon, kind, key: format!("journal@{page}@{scene}_{id}"), respawn: Some(NEVER), check: None, height: Some(h as f32), badge: None });
+        world.pins.push(Pin { x: ax as f32, y: ay as f32, layer: "misc".into(), icon, kind, key, respawn: Some(NEVER), check: Some(check), height: Some(h as f32), badge: None });
     }
 }
 
