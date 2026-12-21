@@ -23,6 +23,11 @@ pub const LIVE: [&str; 12] = ["treasure_chest", "lumin_amber", "lumin_marking", 
     "collect_item", "physical_reward_source", "aniimo_spawn"];
 /// Of those, the ones named on the map by the game's mark (its title).
 const MARKS: [&str; 5] = ["lumin_marking", "lumin_event", "teleport", "misc", "underground_entrance"];
+/// A site pin's fields that hold for every thing of its sort (a sort: a map mark's config, an entity's type), the ones a
+/// new thing's pin takes from another of its sort.
+const SORT_WIDE: [&str; 25] = ["item_id", "display_name", "display_type_label", "marker_type", "layer_id", "map_id", "scene_id", "icon", "source_policy", "evidence_status",
+    "teleport_type", "chest_tier", "chest_style", "chest_type_id", "reward_kind", "aniimo_id", "form_id", "form_key", "form_name", "form_label", "species_name", "source_kind",
+    "source_map_id", "special_type", "special_badge_icon"];
 /// Metres: a site pin and a game row this near are the same thing.
 const NEAR: f64 = 2.0;
 
@@ -420,10 +425,19 @@ pub fn merge(data: &mut Value, things: &[Value], region: &Region, w: f64, h: f64
         let like_key = s["coordinate_key"].as_str().unwrap_or("").to_string();
         let off = tie[n].and_then(|(ti, _)| frames(&scene).iter().copied().find(|&off| key_like(&like_key, &scene, &things[ti], off) == like_key)).unwrap_or((0.0, 0.0));
         let (nx, ny) = at(th);
+        // its place in the site's own numbers, in the frame its sort's other pins use
+        let xy = tie[n].and_then(|(ti, _)| {
+            let (sx, sy) = (s["x"].as_f64()?, s["y"].as_f64()?);
+            let o = &things[ti];
+            frames(&scene).iter().copied().min_by(|a, b| ((sx - o.x - a.0).hypot(sy - o.z - a.1)).total_cmp(&(sx - o.x - b.0).hypot(sy - o.z - b.1)))
+        });
+        // only what holds for the whole sort (the other pin's ids, times, text, area and details are its own)
         if let Some(o) = s.as_object_mut() {
-            for gone in ["completion_id", "respawn_seconds", "respawn_label", "source_record_id", "description", "event_ends_at", "x", "y"] {
-                o.remove(gone);
-            }
+            o.retain(|k, _| SORT_WIDE.contains(&k.as_str()));
+        }
+        if let Some(off) = xy {
+            s["x"] = json!(((th.x + off.0) * 100.0).round() / 100.0);
+            s["y"] = json!(((th.z + off.1) * 100.0).round() / 100.0);
         }
         s["coordinate_key"] = json!(key_like(&like_key, &scene, th, off));
         s["normalized"] = json!({ "x": nx, "y": ny });

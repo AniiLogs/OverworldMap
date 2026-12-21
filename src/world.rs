@@ -906,3 +906,125 @@ mod live_compare {
         }
     }
 }
+
+#[cfg(test)]
+mod site_update {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    /// A respawn time as the site labels it: 8h, 15m, 200s.
+    fn label(s: u64) -> String {
+        if s % 3600 == 0 { format!("{}h", s / 3600) } else if s % 60 == 0 { format!("{}m", s / 60) } else { format!("{s}s") }
+    }
+
+    /// The game's rows of one build's dump (its tables folder), as live.rs names them: what the site's list could see.
+    fn rows_of(tables: &Path, scene: i64) -> HashSet<String> {
+        let mut out = HashSet::new();
+        for (file, tag) in [("scene_mark_point_data", "m"), ("scene_entity_data", "e")] {
+            let v: Value = serde_json::from_slice(&std::fs::read(tables.join(format!("Scene.{scene}.{file}.json"))).unwrap_or_default()).unwrap_or_default();
+            out.extend(v.as_object().into_iter().flatten().map(|(k, _)| format!("{tag}:{k}")));
+        }
+        out
+    }
+
+    /// By hand: the site's map files brought to the game installed (`OW_DATA` as for site_beside_game, `OW_OUT` where
+    /// they go, `OW_BUILD` the game's build number, `OW_SEEN` a dump's tables folder of the build the site's lists were
+    /// made from or just after, for Breezy Plains and Whisperwake: their rows it lacks are the site's choice; Astra's
+    /// list is older than any dump, so only rows newer than all it knows are added there). Writes data/maps/<map>.json
+    /// and site-update.md; nothing is sent anywhere. `OW_SKIP`: rows to leave off all the same.
+    #[test]
+    #[ignore]
+    fn site_files_from_the_game() {
+        let env = |k: &str| std::env::var(k).unwrap();
+        let (data, out, build, seen) = (PathBuf::from(env("OW_DATA")), PathBuf::from(env("OW_OUT")), env("OW_BUILD"), PathBuf::from(env("OW_SEEN")));
+        std::fs::create_dir_all(out.join("data").join("maps")).unwrap();
+        let game = live_spots(&data).expect("the game's data");
+        let index: Value = serde_json::from_slice(&get("data/map_site_data.json", 20_000_000).unwrap()).unwrap();
+        let mut report = format!("# Site map data from game build {build}\n\nWritten by overworld-map's `world::site_update` (by hand). Not uploaded.\n");
+        for r in &REGIONS {
+            let map = index["maps"].as_array().unwrap().iter().find(|m| m["id"] == r.id).unwrap();
+            let (w, h) = (map["width"].as_f64().unwrap() * r.art, map["height"].as_f64().unwrap() * r.art);
+            let here = &game["scenes"][r.scene.to_string()];
+            let things = here["things"].as_array().cloned().unwrap_or_default();
+            let url = map["data_url"].as_str().unwrap();
+            let mut site: Value = serde_json::from_slice(&get(url, 60_000_000).unwrap()).unwrap();
+            // and rows to keep off on purpose (`OW_SKIP`, "e:<id>,m:<id>": a placeholder chest, say)
+            let skip: HashSet<String> = std::env::var("OW_SKIP").unwrap_or_default().split(',').filter(|s| !s.is_empty()).map(str::to_string).collect();
+            let left_out = (r.scene != 501).then(|| rows_of(&seen, r.scene).union(&skip).cloned().collect::<HashSet<_>>());
+            let m = crate::live::merge(&mut site, &things, r, w, h, left_out.as_ref());
+            report += &format!("\n## {} (`{}`)\n\n| kind | site | now | moved > 2 m | gone | added |\n|---|---|---|---|---|---|\n", r.name, url.split('?').next().unwrap_or(url));
+            for (k, t) in &m.tallies {
+                report += &format!("| {k} | {} | {} | {} | {} | {} |\n", t.site, t.live, t.moved, t.missing, t.added);
+            }
+            for (k, t) in &m.tallies {
+                for a in &t.added_list {
+                    report += &format!("- added {k}: {a}\n");
+                }
+                for a in &t.missing_list {
+                    report += &format!("- gone {k}: {a}\n");
+                }
+            }
+            // the gatherables' respawn times: this build's (the site's are build 3528012's)
+            let metre = r.metre;
+            let mut changed: BTreeMap<String, usize> = BTreeMap::new();
+            let collect: Vec<(f64, f64, i64, Option<u64>)> = here["collect"].as_array().into_iter().flatten().filter_map(|c| Some((c[0].as_f64()?, c[1].as_f64()?, c[3].as_i64()?, c[4].as_u64().filter(|s| *s > 0)))).collect();
+            for s in site["spawns"].as_array_mut().unwrap().iter_mut().filter(|s| s["marker_type"] == "collect_item") {
+                let (Some(nx), Some(ny), Some(item)) = (s["normalized"]["x"].as_f64(), s["normalized"]["y"].as_f64(), s["item_id"].as_str().and_then(|i| i.parse::<i64>().ok())) else { continue };
+                let (px, py) = (nx * w, ny * h);
+                let Some(&(_, _, _, secs)) = collect.iter().filter(|c| c.2 == item).min_by(|a, b| { let d = |c: &(f64, f64, i64, Option<u64>)| { let (x, y) = r.to_art((c.0, c.1)); (x - px).hypot(y - py) }; d(a).total_cmp(&d(b)) })
+                    .filter(|c| { let (x, y) = r.to_art((c.0, c.1)); (x - px).hypot(y - py) <= 1.5 * metre }) else { continue };
+                // none in the game's data where the site has one: the site's stays (none would make it a one-time find)
+                if secs.is_some() && s["respawn_seconds"].as_u64() != secs {
+                    *changed.entry(format!("{} {} -> {}", s["display_name"].as_str().unwrap_or(""), s["respawn_label"].as_str().unwrap_or("none"), secs.map_or("none".into(), label))).or_default() += 1;
+                    match secs {
+                        Some(v) => {
+                            s["respawn_seconds"] = serde_json::json!(v);
+                            s["respawn_label"] = serde_json::json!(label(v));
+                        }
+                        None => {
+                            if let Some(o) = s.as_object_mut() {
+                                o.remove("respawn_seconds");
+                                o.remove("respawn_label");
+                            }
+                        }
+                    }
+                    s["respawn_status"] = serde_json::json!(format!("Verified from build {build} scene spawner configuration"));
+                }
+            }
+            report += &format!("\nRespawn times changed: {}\n", changed.values().sum::<usize>());
+            for (k, n) in &changed {
+                report += &format!("- {k}: {n}\n");
+            }
+            site["patch_build"] = serde_json::json!(build.parse::<i64>().unwrap_or(0));
+            let file = url.split('?').next().unwrap().trim_start_matches("./");
+            std::fs::write(out.join(file), serde_json::to_string(&site).unwrap()).unwrap();
+            // Lumin puzzles and Ambers in one sandbox of the game's that the site's list doesn't link (lumin-routes.js)
+            let mut by_sandbox: BTreeMap<i64, Vec<(String, String)>> = BTreeMap::new();
+            let sandbox: HashMap<String, i64> = things.iter().filter_map(|t| Some((format!("{}", t[1].as_i64()?), t[7].as_i64()?))).collect();
+            for s in site["spawns"].as_array().unwrap() {
+                let kind = s["marker_type"].as_str().unwrap_or("");
+                if !["lumin_amber", "lumin_event", "lumin_marking"].contains(&kind) {
+                    continue;
+                }
+                let sb = s["source_record_id"].as_str().and_then(|i| sandbox.get(i)).copied()
+                    .or_else(|| things.iter().find(|t| t[0] == "m" && { let (x, y) = r.to_art((t[3].as_f64().unwrap(), t[4].as_f64().unwrap())); (x / w - s["normalized"]["x"].as_f64().unwrap_or(9.0)).abs() < 1e-6 && (y / h - s["normalized"]["y"].as_f64().unwrap_or(9.0)).abs() < 1e-6 }).and_then(|t| t[7].as_i64()));
+                if let (Some(sb), Some(id)) = (sb.filter(|s| *s != 0), check_id(s, None, &HashSet::new())) {
+                    by_sandbox.entry(sb).or_default().push((kind.to_string(), id));
+                }
+            }
+            let lumin = get(LUMIN, 10_000_000).ok().and_then(|b| String::from_utf8(b).ok()).map(|t| Lumin::read(&t)).unwrap_or_default();
+            let mut unlinked = Vec::new();
+            for (sb, pins) in &by_sandbox {
+                for (_, a) in pins.iter().filter(|p| p.0 == "lumin_amber") {
+                    for (_, p) in pins.iter().filter(|p| p.0 != "lumin_amber") {
+                        if !lumin.links.get(a).is_some_and(|l| l.contains(p)) && !lumin.links.get(p).is_some_and(|l| l.contains(a)) {
+                            unlinked.push(format!("- sandbox {sb}: `{p}` and `{a}`"));
+                        }
+                    }
+                }
+            }
+            report += &format!("\nLumin puzzle and Amber in one sandbox, not linked on the site: {}\n{}\n", unlinked.len(), unlinked.join("\n"));
+        }
+        std::fs::write(out.join("site-update.md"), report).unwrap();
+    }
+}
