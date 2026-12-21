@@ -198,6 +198,7 @@ pub fn load(data: &Path, region: &'static Region, said: &dyn Fn(String)) -> Resu
         said(format!("{}: the kept map is used ({why})", region.name));
     }
     let mut world = open(&home, region)?;
+    spots(&mut world, region.scene, &|_, _, _| true);
     // its caves, interiors and floors: as the site lists them now, else as it did last time
     let list = match &index {
         Ok(i) => {
@@ -225,6 +226,8 @@ pub fn load(data: &Path, region: &'static Region, said: &dyn Fn(String)) -> Resu
         if let Ok(mut w) = open(&fhome, r) {
             w.outline = f["outline"].as_array().into_iter().flatten().filter_map(|p| Some((p[0].as_f64()?, p[1].as_f64()?))).collect();
             w.within = f["low"].as_f64().zip(f["high"].as_f64()).map(|(l, h)| (l as f32, h as f32));
+            // the floor's own pins get the game's respawn times; its dig spots come from the world's, with the rest
+            spots(&mut w, region.scene, &|_, _, _| false);
             take_in(&world, &mut w);
             world.floors.push(Arc::new(w));
         }
@@ -571,5 +574,107 @@ fn take_in(top: &World, floor: &mut World) {
         let k = floor.kinds.iter().position(|k| k.layer == kind.layer && plain(&k.name) == plain(&kind.name)).unwrap_or_else(|| { floor.kinds.push(kind.clone()); floor.kinds.len() - 1 });
         let icon = *icons.entry(p.icon).or_insert_with(|| { floor.icons.push(top.icons.get(p.icon).cloned().flatten()); floor.icons.len() - 1 });
         floor.pins.push(Pin { x: x as f32, y: y as f32, kind: k, icon, ..p.clone() });
+    }
+}
+
+/// The dig spots and every gatherable's respawn time from the game's own data (assets/spots.json, made from a dump of
+/// the game's tables by a tool kept off this repository): a spawner's own time, else its spawn type's default
+/// (spawner_param_data), else none. The site's lists have no dig spots, and their respawn times are an older build's.
+const SPOTS: &str = include_str!("../assets/spots.json");
+/// A dig spot is dug once: marked, it doesn't come back (and isn't on the site's checklist).
+pub const NEVER: u32 = u32::MAX / 2;
+pub const DIG: &str = "Dig Spot";
+
+/// Puts the game's dig spots and respawn times on a world's (or a floor's) pins: `scene` the game's scene, `inside`
+/// which places count (a floor: its outline and heights).
+fn spots(world: &mut World, scene: i64, inside: &dyn Fn(&World, (f64, f64), f64) -> bool) {
+    let Ok(all) = serde_json::from_str::<Value>(SPOTS) else { return };
+    let here = &all["scenes"][scene.to_string()];
+    let metre = world.region.metre;
+    // the respawn times: onto the site's pin of that item in that place (within 1.5 m)
+    for c in here["collect"].as_array().into_iter().flatten() {
+        let (Some(x), Some(z), Some(id)) = (c[0].as_f64(), c[1].as_f64(), c[3].as_i64()) else { continue };
+        let at = world.region.to_art((x, z));
+        let item = format!("{id}@");
+        let seconds = c[4].as_u64().and_then(|s| u32::try_from(s).ok()).filter(|s| *s > 0);
+        if let Some(p) = world.pins.iter_mut().filter(|p| p.key.starts_with(&item)).min_by(|a, b| (f64::from(a.x) - at.0).hypot(f64::from(a.y) - at.1).total_cmp(&(f64::from(b.x) - at.0).hypot(f64::from(b.y) - at.1)))
+            && (f64::from(p.x) - at.0).hypot(f64::from(p.y) - at.1) <= 1.5 * metre
+        {
+            if seconds.is_some() {
+                // it comes back: not a one-time find, so not on the checklist
+                p.check = None;
+            }
+            p.respawn = seconds;
+        }
+    }
+    let digs: Vec<(f64, f64, f64)> = here["dig"].as_array().into_iter().flatten().filter_map(|d| Some((d[0].as_f64()?, d[1].as_f64()?, d[2].as_f64()?))).collect();
+    let digs: Vec<_> = digs.into_iter().filter(|&(x, z, h)| inside(world, world.region.to_art((x, z)), h)).collect();
+    if digs.is_empty() {
+        return;
+    }
+    let kind = world.kinds.iter().position(|k| k.name == DIG).unwrap_or_else(|| {
+        world.kinds.push(Kind { id: format!("items|{DIG}"), name: DIG.into(), layer: "items".into() });
+        world.kinds.len() - 1
+    });
+    world.icons.push(dig_icon());
+    let icon = world.icons.len() - 1;
+    for (x, z, h) in digs {
+        let (ax, ay) = world.region.to_art((x, z));
+        world.pins.push(Pin { x: ax as f32, y: ay as f32, layer: "items".into(), icon, kind, key: format!("dig@{x:.1}_{z:.1}"), respawn: Some(NEVER), check: None, height: Some(h as f32), badge: None });
+    }
+}
+
+/// A dig spot's pin: a mound of earth with a spade in it (the game draws none on its map).
+fn dig_icon() -> Option<tiny_skia::Pixmap> {
+    use tiny_skia::{Color, FillRule, Paint, PathBuilder, Stroke, Transform};
+    let mut p = tiny_skia::Pixmap::new(64, 64)?;
+    let fill = |c: Color| Paint { shader: tiny_skia::Shader::SolidColor(c), anti_alias: true, ..Paint::default() };
+    let edge = Stroke { width: 3.0, ..Stroke::default() };
+    // the round backing the other pins have
+    let disc = PathBuilder::from_circle(32.0, 32.0, 29.0)?;
+    p.fill_path(&disc, &fill(Color::from_rgba8(245, 235, 210, 255)), FillRule::Winding, Transform::identity(), None);
+    p.stroke_path(&disc, &fill(Color::from_rgba8(70, 50, 30, 255)), &edge, Transform::identity(), None);
+    let mut b = PathBuilder::new();
+    b.move_to(10.0, 46.0);
+    b.cubic_to(16.0, 26.0, 48.0, 26.0, 54.0, 46.0);
+    b.close();
+    let mound = b.finish()?;
+    p.fill_path(&mound, &fill(Color::from_rgba8(140, 92, 50, 255)), FillRule::Winding, Transform::identity(), None);
+    // the spade: a handle and a blade, leaning
+    let mut b = PathBuilder::new();
+    b.move_to(40.0, 12.0);
+    b.line_to(33.0, 32.0);
+    let handle = b.finish()?;
+    p.stroke_path(&handle, &fill(Color::from_rgba8(90, 60, 35, 255)), &Stroke { width: 4.0, line_cap: tiny_skia::LineCap::Round, ..Stroke::default() }, Transform::identity(), None);
+    let mut b = PathBuilder::new();
+    b.move_to(28.0, 30.0);
+    b.line_to(38.0, 34.0);
+    b.line_to(34.0, 44.0);
+    b.line_to(27.0, 41.0);
+    b.close();
+    let blade = b.finish()?;
+    p.fill_path(&blade, &fill(Color::from_rgba8(150, 160, 170, 255)), FillRule::Winding, Transform::identity(), None);
+    Some(p)
+}
+
+#[cfg(test)]
+mod spots_by_hand {
+    use super::*;
+
+    /// By hand: a world's dig spots and the respawn times its gatherables got (`OW_DATA`, `OW_WORLD`).
+    #[test]
+    #[ignore]
+    fn spots_loaded() {
+        let w = load(Path::new(&std::env::var("OW_DATA").unwrap()), &REGIONS[std::env::var("OW_WORLD").map_or(0, |v| v.parse().unwrap())], &|_| {}).unwrap();
+        let mut by: std::collections::BTreeMap<String, std::collections::BTreeMap<String, u32>> = Default::default();
+        for p in w.pins.iter().filter(|p| p.layer == "items") {
+            *by.entry(w.kinds[p.kind].name.clone()).or_default().entry(p.respawn.map_or("none".into(), |s| if s == NEVER { "once".into() } else { s.to_string() })).or_default() += 1;
+        }
+        for (k, v) in by {
+            println!("{k}: {v:?}");
+        }
+        for f in &w.floors {
+            println!("floor {}: {} dig spots", f.region.name, f.pins.iter().filter(|p| f.kinds[p.kind].name == DIG).count());
+        }
     }
 }

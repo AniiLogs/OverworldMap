@@ -148,3 +148,30 @@ mod by_hand {
         }
     }
 }
+
+#[cfg(test)]
+mod frames_by_hand {
+    /// By hand: in recorded pictures (`OW_DIR`), how much each part of the screen changed from the picture before.
+    #[test]
+    #[ignore]
+    fn what_changed() {
+        let dir = std::path::PathBuf::from(std::env::var("OW_DIR").unwrap());
+        let mut names: Vec<_> = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "png")).collect();
+        names.sort();
+        // (name, x0, y0, x1, y1) in the 1280 x 720 pictures
+        let parts = [("right", 880, 380, 1280, 600), ("left", 260, 300, 640, 560), ("middle", 400, 420, 880, 640), ("top", 400, 60, 880, 260)];
+        let mut before: Option<image::RgbImage> = None;
+        for p in names {
+            let pic = image::open(&p).unwrap().to_rgb8();
+            if let Some(b) = &before {
+                let line: Vec<String> = parts.iter().map(|(n, x0, y0, x1, y1)| {
+                    let mut sum = 0u64;
+                    for y in *y0..*y1 { for x in *x0..*x1 { let (a, c) = (pic.get_pixel(x, y).0, b.get_pixel(x, y).0); sum += (0..3).map(|i| u64::from(a[i].abs_diff(c[i]))).sum::<u64>(); } }
+                    format!("{n} {:>5.1}", sum as f64 / f64::from((x1 - x0) * (y1 - y0)) / 3.0)
+                }).collect();
+                println!("{} {}", p.file_name().unwrap().to_string_lossy(), line.join("  "));
+            }
+            before = Some(pic);
+        }
+    }
+}
