@@ -726,7 +726,10 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
     let mut was = Shown::default();
     let mut popup: Option<Popup> = None;
     let (mut since, mut frames, mut spent) = (last, 0u32, Duration::ZERO);
+    let (mut turns, mut did) = (crate::cost::Turns::default(), "drawing: nothing shown");
     while !sh.quit.load(Ordering::Relaxed) {
+        turns.turn(did);
+        did = "drawing: nothing shown";
         layered::pump();
         let now = Instant::now();
         let dt = now.duration_since(last).as_secs_f64().min(0.1);
@@ -813,7 +816,7 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
             let (hidden, done, marks) = (way.hidden.clone(), way.done.clone(), way.marks.clone());
             making = Some(std::thread::spawn(move || {
                 below_normal();
-                Sheet::make(&world, look, to, &hidden, &done, &marks)
+                crate::cost::spent("map sheet", || Sheet::make(&world, look, to, &hidden, &done, &marks))
             }));
         }
         // the old sheet serves until the new one is there, unless it is for another look or too far behind
@@ -866,6 +869,9 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
                 win.show_premultiplied(&out, look.side as i32, high as i32, x, y);
                 (spot, parked) = ((x, y), false);
                 (frames, spent) = (frames + 1, spent + t0.elapsed());
+                did = "drawing: a frame";
+            } else {
+                did = "drawing: nothing moved";
             }
             let a = (s.opacity * 255.0) as i32;
             if a != alpha {

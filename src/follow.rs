@@ -102,12 +102,23 @@ struct Facing {
     retry: Instant,
     /// When the arrow was last looked for and not seen.
     missed: Option<Instant>,
+    /// The minimap's middle (`middle`) in which a look with nothing known last saw no arrow.
+    empty: Option<Vec<u8>>,
+}
+
+/// The middle of the minimap's picture, where the player's arrow is: all the arrow's reader looks at (24 pixels each
+/// way at 1080p) and two more around it.
+fn middle(mm: &Mat, ui: f64) -> Vec<u8> {
+    let half = (24.0 * ui) as usize + 2;
+    let (cx, cy) = (mm.w / 2, mm.h / 2);
+    let (x0, x1, y0, y1) = (cx.saturating_sub(half), (cx + half).min(mm.w), cy.saturating_sub(half), (cy + half).min(mm.h));
+    (y0..y1).flat_map(|y| mm.data[(y * mm.w + x0) * mm.c..(y * mm.w + x1) * mm.c].iter().copied()).collect()
 }
 
 impl Facing {
     fn new(assets: &Path) -> Facing {
         Facing { arrows: HeadingDetector::new(&assets.join("player_arrow.png"), assets), smooth: HeadingSmoother::default(), cone: AngleFilter::default(),
-            heading: None, camera: None, seen: None, retry: Instant::now(), missed: None }
+            heading: None, camera: None, seen: None, retry: Instant::now(), missed: None, empty: None }
     }
 
     fn read(&mut self, mm: &Mat, ui: f64) {
@@ -116,20 +127,33 @@ impl Facing {
         // without a hint it looks at every direction: 2.3 ms at 4K (arrow_cost, 21 Dec 2026), so every other picture.
         // (Twice a second before 0.5.6: the minimap back after a loading screen was noticed up to half a second late.)
         if now >= self.retry {
-            match self.arrows.detect(mm, ui, fresh.map(|h| h.0)) {
-                Some(h) => {
-                    if fresh.is_none() {
-                        self.smooth.reset();
+            // the very same middle as the last one that had no arrow in it has none again: not looked at (a menu, the
+            // full map or a loading screen standing still; the look is all of a covered minimap's cost)
+            let middle = if fresh.is_none() { Some(middle(mm, ui)) } else { None };
+            if middle.is_some() && middle == self.empty {
+                crate::cost::count("arrow: same picture, not looked for");
+                self.retry = now + Duration::from_millis(60);
+                self.missed = Some(now);
+            } else {
+                match self.arrows.detect(mm, ui, fresh.map(|h| h.0)) {
+                    Some(h) => {
+                        if fresh.is_none() {
+                            self.smooth.reset();
+                        }
+                        self.heading = Some((self.smooth.next(h, now, 0.06), now));
+                        self.empty = None;
                     }
-                    self.heading = Some((self.smooth.next(h, now, 0.06), now));
-                }
-                None => {
-                    self.retry = now + Duration::from_millis(60);
-                    self.missed = Some(now);
+                    None => {
+                        self.retry = now + Duration::from_millis(60);
+                        self.missed = Some(now);
+                        // only a look with nothing known says the same for the same picture
+                        self.empty = middle;
+                    }
                 }
             }
         }
-        self.seen = place::camera(mm, self.seen);
+        // the camera's cone is on the minimap with the arrow, and looked for only with it
+        self.seen = if self.arrow() { place::camera(mm, self.seen) } else { None };
         if let Some(c) = self.seen {
             let c = if self.camera.is_some_and(|c| c.1.elapsed() < Duration::from_secs(1)) { self.cone.next(c, now) } else { self.cone.reset(c, now) };
             self.camera = Some((c, now));
@@ -409,7 +433,7 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
     let mut spaces = Spaces::open(&data);
     {
         let data = data.clone();
-        std::thread::spawn(move || world::warm(&data));
+        std::thread::spawn(move || crate::cost::spent("maps made ready", || world::warm(&data)));
     }
     let mut found_here = false;
     // the world of the space entered, as the game's bundles say it (scenes.rs)
@@ -431,7 +455,10 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
     let mut inside: Option<Arc<World>> = None;
     // what the game's own map said last (mapcoord.rs), being read, and when it was last looked at
     let mut said: Option<(P2, Instant)> = None;
-    let mut reading: Option<JoinHandle<Option<P2>>> = None;
+    // the words' reader (one Windows OCR for all of them), whether it is reading, and the last picture read with what it said
+    let (words_ask, words_read) = words_reader();
+    let mut words_busy = false;
+    let mut words_last: Option<(Vec<u8>, Option<P2>)> = None;
     let mut read_at = Instant::now();
     let (mut next_search, mut misses) = (Instant::now(), 0u32);
     let mut facing = Facing::new(&assets);
@@ -441,8 +468,15 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
     let mut pickups = crate::prompt::Pickups::default();
     let (to_read, prompts) = prompt_reader();
     let (mut prompt_asked, mut prompt_busy) = (Instant::now(), false);
+    // the parts read seldom, each through a reader of its own: the minimap's stays the minimap alone (part.rs)
+    let (mut prompts_part, mut words_part) = (crate::part::Part::new(1), crate::part::Part::new(2));
+    // what each turn cost, by what it did, and how long each state lasted (cost.rs)
+    let (mut turns, mut did, mut turned) = (crate::cost::Turns::default(), "follower: waiting", Instant::now());
     while !sh.quit.load(Ordering::Relaxed) {
         let t0 = Instant::now();
+        turns.turn(did);
+        crate::cost::state(did.trim_start_matches("follower: "), t0.saturating_duration_since(turned));
+        (did, turned) = ("follower: waiting", t0);
         if log_at.is_none_or(|t| t.elapsed() >= Duration::from_millis(500)) {
             log_at = Some(t0);
             log_pos = log.poll(log_pos);
@@ -537,6 +571,7 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
         let mut world = inside.clone().filter(|f| top.floors.iter().any(|g| Arc::ptr_eq(f, g))).unwrap_or_else(|| top.clone());
         note(&sh, |r| r.region = track.at.map(|_| world.region.name));
         let Some((mm, ui, at)) = minimap(&game) else {
+            crate::cost::count("minimaps not there");
             let shown = track.shows(false, Instant::now());
             trace.hides(&world, shown, "no picture of the game", &track, Instant::now());
             if !shown {
@@ -546,28 +581,42 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
             wait(&sh, 5);
             continue;
         };
+        crate::cost::count("minimaps");
         facing.read(&mm, ui);
         // the player's arrow is on the minimap and on no menu that covers it
         let arrow = facing.arrow();
         load_in.minimap(arrow, facing.missed, Instant::now());
-        // the game's map open: its coordinates, about once a second, on a thread of their own
-        if let Some(h) = reading.take_if(|h| h.is_finished())
-            && let Ok(Some(at)) = h.join()
-        {
+        // the game's map open: its coordinates, about once a second, read on a thread of their own
+        let mut heard = None;
+        if let Ok(at) = words_read.try_recv() {
+            words_busy = false;
+            if let Some(w) = &mut words_last {
+                w.1 = at;
+            }
+            heard = at;
+        }
+        if !arrow && !words_busy && read_at.elapsed() > Duration::from_millis(900) {
+            read_at = Instant::now();
+            let (_, _, w, h) = game.client;
+            // through a reader of its own (part.rs); not there yet the first time asked: again in a moment
+            match words_part.read(game.handle, (w, h), crate::mapcoord::part((w, h), ui)) {
+                None => read_at -= Duration::from_millis(800),
+                // the very same picture as the last one read says the same: nothing is read again
+                Some(words) if words_last.as_ref().is_some_and(|l| l.0 == words.data) => {
+                    crate::cost::count("map words unchanged");
+                    heard = words_last.as_ref().and_then(|l| l.1);
+                }
+                Some(words) => {
+                    crate::cost::count("map words read");
+                    words_last = Some((words.data.clone(), None));
+                    words_busy = words_ask.send((words, ui)).is_ok();
+                }
+            }
+        }
+        if let Some(at) = heard {
             said = Some((at, Instant::now()));
             note(&sh, |r| r.said = Some(at));
             trace.map_said(&world, at, track.at, track.shown_ago(Instant::now()));
-        }
-        if !arrow && reading.is_none() && read_at.elapsed() > Duration::from_millis(900) {
-            read_at = Instant::now();
-            let (_, _, w, h) = game.client;
-            if let Some(words) = shared_capture::try_grab(game.handle, w, h, crate::mapcoord::part((w, h), ui), false, true) {
-                reading = Some(std::thread::spawn(move || {
-                    below_normal();
-                    let ocr = alogs_sanctum::ocr::OcrService::new(Some("en-US"));
-                    crate::mapcoord::read(&ocr, &words, ui)
-                }));
-            }
         }
         let t1 = Instant::now();
         let cone = facing.seen;
@@ -671,8 +720,11 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
                 looked.extend(above);
                 let look = track.whole(&mm, ui, cone);
                 let maps = looked.clone();
+                let kind = if going { "search: check while following" } else { "search: lost" };
                 search = Some((world.region.scene, at, looked, std::thread::spawn(move || {
                     below_normal();
+                    let before = crate::cost::thread_time();
+                    let _counted = Counted(kind, before);
                     let sure = |i: usize| look(&maps[i]).filter(|f| f.0.sure()).map(|f| (i, f));
                     let best = |a: &(usize, (Found, f64)), b: &(usize, (Found, f64))| a.1.0.off.total_cmp(&b.1.0.off);
                     // the map followed when it is sure there (or a floor above or below it that fits better); else the
@@ -703,8 +755,11 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
             if arrow && !prompt_busy && prompt_asked.elapsed() >= Duration::from_millis(250) {
                 prompt_asked = t1;
                 let (_, _, w, h) = game.client;
-                if let Some(m) = shared_capture::try_grab(game.handle, w, h, crate::prompt::part((w, h), ui), false, true) {
+                if let Some(m) = prompts_part.read(game.handle, (w, h), crate::prompt::part((w, h), ui)) {
+                    crate::cost::count("prompts read");
                     prompt_busy = to_read.send(m).is_ok();
+                } else {
+                    crate::cost::count("prompts not there");
                 }
             }
             if let Some(p) = pickups.step(crate::prompt::f_down(), track.at.filter(|_| shown), world.region.metre, t1)
@@ -733,7 +788,11 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
             note(&sh, |r| (r.looks, r.places, r.look_ms, r.place_ms) = (looks, places, look_ms, place_ms));
         }
         note(&sh, |r| (r.state, r.off) = (if shown { "following" } else if blind { "open" } else if arrow { "searching" } else { "covered" }, track.off));
-        std::thread::sleep(LOOK.saturating_sub(t0.elapsed()).max(Duration::from_millis(1)));
+        did = if shown { "follower: following" } else if blind { "follower: open ground" } else if arrow { "follower: lost" } else { "follower: covered" };
+        // the minimap gone (a menu, the full map, a loading screen): a look only when the arrow is looked for again,
+        // which is what tells of its return (the same 60 ms; every other picture is not even copied)
+        let pause = if arrow || shown { LOOK } else { Duration::from_millis(60) };
+        std::thread::sleep(pause.saturating_sub(t0.elapsed()).max(Duration::from_millis(1)));
     }
 }
 
@@ -741,7 +800,7 @@ fn start(sh: &Arc<Shared>, data: &Path, r: &'static Region) -> Map {
     let (sh, data) = (sh.clone(), data.to_path_buf());
     Map::Loading(r, std::thread::spawn(move || {
         below_normal();
-        world::load(&data, r, &|said| note(&sh, |r| r.loading = Some(said.clone())))
+        crate::cost::spent("map load", || world::load(&data, r, &|said| note(&sh, |r| r.loading = Some(said.clone()))))
     }))
 }
 
@@ -785,6 +844,15 @@ fn wait(sh: &Shared, ms: u64) {
 }
 
 /// The long work (a whole-map search, unpacking a map) gives way to the game.
+/// A thread's work counted (cost.rs) when it ends, however it ends: the kind, and the thread's time when it began.
+struct Counted(&'static str, u64);
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        crate::cost::add(self.0, crate::cost::thread_time().saturating_sub(self.1), 1);
+    }
+}
+
 pub fn below_normal() {
     #[cfg(windows)]
     unsafe {
@@ -923,6 +991,35 @@ mod live {
         assert_eq!(scenes(candidates(Some("100-302000105986-3000"), false, None, None, world::region(501))), [3000]);
         assert!(candidates(room, true, None, None, world::region(3003)).is_empty());
         assert!(candidates(Some("100-302000105986-550"), false, None, None, None).is_empty());
+    }
+
+    #[test]
+    fn the_arrow_is_not_looked_for_again_in_the_very_same_picture() {
+        let assets = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets");
+        let mut f = Facing::new(&assets);
+        // a menu over the minimap: no arrow
+        let menu = Mat { w: 210, h: 210, c: 3, data: (0..210 * 210 * 3).map(|i| (i % 251) as u8).collect() };
+        let looked = |f: &mut Facing, m: &Mat| {
+            f.retry = Instant::now();
+            let before = f.empty.clone();
+            f.read(m, 1.0);
+            (f.arrow(), before.is_some() && before == f.empty)
+        };
+        assert_eq!(looked(&mut f, &menu), (false, false), "looked for, not seen");
+        assert!(f.empty.is_some() && f.seen.is_none());
+        assert_eq!(looked(&mut f, &menu), (false, true), "the same picture: the same answer, kept");
+        // anything changed in the middle is looked at again; away from the middle it is not what the arrow's reader sees
+        let mut edge = menu.clone();
+        edge.data[0] = 99;
+        assert_eq!(middle(&edge, 1.0), middle(&menu, 1.0));
+        let mut mid = menu.clone();
+        mid.data[(105 * 210 + 105) * 3] ^= 0x40;
+        assert_ne!(middle(&mid, 1.0), middle(&menu, 1.0));
+        assert_eq!(looked(&mut f, &mid), (false, false));
+        assert_eq!(f.empty, Some(middle(&mid, 1.0)));
+        // the whole of what the reader looks at is in the middle compared: 24 px each way and more
+        assert_eq!(middle(&menu, 1.0).len(), 52 * 52 * 3);
+        assert_eq!(middle(&Mat::new(420, 420, 3), 2.0).len(), 100 * 100 * 3);
     }
 
     #[test]
@@ -1215,6 +1312,74 @@ mod plain_tests {
 mod record_by_hand {
     use super::*;
 
+    /// By hand, with the game open: what the app's copies of the game's picture cost, by what is asked of it, for
+    /// `OW_SECONDS` (12). `OW_CASE`: `none`; `minimap` (30 a second); `box` (the prompts' part too, four times a second
+    /// through the same reader, as up to 0.5.6: the app copies the box around both 30 times a second); `split` (the
+    /// prompts' part through a reader of its own); `whole` (the whole picture every 400 ms through the same reader);
+    /// `whole4` (the whole picture, a quarter its size, through a reader of its own). The game's frames a second are
+    /// read off Steam's counter (top right) once a second, through a third reader, the same in every case.
+    #[test]
+    #[ignore]
+    fn capture_cost() {
+        use alogs_capture::shared::SharedCapture;
+        crate::true_pixels();
+        let case = std::env::var("OW_CASE").unwrap_or_else(|_| "minimap".into());
+        let secs: u64 = std::env::var("OW_SECONDS").ok().and_then(|s| s.parse().ok()).unwrap_or(12);
+        let mut game = GameWindow::default();
+        game.refresh("Aniimo");
+        let (_, _, w, h) = game.client;
+        let ui = vision::ui_scale(w as usize, h as usize);
+        let ocr = alogs_sanctum::ocr::OcrService::new(Some("en-US"));
+        let (mut own, mut counter) = (SharedCapture::new(1), SharedCapture::new(2));
+        let shares = |(x, y, pw, ph): (i32, i32, i32, i32)| (f64::from(x) / f64::from(w), f64::from(y) / f64::from(h), f64::from(x + pw) / f64::from(w), f64::from(y + ph) / f64::from(h));
+        let prompts = crate::prompt::part((w, h), ui);
+        let t0 = Instant::now();
+        let (mut looks, mut got, mut extra, mut copy, mut fps, mut said) = (0u32, 0u32, 0u32, vec![], vec![], Instant::now());
+        let mut turn = 0u64;
+        while t0.elapsed() < Duration::from_secs(secs) {
+            let t = Instant::now();
+            if case != "none" {
+                looks += 1;
+                if minimap(&game).is_some() {
+                    got += 1;
+                    copy.push(shared_capture::copy_ms());
+                }
+            }
+            // every 250 ms the prompts, every 400 ms the whole
+            let (fourth, whole) = (turn.is_multiple_of(8), turn.is_multiple_of(12));
+            match case.as_str() {
+                "box" if fourth => extra += u32::from(shared_capture::try_grab(game.handle, w, h, prompts, false, true).is_some()),
+                "split" if fourth => extra += u32::from(own.read_area(game.handle, shares(prompts), 0).is_some()),
+                "whole" if whole => extra += u32::from(shared_capture::try_grab(game.handle, w, h, (0, 0, w, h), false, true).is_some()),
+                "whole4" if whole => extra += u32::from(own.read_area(game.handle, (0.0, 0.0, 1.0, 1.0), 4).is_some()),
+                _ => {}
+            }
+            if said.elapsed() >= Duration::from_secs(1) {
+                said = Instant::now();
+                // Steam's counter: "FPS 118" at the top right
+                if let Some(im) = counter.read_area(game.handle, (0.82, 0.0, 0.94, 0.03), 0) {
+                    let m = Mat { w: im.width, h: im.height, c: 3, data: im.data.chunks_exact(3).flat_map(|p| [p[2], p[1], p[0]]).collect() };
+                    let text = ocr.read(&m);
+                    if std::env::var("OW_SAY").is_ok() {
+                        println!("  {text:?}");
+                    }
+                    // the first number after "FPS", two or three figures (the arrows after it read as figures too)
+                    if let Some(v) = text.split("FPS").nth(1).and_then(|r| r.split_whitespace().next()).filter(|n| (2..=3).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_digit())).and_then(|n| n.parse::<f64>().ok()) {
+                        fps.push(v);
+                    }
+                }
+            }
+            turn += 1;
+            std::thread::sleep(LOOK.saturating_sub(t.elapsed()));
+        }
+        copy.sort_by(f64::total_cmp);
+        let mean = |v: &[f64]| if v.is_empty() { 0.0 } else { v.iter().sum::<f64>() / v.len() as f64 };
+        fps.drain(..fps.len().min(2));
+        fps.sort_by(f64::total_cmp);
+        println!("{case}: {got} of {looks} minimaps, {extra} other pictures; the app's copy {:.2} ms usually, {:.2} ms for 1 in 10; the game {:.0} frames a second usually (mean {:.1}, lowest {:.0}, {} readings)",
+            copy.get(copy.len() / 2).copied().unwrap_or(0.0), copy.get(copy.len() * 9 / 10).copied().unwrap_or(0.0), fps.get(fps.len() / 2).copied().unwrap_or(0.0), mean(&fps), fps.first().copied().unwrap_or(0.0), fps.len());
+    }
+
     /// By hand, with the game open: what one look for the player's arrow costs with nothing known (as when the minimap
     /// is covered or gone), on the picture as it is now.
     #[test]
@@ -1237,6 +1402,18 @@ mod record_by_hand {
             seen += usize::from(arrows.detect(&mm, ui, None).is_some());
         }
         println!("{}x{} ui {ui}: {:.2} ms a look with nothing known, the arrow seen in {seen} of 50", mm.w, mm.h, t.elapsed().as_secs_f64() * 20.0);
+        let t = Instant::now();
+        let mut cones = 0;
+        for _ in 0..50 {
+            cones += usize::from(place::camera(&mm, None).is_some());
+        }
+        println!("the camera's cone looked for: {:.2} ms ({cones} of 50)", t.elapsed().as_secs_f64() * 20.0);
+        let (t, mut got) = (Instant::now(), 0);
+        for _ in 0..50 {
+            got += usize::from(minimap(&game).is_some());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        println!("the minimap's picture taken: {:.2} ms ({got} of 50)", (t.elapsed().as_secs_f64() - 0.25) * 20.0);
     }
 
     /// By hand, with the game open: the whole game picture every half second for `OW_SECONDS` (60), a third of its
@@ -1266,6 +1443,23 @@ mod record_by_hand {
     }
 }
 
+/// Reads the full map's coordinates (mapcoord.rs) on a thread of its own, one Windows OCR for all of them. (Up to 0.5.6
+/// a thread and an OCR were made for every read, once a second while the map was open.)
+fn words_reader() -> (std::sync::mpsc::Sender<(Mat, f64)>, std::sync::mpsc::Receiver<Option<P2>>) {
+    let (ask, asks) = std::sync::mpsc::channel::<(Mat, f64)>();
+    let (tell, told) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        below_normal();
+        let ocr = alogs_sanctum::ocr::OcrService::new(Some("en-US"));
+        while let Ok((words, ui)) = asks.recv() {
+            if tell.send(crate::cost::spent("map words", || crate::mapcoord::read(&ocr, &words, ui))).is_err() {
+                break;
+            }
+        }
+    });
+    (ask, told)
+}
+
 /// Reads the prompts' pictures (prompt.rs) on a thread of its own, one Windows OCR for all of them.
 fn prompt_reader() -> (std::sync::mpsc::Sender<Mat>, std::sync::mpsc::Receiver<Vec<String>>) {
     let (ask, asks) = std::sync::mpsc::channel::<Mat>();
@@ -1274,7 +1468,7 @@ fn prompt_reader() -> (std::sync::mpsc::Sender<Mat>, std::sync::mpsc::Receiver<V
         below_normal();
         let ocr = alogs_sanctum::ocr::OcrService::new(Some("en-US"));
         while let Ok(m) = asks.recv() {
-            if tell.send(crate::prompt::names(&ocr.read(&m))).is_err() {
+            if tell.send(crate::cost::spent("prompts", || crate::prompt::names(&ocr.read(&m)))).is_err() {
                 break;
             }
         }

@@ -4,6 +4,7 @@
 //!
 //! By hand: `overworld-map --data <folder>`; `--try <seconds>` follows without drawing and prints what it reads.
 
+mod cost;
 mod draw;
 mod follow;
 mod ground;
@@ -13,6 +14,7 @@ mod height;
 mod mapcoord;
 #[cfg(test)]
 mod measure;
+mod part;
 mod place;
 mod prompt;
 mod route;
@@ -77,11 +79,26 @@ fn main() {
     let mut route = route::Route::new(route::Done::open(data.join("done.json")));
 
     let begun = Instant::now();
+    // what all this costs, written once a minute (cost.rs)
+    let mut turns = cost::Turns::default();
+    let mut costed = { let p = cost::process(); (Instant::now(), p.0, p.1) };
     let mut placing: Option<Instant> = None;
     let mut said = Instant::now() - Duration::from_secs(1);
     loop {
         if parent.is_some_and(|p| !process_alive(p)) || try_for.is_some_and(|t| begun.elapsed() > t) || follower.is_finished() {
             break;
+        }
+        turns.turn("marks, route, page");
+        if costed.0.elapsed() >= Duration::from_secs(60) {
+            let (all, cycles, held) = cost::process();
+            let over = costed.0.elapsed();
+            let line = cost::line(&cost::take(), over, all.saturating_sub(costed.1), cycles.saturating_sub(costed.2), held);
+            let counted = cost::take_counted();
+            // nothing to say of a minute the game wasn't there for
+            if !counted.starts_with(';') || all.saturating_sub(costed.1) > Duration::from_millis(300) {
+                alogs_sanctum::settings::log(&format!("cost, last minute: {line}; {counted}"));
+            }
+            costed = (Instant::now(), all, cycles);
         }
         let asked = commands(&hosted);
         if asked.iter().any(|c| c["command"] == "quit") {
