@@ -38,6 +38,10 @@ pub struct Settings {
     pub explore: bool,
     pub items: bool,
     pub aniimo: bool,
+    /// Alpha and Omega Aniimo where they roam, whatever the Aniimo layer says (the game's own map has them too). Each
+    /// also has its reward's pin of the Lumin layer at the same place, with the same face: this keeps them on the map
+    /// with that layer off.
+    pub alphas: bool,
     pub pin_size: f64,
     /// Collecting (route.rs): on, and the kinds chosen (world.rs Kind::id).
     pub collecting: bool,
@@ -69,7 +73,7 @@ impl Default for Settings {
     fn default() -> Settings {
         Settings {
             show: true, shape: "square".into(), size: 320.0, x: 3.0, y: 67.0, zoom: 0.5, opacity: 0.95, turn: false, cone: true, fps: 60,
-            recordable: true, travel: true, lumin: true, eggs: true, explore: true, items: false, aniimo: false, pin_size: 16.0,
+            recordable: true, travel: true, lumin: true, eggs: true, explore: true, items: false, aniimo: false, alphas: true, pin_size: 16.0,
             collecting: false, collect: vec![], way: true, walk: true, sync: true, key_done: 0xDD, key_skip: 0xDB, locked: false, menu: true, ticks: true, keep_travel: true, keep_lumin: true, keep_eggs: true, keep_explore: true, keep_items: true,
         }
     }
@@ -116,6 +120,11 @@ impl Settings {
         }
     }
 
+    /// Whether a pin is on the map by its layer's switch (what is being collected shows besides: draw.rs).
+    pub fn shows(&self, p: &crate::world::Pin) -> bool {
+        self.layer(&p.layer) || self.alphas && p.boss()
+    }
+
     /// Done ones of this layer stay on the map, ticked.
     pub fn keep(&self, id: &str) -> bool {
         match id {
@@ -137,6 +146,7 @@ pub struct File {
 
 impl File {
     pub fn open(data: &Path) -> File {
+        migrate(&data.join("settings.json"));
         let mut f = File { path: data.join("settings.json"), seen: None, now: Settings::default() };
         f.reload();
         f
@@ -153,6 +163,31 @@ impl File {
         let changed = new != self.now;
         self.now = new;
         changed
+    }
+}
+
+/// The settings file's own version (`settings_version` in it), raised when a default changes that files written
+/// before must follow: the page saves every key, so a file holds an old default as if the player had chosen it (a
+/// tester's, minutes after installing, said `"recordable": false`).
+/// 1 (0.5.7): the map shows in screenshots and recordings, on every install once; switched off after, it stays off.
+const VERSION: u64 = 1;
+
+/// Brings a settings file written for an older version up to this one, once; a new install's is marked as this one's.
+fn migrate(path: &Path) {
+    let text = std::fs::read_to_string(path).ok();
+    let read = text.as_deref().and_then(|t| serde_json::from_str::<serde_json::Value>(t.trim_start_matches('\u{feff}')).ok()).and_then(|v| v.as_object().cloned());
+    // half written (the page is saving right now): at the next start
+    let Some(mut all) = read.or_else(|| text.is_none().then(serde_json::Map::new)) else { return };
+    if all.get("settings_version").and_then(serde_json::Value::as_u64).unwrap_or(0) >= VERSION {
+        return;
+    }
+    all.insert("recordable".into(), true.into());
+    all.insert("settings_version".into(), VERSION.into());
+    let tmp = path.with_extension("version.tmp");
+    if let Ok(text) = serde_json::to_string_pretty(&all)
+        && std::fs::write(&tmp, text).is_ok()
+    {
+        let _ = std::fs::rename(&tmp, path);
     }
 }
 
@@ -207,6 +242,44 @@ mod tests {
         keep_hand(&data, &Settings { x: 42.123, size: 400.0, ..Settings::default() }).unwrap();
         let f = File::open(&data);
         assert_eq!((f.now.x, f.now.size, f.now.collect.len()), (42.1, 400.0, 1));
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn alphas_and_omegas_show_where_they_roam_with_the_aniimo_layer_off() {
+        use crate::world::Pin;
+        let pin = |layer: &str, badge: Option<usize>| Pin { x: 0.0, y: 0.0, layer: layer.into(), icon: 0, kind: 0, key: "k".into(), respawn: None, check: None, height: None, badge };
+        let s = Settings::default();
+        assert!(!s.aniimo && s.alphas);
+        // the Alpha itself, not every Aniimo; and its reward's pin goes by the Lumin layer as before
+        assert!(s.shows(&pin("aniimo", Some(1))) && !s.shows(&pin("aniimo", None)) && s.shows(&pin("ambers", Some(1))));
+        let off = Settings { alphas: false, lumin: false, ..Settings::default() };
+        assert!(!off.shows(&pin("aniimo", Some(1))) && !off.shows(&pin("ambers", Some(1))));
+        assert!(Settings { lumin: false, ..Settings::default() }.shows(&pin("aniimo", Some(1))), "the Lumin layer off: the Alpha stays");
+    }
+
+    #[test]
+    fn a_file_from_before_shows_the_map_in_screenshots_once() {
+        let data = std::env::temp_dir().join(format!("overworld-version-{}", std::process::id()));
+        std::fs::create_dir_all(&data).unwrap();
+        let file = data.join("settings.json");
+        // written by 0.5.5's page: every key, the old default among them
+        std::fs::write(&file, r#"{"recordable": false, "zoom": 0.8, "lumin": false}"#).unwrap();
+        let f = File::open(&data);
+        assert!(f.now.recordable && f.now.zoom == 0.8 && !f.now.lumin && f.now.alphas, "{:?}", f.now);
+        // the player switches it off: it stays off at every later start
+        let kept = std::fs::read_to_string(&file).unwrap().replace("\"recordable\": true", "\"recordable\": false");
+        assert!(kept.contains("\"settings_version\": 1") && kept.contains("\"recordable\": false"));
+        std::fs::write(&file, kept).unwrap();
+        assert!(!File::open(&data).now.recordable);
+        // no file yet: marked, so that what the page saves first is not taken for an old file's
+        std::fs::remove_file(&file).unwrap();
+        assert!(File::open(&data).now.recordable);
+        assert!(std::fs::read_to_string(&file).unwrap().contains("\"settings_version\": 1"));
+        // a file that can't be read (half written) is left as it is
+        std::fs::write(&file, "{\"recordable\": fal").unwrap();
+        let _ = File::open(&data);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "{\"recordable\": fal");
         let _ = std::fs::remove_dir_all(&data);
     }
 

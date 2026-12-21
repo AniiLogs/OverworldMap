@@ -87,6 +87,11 @@ impl Pin {
     pub fn page(&self) -> bool {
         self.key.starts_with("journal@")
     }
+
+    /// An Alpha or an Omega where it roams: an Aniimo's pin with that badge.
+    pub fn boss(&self) -> bool {
+        self.badge.is_some() && self.layer == "aniimo"
+    }
 }
 
 #[cfg(test)]

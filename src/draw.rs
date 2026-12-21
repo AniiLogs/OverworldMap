@@ -239,7 +239,7 @@ fn pins(to: &mut PixmapMut, world: &World, look: &Look, hidden: &HashSet<usize>,
     let faint = PixmapPaint { opacity: 0.4, ..paint };
     // what is being collected shows whatever its layer's switch says; collected ones don't
     let chosen: Vec<bool> = world.kinds.iter().map(|k| look.settings.kinds().contains(&k.id)).collect();
-    let shows = |i: usize| !hidden.contains(&i) && (look.settings.layer(&world.pins[i].layer) || chosen[world.pins[i].kind]);
+    let shows = |i: usize| !hidden.contains(&i) && (look.settings.shows(&world.pins[i]) || chosen[world.pins[i].kind]);
     let on = pages_on(world, shows);
     let on_sheet = |x: f64, y: f64| x >= -r && y >= -r && x <= w + r && y <= h + r;
     // the Journal's pages first: they are ours, and what the game's own map pins (a Lumin Amber a few metres off) lies
@@ -715,7 +715,7 @@ fn pin_under(world: &World, look: &Look, way: &Shown, at: P2, turn: f64, (sx, sy
     let c = look.side as f64 / 2.0;
     let (sin, cos) = turn.to_radians().sin_cos();
     let chosen = look.settings.kinds();
-    let shows = |i: usize| !way.hidden.contains(&i) && (look.settings.layer(&world.pins[i].layer) || chosen.contains(&world.kinds[world.pins[i].kind].id));
+    let shows = |i: usize| !way.hidden.contains(&i) && (look.settings.shows(&world.pins[i]) || chosen.contains(&world.kinds[world.pins[i].kind].id));
     let on = pages_on(world, shows);
     let drawn = |p: &Pin| {
         let (x, y) = ((f64::from(p.x) - at.0) * look.scale, (f64::from(p.y) - at.1) * look.scale);
@@ -799,6 +799,8 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
     let mut hand = Hand::default();
     let mut placing = false;
     let mut excluded = None;
+    // aLogs was seen copying the screen
+    let mut copied = false;
     let mut glide = Glide::default();
     let mut sheet: Option<Sheet> = None;
     let mut making: Option<JoinHandle<Sheet>> = None;
@@ -838,8 +840,14 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
         }
         let s = settings.lock().unwrap().clone();
         let seen = sh.seen.lock().unwrap().clone();
-        // the copy of the screen other readers use must not have this map in it; a window's own picture never does
-        let hide = !s.recordable || seen.screen_copy || alogs_sanctum::shared_capture::clean_now();
+        // The copy of the screen other readers use must not have this map in it; a window's own picture never does.
+        // aLogs lists no place for this window that readers could cover (shared-capture.md: the meter, Sanctum Helper
+        // and the app's button only), so it stays out itself. That aLogs copies the screen is known from the first
+        // such picture read, a frame or two after it began: once it did, the map stays out for as long as the plug-in
+        // runs, so that no later change back and forth (Windows 10: every time the game comes to the front) leaves it
+        // in a copy for those frames.
+        copied |= seen.screen_copy;
+        let hide = !s.recordable || copied || alogs_sanctum::shared_capture::clean_now();
         if excluded != Some(hide) {
             win.hide_from_capture(hide);
             excluded = Some(hide);
