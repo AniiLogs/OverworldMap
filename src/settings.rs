@@ -26,7 +26,10 @@ pub struct Settings {
     pub cone: bool,
     /// The map's own frames a second at most: 60, or 30 for a weaker PC.
     pub fps: u32,
-    /// Also in screenshots and recordings.
+    /// Also in screenshots and recordings: on unless switched off (off up to 0.5.6, which a tester took for a fault:
+    /// a player's screenshot should show what their screen does). aLogs' own picture of the game is of the game's
+    /// window alone, which never has this map in it; where aLogs copies the screen instead, and while the meter takes a
+    /// proof, the map stays out whatever this says (draw.rs).
     pub recordable: bool,
     /// Pin layers shown.
     pub travel: bool,
@@ -66,7 +69,7 @@ impl Default for Settings {
     fn default() -> Settings {
         Settings {
             show: true, shape: "square".into(), size: 320.0, x: 3.0, y: 67.0, zoom: 0.5, opacity: 0.95, turn: false, cone: true, fps: 60,
-            recordable: false, travel: true, lumin: true, eggs: true, explore: true, items: false, aniimo: false, pin_size: 16.0,
+            recordable: true, travel: true, lumin: true, eggs: true, explore: true, items: false, aniimo: false, pin_size: 16.0,
             collecting: false, collect: vec![], way: true, walk: true, sync: true, key_done: 0xDD, key_skip: 0xDB, locked: false, menu: true, ticks: true, keep_travel: true, keep_lumin: true, keep_eggs: true, keep_explore: true, keep_items: true,
         }
     }

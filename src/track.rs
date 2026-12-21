@@ -324,7 +324,7 @@ mod tests {
             }
         }
         let art = Arc::new(art);
-        World { region: &REGIONS[0], small: place::Small::new(&art), art, pins: vec![], icons: vec![], kinds: vec![], links: Default::default(), floors: vec![], outline: vec![], within: None }
+        World { region: &REGIONS[0], small: place::Small::new(&art), art, pins: vec![], icons: vec![], kinds: vec![], links: Default::default(), floors: vec![], outline: vec![], within: None, beside: vec![] }
     }
 
     /// The place the game's map said is taken where the minimap shows that very ground, and not where it shows ground
