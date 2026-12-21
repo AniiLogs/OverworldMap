@@ -625,38 +625,6 @@ fn spots(world: &mut World, all: &Value, scene: i64, inside: &dyn Fn(&World, (f6
     }
 }
 
-/// A dig spot's pin: a mound of earth with a spade in it (the game draws none on its map).
-fn dig_icon() -> Option<tiny_skia::Pixmap> {
-    use tiny_skia::{Color, FillRule, Paint, PathBuilder, Stroke, Transform};
-    let mut p = tiny_skia::Pixmap::new(64, 64)?;
-    let fill = |c: Color| Paint { shader: tiny_skia::Shader::SolidColor(c), anti_alias: true, ..Paint::default() };
-    let edge = Stroke { width: 3.0, ..Stroke::default() };
-    // the round backing the other pins have
-    let disc = PathBuilder::from_circle(32.0, 32.0, 29.0)?;
-    p.fill_path(&disc, &fill(Color::from_rgba8(245, 235, 210, 255)), FillRule::Winding, Transform::identity(), None);
-    p.stroke_path(&disc, &fill(Color::from_rgba8(70, 50, 30, 255)), &edge, Transform::identity(), None);
-    let mut b = PathBuilder::new();
-    b.move_to(10.0, 46.0);
-    b.cubic_to(16.0, 26.0, 48.0, 26.0, 54.0, 46.0);
-    b.close();
-    let mound = b.finish()?;
-    p.fill_path(&mound, &fill(Color::from_rgba8(140, 92, 50, 255)), FillRule::Winding, Transform::identity(), None);
-    // the spade: a handle and a blade, leaning
-    let mut b = PathBuilder::new();
-    b.move_to(40.0, 12.0);
-    b.line_to(33.0, 32.0);
-    let handle = b.finish()?;
-    p.stroke_path(&handle, &fill(Color::from_rgba8(90, 60, 35, 255)), &Stroke { width: 4.0, line_cap: tiny_skia::LineCap::Round, ..Stroke::default() }, Transform::identity(), None);
-    let mut b = PathBuilder::new();
-    b.move_to(28.0, 30.0);
-    b.line_to(38.0, 34.0);
-    b.line_to(34.0, 44.0);
-    b.line_to(27.0, 41.0);
-    b.close();
-    let blade = b.finish()?;
-    p.fill_path(&blade, &fill(Color::from_rgba8(150, 160, 170, 255)), FillRule::Winding, Transform::identity(), None);
-    Some(p)
-}
 
 #[cfg(test)]
 mod spots_by_hand {
@@ -749,5 +717,67 @@ mod live_by_hand {
                 Err(e) => println!("{t}: {e}"),
             }
         }
+    }
+}
+
+
+/// A dig spot's pin (the game draws none on its maps): a heap of earth with a spade in it, outlined dark so it reads on
+/// any ground. The owner's pick of four, 20 Dec 2026.
+fn dig_icon() -> Option<tiny_skia::Pixmap> {
+    use tiny_skia::{Color, FillRule, PathBuilder, Stroke, Transform};
+    let mut p = tiny_skia::Pixmap::new(64, 64)?;
+    let mut b = PathBuilder::new();
+    b.move_to(4.0, 60.0);
+    b.cubic_to(12.0, 34.0, 52.0, 34.0, 60.0, 60.0);
+    b.close();
+    let mound = b.finish()?;
+    p.fill_path(&mound, &paint(Color::from_rgba8(150, 98, 52, 255)), FillRule::Winding, Transform::identity(), None);
+    p.stroke_path(&mound, &paint(Color::from_rgba8(60, 38, 20, 255)), &Stroke { width: 3.0, ..Stroke::default() }, Transform::identity(), None);
+    spade(&mut p, Transform::from_translate(14.0, 0.0).pre_scale(0.62, 0.62).pre_rotate_at(30.0, 32.0, 32.0))?;
+    Some(p)
+}
+
+fn paint(c: tiny_skia::Color) -> tiny_skia::Paint<'static> {
+    tiny_skia::Paint { shader: tiny_skia::Shader::SolidColor(c), anti_alias: true, ..tiny_skia::Paint::default() }
+}
+
+/// A spade with a grip and a blade, drawn in a 64-unit square through `t`.
+fn spade(p: &mut tiny_skia::Pixmap, t: tiny_skia::Transform) -> Option<()> {
+    use tiny_skia::{Color, FillRule, LineCap, PathBuilder, Stroke};
+    let (dark, wood) = (paint(Color::from_rgba8(30, 22, 14, 255)), paint(Color::from_rgba8(150, 100, 55, 255)));
+    let line = |w: f32| Stroke { width: w, line_cap: LineCap::Round, ..Stroke::default() };
+    for (a, b2, outer, inner) in [((32.0, 6.0), (32.0, 36.0), 9.0, 5.0), ((25.0, 5.0), (39.0, 5.0), 8.0, 4.0)] {
+        let mut b = PathBuilder::new();
+        b.move_to(a.0, a.1);
+        b.line_to(b2.0, b2.1);
+        let l = b.finish()?;
+        p.stroke_path(&l, &dark, &line(outer), t, None);
+        p.stroke_path(&l, &wood, &line(inner), t, None);
+    }
+    let mut b = PathBuilder::new();
+    b.move_to(22.0, 34.0);
+    b.line_to(42.0, 34.0);
+    b.line_to(42.0, 48.0);
+    b.quad_to(42.0, 60.0, 32.0, 62.0);
+    b.quad_to(22.0, 60.0, 22.0, 48.0);
+    b.close();
+    let blade = b.finish()?;
+    p.fill_path(&blade, &paint(Color::from_rgba8(190, 198, 206, 255)), FillRule::Winding, t, None);
+    p.stroke_path(&blade, &dark, &Stroke { width: 3.0, ..Stroke::default() }, t, None);
+    Some(())
+}
+
+#[cfg(test)]
+mod dig_icon_by_hand {
+    /// By hand (`OW_OUT`): the dig spot's pin, big and small.
+    #[test]
+    #[ignore]
+    fn dig_icon_picture() {
+        let icon = super::dig_icon().unwrap();
+        let mut sheet = tiny_skia::Pixmap::new(260, 160).unwrap();
+        sheet.fill(tiny_skia::Color::from_rgba8(150, 170, 95, 255));
+        sheet.draw_pixmap(0, 0, icon.as_ref(), &tiny_skia::PixmapPaint::default(), tiny_skia::Transform::from_scale(2.2, 2.2), None);
+        sheet.draw_pixmap(0, 0, icon.as_ref(), &tiny_skia::PixmapPaint { quality: tiny_skia::FilterQuality::Bilinear, ..Default::default() }, tiny_skia::Transform::from_translate(190.0, 60.0).pre_scale(0.53, 0.53), None);
+        sheet.save_png(std::path::Path::new(&std::env::var("OW_OUT").unwrap()).join("dig-icon.png")).unwrap();
     }
 }
