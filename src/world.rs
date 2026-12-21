@@ -78,6 +78,8 @@ pub struct Pin {
     pub check: Option<String>,
     /// How high it lies in the game, in metres, where the site knows.
     pub height: Option<f32>,
+    /// A small badge drawn on its icon (World::icons): an Alpha's or an Omega's, as on the game's map.
+    pub badge: Option<usize>,
 }
 
 #[cfg(test)]
@@ -288,7 +290,7 @@ fn fetch(index: &Value, home: &Path, region: &Region, said: &dyn Fn(String)) -> 
     let tiles = map["tiles"].as_array().filter(|t| !t.is_empty() && t.len() <= 200).ok_or("the site's map has no tiles")?;
     let data_url = map["data_url"].as_str().ok_or("the site's map has no pins")?;
     let names: Vec<&str> = tiles.iter().filter_map(|t| t["image"].as_str()).collect();
-    let version = key(&format!("5 {} {} {data_url}", region.art, names.join(" ")));
+    let version = key(&format!("6 {} {} {data_url}", region.art, names.join(" ")));
     if std::fs::read_to_string(home.join("version.txt")).is_ok_and(|v| v == version) {
         return Ok(());
     }
@@ -337,7 +339,7 @@ fn fetch(index: &Value, home: &Path, region: &Region, said: &dyn Fn(String)) -> 
     art.write_to(&mut out, image::ImageFormat::Png).map_err(|e| e.to_string())?;
     let _ = std::fs::remove_file(home.join("version.txt"));
     whole(&home.join("art.png"), out.get_ref())?;
-    let kept = serde_json::json!({ "pins": pins.iter().map(|p| serde_json::json!([p.x, p.y, p.layer, p.icon, p.kind, p.key, p.respawn, p.check, p.height])).collect::<Vec<_>>(), "icons": icons.iter().map(|i| key(i)).collect::<Vec<_>>(),
+    let kept = serde_json::json!({ "pins": pins.iter().map(|p| serde_json::json!([p.x, p.y, p.layer, p.icon, p.kind, p.key, p.respawn, p.check, p.height, p.badge])).collect::<Vec<_>>(), "icons": icons.iter().map(|i| key(i)).collect::<Vec<_>>(),
         "links": lumin.links.iter().filter(|(id, _)| pins.iter().any(|p| p.check.as_ref() == Some(id))).collect::<HashMap<_, _>>(),
         "kinds": kinds.iter().map(|k| serde_json::json!([k.id, k.name, k.layer])).collect::<Vec<_>>() });
     whole(&home.join("pins.json"), kept.to_string().as_bytes())?;
@@ -405,6 +407,11 @@ fn take_pins(data: &Value, w: f64, h: f64, sanctums: &HashSet<String>) -> (Vec<P
     let mut at: HashMap<String, usize> = HashMap::new();
     let mut kinds: Vec<Kind> = Vec::new();
     let mut kind_at: HashMap<String, usize> = HashMap::new();
+    // an Alpha's and an Omega's own picture, as the game's map shows them (the item "aniimo:<id>:special:alpha")
+    let boss_face: HashMap<&str, &str> = data["items"].as_array().into_iter().flatten()
+        .filter(|i| i["item_id"].as_str().is_some_and(|id| id.contains(":special:alpha") || id.contains(":special:omega")))
+        .filter_map(|i| Some((i["display_name"].as_str()?.trim(), i["icon"].as_str()?)))
+        .collect();
     let mut pins = Vec::new();
     for s in data["spawns"].as_array().into_iter().flatten() {
         let item = s["item_id"].as_str().and_then(|i| of_item.get(i).copied()).unwrap_or(&Value::Null);
@@ -414,7 +421,15 @@ fn take_pins(data: &Value, w: f64, h: f64, sanctums: &HashSet<String>) -> (Vec<P
         if !(0.0..=1.0).contains(&x) || !(0.0..=1.0).contains(&y) || s["event_ends_at"].is_string() {
             continue;
         }
+        // a field boss ("Alpha Aniimo: Blazen"): the Aniimo itself, not its reward's icon
+        let boss = (s["marker_type"] == "field_boss_lumin_reward")
+            .then(|| s["display_name"].as_str().and_then(|n| n.split_once(": ")).and_then(|(_, who)| boss_face.get(who.trim()).copied()))
+            .flatten();
+        let icon = boss.unwrap_or(icon);
         let n = *at.entry(icon.to_string()).or_insert_with(|| { icons.push(icon.to_string()); icons.len() - 1 });
+        // its Alpha or Omega badge
+        let badge = s["special_badge_icon"].as_str().filter(|b| !b.is_empty() && !b.contains("://"))
+            .map(|b| *at.entry(b.to_string()).or_insert_with(|| { icons.push(b.to_string()); icons.len() - 1 }));
         // a Lumin Marking is named after its place: one kind all the same
         let name = match (item["display_name"].as_str().or_else(|| s["display_name"].as_str()), s["display_type_label"].as_str()) {
             (_, Some("Lumin Marking")) => "Lumin Marking",
@@ -425,7 +440,7 @@ fn take_pins(data: &Value, w: f64, h: f64, sanctums: &HashSet<String>) -> (Vec<P
         let kind = *kind_at.entry(id.clone()).or_insert_with(|| { kinds.push(Kind { id, name: name.to_string(), layer: layer.to_string() }); kinds.len() - 1 });
         let respawn = s["respawn_seconds"].as_u64().or_else(|| item["respawn_seconds"].as_u64()).filter(|n| *n > 0).and_then(|n| u32::try_from(n).ok());
         let key = format!("{}@{}", s["item_id"].as_str().unwrap_or(""), s["coordinate_key"].as_str().map_or_else(|| format!("{x:.5},{y:.5}"), str::to_string));
-        pins.push(Pin { x: (x * w) as f32, y: (y * h) as f32, layer: layer.to_string(), icon: n, kind, key, respawn, check: check_id(s, respawn, sanctums), height: s["height_y"].as_f64().map(|h| h as f32) });
+        pins.push(Pin { x: (x * w) as f32, y: (y * h) as f32, layer: layer.to_string(), icon: n, kind, key, respawn, check: check_id(s, respawn, sanctums), height: s["height_y"].as_f64().map(|h| h as f32), badge });
     }
     (pins, icons, kinds)
 }
@@ -441,7 +456,7 @@ fn open(home: &Path, region: &'static Region) -> Result<World, String> {
     let kinds: Vec<Kind> = kept["kinds"].as_array().into_iter().flatten().filter_map(|k| Some(Kind { id: text(&k[0])?, name: text(&k[1])?, layer: text(&k[2])? })).collect();
     let pins = kept["pins"].as_array().into_iter().flatten().filter_map(|p| {
         Some(Pin { x: p[0].as_f64()? as f32, y: p[1].as_f64()? as f32, layer: text(&p[2])?, icon: p[3].as_u64()? as usize,
-            kind: p[4].as_u64().map(|k| k as usize).filter(|k| *k < kinds.len())?, key: text(&p[5])?, respawn: p[6].as_u64().map(|s| s as u32), check: text(&p[7]), height: p[8].as_f64().map(|h| h as f32) })
+            kind: p[4].as_u64().map(|k| k as usize).filter(|k| *k < kinds.len())?, key: text(&p[5])?, respawn: p[6].as_u64().map(|s| s as u32), check: text(&p[7]), height: p[8].as_f64().map(|h| h as f32), badge: p[9].as_u64().map(|b| b as usize) })
     }).collect();
     let links = serde_json::from_value(kept["links"].clone()).unwrap_or_default();
     let icons = kept["icons"].as_array().into_iter().flatten().map(|i| pixmap(&home.join("icons").join(format!("{}.png", i.as_str()?)))).collect();

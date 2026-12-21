@@ -80,6 +80,8 @@ pub struct Shown {
     /// The same for every pin, and its version (it goes up whenever they change).
     pub marks: std::sync::Arc<Vec<i8>>,
     pub marks_version: u64,
+    /// Pins collected (or done) and not back yet: those not hidden get a tick.
+    pub done: std::sync::Arc<HashSet<usize>>,
     pub left: usize,
     pub all: usize,
     /// Goes up whenever the pins to draw change.
@@ -161,6 +163,7 @@ impl Route {
             height: self.target.and_then(|t| world.pins[t].height),
             below: false,
             me: None,
+            done: self.hidden.clone(),
             level: self.target.and_then(|t| marks.get(t).copied()).unwrap_or(0),
             marks: marks.clone(),
             marks_version: 0,
@@ -308,7 +311,7 @@ mod tests {
 
     fn world() -> World {
         let kind = |id: &str| Kind { id: id.into(), name: id.to_uppercase(), layer: "items".into() };
-        let pin = |x: f32, kind: usize, respawn: Option<u32>| Pin { x, y: 0.0, layer: "items".into(), icon: 0, kind, key: format!("k{x}"), respawn, check: respawn.is_none().then(|| format!("pin:w:{x}:collected")), height: None };
+        let pin = |x: f32, kind: usize, respawn: Option<u32>| Pin { x, y: 0.0, layer: "items".into(), icon: 0, kind, key: format!("k{x}"), respawn, check: respawn.is_none().then(|| format!("pin:w:{x}:collected")), height: None, badge: None };
         World::of(&REGIONS[0], vec![pin(10.0, 0, None), pin(20.0, 0, Some(900)), pin(-15.0, 0, None), pin(5.0, 1, None)], vec![kind("egg"), kind("daisy")])
     }
 

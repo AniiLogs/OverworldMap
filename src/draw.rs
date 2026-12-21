@@ -128,7 +128,7 @@ pub struct Sheet {
 }
 
 impl Sheet {
-    fn make(world: &World, look: Look, centre: P2, hidden: &HashSet<usize>, marks: &[i8]) -> Sheet {
+    fn make(world: &World, look: Look, centre: P2, hidden: &HashSet<usize>, done: &HashSet<usize>, marks: &[i8]) -> Sheet {
         let reach = if look.settings.turn { look.side as f64 * std::f64::consts::SQRT_2 } else { look.side as f64 };
         let side = (reach + look.side as f64 * 0.6).ceil() as usize + 4;
         let mut data = vec![0u8; side * side * 4];
@@ -136,7 +136,7 @@ impl Sheet {
         if !look.settings.turn
             && let Some(mut to) = PixmapMut::from_bytes(&mut data, side as u32, side as u32)
         {
-            pins(&mut to, world, &look, hidden, marks, |x, y| ((x - centre.0) * look.scale + side as f64 / 2.0, (y - centre.1) * look.scale + side as f64 / 2.0));
+            pins(&mut to, world, &look, hidden, done, marks, |x, y| ((x - centre.0) * look.scale + side as f64 / 2.0, (y - centre.1) * look.scale + side as f64 / 2.0));
         }
         Sheet { look, centre, side, data }
     }
@@ -188,7 +188,7 @@ fn sample(m: &Mat, x: f64, y: f64) -> [u32; 3] {
     })
 }
 
-fn pins(to: &mut PixmapMut, world: &World, look: &Look, hidden: &HashSet<usize>, marks: &[i8], place: impl Fn(f64, f64) -> P2) {
+fn pins(to: &mut PixmapMut, world: &World, look: &Look, hidden: &HashSet<usize>, done: &HashSet<usize>, marks: &[i8], place: impl Fn(f64, f64) -> P2) {
     let (w, h, r) = (f64::from(to.width()), f64::from(to.height()), look.pin / 2.0);
     let paint = PixmapPaint { quality: FilterQuality::Bilinear, ..PixmapPaint::default() };
     // what is being collected shows whatever its layer's switch says; collected ones don't
@@ -208,10 +208,37 @@ fn pins(to: &mut PixmapMut, world: &World, look: &Look, hidden: &HashSet<usize>,
         let other = marks.get(i).copied().filter(|m| *m != 0);
         let faint = PixmapPaint { opacity: 0.4, ..paint };
         to.draw_pixmap(0, 0, icon.as_ref(), if other.is_some() { &faint } else { &paint }, at, None);
+        // an Alpha's or an Omega's badge, at its lower left as on the game's map
+        if let Some(b) = p.badge.and_then(|b| world.icons.get(b)).and_then(Option::as_ref) {
+            let kb = (look.pin * 0.55 / f64::from(b.width().max(b.height()))) as f32;
+            let at = Transform::from_translate((x - r * 1.05) as f32, (y + r * 0.45 - f64::from(b.height()) * f64::from(kb) / 2.0) as f32).pre_scale(kb, kb);
+            to.draw_pixmap(0, 0, b.as_ref(), if other.is_some() { &faint } else { &paint }, at, None);
+        }
         if let Some(d) = other {
             updown(to, x + r * 0.62, y - r * 0.62, r * 0.42, d > 0);
         }
+        // done and kept on the map: the game's green tick at its lower right
+        if done.contains(&i) {
+            tick(to, x + r * 0.62, y + r * 0.62, r * 0.42);
+        }
     }
+}
+
+/// A green disc with a tick, like the game's on what was collected.
+fn tick(to: &mut PixmapMut, x: f64, y: f64, r: f64) {
+    let (x, y, r) = (x as f32, y as f32, r as f32);
+    let Some(disc) = PathBuilder::from_circle(x, y, r) else { return };
+    let fill = Paint { shader: tiny_skia::Shader::SolidColor(Color::from_rgba8(122, 205, 70, 255)), anti_alias: true, ..Paint::default() };
+    to.fill_path(&disc, &fill, FillRule::Winding, Transform::identity(), None);
+    let edge = Paint { shader: tiny_skia::Shader::SolidColor(Color::from_rgba8(20, 40, 20, 230)), anti_alias: true, ..Paint::default() };
+    to.stroke_path(&disc, &edge, &Stroke { width: (r * 0.18).max(1.0), ..Stroke::default() }, Transform::identity(), None);
+    let mut b = PathBuilder::new();
+    b.move_to(x - r * 0.5, y);
+    b.line_to(x - r * 0.12, y + r * 0.4);
+    b.line_to(x + r * 0.52, y - r * 0.38);
+    let Some(path) = b.finish() else { return };
+    let white = Paint { shader: tiny_skia::Shader::SolidColor(Color::from_rgba8(255, 255, 255, 255)), anti_alias: true, ..Paint::default() };
+    to.stroke_path(&path, &white, &Stroke { width: (r * 0.3).max(1.2), line_cap: tiny_skia::LineCap::Round, line_join: tiny_skia::LineJoin::Round, ..Stroke::default() }, Transform::identity(), None);
 }
 
 /// A small triangle at (x, y): sky blue pointing up for above the player, brown pointing down for below.
@@ -376,7 +403,7 @@ fn marks(to: &mut PixmapMut, look: &Look, ui: f32, turn: f64, heading: Option<f6
 #[cfg(test)]
 pub(crate) fn picture(world: &World, s: &Settings, client: (i32, i32, i32, i32), at: P2, heading: Option<f64>, camera: Option<f64>, route: &Shown) -> Option<Pixmap> {
     let look = Look::new(s, world, client, route.version, route.marks_version);
-    let sheet = Sheet::make(world, look.clone(), at, &route.hidden, &route.marks);
+    let sheet = Sheet::make(world, look.clone(), at, &route.hidden, &route.done, &route.marks);
     let mask = shape(look.side, s.shape != "square");
     let ui = ui_scale(client.2 as usize, client.3 as usize);
     let mut out = Pixmap::new(look.side as u32, (look.side + strip(route, ui)) as u32)?;
@@ -404,7 +431,7 @@ fn compose(world: &World, sheet: &Sheet, mask: &[u8], at: P2, heading: Option<f6
         if let Some(over) = &mut over {
             let (sin, cos) = turn.to_radians().sin_cos();
             let c = f64::from(side) / 2.0;
-            pins(&mut over.as_mut(), world, look, &route.hidden, &route.marks, |x, y| {
+            pins(&mut over.as_mut(), world, look, &route.hidden, &route.done, &route.marks, |x, y| {
                 let (x, y) = ((x - at.0) * look.scale, (y - at.1) * look.scale);
                 (c + x * cos + y * sin, c - x * sin + y * cos)
             });
@@ -798,10 +825,10 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
             // a little ahead along the player's way, so it lasts longer
             let to = (at.0 + glide.speed.0 * 0.3, at.1 + glide.speed.1 * 0.3);
             let to = if (to.0 - at.0).hypot(to.1 - at.1) * look.scale < look.side as f64 * 0.15 { to } else { at };
-            let (hidden, marks) = (way.hidden.clone(), way.marks.clone());
+            let (hidden, done, marks) = (way.hidden.clone(), way.done.clone(), way.marks.clone());
             making = Some(std::thread::spawn(move || {
                 below_normal();
-                Sheet::make(&world, look, to, &hidden, &marks)
+                Sheet::make(&world, look, to, &hidden, &done, &marks)
             }));
         }
         // the old sheet serves until the new one is there, unless it is for another look or too far behind
@@ -955,7 +982,7 @@ mod tests {
             p.save_png(out.join(format!("map-{i}-{}.png", settings.turn))).unwrap();
             let look = Look::new(&settings, &world, client, route.version, 0);
             let t = Instant::now();
-            let sheet = Sheet::make(&world, look.clone(), at, &route.hidden, &route.marks);
+            let sheet = Sheet::make(&world, look.clone(), at, &route.hidden, &route.done, &route.marks);
             let made = t.elapsed();
             let mask = shape(look.side, settings.shape != "square");
             let mut buf = vec![0; look.side * (look.side + strip(&route, 2.0)) * 4];
