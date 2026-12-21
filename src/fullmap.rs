@@ -993,8 +993,12 @@ mod measure_by_hand {
         Mat { w, h, c: 3, data: p.pixels().flat_map(|q| [q.0[2], q.0[1], q.0[0]]).collect() }
     }
 
-    /// The player's arrow on the full map: the middle of the most bright yellow within its size (other yellow icons are
-    /// smaller or paler).
+    /// The player's arrow on the full map: the most bright yellow within its size (other yellow icons are smaller or
+    /// paler), and the middle of the box around it. A rough truth only: the arrow is a yellow angle around a white
+    /// middle, and where in it the game holds the place it writes is not known. On Astra's map (21 Dec 2026) the place
+    /// written lies 13 px (1080p) from the yellow's own middle and 9 from the box's, inside the arrow either way; the
+    /// views were not off by that: our pins lie on the game's own icons there (the Transporter's 4 px from the middle
+    /// of its icon, some twenty others within theirs).
     fn arrow(m: &Mat) -> Option<(f64, f64)> {
         let mut pts = vec![];
         for y in 0..m.h {
@@ -1015,8 +1019,8 @@ mod measure_by_hand {
         let n = best.len() as f64;
         let c = (best.iter().map(|p| p.0).sum::<f64>() / n, best.iter().map(|p| p.1).sum::<f64>() / n);
         let again = near(c);
-        let n = again.len() as f64;
-        Some((again.iter().map(|p| p.0).sum::<f64>() / n, again.iter().map(|p| p.1).sum::<f64>() / n))
+        let (lo, hi) = again.iter().fold(((f64::MAX, f64::MAX), (f64::MIN, f64::MIN)), |(lo, hi), p| ((lo.0.min(p.0), lo.1.min(p.1)), (hi.0.max(p.0), hi.1.max(p.1))));
+        Some(((lo.0 + hi.0) / 2.0, (lo.1 + hi.1) / 2.0))
     }
 
     /// The art at the view over the picture in squares, one of each in turn: a wrong view shows at their edges.
