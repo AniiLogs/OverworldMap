@@ -279,10 +279,13 @@ impl Track {
     }
 
     /// The place the game's own map said, checked against the minimap: a little around it, as the player may have moved.
+    /// Only where the ground pins it down: about as like the art and no worse a few pixels away is what a wrong place
+    /// looks like too. (Before 0.5.6 that was taken: of five places set this way on 20 and 21 Dec 2026, three held by
+    /// nothing; one was Astra's place on Breezy Plains' map, two a cave's on the world's.)
     pub fn checked(&self, mm: &Mat, ui: f64, cone: Option<f64>, world: &World, near: P2) -> Option<(Fit, f64)> {
         world.region.zooms(near).filter_map(|zoom| {
             let look = Look::new(mm, ui, zoom, cone, &self.tone);
-            look.useful().then(|| (look.around(&world.art, near, 40), zoom)).filter(|f| f.0.followed())
+            look.useful().then(|| (look.around(&world.art, near, 40), zoom)).filter(|f| f.0.followed() && f.0.holds())
         }).min_by(|a, b| a.0.off.total_cmp(&b.0.off))
     }
 }
@@ -322,6 +325,21 @@ mod tests {
         }
         let art = Arc::new(art);
         World { region: &REGIONS[0], small: place::Small::new(&art), art, pins: vec![], icons: vec![], kinds: vec![], links: Default::default(), floors: vec![], outline: vec![], within: None }
+    }
+
+    /// The place the game's map said is taken where the minimap shows that very ground, and not where it shows ground
+    /// that only looks about as much like it everywhere (the open sea here; another world's, a cave's).
+    #[test]
+    fn a_place_the_map_said_is_taken_only_where_the_ground_pins_it() {
+        let world = coast();
+        let tone = Tone::default();
+        let track = Track::default();
+        let on_land = minimap(&world.art, (380.0, 300.0), 2.0, &tone, 30.0);
+        let got = track.checked(&on_land, 2.0, place::camera(&on_land, None), &world, (392.0, 310.0)).expect("the land pins it");
+        assert!((got.0.at.0 - 380.0).hypot(got.0.at.1 - 300.0) < 2.0, "{:?}", got.0.at);
+        // out at sea the map's place fits as well as any other: not taken
+        let at_sea = minimap(&world.art, (760.0, 300.0), 2.0, &tone, 30.0);
+        assert!(track.checked(&at_sea, 2.0, place::camera(&at_sea, None), &world, (770.0, 310.0)).is_none());
     }
 
     /// Riding from the land out to sea: shown to the pixel while the land pins the place down, not at all once nothing
