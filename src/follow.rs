@@ -223,6 +223,8 @@ struct Trace {
     /// How often the game's map said a place, and how often the place had was further off than APART.
     maps: u32,
     apart: u32,
+    /// What the game's map said when a line was last written of it (the world, the place, whether one was had), and when.
+    said: Option<((i64, (i64, i64), bool), Instant)>,
 }
 
 
@@ -231,7 +233,7 @@ const APART: f64 = 6.0;
 
 impl Trace {
     fn write(line: String) {
-        alogs_sanctum::settings::log(&line);
+        crate::proof::line(&line);
     }
 
     fn at(world: &World, p: Option<P2>) -> String {
@@ -265,7 +267,8 @@ impl Trace {
     }
 
     /// The place stops being shown, and why; or shows again, after how long.
-    fn hides(&mut self, world: &World, shown: bool, why: &'static str, track: &Track, now: Instant) {
+    /// `mm`: the minimap as it was then, kept as proof while Diagnostic mode is on (proof.rs).
+    fn hides(&mut self, world: &World, shown: bool, why: &'static str, track: &Track, now: Instant, mm: Option<&Mat>) {
         match (shown, self.hidden) {
             (true, Some((since, first))) => {
                 self.hidden = None;
@@ -274,6 +277,9 @@ impl Trace {
             (false, None) if self.last.is_some_and(|(_, t)| now.saturating_duration_since(t) < Duration::from_secs(2)) => {
                 self.hidden = Some((now, why));
                 Trace::write(format!("place hidden {}: {why}; off {:.2} held {:.2} speed {:.1} m/s", world.region.scene, track.off, track.held(), track.speed.0.hypot(track.speed.1) / world.region.metre));
+                if let Some(m) = mm {
+                    crate::proof::keep("minimap-lost", format!("the minimap when the place on {} was hidden: {why}", world.region.name), m);
+                }
             }
             _ => {}
         }
@@ -284,6 +290,12 @@ impl Trace {
         self.maps += 1;
         let apart = said_at(world, said).zip(had).map(|(s, h)| (s.0 - h.0).hypot(s.1 - h.1) / world.region.metre);
         self.apart += u32::from(apart.is_some_and(|a| a > APART));
+        // the same words again (the map left open says them once a second: 400 KB an hour): every half minute
+        let now = (world.region.scene, (said.0.round() as i64, said.1.round() as i64), had.is_some());
+        if self.said.is_some_and(|(what, when)| what == now && when.elapsed() < Duration::from_secs(30)) {
+            return;
+        }
+        self.said = Some((now, Instant::now()));
         Trace::write(format!("place map {} says {:.0},{:.0} had {} shown {} s ago apart {} m; so far {} said, {} apart", world.region.scene, said.0, said.1, Trace::at(world, had),
             age.map_or("-".into(), |a| format!("{:.1}", a.as_secs_f64())), apart.map_or("-".into(), |a| format!("{a:.0}")), self.maps, self.apart));
     }
@@ -522,7 +534,7 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
                 track.forget();
                 inside = None;
                 clear(&sh);
-                map = wanted.first().map_or(Map::None, |r| start(&sh, &data, r));
+                map = wanted.first().map_or(Map::None, |r| start(&sh, &data, r, load_in.how));
             }
             new_space = false;
         }
@@ -541,7 +553,7 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
                     Map::Failed(r, Instant::now())
                 }
             },
-            Map::Failed(r, at) if at.elapsed() > Duration::from_secs(60) => start(&sh, &data, r),
+            Map::Failed(r, at) if at.elapsed() > Duration::from_secs(60) => start(&sh, &data, r, "tried again a minute after it could not be loaded"),
             m => m,
         };
         // the map's own window in front (right-clicked, its menu open) is the game in front too
@@ -575,7 +587,7 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
         let Some((mm, ui, at)) = minimap(&game) else {
             crate::cost::count("minimaps not there");
             let shown = track.shows(false, Instant::now());
-            trace.hides(&world, shown, "no picture of the game", &track, Instant::now());
+            trace.hides(&world, shown, "no picture of the game", &track, Instant::now(), None);
             if !shown {
                 hide(&sh);
                 note(&sh, |r| r.state = "no_picture");
@@ -663,6 +675,10 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
             let had = track.at.filter(|_| track.going(t1));
             let answer = if s == world.region.scene || looked.iter().any(|w| Arc::ptr_eq(w, &world)) && found.is_some_and(|f| f.0.sure()) { track.searched(found, taken, t1) } else { Answer::Unsure };
             trace.searched(&world, found, answer, had, t1.saturating_duration_since(taken), t1);
+            if matches!(answer, Answer::Unsure | Answer::Elsewhere) {
+                // (the minimap now: the one the search had was taken a moment before, of the same view)
+                crate::proof::keep("minimap-refused", format!("the minimap {} ms after the one a search of {} gave no sure place for ({answer:?})", t1.saturating_duration_since(taken).as_millis(), world.region.name), &mm);
+            }
             load_in.step(t1, match answer { Answer::Found => "found", Answer::GoesOn => "goes on", Answer::Unsure => "not sure", Answer::Elsewhere => "not here" });
             match answer {
                 Answer::Found => {
@@ -678,7 +694,7 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
                     // (not found yet in this space: at once, a world's map now loads in well under a second)
                     if wanted.len() > 1 && misses.is_multiple_of(if !found_here { 1 } else if other == Answer::Elsewhere { 2 } else { 6 }) {
                         let i = wanted.iter().position(|r| r.scene == top.region.scene).unwrap_or(0);
-                        map = start(&sh, &data, wanted[(i + 1) % wanted.len()]);
+                        map = start(&sh, &data, wanted[(i + 1) % wanted.len()], "the next one that could be: the one before has no place like the minimap");
                         track.forget();
                         inside = None;
                         continue;
@@ -784,7 +800,7 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
             }
         }
         let why = if !arrow { "the player's arrow is not seen" } else if !track.going(t1) { "lost: the whole map is searched" } else { track.why };
-        trace.hides(&world, shown, why, &track, t1);
+        trace.hides(&world, shown, why, &track, t1, Some(&mm));
         {
             let mut s = sh.seen.lock().unwrap();
             (s.client, s.screen_copy) = (Some(game.client), shared_capture::screen_copy());
@@ -809,11 +825,19 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
     }
 }
 
-fn start(sh: &Arc<Shared>, data: &Path, r: &'static Region) -> Map {
+/// A world's map loaded on a thread of its own. `why` this world, for the log.
+fn start(sh: &Arc<Shared>, data: &Path, r: &'static Region, why: &str) -> Map {
+    crate::proof::line(&format!("world: {} ({why}); its map is being loaded", r.name));
     let (sh, data) = (sh.clone(), data.to_path_buf());
     Map::Loading(r, std::thread::spawn(move || {
         below_normal();
-        crate::cost::spent("map load", || world::load(&data, r, &|said| note(&sh, |r| r.loading = Some(said.clone()))))
+        let t = Instant::now();
+        let got = crate::cost::spent("map load", || world::load(&data, r, &|said| note(&sh, |r| r.loading = Some(said.clone()))));
+        match &got {
+            Ok(w) => crate::proof::line(&format!("map loaded: {} in {} ms: {}", r.name, t.elapsed().as_millis(), world::summed(w))),
+            Err(why) => crate::proof::line(&format!("map not loaded: {}: {why}", r.name)),
+        }
+        got
     }))
 }
 

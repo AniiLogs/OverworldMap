@@ -166,6 +166,24 @@ impl File {
     }
 }
 
+/// The settings as one line of the log: every value, what is being collected by its number.
+pub fn told(s: &Settings) -> String {
+    let mut all = serde_json::to_value(s).unwrap_or_default();
+    all["collect"] = s.collect.len().into();
+    all.to_string()
+}
+
+/// What differs between two settings, for the log: `zoom 0.5 -> 0.58, lumin true -> false`.
+pub fn changes(was: &Settings, now: &Settings) -> String {
+    let (was, now) = (serde_json::to_value(was).unwrap_or_default(), serde_json::to_value(now).unwrap_or_default());
+    let mut all: Vec<String> = now.as_object().into_iter().flatten().filter(|(k, v)| was[k.as_str()] != **v).map(|(k, v)| match k.as_str() {
+        "collect" => format!("collect {} -> {} kinds", was[k].as_array().map_or(0, Vec::len), v.as_array().map_or(0, Vec::len)),
+        _ => format!("{k} {} -> {v}", was[k]),
+    }).collect();
+    all.sort();
+    all.join(", ")
+}
+
 /// The settings file's own version (`settings_version` in it), raised when a default changes that files written
 /// before must follow: the page saves every key, so a file holds an old default as if the player had chosen it (a
 /// tester's, minutes after installing, said `"recordable": false`).
@@ -256,6 +274,15 @@ mod tests {
         let off = Settings { alphas: false, lumin: false, ..Settings::default() };
         assert!(!off.shows(&pin("aniimo", Some(1))) && !off.shows(&pin("ambers", Some(1))));
         assert!(Settings { lumin: false, ..Settings::default() }.shows(&pin("aniimo", Some(1))), "the Lumin layer off: the Alpha stays");
+    }
+
+    #[test]
+    fn a_change_of_settings_is_told_by_what_changed() {
+        let was = Settings::default();
+        let now = Settings { zoom: 0.58, lumin: false, collect: vec!["items|Chest".into()], ..Settings::default() };
+        assert_eq!(changes(&was, &now), "collect 0 -> 1 kinds, lumin true -> false, zoom 0.5 -> 0.58");
+        assert_eq!(changes(&now, &now), "");
+        assert!(told(&now).contains("\"collect\":1") && told(&now).contains("\"zoom\":0.58"));
     }
 
     #[test]

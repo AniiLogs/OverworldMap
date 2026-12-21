@@ -812,8 +812,9 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
     let mut next = last;
     let mut spot = (0, 0);
     let mut was = Shown::default();
-    // the size and zoom of the frame last shown
+    // the size and zoom of the frame last shown; since when another is asked for whose sharp sheet is not there yet
     let mut drew: Option<(usize, f64)> = None;
+    let mut turned: Option<Instant> = None;
     let mut popup: Option<Popup> = None;
     let (mut since, mut frames, mut spent) = (last, 0u32, Duration::ZERO);
     let (mut turns, mut did) = (crate::cost::Turns::default(), "drawing: nothing shown");
@@ -851,6 +852,12 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
         if excluded != Some(hide) {
             win.hide_from_capture(hide);
             excluded = Some(hide);
+            crate::proof::line(match (hide, s.recordable, copied) {
+                (false, ..) => "the map is in screenshots and recordings",
+                (true, false, _) => "the map is out of screenshots and recordings: its setting is off",
+                (true, true, true) => "the map is out of screenshots and recordings: aLogs copies the screen to read the game",
+                (true, true, false) => "the map is out of screenshots and recordings for a moment: the meter takes a proof",
+            });
         }
         let mut moved = glide.step(&seen, now, dt);
         let (Some(client), Some(world), Some(at), true) = (seen.client, &seen.world, glide.at, s.show) else {
@@ -879,6 +886,7 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
             if !parked {
                 win.park();
                 parked = true;
+                crate::proof::line(&format!("the map is taken off: {}", if !s.show { "switched off" } else if seen.client.is_none() { "the game is not in front" } else if seen.world.is_none() { "no world's map yet" } else { "no place" }));
             }
             // hidden for a while: the big pictures go
             if making.as_ref().is_some_and(JoinHandle::is_finished) {
@@ -910,6 +918,13 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
         // the wheel turned (closer, further, bigger, smaller): shown in this frame, from the sheet there is
         if drew != Some((look.side, look.scale)) {
             moved = true;
+            if drew.is_some() {
+                turned.get_or_insert(now);
+            }
+        }
+        if let Some(since) = turned.filter(|_| sheet.as_ref().is_some_and(|h| h.holds(&look, at))) {
+            turned = None;
+            crate::proof::line(&format!("the map's zoom or size changed (zoom {:.2}, {} px): shown in the same frame, sharp {} ms later", s.zoom, look.side, since.elapsed().as_millis()));
         }
         if !sheet.as_ref().is_some_and(|h| h.holds(&look, at)) && making.is_none() {
             let (world, look) = (world.clone(), look.clone());
@@ -972,6 +987,9 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
                 }
                 // through one kept bitmap (surface.rs), not a new one a frame
                 surface.show(win.hwnd, &out, look.side as i32, high as i32, x, y);
+                if parked {
+                    crate::proof::line(&format!("the map is shown: {} at zoom {:.2}, {} px, at {x},{y} of the screen", world.region.name, s.zoom, look.side));
+                }
                 (spot, parked, drew) = ((x, y), false, Some((look.side, look.scale)));
                 (frames, spent) = (frames + 1, spent + t0.elapsed());
                 did = "drawing: a frame";
