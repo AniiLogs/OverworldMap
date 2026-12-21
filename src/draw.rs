@@ -581,7 +581,7 @@ struct Hand {
 impl Hand {
     /// `spot`: where the map is now and its side, when it shows. What changed is in `s` at once and in the file once the
     /// hand rests.
-    fn step(&mut self, win: &Layered, s: &mut Settings, client: (i32, i32, i32, i32), spot: Option<(i32, i32, i32)>, locked: bool, save: &dyn Fn(&Settings)) {
+    fn step(&mut self, win: &Layered, events: &[(usize, Mouse, i32, i32)], s: &mut Settings, client: (i32, i32, i32, i32), spot: Option<(i32, i32, i32)>, locked: bool, save: &dyn Fn(&Settings)) {
         let reach = spot.is_some_and(|(x, y, side)| cursor().is_some_and(|(cx, cy)| (x..x + side).contains(&cx) && (y..y + side).contains(&cy)));
         // locked (settings): the mouse always goes through to the game
         let through = locked || self.held.is_none() && !reach;
@@ -592,7 +592,7 @@ impl Hand {
             win.click_through(through);
             self.through = Some(through);
         }
-        for (hwnd, what, x, y) in layered::take_events() {
+        for &(hwnd, what, x, y) in events {
             let (true, Some((sx, sy, side))) = (hwnd == win.hwnd, spot) else { continue };
             match what {
                 _ if locked => {}
@@ -726,8 +726,10 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
     let mut was = Shown::default();
     let mut popup: Option<Popup> = None;
     let (mut since, mut frames, mut spent) = (last, 0u32, Duration::ZERO);
+    let mut over = Over::default();
     while !sh.quit.load(Ordering::Relaxed) {
         layered::pump();
+        let events = layered::take_events();
         let now = Instant::now();
         let dt = now.duration_since(last).as_secs_f64().min(0.1);
         last = now;
@@ -742,7 +744,7 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
             let mut s = settings.lock().unwrap();
             let side = (s.size * ui_scale(client.2.max(1) as usize, client.3.max(1) as usize)).round() as i32;
             let locked = s.locked && !unlocked;
-            hand.step(&win, &mut s, client, (!parked).then_some((spot.0, spot.1, side)), locked, &save);
+            hand.step(&win, &events, &mut s, client, (!parked).then_some((spot.0, spot.1, side)), locked, &save);
         }
         let s = settings.lock().unwrap().clone();
         let seen = sh.seen.lock().unwrap().clone();
@@ -751,6 +753,11 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
         if excluded != Some(hide) {
             win.hide_from_capture(hide);
             excluded = Some(hide);
+        }
+        // the pins over the game's own full map, in a window of their own
+        {
+            let way = route.lock().unwrap().clone();
+            over.step(&sh, &s, &way, window, hide, &events);
         }
         let mut moved = glide.step(&seen, now, dt);
         let (Some(client), Some(world), Some(at), true) = (seen.client, &seen.world, glide.at, s.show) else {
@@ -878,6 +885,179 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
         std::thread::sleep(next.saturating_duration_since(Instant::now()).min(each));
     }
     win.park();
+    if let Some(w) = &over.win {
+        w.park();
+    }
+}
+
+/// Our pins over the game's own full map (fullmap.rs): a window of their own over the part of the game's picture they
+/// are in (redrawn only when the view or the pins change), and their right-click menu.
+#[derive(Default)]
+struct Over {
+    win: Option<Layered>,
+    excluded: Option<bool>,
+    /// What is drawn now: the view, the route's and marks' versions, the settings, where the window is.
+    drawn: Option<(crate::fullmap::View, u64, u64, Settings, (i32, i32, i32, i32), bool)>,
+    parked: bool,
+    out: Vec<u8>,
+    /// The menu open: it, and where on the screen the game's picture's corner was.
+    popup: Option<Popup>,
+    right: bool,
+    left: bool,
+    through: Option<bool>,
+}
+
+/// The pins drawn over the full map: where on the game's picture (px), those of its world shown with these settings,
+/// none under the game's interface.
+fn over_pins(world: &World, look: &Look, hidden: &HashSet<usize>, view: crate::fullmap::View, size: (usize, usize)) -> Vec<(usize, f64, f64)> {
+    let chosen: Vec<bool> = world.kinds.iter().map(|k| look.settings.kinds().contains(&k.id)).collect();
+    let r = look.pin / 2.0;
+    world.pins.iter().enumerate().filter(|(i, p)| !hidden.contains(i) && (look.settings.layer(&p.layer) || chosen[p.kind])).filter_map(|(i, p)| {
+        let (x, y) = view.to_screen((f64::from(p.x), f64::from(p.y)));
+        let inside = x >= r && y >= r && x <= size.0 as f64 - r && y <= size.1 as f64 - r;
+        (inside && !crate::fullmap::covered((x, y), size)).then_some((i, x, y))
+    }).collect()
+}
+
+impl Over {
+    fn park(&mut self) {
+        if !self.parked
+            && let Some(w) = &self.win
+        {
+            w.park();
+        }
+        (self.parked, self.drawn, self.popup) = (true, None, None);
+    }
+
+    fn step(&mut self, sh: &Shared, s: &Settings, way: &Shown, window: Option<(i32, i32, i32, i32)>, hide: bool, events: &[(usize, Mouse, i32, i32)]) {
+        let full = sh.full.lock().unwrap().clone();
+        // shown while the follower keeps finding the view: a picture at most this old
+        let (Some(f), Some(client), true) = (full.filter(|f| f.taken.elapsed() < Duration::from_millis(700)), window, s.show && s.full_map) else {
+            self.park();
+            return;
+        };
+        if self.win.is_none() {
+            self.win = Layered::new();
+            if let Some(w) = &self.win {
+                w.click_through(true);
+            }
+        }
+        let Some(win) = &self.win else { return };
+        if self.excluded != Some(hide) {
+            win.hide_from_capture(hide);
+            self.excluded = Some(hide);
+        }
+        let world = &f.world;
+        // the route's done and hidden pins when they are this world's
+        let (none, no_marks) = (Arc::new(HashSet::new()), Arc::new(vec![]));
+        let ours = way.map == world.region.id;
+        let (hidden, done, marks) = if ours { (&way.hidden, &way.done, &way.marks) } else { (&none, &none, &no_marks) };
+        let look = Look::new(s, world, client, if ours { way.version } else { 0 }, if ours { way.marks_version } else { 0 });
+        let ui = ui_scale(client.2.max(1) as usize, client.3.max(1) as usize);
+        let drawn = over_pins(world, &look, hidden, f.view, f.size);
+        // the menu: a right-click on a pin opens it (the mouse goes on to the game too), a click on it chooses, a click
+        // anywhere else closes it
+        let mouse = cursor().map(|(x, y)| (x - client.0, y - client.1));
+        let (right, left) = (button(0x02), button(0x01));
+        let mut changed = false;
+        if right && !self.right && s.menu
+            && let Some((mx, my)) = mouse
+        {
+            let at = drawn.iter().filter(|(i, _, _)| world.pins[*i].check.is_some() || world.pins[*i].respawn.is_some())
+                .map(|&(i, x, y)| (i, (x - f64::from(mx)).hypot(y - f64::from(my))))
+                .filter(|(_, d)| *d <= look.pin * 0.7)
+                .min_by(|a, b| a.1.total_cmp(&b.1));
+            self.popup = at.map(|(i, _)| {
+                let p = &world.pins[i];
+                let is_done = done.contains(&i);
+                let what = if p.layer == "teleports" || p.layer == "misc" { "completed" } else { "collected" };
+                let name = &world.kinds[p.kind].name;
+                let words = if is_done { format!("{name}: mark as not {what}") } else { format!("{name}: mark as {what}") };
+                Popup::within(world.region.id, p.key.clone(), !is_done, words, (mx, my), (client.2 as usize, client.3 as usize), ui)
+            });
+            changed = true;
+        }
+        let on_popup = |m: &Popup| mouse.is_some_and(|(x, y)| (m.rect.0..m.rect.0 + m.rect.2).contains(&x) && (m.rect.1..m.rect.1 + m.rect.3).contains(&y));
+        for &(hwnd, what, _, _) in events {
+            if hwnd == win.hwnd && what == Mouse::Down
+                && let Some(m) = self.popup.take()
+            {
+                if on_popup(&m) {
+                    sh.marking.lock().unwrap().push((m.map, m.key, m.on));
+                }
+                changed = true;
+                front(sh.game.load(Ordering::Relaxed));
+            }
+        }
+        // a click on the game (not on the menu) closes it; so does time
+        if left && !self.left && self.popup.as_ref().is_some_and(|m| !on_popup(m)) || self.popup.as_ref().is_some_and(|m| m.since.elapsed() > Duration::from_secs(8) || m.map != world.region.id) {
+            self.popup = None;
+            changed = true;
+        }
+        (self.right, self.left) = (right, left);
+        let through = !self.popup.as_ref().is_some_and(on_popup);
+        if self.through != Some(through) {
+            win.click_through(through);
+            self.through = Some(through);
+        }
+        // the part of the game's picture with pins (and the menu) on it
+        let r = look.pin * 0.8;
+        let mut part = drawn.iter().fold(None::<(f64, f64, f64, f64)>, |b, &(_, x, y)| {
+            Some(b.map_or((x - r, y - r, x + r, y + r), |b| (b.0.min(x - r), b.1.min(y - r), b.2.max(x + r), b.3.max(y + r))))
+        });
+        if let Some(m) = &self.popup {
+            let (x0, y0, x1, y1) = (f64::from(m.rect.0) - 4.0, f64::from(m.rect.1) - 4.0, f64::from(m.rect.0 + m.rect.2) + 4.0, f64::from(m.rect.1 + m.rect.3) + 4.0);
+            part = Some(part.map_or((x0, y0, x1, y1), |b| (b.0.min(x0), b.1.min(y0), b.2.max(x1), b.3.max(y1))));
+        }
+        let Some((x0, y0, x1, y1)) = part else {
+            self.park();
+            return;
+        };
+        let (x0, y0) = (x0.floor().max(0.0) as i32, y0.floor().max(0.0) as i32);
+        let (w, h) = ((x1.ceil() as i32).min(client.2) - x0, (y1.ceil() as i32).min(client.3) - y0);
+        if w <= 0 || h <= 0 {
+            self.park();
+            return;
+        }
+        let now = (f.view, look.route, look.marks, s.clone(), (x0, y0, w, h), self.popup.is_some());
+        if !changed && !self.parked && self.drawn.as_ref() == Some(&now) {
+            return;
+        }
+        self.out.clear();
+        self.out.resize(w as usize * h as usize * 4, 0);
+        if let Some(mut to) = PixmapMut::from_bytes(&mut self.out, w as u32, h as u32) {
+            let keep: HashSet<usize> = drawn.iter().map(|d| d.0).collect();
+            let not_drawn: HashSet<usize> = (0..world.pins.len()).filter(|i| !keep.contains(i)).collect();
+            let view = f.view;
+            pins(&mut to, world, &look, &not_drawn, done, marks, |x, y| {
+                let (sx, sy) = view.to_screen((x, y));
+                (sx - f64::from(x0), sy - f64::from(y0))
+            });
+            if let Some(m) = &self.popup {
+                let moved = Popup { rect: (m.rect.0 - x0, m.rect.1 - y0, m.rect.2, m.rect.3), map: m.map, key: m.key.clone(), on: m.on, words: m.words.clone(), since: m.since };
+                moved.draw(&mut to, ui as f32);
+            }
+        }
+        win.show_premultiplied(&self.out, w, h, client.0 + x0, client.1 + y0);
+        if self.parked {
+            win.set_alpha(255);
+        }
+        self.parked = false;
+        self.drawn = Some(now);
+    }
+}
+
+/// A mouse button held down now (Windows' virtual key: 1 left, 2 right).
+fn button(key: i32) -> bool {
+    #[cfg(windows)]
+    unsafe {
+        return windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(key) < 0;
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = key;
+        false
+    }
 }
 
 #[cfg(test)]
@@ -1024,12 +1204,17 @@ struct Popup {
 impl Popup {
     /// Beside the spot right-clicked (`at`, from the map's corner), inside a map `side` across.
     fn new(map: &'static str, key: String, on: bool, words: String, at: (i32, i32), side: usize, ui: f64) -> Popup {
+        Popup::within(map, key, on, words, at, (side, side), ui)
+    }
+
+    /// The same inside an area `room` wide and high.
+    fn within(map: &'static str, key: String, on: bool, words: String, at: (i32, i32), room: (usize, usize), ui: f64) -> Popup {
         let size = 14.0 * ui;
         let (wide, _) = text::measure(&words, size);
-        let (w, h) = ((wide + 20.0 * ui).min(side as f64 - 8.0) as i32, (28.0 * ui) as i32);
-        let side = side as i32;
-        let x = (at.0 + (10.0 * ui) as i32).min(side - w - 4).max(4);
-        let y = (at.1 - h / 2).clamp(4, (side - h - 4).max(4));
+        let (w, h) = ((wide + 20.0 * ui).min(room.0 as f64 - 8.0) as i32, (28.0 * ui) as i32);
+        let (rw, rh) = (room.0 as i32, room.1 as i32);
+        let x = (at.0 + (10.0 * ui) as i32).min(rw - w - 4).max(4);
+        let y = (at.1 - h / 2).clamp(4, (rh - h - 4).max(4));
         Popup { map, key, on, words, rect: (x, y, w, h), since: Instant::now() }
     }
 

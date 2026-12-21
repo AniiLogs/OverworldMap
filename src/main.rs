@@ -10,6 +10,7 @@ mod ground;
 mod journal;
 mod live;
 mod height;
+mod fullmap;
 mod mapcoord;
 #[cfg(test)]
 mod measure;
@@ -97,13 +98,17 @@ fn main() {
         placing = placing.filter(|t| t.elapsed() < Duration::from_secs(8));
         shared.placing.store(placing.is_some(), Ordering::Relaxed);
         shared.ticks.store(file.now.ticks, Ordering::Relaxed);
+        shared.full_map.store(file.now.full_map, Ordering::Relaxed);
         if file.reload() {
             *settings.lock().unwrap() = file.now.clone();
         }
         // the map the player is followed on (a cave's or a floor's in one) with the place on it, taken together; the
         // world's own before the first place
         let (followed, found) = { let s = shared.seen.lock().unwrap(); (s.world.clone(), s.place) };
-        let world = followed.or_else(|| shared.world.lock().unwrap().clone());
+        // the game's full map open with our pins on it: its world's (the world's own map, never a cave's or a floor's)
+        let full = shared.full.lock().unwrap().as_ref().map(|f| f.world.clone());
+        let found = found.filter(|_| full.as_ref().is_none_or(|f| followed.as_ref().is_some_and(|w| Arc::ptr_eq(f, w))));
+        let world = full.or(followed).or_else(|| shared.world.lock().unwrap().clone());
         if let Some(world) = &world {
             for c in &asked {
                 match c["command"].as_str() {

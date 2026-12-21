@@ -11,6 +11,10 @@ Plains, Whisperwake Isles and Astra.
 page there, under Settings. Move the map shows it over the game to be dragged; in the game it can be dragged any time the
 cursor shows (Alt). Scroll on it to zoom, Shift and scroll to resize it.
 
+**On the game's full map (M)** the same pins show where you look, dragged and zoomed with it, with the same switches and
+the right-click menu. They show only once the part of the world on screen is found for sure, and never under the game's
+own buttons. *Also on the game's full map* on the plug-in's page turns them off.
+
 ## Collecting
 
 Choose what to collect on the plug-in's page (chests, ambers, eggs, a plant, an Aniimo: anything with a pin) and it takes you
@@ -21,13 +25,15 @@ here are marked on the site for the character you play, and the other way round 
 
 ## What it reads, writes and sends
 
-- **Reads:** the minimap, and the coordinates on the game's full map when it is open (the map is put right by them), in the picture of the game aLogs already takes (its shared capture), and the game's own text log,
+- **Reads:** the minimap, and the game's full map when it is open (its coordinates put the map right; its picture says
+  where to draw the pins on it), in the picture of the game aLogs already takes (its shared capture), and the game's own text log,
   to know when you change worlds. Never the game's memory or network traffic, and it never presses anything. While you are
   collecting, it watches its two keys (only with the map following you in the game).
 - **Reads, while you collect:** the ground in the game's installed files (`AssetsExtra\Voxel`), to lead you around cliffs and
   water. They are only read.
 - **Writes:** its own data folder (`%LOCALAPPDATA%\aLogs\plugin-data\overworld-map`): settings, status, what you
-  marked collected (`done.json`), and the maps it got.
+  marked collected (`done.json`), and the maps it got (with their pixels and key points, `art.bgr` and `keys.bin`, made
+  ready once).
   aLogs' updates don't touch that folder or the installed plug-in.
 - **Gets from the internet:** each world's map and pins from the AniiLogs website, the first time you are there and when the
   site has a newer one. Nothing about you is sent, but for one thing you can switch off: the pins you mark collected go to
@@ -49,6 +55,7 @@ website's checklist has no such entries.
 | Part | Does | Shares |
 | --- | --- | --- |
 | `mapcoord.rs` | the coordinates the game's full map shows | Windows' text reader, through Sanctum Helper |
+| `fullmap.rs` | which part of the world the game's full map shows: key points matched to the art's, then followed as it is dragged or zoomed; nothing drawn unless the art there looks like the picture | Sanctum Helper's key points (ORB) and phase correlation |
 | `follow.rs` | 30 pictures of the minimap a second, the world, the arrow | aLogs' shared capture and log reader; Sanctum Helper's arrow reader |
 | `track.rs` | following from picture to picture, the whole map asked now and then | |
 | `place.rs` | the place on the map: about 1 ms when following with the camera's way, 0.1 to 0.2 s for a search of a whole world | Sanctum Helper's picture library |

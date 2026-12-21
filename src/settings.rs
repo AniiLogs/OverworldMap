@@ -60,6 +60,8 @@ pub struct Settings {
     pub keep_eggs: bool,
     pub keep_explore: bool,
     pub keep_items: bool,
+    /// Our pins over the game's own full map (M), where it shows them (fullmap.rs).
+    pub full_map: bool,
 }
 
 impl Default for Settings {
@@ -68,6 +70,7 @@ impl Default for Settings {
             show: true, shape: "square".into(), size: 320.0, x: 3.0, y: 67.0, zoom: 0.5, opacity: 0.95, turn: false, cone: true, fps: 60,
             recordable: false, travel: true, lumin: true, eggs: true, explore: true, items: false, aniimo: false, pin_size: 16.0,
             collecting: false, collect: vec![], way: true, walk: true, sync: true, key_done: 0xDD, key_skip: 0xDB, locked: false, menu: true, ticks: true, keep_travel: true, keep_lumin: true, keep_eggs: true, keep_explore: true, keep_items: true,
+            full_map: true,
         }
     }
 }

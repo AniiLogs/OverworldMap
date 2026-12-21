@@ -83,6 +83,9 @@ pub struct Shared {
     pub ticks: AtomicBool,
     /// The game's window: given the keyboard back after the map's menu.
     pub game: std::sync::atomic::AtomicUsize,
+    /// Our pins over the game's own full map (the settings' switch), and what it shows (fullmap.rs).
+    pub full_map: AtomicBool,
+    pub full: Arc<Mutex<Option<crate::fullmap::Shown>>>,
 }
 
 pub fn player_log() -> PathBuf {
@@ -160,7 +163,7 @@ impl Map {
 
 /// The place the game's own map said on this world's art; None when it is off it. Which of the two worlds on the one map
 /// is the world looked at (`checked` tries both).
-fn said_at(world: &World, (x, z): P2) -> Option<P2> {
+pub(crate) fn said_at(world: &World, (x, z): P2) -> Option<P2> {
     let said = if world.region.scene == 3003 { (x - SHARED.0, z - SHARED.1) } else { (x, z) };
     let at = world.region.to_art(said);
     (at.0 >= 0.0 && at.1 >= 0.0 && at.0 < world.art.w as f64 && at.1 < world.art.h as f64).then_some(at)
@@ -181,7 +184,7 @@ fn metres(world: &World, p: P2) -> (i32, i32) {
 /// whole map said, each jump of the place shown, and the game's own map's coordinates against the place had. Places are in
 /// the game's metres; nothing of the player's account, name or pictures.
 #[derive(Default)]
-struct Trace {
+pub(crate) struct Trace {
     /// The place shown last, and when.
     last: Option<(P2, Instant)>,
     told: Option<Instant>,
@@ -200,7 +203,7 @@ struct Trace {
 const APART: f64 = 6.0;
 
 impl Trace {
-    fn write(line: String) {
+    pub(crate) fn write(line: String) {
         alogs_sanctum::settings::log(&line);
     }
 
@@ -342,6 +345,7 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
         std::thread::spawn(move || world::warm(&data));
     }
     let mut found_here = false;
+    let mut watch = crate::fullmap::Watch::default();
     let mut game = GameWindow::default();
     let mut game_at = None::<Instant>;
     let mut map = Map::None;
@@ -435,6 +439,7 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
                 search = None;
             }
             hide(&sh);
+            *sh.full.lock().unwrap() = None;
             let state = match &map {
                 _ if !game.is_valid() => "no_game",
                 _ if !front => "behind",
@@ -457,12 +462,16 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
                 hide(&sh);
                 note(&sh, |r| r.state = "no_picture");
             }
+            *sh.full.lock().unwrap() = None;
             wait(&sh, 5);
             continue;
         };
         facing.read(&mm, ui);
         // the player's arrow is on the minimap and on no menu that covers it
         let arrow = facing.arrow();
+        // the game's full map open: what part of the world it shows (its own map's, a cave's or a floor's or not)
+        let map_said = said.is_some_and(|s| s.1.elapsed() < Duration::from_secs(3));
+        watch.step(&sh.full, &data, &top, &game, sh.full_map.load(Ordering::Relaxed), !arrow, map_said);
         // the game's map open: its coordinates, about once a second, on a thread of their own
         if let Some(h) = reading.take_if(|h| h.is_finished())
             && let Ok(Some(at)) = h.join()
@@ -1070,14 +1079,16 @@ mod plain_tests {
 mod record_by_hand {
     use super::*;
 
-    /// By hand, with the game open: the whole game picture every half second for `OW_SECONDS` (60), a third of its
-    /// size, into `OW_OUT` (for finding where the game tells what was picked up). Delete the pictures after.
+    /// By hand, with the game open: the whole game picture every `OW_EVERY` ms (500) for `OW_SECONDS` (60), shrunk
+    /// `OW_SHRINK` times (3), into `OW_OUT` (for finding where the game tells what was picked up, and the full map's
+    /// pictures for fullmap.rs). Never commit the pictures.
     #[test]
     #[ignore]
     fn record() {
         crate::true_pixels();
         let out = PathBuf::from(std::env::var("OW_OUT").unwrap());
-        let secs: u64 = std::env::var("OW_SECONDS").ok().and_then(|s| s.parse().ok()).unwrap_or(60);
+        let number = |k: &str, usual: u64| std::env::var(k).ok().and_then(|s| s.parse().ok()).unwrap_or(usual);
+        let (secs, every, shrink) = (number("OW_SECONDS", 60), number("OW_EVERY", 500), number("OW_SHRINK", 3) as usize);
         let mut game = GameWindow::default();
         game.refresh("Aniimo");
         let t0 = Instant::now();
@@ -1086,12 +1097,12 @@ mod record_by_hand {
             let (_, _, w, h) = game.client;
             shared_capture::keep_pace();
             if let Some(m) = shared_capture::try_grab(game.handle, w, h, (0, 0, w, h), false, true) {
-                let small = alogs_sanctum::cv::resize(&m, m.w / 3, m.h / 3, 0.0, 0.0, alogs_sanctum::cv::Interp::Area);
+                let small = alogs_sanctum::cv::resize(&m, m.w / shrink, m.h / shrink, 0.0, 0.0, alogs_sanctum::cv::Interp::Area);
                 let pic = image::RgbImage::from_fn(small.w as u32, small.h as u32, |x, y| { let i = (y as usize * small.w + x as usize) * 3; image::Rgb([small.data[i + 2], small.data[i + 1], small.data[i]]) });
                 pic.save(out.join(format!("f{n:03}-{:05}.png", t0.elapsed().as_millis()))).unwrap();
                 n += 1;
             }
-            std::thread::sleep(Duration::from_millis(500));
+            std::thread::sleep(Duration::from_millis(every));
         }
         println!("{n} pictures");
     }

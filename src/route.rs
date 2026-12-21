@@ -65,6 +65,8 @@ impl Done {
 /// What the drawing and the page show of the route.
 #[derive(Clone, Default, PartialEq)]
 pub struct Shown {
+    /// The map these are for (its id): the pins' numbers below are its pins'.
+    pub map: &'static str,
     /// The way over the ground to the target, the target last (ground.rs); empty: a straight line.
     pub path: Vec<P2>,
     /// The target first, then the stops after it: places on the art.
@@ -159,6 +161,7 @@ impl Route {
             self.version += 1;
         }
         Shown {
+            map: world.region.id,
             path: vec![],
             height: self.target.and_then(|t| world.pins[t].height),
             below: false,
