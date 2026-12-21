@@ -35,8 +35,8 @@ dependencies = [
 
 [[package]]
 name = "alogs-capture"
-version = "0.1.40"
-source = "git+https://github.com/AniiLogs/aLogs?rev=087a6ddb8a321507cfe55fd3efa6fcb6b0af61cc#087a6ddb8a321507cfe55fd3efa6fcb6b0af61cc"
+version = "0.1.43"
+source = "git+https://github.com/AniiLogs/aLogs?rev=683bc1631201ba72f2c63a00d44ad05e0d0f09bf#683bc1631201ba72f2c63a00d44ad05e0d0f09bf"
 dependencies = [
  "alogs-pil",
  "log",
@@ -47,8 +47,8 @@ dependencies = [
 
 [[package]]
 name = "alogs-gamedata"
-version = "0.1.40"
-source = "git+https://github.com/AniiLogs/aLogs?rev=087a6ddb8a321507cfe55fd3efa6fcb6b0af61cc#087a6ddb8a321507cfe55fd3efa6fcb6b0af61cc"
+version = "0.1.43"
+source = "git+https://github.com/AniiLogs/aLogs?rev=683bc1631201ba72f2c63a00d44ad05e0d0f09bf#683bc1631201ba72f2c63a00d44ad05e0d0f09bf"
 dependencies = [
  "alogs-i18n",
  "alogs-pyval",
@@ -61,18 +61,20 @@ dependencies = [
 
 [[package]]
 name = "alogs-gamelog"
-version = "0.1.40"
-source = "git+https://github.com/AniiLogs/aLogs?rev=087a6ddb8a321507cfe55fd3efa6fcb6b0af61cc#087a6ddb8a321507cfe55fd3efa6fcb6b0af61cc"
+version = "0.1.43"
+source = "git+https://github.com/AniiLogs/aLogs?rev=683bc1631201ba72f2c63a00d44ad05e0d0f09bf#683bc1631201ba72f2c63a00d44ad05e0d0f09bf"
 dependencies = [
  "chrono",
  "log",
  "regex",
+ "rmpv",
+ "ruzstd",
 ]
 
 [[package]]
 name = "alogs-i18n"
-version = "0.1.40"
-source = "git+https://github.com/AniiLogs/aLogs?rev=087a6ddb8a321507cfe55fd3efa6fcb6b0af61cc#087a6ddb8a321507cfe55fd3efa6fcb6b0af61cc"
+version = "0.1.43"
+source = "git+https://github.com/AniiLogs/aLogs?rev=683bc1631201ba72f2c63a00d44ad05e0d0f09bf#683bc1631201ba72f2c63a00d44ad05e0d0f09bf"
 dependencies = [
  "serde_json",
  "winreg",
@@ -80,16 +82,16 @@ dependencies = [
 
 [[package]]
 name = "alogs-pil"
-version = "0.1.40"
-source = "git+https://github.com/AniiLogs/aLogs?rev=087a6ddb8a321507cfe55fd3efa6fcb6b0af61cc#087a6ddb8a321507cfe55fd3efa6fcb6b0af61cc"
+version = "0.1.43"
+source = "git+https://github.com/AniiLogs/aLogs?rev=683bc1631201ba72f2c63a00d44ad05e0d0f09bf#683bc1631201ba72f2c63a00d44ad05e0d0f09bf"
 dependencies = [
  "png 0.17.16",
 ]
 
 [[package]]
 name = "alogs-pyval"
-version = "0.1.40"
-source = "git+https://github.com/AniiLogs/aLogs?rev=087a6ddb8a321507cfe55fd3efa6fcb6b0af61cc#087a6ddb8a321507cfe55fd3efa6fcb6b0af61cc"
+version = "0.1.43"
+source = "git+https://github.com/AniiLogs/aLogs?rev=683bc1631201ba72f2c63a00d44ad05e0d0f09bf#683bc1631201ba72f2c63a00d44ad05e0d0f09bf"
 dependencies = [
  "indexmap",
  "serde_json",
@@ -98,7 +100,7 @@ dependencies = [
 [[package]]
 name = "alogs-sanctum"
 version = "0.1.40"
-source = "git+https://github.com/AniiLogs/SanctumHelper?rev=11f5fec#11f5fecbc368c87509779ad1ac8dc4b0afe9e12c"
+source = "git+https://github.com/AniiLogs/SanctumHelper?rev=90954e2#90954e21b5ff31d5b0a516184547bbab0fbedc43"
 dependencies = [
  "ab_glyph",
  "alogs-capture",
@@ -802,6 +804,24 @@ dependencies = [
  "libc",
  "untrusted",
  "windows-sys 0.52.0",
+]
+
+[[package]]
+name = "rmp"
+version = "0.8.15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4ba8be72d372b2c9b35542551678538b562e7cf86c3315773cae48dfbfe7790c"
+dependencies = [
+ "num-traits",
+]
+
+[[package]]
+name = "rmpv"
+version = "1.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7a4e1d4b9b938a26d2996af33229f0ca0956c652c1375067f0b45291c1df8417"
+dependencies = [
+ "rmp",
 ]
 
 [[package]]
