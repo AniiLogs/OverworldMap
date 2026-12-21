@@ -209,6 +209,8 @@ pub fn load(data: &Path, region: &'static Region, said: &dyn Fn(String)) -> Resu
     // the dig spots and respawn times: read from the game installed, else as they were at our last look (bundled)
     let game_spots = game.unwrap_or_else(|| serde_json::from_str(SPOTS).unwrap_or_default());
     spots(&mut world, &game_spots, region.scene, &|_, _, _| true);
+    // the Journey Journal's pages, where the game gives them (read from the game installed only)
+    journal_pins(&mut world, &game_spots, region.scene);
     // its caves, interiors and floors: as the site lists them now, else as it did last time
     let list = match &index {
         Ok(i) => {
@@ -693,6 +695,85 @@ fn spots(world: &mut World, all: &Value, scene: i64, inside: &dyn Fn(&World, (f6
     }
 }
 
+/// The Journey Journal's pages a world gives (live_spots' `journal`, from journal.rs) as pins of the Explore layer,
+/// one kind a part: "Journal: Writings" and "Journal: Curio" where a chest gives the page, "... (quest)" where a quest
+/// does (the pin: the quest's first place). Found once; kept here by its key (`journal@<page>@<scene>_<row>`, its
+/// first page the journal's own id for it), not on the site's checklist, which has no such entries.
+fn journal_pins(world: &mut World, all: &Value, scene: i64) {
+    let mut icon_of: HashMap<String, usize> = HashMap::new();
+    for r in all["journal"].as_array().into_iter().flatten() {
+        let (Some(part), Some(how), Some(id), Some(x), Some(z), Some(h)) = (r[0].as_str(), r[1].as_str(), r[3].as_i64(), r[4].as_f64(), r[5].as_f64(), r[6].as_f64()) else { continue };
+        let Some(page) = r[7].as_array().and_then(|p| p.first()).and_then(Value::as_i64) else { continue };
+        if r[2].as_i64() != Some(scene) {
+            continue;
+        }
+        let name = if how == "chest" { format!("Journal: {part}") } else { format!("Journal: {part} (quest)") };
+        let kind = world.kinds.iter().position(|k| k.name == name).unwrap_or_else(|| {
+            world.kinds.push(Kind { id: format!("misc|{name}"), name: name.clone(), layer: "misc".into() });
+            world.kinds.len() - 1
+        });
+        let icon = *icon_of.entry(part.to_string()).or_insert_with(|| {
+            world.icons.push(journal_icon(part));
+            world.icons.len() - 1
+        });
+        let (ax, ay) = world.region.to_art((x, z));
+        world.pins.push(Pin { x: ax as f32, y: ay as f32, layer: "misc".into(), icon, kind, key: format!("journal@{page}@{scene}_{id}"), respawn: Some(NEVER), check: None, height: Some(h as f32), badge: None });
+    }
+}
+
+/// A journal page's pin: a book (Writings), a framed picture (Landscapes), a gem (Curio), outlined dark.
+fn journal_icon(part: &str) -> Option<tiny_skia::Pixmap> {
+    use tiny_skia::{Color, FillRule, PathBuilder, Rect, Stroke, Transform};
+    let mut p = tiny_skia::Pixmap::new(64, 64)?;
+    let dark = paint(Color::from_rgba8(30, 24, 18, 255));
+    let line = Stroke { width: 3.5, ..Stroke::default() };
+    let id = Transform::identity();
+    let shape = |pts: &[(f32, f32)]| {
+        let mut b = PathBuilder::new();
+        b.move_to(pts[0].0, pts[0].1);
+        for &(x, y) in &pts[1..] {
+            b.line_to(x, y);
+        }
+        b.close();
+        b.finish()
+    };
+    match part {
+        "Writings" => {
+            // an open book: two pages and its spine
+            for page in [shape(&[(32.0, 16.0), (6.0, 10.0), (6.0, 50.0), (32.0, 56.0)])?, shape(&[(32.0, 16.0), (58.0, 10.0), (58.0, 50.0), (32.0, 56.0)])?] {
+                p.fill_path(&page, &paint(Color::from_rgba8(246, 236, 210, 255)), FillRule::Winding, id, None);
+                p.stroke_path(&page, &dark, &line, id, None);
+            }
+            for (x0, x1) in [(12.0, 27.0), (37.0, 52.0)] {
+                for y in [24.0, 32.0, 40.0] {
+                    let mut b = PathBuilder::new();
+                    b.move_to(x0, y);
+                    b.line_to(x1, y);
+                    p.stroke_path(&b.finish()?, &paint(Color::from_rgba8(120, 96, 70, 255)), &Stroke { width: 2.0, ..Stroke::default() }, id, None);
+                }
+            }
+        }
+        "Landscapes" => {
+            // a framed picture: sky, a hill, a sun
+            let frame = PathBuilder::from_rect(Rect::from_xywh(5.0, 10.0, 54.0, 44.0)?);
+            p.fill_path(&frame, &paint(Color::from_rgba8(150, 200, 240, 255)), FillRule::Winding, id, None);
+            let hill = shape(&[(7.0, 52.0), (24.0, 30.0), (36.0, 42.0), (44.0, 34.0), (57.0, 52.0)])?;
+            p.fill_path(&hill, &paint(Color::from_rgba8(90, 160, 80, 255)), FillRule::Winding, id, None);
+            let sun = PathBuilder::from_circle(46.0, 21.0, 5.0)?;
+            p.fill_path(&sun, &paint(Color::from_rgba8(250, 210, 70, 255)), FillRule::Winding, id, None);
+            p.stroke_path(&frame, &paint(Color::from_rgba8(130, 90, 50, 255)), &Stroke { width: 5.0, ..Stroke::default() }, id, None);
+        }
+        _ => {
+            // a cut gem
+            let gem = shape(&[(18.0, 10.0), (46.0, 10.0), (58.0, 24.0), (32.0, 58.0), (6.0, 24.0)])?;
+            p.fill_path(&gem, &paint(Color::from_rgba8(190, 120, 230, 255)), FillRule::Winding, id, None);
+            let facets = shape(&[(6.0, 24.0), (58.0, 24.0), (32.0, 58.0)])?;
+            p.fill_path(&facets, &paint(Color::from_rgba8(150, 80, 200, 255)), FillRule::Winding, id, None);
+            p.stroke_path(&gem, &dark, &line, id, None);
+        }
+    }
+    Some(p)
+}
 
 #[cfg(test)]
 mod spots_by_hand {
@@ -778,7 +859,10 @@ pub fn live_spots(data: &Path) -> Option<Value> {
             s["things"] = things;
         }
     }
-    let v = serde_json::json!({ "build": stamp, "scenes": scenes });
+    // the Journey Journal's pages, where the open world gives them (journal.rs)
+    let scene_ids: Vec<i64> = REGIONS.iter().map(|r| r.scene).collect();
+    let journal = crate::journal::rows_of(&crate::journal::finds(&mut |t| pm_data.table(t).ok(), &scene_ids));
+    let v = serde_json::json!({ "build": stamp, "scenes": scenes, "journal": journal });
     // the copies of older game data go
     for old in std::fs::read_dir(data.join("maps")).into_iter().flatten().flatten() {
         let name = old.file_name().to_string_lossy().to_string();
@@ -791,7 +875,7 @@ pub fn live_spots(data: &Path) -> Option<Value> {
 }
 
 /// What the kept copy of the game's data holds: a new one is read when this changes.
-const GAME_FORMAT: u32 = 2;
+const GAME_FORMAT: u32 = 3;
 
 #[cfg(test)]
 mod live_by_hand {
@@ -860,7 +944,7 @@ fn spade(p: &mut tiny_skia::Pixmap, t: tiny_skia::Transform) -> Option<()> {
 
 #[cfg(test)]
 mod dig_icon_by_hand {
-    /// By hand (`OW_OUT`): the dig spot's pin, big and small.
+    /// By hand (`OW_OUT`): the dig spot's pin and the journal's, big and small.
     #[test]
     #[ignore]
     fn dig_icon_picture() {
@@ -870,6 +954,16 @@ mod dig_icon_by_hand {
         sheet.draw_pixmap(0, 0, icon.as_ref(), &tiny_skia::PixmapPaint::default(), tiny_skia::Transform::from_scale(2.2, 2.2), None);
         sheet.draw_pixmap(0, 0, icon.as_ref(), &tiny_skia::PixmapPaint { quality: tiny_skia::FilterQuality::Bilinear, ..Default::default() }, tiny_skia::Transform::from_translate(190.0, 60.0).pre_scale(0.53, 0.53), None);
         sheet.save_png(std::path::Path::new(&std::env::var("OW_OUT").unwrap()).join("dig-icon.png")).unwrap();
+        // the journal's pins, big and small
+        let mut sheet = tiny_skia::Pixmap::new(420, 160).unwrap();
+        sheet.fill(tiny_skia::Color::from_rgba8(150, 170, 95, 255));
+        for (n, part) in crate::journal::PARTS.iter().enumerate() {
+            let icon = super::journal_icon(part).unwrap();
+            let x = n as f32 * 140.0;
+            sheet.draw_pixmap(0, 0, icon.as_ref(), &tiny_skia::PixmapPaint::default(), tiny_skia::Transform::from_translate(x, 0.0).pre_scale(1.6, 1.6), None);
+            sheet.draw_pixmap(0, 0, icon.as_ref(), &tiny_skia::PixmapPaint { quality: tiny_skia::FilterQuality::Bilinear, ..Default::default() }, tiny_skia::Transform::from_translate(x + 30.0, 115.0).pre_scale(0.53, 0.53), None);
+        }
+        sheet.save_png(std::path::Path::new(&std::env::var("OW_OUT").unwrap()).join("journal-icons.png")).unwrap();
     }
 }
 
