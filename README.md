@@ -35,6 +35,11 @@ here are marked on the site for the character you play, and the other way round 
 
 Pins show where things can be, not which of them are there right now: a picture of the minimap can't tell.
 
+Where the pins lie comes from the game installed (its `pmdata.bin`), read again by itself after a game update: chests,
+gatherables, dig spots, eggs, Lumin Ambers, Markings and puzzles, travel points, Sanctums, field-boss and other marks,
+cave entrances, overworld rewards and Aniimo. The website's lists still say how each is filed (its legend, icon and
+checklist id) and keep the kinds the game's rows can't say (seasonal Prismana, field-boss rewards, area pins).
+
 ## How it works
 
 | Part | Does | Shares |
@@ -48,6 +53,7 @@ Pins show where things can be, not which of them are there right now: a picture 
 | `sync.rs` | the marks and the player's checklist as one | aLogs' checklist service |
 | `draw.rs` | the map over the game, up to 60 frames a second (about 1 ms each at 4K), none while nothing moves | aLogs' overlay window |
 | `world.rs` | the maps and pins from the website, kept on the PC | the website's map data |
+| `live.rs` | the pins where the installed game puts them: each site pin at its game row's place, gone ones out, new ones in, the checklist ids the site's | the game's data tables, through aLogs' reader |
 
 More frames never mean more pictures of the game: the map glides between the places read, on a critically damped spring, as
 [Genshin-helper](https://github.com/tuanminh26596/Genshin-helper)'s radar does (MIT; the idea and its formula, not its code).

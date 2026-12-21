@@ -7,6 +7,7 @@
 mod draw;
 mod follow;
 mod ground;
+mod live;
 mod height;
 mod mapcoord;
 #[cfg(test)]
