@@ -360,7 +360,7 @@ fn keep_list(home: &Path, data_url: &str) -> Result<(), String> {
 /// live_spots) when there is one; remade when the list or the game's data changes. Icons not kept yet are fetched.
 fn make_pins(home: &Path, region: &Region, game: Option<&Value>, said: &dyn Fn(String)) -> Result<(), String> {
     let url = std::fs::read_to_string(home.join("site-url.txt")).map_err(|e| e.to_string())?;
-    let made = key(&format!("2 {url} {}", game.map_or("site".to_string(), |g| g["build"].to_string())));
+    let made = key(&format!("3 {url} {}", game.map_or("site".to_string(), |g| g["build"].to_string())));
     let kept: Option<Value> = std::fs::read(home.join("pins.json")).ok().and_then(|b| serde_json::from_slice(&b).ok());
     if kept.is_some_and(|k| k["made"] == made.as_str()) {
         return Ok(());
@@ -468,7 +468,15 @@ pub(crate) fn check_id(s: &Value, respawn: Option<u32>, sanctums: &HashSet<Strin
             return Some(format!("amber:{kind}:{map}:{scene}:{key}:collected"));
         }
     }
-    (marker != "aniimo_spawn" && respawn.is_none() && !map.is_empty() && !item.is_empty() && !key.is_empty()).then(|| format!("pin:{map}:{item}:{key}:collected"))
+    if marker == "aniimo_spawn" || respawn.is_some() {
+        return None;
+    }
+    // its own id where the site gives one: a floor's copy of a surface pin names the surface pin's, a field boss's
+    // reward its quest's
+    if !text("completion_id").is_empty() {
+        return Some(text("completion_id").to_string());
+    }
+    (!map.is_empty() && !item.is_empty() && !key.is_empty()).then(|| format!("pin:{map}:{item}:{key}:collected"))
 }
 
 /// The site's spawns as pins on art of this size, with the icons and kinds they use (once each).
@@ -679,19 +687,29 @@ fn spots(world: &mut World, all: &Value, scene: i64, inside: &dyn Fn(&World, (f6
     if digs.is_empty() {
         return;
     }
-    let kind = world.kinds.iter().position(|k| k.name == DIG).unwrap_or_else(|| {
-        world.kinds.push(Kind { id: format!("items|{DIG}"), name: DIG.into(), layer: "items".into() });
-        world.kinds.len() - 1
-    });
-    world.icons.push(dig_icon());
-    let icon = world.icons.len() - 1;
+    let mut own: Option<(usize, usize)> = None;
     for (x, z, h) in digs {
         let (ax, ay) = world.region.to_art((x, z));
         // its id on the site's checklist: `pin:<map>:dig_spot:<key>:collected`, the key as the site's chests' (its own
         // numbers, two decimals)
         let (sx, sz) = crate::live::site_frame(scene, (x, z));
         let check = format!("pin:{}:dig_spot:CURRENT_{}_{}:collected", world.region.id, crate::live::current(sx), crate::live::current(sz));
-        world.pins.push(Pin { x: ax as f32, y: ay as f32, layer: "items".into(), icon, kind, key: format!("dig@{x:.1}_{z:.1}"), respawn: Some(NEVER), check: Some(check), height: Some(h as f32), badge: None });
+        let key = format!("dig@{x:.1}_{z:.1}");
+        // the site lists it (its dig spots, 21 Dec 2026): that pin is it, dug once, under the key marks here were kept by
+        if let Some(p) = world.pins.iter_mut().find(|p| p.check.as_deref() == Some(check.as_str())) {
+            p.key = key;
+            p.respawn = Some(NEVER);
+            continue;
+        }
+        let (kind, icon) = *own.get_or_insert_with(|| {
+            let kind = world.kinds.iter().position(|k| k.name == DIG).unwrap_or_else(|| {
+                world.kinds.push(Kind { id: format!("items|{DIG}"), name: DIG.into(), layer: "items".into() });
+                world.kinds.len() - 1
+            });
+            world.icons.push(dig_icon());
+            (kind, world.icons.len() - 1)
+        });
+        world.pins.push(Pin { x: ax as f32, y: ay as f32, layer: "items".into(), icon, kind, key, respawn: Some(NEVER), check: Some(check), height: Some(h as f32), badge: None });
     }
 }
 
@@ -792,15 +810,24 @@ mod spots_by_hand {
             println!("{k}: {v:?}");
         }
         for f in &w.floors {
-            println!("floor {}: {} dig spots", f.region.name, f.pins.iter().filter(|p| f.kinds[p.kind].name == DIG).count());
+            println!("floor {}: {} dig spots", f.region.name, f.pins.iter().filter(|p| p.check.as_deref().is_some_and(|c| c.contains(":dig_spot:"))).count());
         }
         // beside the site's list of them (`OW_DIGS`, a JSON list with completion_id), when given
         if let Ok(file) = std::env::var("OW_DIGS") {
             let site: Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
             let theirs: HashSet<String> = site.as_array().unwrap().iter().filter(|d| d["map_id"] == w.region.id).filter_map(|d| d["completion_id"].as_str().map(str::to_string)).collect();
-            let ours: HashSet<String> = w.pins.iter().filter(|p| w.kinds[p.kind].name == DIG).filter_map(|p| p.check.clone()).collect();
+            let ours: HashSet<String> = w.pins.iter().filter_map(|p| p.check.clone()).filter(|c| c.contains(":dig_spot:")).collect();
             println!("dig ids: site {}, here {}, same {}, only site {:?}, only here {:?}", theirs.len(), ours.len(), theirs.intersection(&ours).count(), theirs.difference(&ours).take(5).collect::<Vec<_>>(), ours.difference(&theirs).take(5).collect::<Vec<_>>());
         }
+        // no two pins of the world with one checklist id
+        let mut seen: HashMap<&str, usize> = HashMap::new();
+        for p in &w.pins {
+            if let Some(c) = &p.check {
+                *seen.entry(c.as_str()).or_default() += 1;
+            }
+        }
+        let twice: Vec<_> = seen.iter().filter(|(_, n)| **n > 1).map(|(c, n)| format!("{c} x{n}")).collect();
+        println!("checklist ids on two pins or more: {} {:?}", twice.len(), twice.iter().take(5).collect::<Vec<_>>());
     }
 }
 
