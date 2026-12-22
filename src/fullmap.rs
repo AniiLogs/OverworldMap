@@ -551,8 +551,15 @@ pub fn follow(pic: &Picture, keys: &Keys, had: View, settled: bool) -> Option<Se
         // art "alike" and the pins 60 px off for a second and a half) and the art there is like the picture; else
         // the picture's parts say (a zoom a little off, or the game's icons all over its map)
         // (a glance's small part is asked of its halves alone, as it was: the windows are 2 to 3 ms more of each)
-        let off = (!pic.part).then(|| slope(pic, &raw)).flatten().map(|s| s.0).or_else(|| apart(pic, &raw).map(|d| d.0 / d.1));
-        let same = off.is_some_and(|e| e.abs() <= ZOOM_SAME);
+        let said = (!pic.part).then(|| slope(pic, &raw)).flatten();
+        let off = said.map(|s| s.0).or_else(|| apart(pic, &raw).map(|d| d.0 / d.1));
+        // A zoom known is the zoom unless the picture says clearly otherwise. Where the land is only part of the
+        // picture the windows tell it to 0.1 or 0.2%, and what they say within 0.6% of a zoom known is their own
+        // doubt, not the map's zoom: the game zooms by 9% a notch, in glides of 2% a frame. (Taken at their word, a
+        // view at the map's margin had its zoom set 0.2% off, 9 px at the picture's far corner, and kept it until
+        // land filled the picture again.) Forty windows 80 px out, a picture full of land, are taken at their word.
+        let few = !pic.part && said.is_none_or(|s| s.1 < 40 || s.3 < 80.0);
+        let same = off.is_some_and(|e| e.abs() <= ZOOM_SAME) || settled && few && off.is_some_and(|e| e.abs() <= ZOOM_OFF);
         // (lined up clearly is only enough with the zoom right: known, or as the picture's windows say)
         let plain = taken(v, false, if settled || same { clear } else { 0.0 });
         if settled && same && plain.is_some() {
@@ -1500,9 +1507,12 @@ pub struct Watch {
     stood: Option<Instant>,
     /// When a picture that had not changed was last looked at all the same (the pins had the map elsewhere).
     asked: Option<Instant>,
-    /// Where the pins had the map at the last look while nothing told the view (`Shown::blind`), and when: the next
-    /// such look only once they have it elsewhere.
-    looked: Option<(View, Instant)>,
+    /// Where the pins had the map at the last look while nothing told the view (`Shown::blind`), when, and whether
+    /// they had it elsewhere than at the look before (it was moving): the next such look once they have it
+    /// elsewhere again, and one more a quarter of a second after it has come to stand (the last picture of a
+    /// stroke is of the map still moving, and the one it stopped at was never looked at: a map stopped with land in
+    /// its picture kept no pins until five seconds later).
+    looked: Option<(View, Instant, bool)>,
     /// The picture the last look found no view in: one much unlike it is looked at without waiting.
     missed: Option<Mat>,
     /// When the game's picture was last read.
@@ -1799,7 +1809,7 @@ impl Watch {
         // map elsewhere than at the last: followed on from there, and no more (`quick`).
         let ui = game.client.3.max(1) as f64 / 1080.0;
         let elsewhere = |had: View, h: View| (h.by / had.by - 1.0).abs() > 1e-6 || (h.at.0 - had.at.0).hypot(h.at.1 - had.at.1) / had.by > 8.0 * ui;
-        let due = blind && pins.is_some_and(|h| self.looked.is_none_or(|(v, t)| t.elapsed() >= QUICK && elsewhere(v, h)));
+        let due = blind && pins.is_some_and(|h| self.looked.is_none_or(|(v, t, moving)| t.elapsed() >= QUICK && (elsewhere(v, h) || moving && t.elapsed() >= Duration::from_millis(250))));
         if waiting && blind && !due {
             return;
         }
@@ -1823,7 +1833,7 @@ impl Watch {
         if waiting && self.missed.as_ref().is_some_and(|l| { let c = changed(l, &m); let n = c.iter().filter(|c| **c).count(); if due { n == 0 } else { n * 4 < c.len() } }) {
             crate::cost::count("full map pictures: no view, waiting");
             if due {
-                self.looked = pins.map(|h| (h, Instant::now()));
+                self.looked = pins.map(|h| (h, Instant::now(), false));
             }
             // (a view kept through a look that found nothing: still stood by)
             if !dragging
@@ -1834,7 +1844,7 @@ impl Watch {
             return;
         }
         if blind {
-            self.looked = pins.map(|h| (h, Instant::now()));
+            self.looked = pins.map(|h| (h, Instant::now(), self.looked.is_none_or(|l| elsewhere(l.0, h))));
         }
         // Followed on from where the pins have the map, and no more: while the map goes with the hand (the pins know
         // where it is, and a look for it all over the art, most of a second, is of where it was by then), and before

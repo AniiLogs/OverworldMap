@@ -1137,6 +1137,8 @@ struct Over {
     /// picture was, the zoom, the place).
     views: Option<std::fs::File>,
     parked: bool,
+    /// The view at which no pin of ours was in the picture (`rest`): nothing is asked for again until it moves.
+    empty: Option<crate::fullmap::View>,
     /// A drawing being made on another thread (`Drawing`), for the view and of the things it is made for.
     job: Option<Job>,
     /// The mouse, event by event (mouse.rs), while the pins are shown; and whether listening was tried.
@@ -1290,10 +1292,26 @@ impl Over {
         {
             w.park();
         }
-        (self.parked, self.drawn, self.drawn_at, self.popup, self.seen, self.glanced) = (true, None, None, None, None, None);
+        (self.parked, self.drawn, self.drawn_at, self.popup, self.seen, self.glanced, self.empty) = (true, None, None, None, None, None, None);
         (self.job, self.hand, self.hand_tried, self.glancer) = (None, None, false, None);
         self.track.forget();
         *sh.near.lock().unwrap() = None;
+        CANVAS.lock().unwrap().take();
+        Over::tell(sh, vec![], 0.0);
+    }
+
+    /// No pin of ours is in the picture (open water, the dark beyond the map): the pane is put away, and all that
+    /// is known of where the map is stays. (This was `park`: the mouse's listener stopped and the place forgotten,
+    /// every twelfth of a second for as long as the map showed no pin, and begun again from the last look's view
+    /// each time: the place kept by the mouse was 244 px off when land came back. The map dragged against its ends
+    /// by a program, 22 Dec 2026.)
+    fn rest(&mut self, sh: &Shared, view: crate::fullmap::View) {
+        if !self.parked
+            && let Some(w) = &self.win
+        {
+            w.park();
+        }
+        (self.parked, self.drawn, self.drawn_at, self.job, self.seen_now, self.empty) = (true, None, None, None, false, Some(view));
         CANVAS.lock().unwrap().take();
         Over::tell(sh, vec![], 0.0);
     }
@@ -1586,6 +1604,10 @@ impl Over {
         if self.job.is_some() && !overtaken || !wanted || !may {
             return;
         }
+        // (no pin was in the picture at this view, give or take a few pixels: none is asked for again until it moves)
+        if self.parked && self.empty.is_some_and(|e| (e.by / view.by - 1.0).abs() < 1e-9 && (e.at.0 - view.at.0).hypot(e.at.1 - view.at.1) / view.by < 8.0 * ui) {
+            return;
+        }
         // (for the trace: why this drawing is asked for, a bit for each reason)
         if let Some(d) = self.drawn.as_ref().filter(|_| !self.parked) {
             self.why |= u32::from((d.0 / now.0 - 1.0).abs() > 1e-9) | u32::from(d.1 != now.1 || d.2 != now.2) << 1 | u32::from(d.3 != now.3) << 2 | u32::from(d.4 != now.4) << 3
@@ -1602,9 +1624,10 @@ impl Over {
         let drawn = over_pins(world, &look, hidden, &f.free, &f.menus, view, f.size);
         let drawn_beside: Vec<Vec<(usize, f64, f64)>> = beside.iter().map(|b| over_pins(b.0, &b.2, b.4, b.3, &f.menus, b.1, f.size)).collect();
         if drawn.is_empty() && drawn_beside.iter().all(Vec::is_empty) && self.popup.is_none() {
-            self.park(sh);
+            self.rest(sh, view);
             return;
         }
+        self.empty = None;
         // (a pin's picture and its marks lie within three fifths of its size each way)
         let places: Vec<(f32, f32)> = drawn.iter().chain(drawn_beside.iter().flatten()).map(|&(_, x, y)| (x as f32, y as f32)).collect();
         let keep = |d: &[(usize, f64, f64)]| d.iter().map(|d| d.0).collect::<HashSet<usize>>();
