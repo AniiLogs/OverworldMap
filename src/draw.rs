@@ -1973,6 +1973,63 @@ mod tests {
         }
     }
 
+    /// By hand (a screen is needed; 8 s for each window, the pins are on it meanwhile): the pins over a made-up full map
+    /// that is moved, let stand and zoomed, in the graphics card's window and in the one with a see-through colour.
+    /// `OW_DATA`, a data folder with Whisperwake's map. Says how long the screen waited for its next frame, and how
+    /// much new ground had come into the picture without its pins.
+    #[test]
+    #[ignore]
+    fn over_a_made_up_map() {
+        use crate::fullmap::View;
+        crate::true_pixels();
+        let data = std::path::PathBuf::from(std::env::var("OW_DATA").unwrap());
+        let world = Arc::new(crate::world::load(&data, &crate::world::REGIONS[1], &|_| {}).unwrap());
+        let client = (0, 0, 3840, 2160);
+        let s = Settings { show: true, full_map: true, ..Default::default() };
+        let free: Arc<HashSet<usize>> = Arc::new((0..world.pins.len()).collect());
+        for plain in [true, false] {
+            let (sh, mut over, way) = (Shared::default(), Over { plain, ..Default::default() }, Shown::default());
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let frames = { let stop = stop.clone(); std::thread::spawn(move || { let mut v = vec![]; while !stop.load(Ordering::Relaxed) { let t = Instant::now(); screen_drawn(); v.push((t, t.elapsed().as_secs_f64() * 1e3)); } v }) };
+            let (t0, mut slowest, mut drawn, mut gap, mut off, mut turns) = (Instant::now(), 0.0f64, 0, 0, 0, 0);
+            let mut told = None::<Instant>;
+            // (0 to 1 s it stands, to 4 s it moves at 1200 px a second, stands to 5 s, then a new zoom every 0.6 s)
+            loop {
+                let t = t0.elapsed().as_secs_f64();
+                if t > 8.0 {
+                    break;
+                }
+                let zoom = if t < 5.0 { 1.272 } else { [1.386, 1.51, 1.272, 1.17, 1.272, 1.272][((t - 5.0) / 0.6) as usize] };
+                let at = (1500.0 + (t.clamp(1.0, 4.0) - 1.0) * 1200.0 / 1.272 * 0.6, 1200.0 + (t.clamp(1.0, 4.0) - 1.0) * 300.0);
+                if told.is_none_or(|t| t.elapsed() > Duration::from_millis(40)) {
+                    let now = Instant::now();
+                    told = Some(now);
+                    *sh.full.lock().unwrap() = Some(crate::fullmap::Shown { world: world.clone(), view: View { by: 1.0 / zoom, at }, size: (3840, 2160), taken: now, alive: now, free: free.clone(), also: vec![], menus: Arc::new((0, vec![])), arts: Arc::new(vec![]), blind: false });
+                }
+                let turn = Instant::now();
+                over.step(&sh, &s, &way, Some(client), false, &[]);
+                if t > 0.5 {
+                    slowest = slowest.max(turn.elapsed().as_secs_f64() * 1e3);
+                    turns += 1;
+                    off += usize::from(!over.seen_now);
+                    if (1.0..5.0).contains(&t) {
+                        gap = gap.max(over.moved.0.abs().max(over.moved.1.abs()));
+                    }
+                }
+                drawn += usize::from(std::mem::take(&mut over.redrawn) > 0);
+                layered::pump();
+                screen_drawn();
+            }
+            stop.store(true, Ordering::Relaxed);
+            let v = frames.join().unwrap();
+            let within = |from: f64, to: f64| { let mut v: Vec<f64> = v.iter().filter(|f| (from..to).contains(&f.0.saturating_duration_since(t0).as_secs_f64())).map(|f| f.1).collect(); v.sort_by(f64::total_cmp); format!("{:.1} in the middle, {:.1} at the longest, {} over 16", v[v.len() / 2], v[v.len() - 1], v.iter().filter(|w| **w > 16.0).count()) };
+            println!("{}: {drawn} drawings, {} pins in the last; the screen's next frame after (ms): moving {}; let stand {}; zooming {}. The most ground without pins {gap} px; pins off in {off} of {turns} turns; the slowest turn {slowest:.1} ms",
+                if plain { "one see-through colour" } else { "the graphics card" }, over.places.len(), within(1.0, 4.0), within(4.0, 5.0), within(5.0, 8.0));
+            assert!(plain || over.win.as_ref().is_some_and(|w| w.free() && !w.gone()));
+            over.park(&sh);
+        }
+    }
+
     #[test]
     fn the_spring_arrives_without_overshooting_at_any_frame_rate() {
         for fps in [30.0, 60.0, 144.0] {
