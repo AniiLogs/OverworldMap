@@ -1401,7 +1401,7 @@ impl Over {
         // Glances while the map moves or may be about to, when no pin of ours is in a copy of the screen (a glance
         // leaves nothing out of its picture).
         let stirring = self.track.stirring(at);
-        if self.unseen && stirring {
+        if self.unseen && stirring && !f.blind {
             let ask = crate::fullmap::Ask { game: sh.game.load(Ordering::Relaxed), size: (client.2, client.3), near: view, arts: f.arts.clone(), zooming: self.track.zooming(at) };
             self.glancer.get_or_insert_with(crate::fullmap::Glancer::start).ask(Some(ask));
         } else if let Some(g) = &self.glancer {
@@ -1413,10 +1413,10 @@ impl Over {
             if let Some(file) = &mut self.trace.1 {
                 let (px, py) = pointer.unwrap_or((-1, -1));
                 let lags = self.track.lags();
-                let _ = writeln!(file, "{ms},{:.6},{:.2},{:.2},{:.6},{:.2},{:.2},{},{},{},{},{},{px},{py},{},{},{},{},{},{},{},{},{:.6},{}", view.by, view.at.0, view.at.1, f.view.by, f.view.at.0, f.view.at.1,
+                let _ = writeln!(file, "{ms},{:.6},{:.2},{:.2},{:.6},{:.2},{:.2},{},{},{},{},{},{px},{py},{},{},{},{},{},{},{},{},{:.6},{},{}", view.by, view.at.0, view.at.1, f.view.by, f.view.at.0, f.view.at.1,
                     f.taken.elapsed().as_millis(), u8::from(self.track.dragging()), u8::from(held), u8::from(self.track.going()), lags.0.as_millis(),
                     self.wheel, self.redrawn, u8::from(self.job.is_some()), self.heard, self.glances, u8::from(stirring), lags.1.as_millis(),
-                    u8::from(self.seen_now), self.drawn.as_ref().map_or(0.0, |d| d.0), std::mem::take(&mut self.why));
+                    u8::from(self.seen_now), self.drawn.as_ref().map_or(0.0, |d| d.0), std::mem::take(&mut self.why), u8::from(f.blind));
                 (self.wheel, self.redrawn, self.heard, self.glances) = (0, 0, 0, 0);
             }
         }
@@ -1427,6 +1427,15 @@ impl Over {
             }
         }
         let Some(win) = &self.win else { return };
+        // Nothing in the picture tells where the map is (fullmap.rs `Shown::blind`): no pins by a place only the
+        // mouse knows. The place is kept, above, for the watch to follow on from.
+        if f.blind {
+            if !self.parked && self.seen_now {
+                win.show(false);
+            }
+            self.seen_now = false;
+            return;
+        }
         if self.excluded != Some(hide) {
             self.unseen = win.hide_from_capture(hide);
             self.excluded = Some(hide);

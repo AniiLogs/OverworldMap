@@ -585,7 +585,9 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
                 search = None;
             }
             hide(&sh);
-            *sh.full.lock().unwrap() = None;
+            if sh.full.lock().unwrap().take().is_some() {
+                Trace::write(format!("full map: its view is let go: {}", if !game.is_valid() { "no game" } else if !front { "the game is not in front" } else { "no map of this world ready" }));
+            }
             let state = match &map {
                 _ if !game.is_valid() => "no_game",
                 _ if !front => "behind",

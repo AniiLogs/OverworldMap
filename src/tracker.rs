@@ -57,8 +57,11 @@ const STANDS: f64 = 4.0;
 /// the pointer, in under a tenth of a second: 1.086 to 1.090 in 12 turns of one to three notches, the ground under the
 /// pointer within 3 px of where it was while that in the picture's middle went 62 to 156 px (the wheel turned by a
 /// program with the pointer off the middle, 22 Dec 2026). The map is never shown smaller or larger than `ZOOMS` (how
-/// many picture pixels an art pixel, at 1080p: 0.888 and 3.2 at 4K in every recording).
-const NOTCH: f64 = 1.0887;
+/// many picture pixels an art pixel, at 1080p: 0.888 and 3.2 at 4K in every recording), and fifteen notches take it
+/// from the one to the other: 1.08922 each. (Told by key points of the screen itself: 3.1998, fourteen notches out
+/// 0.967, one more 0.888 and no further; one notch in from there 0.967 again, four more 1.361. At 1.0887 the wheel's
+/// own count was 0.7% off after fourteen, 27 px at a 4K picture's edge.)
+const NOTCH: f64 = 1.08922;
 const ZOOMS: (f64, f64) = (0.444, 1.6);
 /// How long the game takes over a notch (56 to 86 ms as the screen showed it): a picture of the map before that is of
 /// the zoom on its way.
@@ -281,6 +284,8 @@ pub struct Tracker {
 /// How long before the button is let go the map takes its last step, until the views have told (seconds): a frame of
 /// a game drawing 120 a second.
 const LOST_AT_FIRST: f64 = 0.008;
+/// A place told this long ago is brought on with the mouse's way to three quarters of it ago (`Tracker::mouse`).
+const KEPT: Duration = Duration::from_millis(2000);
 
 impl Tracker {
     /// The game's picture and its map's ends, as they are now.
@@ -316,6 +321,17 @@ impl Tracker {
                 self.let_go = Some((when, speed));
                 self.drag.cut(when.checked_sub(Duration::from_secs_f64(LOST_AT_FIRST + self.lost)).unwrap_or(when));
             }
+        }
+        // The mouse's way is kept for three seconds (`Drag::seen`), and the place is the one told last gone on with
+        // it: told longer ago than that, it lost what the mouse had done before. Nothing tells it anew over open
+        // water (fullmap.rs `Shown::blind`): a map dragged against its end there and left was back off the end, by
+        // itself, three seconds later, and 1,614 px from where the next view had it (the map dragged against its
+        // ends by a program, 22 Dec 2026). So a place told two seconds ago is brought on to one and a half.
+        if let Some((told, at)) = self.told
+            && when.saturating_duration_since(at) > KEPT
+        {
+            let to = when - KEPT * 3 / 4;
+            self.told = Some((self.on(told, at, to), to));
         }
     }
 
@@ -754,6 +770,44 @@ mod tests {
     }
 
     const STILL: fn(f64) -> (f64, f64) = |_| (0.0, 0.0);
+
+    /// With no view to tell it anew (open water), the place goes on with the mouse for as long as it takes: all of
+    /// the hand's way, not the last three seconds of it; against the map's end it stays there, and comes away at once
+    /// when the hand turns back.
+    #[test]
+    fn a_place_no_view_tells_anew_keeps_all_of_the_hands_way() {
+        let t0 = Instant::now() + Duration::from_secs(5);
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        // twelve seconds of strokes one way, 300 px each in 300 ms, one a second, the button let go once the hand
+        // has stopped; a view only before the first
+        let hand = |ms: u64| { let (k, u) = (ms / 1000, ms % 1000); 300.0 * k as f64 + (u.clamp(200, 500) - 200) as f64 };
+        let down = |ms: u64| (150..=700).contains(&(ms % 1000));
+        let mut tracker = Tracker::default();
+        tracker.of(SIZE, 1.0, None);
+        tracker.view(View { by: 2.0, at: (4000.0, 3000.0) }, at(0), at(0), true);
+        for ms in (0..12_000).step_by(4) {
+            tracker.mouse(at(ms), Some((100 + hand(ms) as i32, 500)), down(ms), false);
+        }
+        let v = tracker.at(at(12_000)).unwrap();
+        assert!((v.at.0 - (4000.0 - 2.0 * 3600.0)).abs() < 1.0 && (v.at.1 - 3000.0).abs() < 1e-9, "twelve strokes of 300 px: {v:?}");
+        // against the map's end at 3000: four strokes take it there, eight more leave it there; then back
+        let mut tracker = Tracker::default();
+        tracker.of(SIZE, 1.0, Some((3000.0, 0.0, 20_000.0, 20_000.0)));
+        tracker.view(View { by: 2.0, at: (5000.0, 3000.0) }, at(0), at(0), true);
+        for ms in (0..12_000).step_by(4) {
+            tracker.mouse(at(ms), Some((100 + hand(ms) as i32, 500)), down(ms), false);
+            if ms % 1000 == 900 {
+                let v = tracker.at(at(ms)).unwrap();
+                let due = (5000.0 - 2.0 * 300.0 * (ms / 1000 + 1) as f64).max(3000.0);
+                assert!((v.at.0 - due).abs() < 1.0, "after {} strokes: {v:?}, not {due}", ms / 1000 + 1);
+            }
+        }
+        for ms in (12_000..15_000).step_by(4) {
+            tracker.mouse(at(ms), Some((100 + hand(12_000) as i32 - hand(ms - 12_000) as i32, 500)), down(ms), false);
+        }
+        let v = tracker.at(at(15_000)).unwrap();
+        assert!((v.at.0 - (3000.0 + 2.0 * 900.0)).abs() < 1.0, "three strokes back from the end: {v:?}");
+    }
 
     /// Strokes as the owner makes them (a third of a second, 1500 px a second on a 1080p picture, let go while the
     /// hand still moves), one after the other, with looks a tenth of a second apart and 150 ms old: the pins are

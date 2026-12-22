@@ -201,6 +201,9 @@ pub struct Seen {
     pub parts: usize,
     /// The picture's own parts agree on this zoom and place (`trim`).
     pub parted: bool,
+    /// How clearly the art lined up with the picture there (phase correlation's response, 0 to 1); 0 when it was
+    /// not lined up so.
+    pub clear: f64,
 }
 
 /// The picture of the game, made ready once: gray at `LOOK_W` wide and at half that, and its key points when asked.
@@ -380,9 +383,9 @@ pub fn find(pic: &Picture, keys: &Keys, near: Option<View>) -> Result<Seen, Miss
     for v in sweep(pic, keys) {
         // lined up on the whole picture (the tiny one tells the place to a pixel of its own), then the zoom set right
         let v = line_up(keys, v, &seen, pic.per(), &window).1;
-        if let Some(view) = trim(pic, keys, v) {
+        if let Some(view) = trim(pic, keys, v).or_else(|| zoomed(pic, keys, v, &seen, &window)) {
             let (alike, parts) = check(pic, keys, view);
-            let s = Seen { view, followed: false, agree: 0, matched: 0, alike, parts, parted: true };
+            let s = Seen { view, followed: false, agree: 0, matched: 0, alike, parts, parted: true, clear: 0.0 };
             if sure(&s) {
                 return Ok(s);
             }
@@ -465,9 +468,25 @@ fn by_points(pic: &Picture, keys: &Keys, near: Option<View>) -> Result<Seen, Mis
     }
     // key points tell the zoom to a few parts in a thousand (some pixels at the picture's edges): the parts of the
     // picture tell it closer
-    let (view, parted) = trim(pic, keys, view).map_or((view, false), |v| (v, true));
+    // (Where the nine parts cannot say, the art is lined up with the picture there and the small windows asked: key
+    // points alone had the place 6 to 21 px off in four of 46 pictures of the map at its margins, the land only part
+    // of the picture. `margins`, 22 Dec 2026.)
+    let (mut view, mut parted) = trim(pic, keys, view).map_or((view, false), |v| (v, true));
+    let mut clear = 0.0;
+    if !parted {
+        let (w, h) = (pic.half.w, pic.half.h);
+        let window = cv2::hanning(w, h);
+        let seen = pic.seen(&pic.half, &window);
+        let lined = line_up_shown(pic, &art_raw(keys, view, (w, h), pic.per()), view, &seen, &window);
+        if lined.0 > 0.25 {
+            (clear, view) = lined;
+            if let Some(v) = zoomed(pic, keys, view, &seen, &window) {
+                (view, parted) = (v, true);
+            }
+        }
+    }
     let (alike, parts) = check(pic, keys, view);
-    let seen = Seen { view, followed: false, agree, matched, alike, parts, parted };
+    let seen = Seen { view, followed: false, agree, matched, alike, parts, parted, clear };
     if sure(&seen) { Ok(seen) } else { Err(Miss::Unlike) }
 }
 
@@ -479,8 +498,22 @@ fn by_points(pic: &Picture, keys: &Keys, near: Option<View>) -> Result<Seen, Mis
 fn sure(s: &Seen) -> bool {
     // (found by key points alone, with the art telling in under twenty squares: 28 points on an edge of the picture
     // agreed on a zoom 0.6% off, 24 px at the corners)
-    s.parts >= 10 && if s.parted { s.alike >= 0.45 } else if s.followed { s.alike >= 0.7 } else { s.parts >= 20 && s.agree >= 20 && s.agree * 4 >= s.matched && s.alike >= 0.6 }
+    // (followed and lined up clearly, the art alike in half its squares: at the two farthest zooms the game's own
+    // names, borders and icons crowd its map, and the right view, lined up to a pixel, was alike in 0.56 to 0.69
+    // of them: 15 of 46 pictures there could not be followed from their own view, and the pins went and came)
+    s.parts >= 10 && if s.parted { s.alike >= 0.5 } else if s.followed { s.alike >= 0.7 || s.clear >= CLEAR && s.alike >= 0.5 } else { s.parts >= 20 && s.agree >= 20 && s.agree * 4 >= s.matched && s.alike >= 0.6 }
 }
+
+/// How clearly the art must line up with the picture (phase correlation's response) for a view followed to be taken
+/// with the art alike in only half its squares: 0.40 to 0.85 at the right view where the land is half the picture or
+/// more, under 0.15 where nothing lines up.
+const CLEAR: f64 = 0.35;
+/// How far off the art's zoom may be, by what the picture's small windows say (`slope`; its two halves where they
+/// cannot, `apart`), for it to be the zoom had: 0.15%, 3 px at a 4K picture's corner (the windows say 0.12% at most
+/// of a zoom that is right, and 0.03% where the land fills the picture: `margins`). And from how far off the art
+/// at that zoom is not the view, however alike: 0.6%.
+const ZOOM_SAME: f64 = 0.0015;
+const ZOOM_OFF: f64 = 0.006;
 
 /// The zooms tried when the view had no longer lines up, this many either way, each `RUNG` times the last. The game
 /// zooms its map about the middle of the picture, by steps that are not one ratio (at 4K it shows Breezy Plains' art
@@ -500,30 +533,39 @@ pub fn follow(pic: &Picture, keys: &Keys, had: View, settled: bool) -> Option<Se
     let window = cv2::hanning(w, h);
     let seen = pic.seen(&pic.half, &window);
     let per = pic.per();
-    let taken = |v: View, parted: bool| {
+    let taken = |v: View, parted: bool, clear: f64| {
         let (alike, parts) = check(pic, keys, v);
-        let s = Seen { view: v, followed: true, agree: 0, matched: 0, alike, parts, parted };
+        let s = Seen { view: v, followed: true, agree: 0, matched: 0, alike, parts, parted, clear };
         sure(&s).then_some(s)
     };
     let (response, moved) = line_up(keys, had, &seen, per, &window);
-    if response > 0.25 {
-        // once more from there: the art drawn where the picture is, the last of the shift
-        let raw = art_raw(keys, moved, (w, h), per);
-        let v = line_up_drawn(&windowed(&raw, &window), moved, &seen, per).1;
-        // as it is while the zoom had is known to be right (`settled`), the picture's two halves lie the same way
-        // from the art (a zoom gliding on moves them apart: 2% of it, one step of the glide, left the art "alike"
-        // and the pins 60 px off for a second and a half) and the art there is like the picture; else the picture's
-        // parts say (a zoom a little off, or the game's icons all over its map)
-        let plain = taken(v, false);
-        let halves = apart(pic, &raw);
-        if settled && plain.is_some() && halves.is_some_and(|d| d.abs() <= 0.5) {
+    // once more from there: the art drawn where the picture is, the last of the shift. Over what the picture shows
+    // of the art alone where that is only part of it (`shows`): with open water, the dark beyond the map or a panel
+    // of the game's over the rest, the whole picture lined up as well (a pixel or three off) but too faintly to tell
+    // from nothing (0.08 to 0.14, where a picture full of land has 0.5 to 0.85).
+    let raw = art_raw(keys, moved, (w, h), per);
+    let (clear, v) = line_up_shown(pic, &raw, moved, &seen, &window);
+    if response.max(clear) > 0.25 {
+        // as it is while the zoom had is known to be right (`settled`), the two halves of what the picture shows lie
+        // the same way from the art (a zoom gliding on moves them apart: 2% of it, one step of the glide, left the
+        // art "alike" and the pins 60 px off for a second and a half) and the art there is like the picture; else
+        // the picture's parts say (a zoom a little off, or the game's icons all over its map)
+        // (a glance's small part is asked of its halves alone, as it was: the windows are 2 to 3 ms more of each)
+        let off = (!pic.part).then(|| slope(pic, &raw)).flatten().map(|s| s.0).or_else(|| apart(pic, &raw).map(|d| d.0 / d.1));
+        let same = off.is_some_and(|e| e.abs() <= ZOOM_SAME);
+        // (lined up clearly is only enough with the zoom right: known, or as the picture's windows say)
+        let plain = taken(v, false, if settled || same { clear } else { 0.0 });
+        if settled && same && plain.is_some() {
             return plain;
         }
-        // (halves that lie a pixel and a half apart are a zoom 0.6% off: then the art "alike" all the same is not the
-        // view, whether the parts can say which is or not)
-        let plain = plain.filter(|_| halves.is_none_or(|d| d.abs() <= 1.5));
-        if let Some(s) = trim(pic, keys, v).and_then(|v| taken(v, true)).or(plain) {
+        // (a zoom 0.6% off: then the art "alike" all the same is not the view, whether the parts can say which is
+        // or not)
+        let plain = plain.filter(|_| off.is_none_or(|e| e.abs() <= ZOOM_OFF));
+        if let Some(s) = (!pic.part).then(|| zoomed(pic, keys, v, &seen, &window)).flatten().or_else(|| trim(pic, keys, v)).and_then(|v| taken(v, true, clear)) {
             return Some(s);
+        }
+        if plain.is_some() {
+            return plain;
         }
     }
     let small = cv::resize(&pic.half, w / 2, h / 2, 0.0, 0.0, Interp::Area);
@@ -539,8 +581,8 @@ pub fn follow(pic: &Picture, keys: &Keys, had: View, settled: bool) -> Option<Se
     }
     tried.sort_by(|a, b| b.0.total_cmp(&a.0));
     for (_, v) in tried.into_iter().take(2) {
-        let v = line_up(keys, v, &seen, per, &window).1;
-        if let Some(s) = trim(pic, keys, v).and_then(|v| taken(v, true)) {
+        let (clear, v) = line_up(keys, v, &seen, per, &window);
+        if let Some(s) = (!pic.part).then(|| zoomed(pic, keys, v, &seen, &window)).flatten().or_else(|| trim(pic, keys, v)).and_then(|v| taken(v, true, clear)) {
             return Some(s);
         }
     }
@@ -589,14 +631,20 @@ pub fn glance(part: &Mat, origin: (f64, f64), span: (usize, usize), arts: &[(&Ke
 /// they agree on no one zoom and place: not a view of this picture.
 fn trim(pic: &Picture, keys: &Keys, mut v: View) -> Option<View> {
     let (w, h, per) = (pic.half.w, pic.half.h, pic.per());
-    let (ww, wh) = (w / 2, h / 2);
-    let window = cv2::hanning(ww, wh);
     for turn in 0..4 {
         let art = art_raw(keys, v, (w, h), per);
+        // The nine windows are laid over what the picture shows of the art (`shows`), not over all of it: with
+        // open water, the dark beyond the map or a panel of the game's over a side of the picture, the windows on
+        // that side told nothing and the rest were too few to say (15 of 46 pictures of the map at its margins and
+        // at its farthest zoom, where the game opens a region's panel by itself: `margins`, 22 Dec 2026).
+        let (bx, by, bx1, by1) = shows(pic, &art)?;
+        let (bw, bh) = (bx1 - bx, by1 - by);
+        let (ww, wh) = (bw / 2, bh / 2);
+        let window = cv2::hanning(ww, wh);
         // where each window's middle is (pixels of `half`), how far the picture there lies from the art, how clearly
         let mut parts: Vec<(f64, f64, f64, f64, f64)> = vec![];
         for (ix, iy) in (0..9).map(|i| (i % 3, i / 3)) {
-            let (x0, y0) = (ix * (w - ww) / 2, iy * (h - wh) / 2);
+            let (x0, y0) = (bx + ix * (bw - ww) / 2, by + iy * (bh - wh) / 2);
             let Some((a, b)) = pair(pic, &art, &window, (x0, y0)) else { continue };
             let (dx, dy, response) = cv2::phase_correlate(&a, &b, None);
             if response > 0.05 {
@@ -646,19 +694,159 @@ fn line_up_drawn(drawn: &MatF, v: View, seen: &MatF, per: f64) -> (f64, View) {
     (response, View { by: v.by, at: (v.at.0 - dx * per * v.by, v.at.1 - dy * per * v.by) })
 }
 
-/// How much further right the picture's right half lies from the art drawn (`art_raw`) than its left half does
-/// (pixels of `half`): nothing where the zoom is right, and half the picture's width times how far off it is where it
-/// is not. None when a half tells nothing.
-fn apart(pic: &Picture, art: &[f32]) -> Option<f64> {
+/// The art drawn (`art_raw` at `v`) lined up with the picture over what the picture shows of it alone (`shows`): how
+/// clearly, and the view it shows. As `line_up_drawn` where the art fills the picture.
+fn line_up_shown(pic: &Picture, raw: &[f32], v: View, seen: &MatF, window: &MatF) -> (f64, View) {
+    let (w, h, per) = (pic.half.w, pic.half.h, pic.per());
+    match shows(pic, raw) {
+        Some((x0, y0, x1, y1)) if (x1 - x0) * (y1 - y0) * 5 < w * h * 4 => {
+            let within = cv2::hanning(x1 - x0, y1 - y0);
+            match pair(pic, raw, &within, (x0, y0)) {
+                Some((a, b)) => {
+                    let (dx, dy, response) = cv2::phase_correlate(&a, &b, None);
+                    (response, View { by: v.by, at: (v.at.0 - dx * per * v.by, v.at.1 - dy * per * v.by) })
+                }
+                None => (0.0, v),
+            }
+        }
+        _ => line_up_drawn(&windowed(raw, window), v, seen, per),
+    }
+}
+
+/// A view's zoom and place set right by the picture's small windows (`slope`): the art drawn at the zoom they tell,
+/// lined up again, until they say it is right (within 0.04%, a pixel at a 4K picture's corner). As `trim`, which
+/// asks nine large parts and can say nothing where land is not most of the picture. None when the windows cannot
+/// say, or do not come to agree: not a view of this picture.
+fn zoomed(pic: &Picture, keys: &Keys, mut v: View, seen: &MatF, window: &MatF) -> Option<View> {
+    let (w, h, per) = (pic.half.w, pic.half.h, pic.per());
+    let middle = (pic.size.0 as f64 / 2.0, pic.size.1 as f64 / 2.0);
+    for turn in 0..5 {
+        let raw = art_raw(keys, v, (w, h), per);
+        let (e, said, asked, _) = slope(pic, &raw)?;
+        // (Seven in ten of the windows that tell anything must be among those that agree: 76 to 96 in a hundred do
+        // at the picture's own view, where the game's names and icons take the rest, and under one in five 40 px or
+        // more from it. `margins`.)
+        if said * 10 < asked * 7 {
+            return None;
+        }
+        if e.abs() <= 0.0004 {
+            return Some(v);
+        }
+        if turn == 4 {
+            break;
+        }
+        // about the picture's middle; then the place again
+        let by = v.by / (1.0 + e);
+        let c = v.to_art(middle);
+        let turned = View { by, at: (c.0 - by * middle.0, c.1 - by * middle.1) };
+        v = line_up_shown(pic, &art_raw(keys, turned, (w, h), per), turned, seen, window).1;
+    }
+    None
+}
+
+/// How far off the zoom of the art drawn (`art_raw`) is, by many small windows of what the picture shows of it: each
+/// lined up with the art on its own lies off by the zoom's error times how far it is from the rest, and the slope all
+/// of them agree on (those far from it left out, twice) is that error: the picture is so much larger than the art
+/// drawn. With how many windows agree on it, of how many that told anything, and how far from their middle they lie
+/// (root mean square; pixels of `half`). None when fewer than twenty agree, or they lie too close together to tell
+/// a zoom.
+///
+/// The two halves of the picture (`apart`) tell the zoom to a quarter of a percent where the land is half the
+/// picture, and the nine parts (`trim`) say nothing there: too few of them with land in.
+fn slope(pic: &Picture, art: &[f32]) -> Option<(f64, usize, usize, f64)> {
+    const SIDE: usize = 48;
+    const STEP: usize = 24;
     let (w, h) = (pic.half.w, pic.half.h);
-    let ww = w / 2;
-    let window = cv2::hanning(ww, h);
-    let side = |x0: usize| -> Option<f64> {
-        let (a, b) = pair(pic, art, &window, (x0, 0))?;
-        let (dx, _, response) = cv2::phase_correlate(&a, &b, None);
-        (response > 0.05).then_some(dx)
+    if w < SIDE || h < SIDE {
+        return None;
+    }
+    let window = cv2::hanning(SIDE, SIDE);
+    // each window's middle, how far the picture there lies from the art, how clearly
+    let mut parts: Vec<(f64, f64, f64, f64, f64)> = vec![];
+    for y0 in (0..=h - SIDE).step_by(STEP) {
+        for x0 in (0..=w - SIDE).step_by(STEP) {
+            let Some((a, b)) = pair(pic, art, &window, (x0, y0)) else { continue };
+            // (plain art, the sea, lines up with anything)
+            if a.data.iter().map(|v| f64::from(*v).powi(2)).sum::<f64>() / ((SIDE * SIDE) as f64) < 6.0 {
+                continue;
+            }
+            let (dx, dy, response) = cv2::phase_correlate(&a, &b, None);
+            if response > 0.1 && dx.abs() <= 4.0 && dy.abs() <= 4.0 {
+                parts.push(((x0 + SIDE / 2) as f64, (y0 + SIDE / 2) as f64, dx, dy, response));
+            }
+        }
+    }
+    let fit = |parts: &[(f64, f64, f64, f64, f64)]| -> Option<(f64, (f64, f64), f64)> {
+        let sw: f64 = parts.iter().map(|p| p.4).sum();
+        if parts.len() < 8 || sw <= 0.0 {
+            return None;
+        }
+        let mean = |f: &dyn Fn(&(f64, f64, f64, f64, f64)) -> f64| parts.iter().map(|p| p.4 * f(p)).sum::<f64>() / sw;
+        let (mx, my, mdx, mdy) = (mean(&|p| p.0), mean(&|p| p.1), mean(&|p| p.2), mean(&|p| p.3));
+        let spread: f64 = parts.iter().map(|p| p.4 * ((p.0 - mx).powi(2) + (p.1 - my).powi(2))).sum();
+        if spread / sw < 40.0 * 40.0 {
+            return None;
+        }
+        let e = parts.iter().map(|p| p.4 * ((p.0 - mx) * (p.2 - mdx) + (p.1 - my) * (p.3 - mdy))).sum::<f64>() / spread;
+        Some((e, (mdx - e * mx, mdy - e * my), (spread / sw).sqrt()))
     };
-    Some(side(w - ww)? - side(0)?)
+    let off = |p: &(f64, f64, f64, f64, f64), (e, d): (f64, (f64, f64))| (p.2 - d.0 - e * p.0).hypot(p.3 - d.1 - e * p.1);
+    let asked = parts.len();
+    let mut said = fit(&parts)?;
+    // Those within a pixel of what the rest say, then within three quarters of one: of the picture's own view the
+    // windows lie that close together, and of another place each lies wherever its own patch of ground happens to
+    // look most like the art (a made-up art that repeats was "agreed on" 1,300 px from the view while the bar went
+    // with how far apart they lay).
+    for most in [1.0, 0.75] {
+        parts.retain(|p| off(p, (said.0, said.1)) <= most);
+        said = fit(&parts)?;
+    }
+    // (Twenty windows at least, and 50 px out: 17 of them 41 px out, on islands in open water with a panel of the
+    // game's coming up beside them, said 0.2 to 0.3% of a zoom that was right and set it 0.5% off, 14 to 18 px at
+    // the picture's corners: eight pictures of a recording of 1248, `replay`, 22 Dec 2026. From 22 windows 54 px
+    // out they tell it to 0.1%.)
+    (parts.len() >= 20 && said.2 >= 50.0).then_some((said.0, parts.len(), asked, said.2))
+}
+
+/// The box around what a look can line up of the picture: where the art drawn (`art_raw`) is and the picture is not
+/// left out, in at least a fifth of a column's pixels and of a row's (left, top, right, bottom; pixels of `half`,
+/// each side a multiple of four long). All of the picture where the art fills it; the land's side of it where open
+/// water, the dark beyond the map or a panel of the game's has the rest. None when that is under a quarter of the
+/// picture either way.
+fn shows(pic: &Picture, art: &[f32]) -> Option<(usize, usize, usize, usize)> {
+    let (w, h) = (pic.half.w, pic.half.h);
+    let both = |x: usize, y: usize| !art[y * w + x].is_nan() && !pic.out[y * w + x];
+    let cols: Vec<usize> = (0..w).map(|x| (0..h).filter(|y| both(x, *y)).count()).collect();
+    let (x0, x1) = (cols.iter().position(|c| c * 5 >= h)?, cols.iter().rposition(|c| c * 5 >= h)? + 1);
+    let rows: Vec<usize> = (0..h).map(|y| (x0..x1).filter(|x| both(*x, y)).count()).collect();
+    let (y0, y1) = (rows.iter().position(|c| c * 5 >= x1 - x0)?, rows.iter().rposition(|c| c * 5 >= x1 - x0)? + 1);
+    let (x1, y1) = (x0 + (x1 - x0) / 4 * 4, y0 + (y1 - y0) / 4 * 4);
+    ((x1 - x0) * 4 >= w && (y1 - y0) * 4 >= h).then_some((x0, y0, x1, y1))
+}
+
+/// How far apart the two halves of what the picture shows (`shows`) lie from the art drawn (`art_raw`), each lined
+/// up with it on its own, and how far their middles are from each other (pixels of `half`): the one over the other
+/// is how far off the art's zoom is. The left and right halves where that is wider than high, the upper and lower
+/// else, and the other pair when the first cannot say. None when neither can: a half with nothing in it, or halves
+/// that lie many pixels apart (one lined up on something else: 41 px once, of a picture with a panel of the game's
+/// over its right).
+fn apart(pic: &Picture, art: &[f32]) -> Option<(f64, f64)> {
+    let (bx, by, bx1, by1) = shows(pic, art)?;
+    let (bw, bh) = (bx1 - bx, by1 - by);
+    let side = |x0: usize, y0: usize, ww: usize, wh: usize| -> Option<(f64, f64)> {
+        let (a, b) = pair(pic, art, &cv2::hanning(ww, wh), (x0, y0))?;
+        let (dx, dy, response) = cv2::phase_correlate(&a, &b, None);
+        (response > 0.05).then_some((dx, dy))
+    };
+    let across = || {
+        let ww = bw / 2;
+        Some(side(bx1 - ww, by, ww, bh)?.0 - side(bx, by, ww, bh)?.0).filter(|d: &f64| d.abs() <= 8.0).map(|d| (d, (bw - ww) as f64))
+    };
+    let down = || {
+        let wh = bh / 2;
+        Some(side(bx, by1 - wh, bw, wh)?.1 - side(bx, by, bw, wh)?.1).filter(|d: &f64| d.abs() <= 8.0).map(|d| (d, (bh - wh) as f64))
+    };
+    if bw >= bh { across().or_else(down) } else { down().or_else(across) }
 }
 
 /// A window of the art drawn (`art_raw`) and the same of the picture, its corner at `x0`, `y0` of `half`, each less
@@ -1193,6 +1381,12 @@ pub struct Shown {
     pub menus: Arc<(usize, Vec<bool>)>,
     /// The arts on the game's map, for glances: `world`'s, and those of the worlds beside it with where each lies.
     pub arts: Arc<Vec<(Arc<Keys>, (f64, f64))>>,
+    /// The picture has nothing to tell the view by (open water, the dark beyond the map, a panel of the game's over
+    /// it): no pins are drawn. Where the map has gone since is still kept, by the mouse (tracker.rs), and looks
+    /// follow on from there: so the pins are back at once when land comes into the picture again. (Before, the view
+    /// was forgotten there, and looked for anew all over the art when the land came back: most of a second, after a
+    /// wait of up to five. The map dragged against its ends by a program, 22 Dec 2026.)
+    pub blind: bool,
 }
 
 /// What a glance is asked of: the game's window and its picture's size, the view the pins have now, the arts, and
@@ -1306,6 +1500,9 @@ pub struct Watch {
     stood: Option<Instant>,
     /// When a picture that had not changed was last looked at all the same (the pins had the map elsewhere).
     asked: Option<Instant>,
+    /// Where the pins had the map at the last look while nothing told the view (`Shown::blind`), and when: the next
+    /// such look only once they have it elsewhere.
+    looked: Option<(View, Instant)>,
     /// The picture the last look found no view in: one much unlike it is looked at without waiting.
     missed: Option<Mat>,
     /// When the game's picture was last read.
@@ -1338,6 +1535,9 @@ const SELDOM: Duration = Duration::from_secs(5);
 /// and open water else, a look found the view about every other time, and the pins went and came every second for as
 /// long as the map stood there. The view kept so is not told anew (`Shown::alive`): told anew, the old place of a map
 /// that had been dragged on over open water was news to the pins at every such look, and took them back to it.
+/// While nothing tells the view, a look that only follows on from where the pins have the map: this long after the
+/// last at least (it is some 15 ms of a processor core).
+const QUICK: Duration = Duration::from_millis(150);
 /// Whether a picture changed in these squares is little changed: in fewer than a quarter of them (a menu over the map
 /// covers more; a map dragged by one pixel changes most).
 fn little(touched: &[bool]) -> bool {
@@ -1451,6 +1651,8 @@ impl Watch {
     #[allow(clippy::too_many_arguments)]
     pub fn step(&mut self, full: &Arc<Mutex<Option<Shown>>>, over: &Mutex<Vec<(Instant, Arc<Vec<(f32, f32)>>, f32)>>, (hint, stir): (&Mutex<Option<(View, Instant)>>, &std::sync::atomic::AtomicBool), dragging: bool, data: &Path, world: &Arc<World>, game: &GameWindow, on: bool, open: bool, map_said: bool) {
         let id = world.region.id;
+        // where the pins have the map now (tracker.rs: the views, gone on with the mouse)
+        let pins = hint.lock().unwrap().filter(|h| h.1.elapsed() < Duration::from_millis(250)).map(|h| h.0);
         if self.keys.as_ref().is_none_or(|k| k.0 != id) && self.making.as_ref().is_none_or(|m| m.0 != id) && on {
             let (home, w) = (data.join("maps").join(id), world.clone());
             self.making = Some((id, std::thread::spawn(move || {
@@ -1480,6 +1682,9 @@ impl Watch {
                         _ => (false, 0),
                     };
                     self.had = Some(seen.view);
+                    if self.looked.take().is_some() {
+                        Trace::write(format!("full map: the view is told again ({})", if seen.followed { "followed on from where the mouse had taken the map" } else { "found" }));
+                    }
                     (self.misses, self.missed) = (0, None);
                     self.steady = self.sent.take().map(|(of, pic, touched)| Steady::after(self.steady.take(), of, pic, &touched, &seen, Instant::now()));
                     if self.said.is_none_or(|t| t.elapsed() > Duration::from_secs(5)) {
@@ -1489,10 +1694,11 @@ impl Watch {
                 }
                 Ok(Err(why)) => {
                     let looked_at = self.sent.take();
+                    let blind = full.lock().unwrap().as_ref().is_some_and(|f| f.blind);
                     // (while the map is dragged with the mouse the view had is kept, to follow on from, and the pins
                     // stay with the mouse until a view is too old: one look that found nothing took them off before,
                     // again and again as the map moved)
-                    if !dragging && self.had.is_some() && looked_at.as_ref().is_some_and(|l| little(&l.2)) {
+                    if !blind && !dragging && self.had.is_some() && looked_at.as_ref().is_some_and(|l| little(&l.2)) {
                         // the picture is all but the one the view was had from: the view and the pins stay
                         crate::cost::count("full map looks: nothing found, the view kept");
                         if let Some(f) = full.lock().unwrap().as_mut() {
@@ -1501,8 +1707,23 @@ impl Watch {
                     } else {
                         self.steady = None;
                         if !dragging {
-                            self.had = None;
-                            *full.lock().unwrap() = None;
+                            // No pins from now on. Where they have the map is kept all the same, for the next looks
+                            // to follow on from (`Shown::blind`); forgotten when they have it nowhere.
+                            let mut f = full.lock().unwrap();
+                            match (pins, f.as_mut()) {
+                                (Some(v), Some(f)) => {
+                                    if !f.blind {
+                                        Trace::write(format!("full map: nothing to tell the view by ({why:?}); its place is kept by the mouse, no pins"));
+                                    }
+                                    (f.blind, f.alive, self.had) = (true, Instant::now(), Some(v));
+                                }
+                                _ => {
+                                    if f.is_some() {
+                                        Trace::write(format!("full map: no view ({why:?}) and the pins have no place for it: forgotten"));
+                                    }
+                                    (self.had, *f) = (None, None);
+                                }
+                            }
                         }
                     }
                     self.misses += 1;
@@ -1524,7 +1745,7 @@ impl Watch {
             }
         }
         if !(on && open) {
-            (self.had, self.steady, self.stood, self.missed, self.misses) = (None, None, None, None, 0);
+            (self.had, self.steady, self.stood, self.missed, self.misses, self.looked) = (None, None, None, None, 0, None);
             (self.icons, self.free) = Default::default();
             (self.icons_beside, self.free_beside, self.by_world, self.menus) = Default::default();
             if full.lock().unwrap().take().is_some() {
@@ -1532,6 +1753,11 @@ impl Watch {
             }
             return;
         }
+        // (a view kept while nothing tells it is stood by for as long as the map is open)
+        let blind = {
+            let mut f = full.lock().unwrap();
+            f.as_mut().filter(|f| f.blind).map(|f| f.alive = Instant::now()).is_some()
+        };
         let Some((kid, keys)) = self.keys.clone().filter(|k| k.0 == id) else { return };
         // the worlds beside this one on the game's map, once the map is open: only those whose map is kept on this PC
         // already (a world the player has been to), loaded as it is when the player is there
@@ -1569,6 +1795,14 @@ impl Watch {
         // after a look that found nothing: not before its time, off the game's map; on it, the picture is read (every
         // other turn) and looked at before its time only when it is another picture
         let waiting = self.next.is_some_and(|t| Instant::now() < t);
+        // While nothing tells the view (`Shown::blind`) a look before its time is only due once the pins have the
+        // map elsewhere than at the last: followed on from there, and no more (`quick`).
+        let ui = game.client.3.max(1) as f64 / 1080.0;
+        let elsewhere = |had: View, h: View| (h.by / had.by - 1.0).abs() > 1e-6 || (h.at.0 - had.at.0).hypot(h.at.1 - had.at.1) / had.by > 8.0 * ui;
+        let due = blind && pins.is_some_and(|h| self.looked.is_none_or(|(v, t)| t.elapsed() >= QUICK && elsewhere(v, h)));
+        if waiting && blind && !due {
+            return;
+        }
         if waiting && (!map_said || self.read.is_some_and(|t| t.elapsed() < REST)) {
             return;
         }
@@ -1585,8 +1819,12 @@ impl Watch {
         }
         self.read = Some(Instant::now());
         let taken = Instant::now() - reader.age();
-        if waiting && self.missed.as_ref().is_some_and(|l| { let c = changed(l, &m); c.iter().filter(|c| **c).count() * 4 < c.len() }) {
+        // (the very picture that told nothing is not looked at again, wherever the pins have the map)
+        if waiting && self.missed.as_ref().is_some_and(|l| { let c = changed(l, &m); let n = c.iter().filter(|c| **c).count(); if due { n == 0 } else { n * 4 < c.len() } }) {
             crate::cost::count("full map pictures: no view, waiting");
+            if due {
+                self.looked = pins.map(|h| (h, Instant::now()));
+            }
             // (a view kept through a look that found nothing: still stood by)
             if !dragging
                 && let Some(f) = full.lock().unwrap().as_mut()
@@ -1595,11 +1833,15 @@ impl Watch {
             }
             return;
         }
+        if blind {
+            self.looked = pins.map(|h| (h, Instant::now()));
+        }
+        // Followed on from where the pins have the map, and no more: while the map goes with the hand (the pins know
+        // where it is, and a look for it all over the art, most of a second, is of where it was by then), and before
+        // its time while nothing tells the view.
+        let quick = dragging || blind && waiting;
         crate::cost::count("full map pictures");
-        // where the pins have the map now (tracker.rs: the views, gone on with the mouse)
-        let hint = hint.lock().unwrap().filter(|h| h.1.elapsed() < Duration::from_millis(250)).map(|h| h.0);
-        let ui = size.1 as f64 / 1080.0;
-        let elsewhere = |had: View, h: View| (h.by / had.by - 1.0).abs() > 1e-6 || (h.at.0 - had.at.0).hypot(h.at.1 - had.at.1) / had.by > 8.0 * ui;
+        let hint = pins;
         // a picture changed nowhere but where the map's icons move shows the view it showed: no look (Steady)
         let mut unchanged = false;
         let touched = match self.steady.as_ref().map(|st| (st.view, st.asks(kid, &m, Instant::now()), st.lively.len())) {
@@ -1622,7 +1864,7 @@ impl Watch {
                 crate::cost::count("full map pictures: the view stands");
                 let also = beside.iter().zip(&self.free_beside).map(|(b, free)| (b.0.clone(), b.2, free.clone())).collect();
                 let arts = Arc::new(std::iter::once((keys.clone(), (0.0, 0.0))).chain(beside.iter().map(|b| (b.1.clone(), b.2))).collect::<Vec<_>>());
-                *full.lock().unwrap() = Some(Shown { world: world.clone(), view, size, taken, alive: Instant::now(), free: self.free.clone(), also, menus: self.menus.clone(), arts });
+                *full.lock().unwrap() = Some(Shown { world: world.clone(), view, size, taken, alive: Instant::now(), free: self.free.clone(), also, menus: self.menus.clone(), arts, blind: false });
                 self.stood = Some(Instant::now());
                 return;
             }
@@ -1680,17 +1922,21 @@ impl Watch {
                 None => {
                     // not where it was: nothing is drawn while it is looked for (but a map going with the mouse, and
                     // a picture all but the one the view was had from: see `little`)
-                    if near.is_some() && !dragging && !few {
-                        *full.lock().unwrap() = None;
+                    if near.is_some() && !dragging && !few
+                        && let Some(f) = full.lock().unwrap().as_mut()
+                    {
+                        (f.blind, f.alive) = (true, Instant::now());
                     }
                     // (a picture all but the one the view was had from is not looked for all over the art: the view
                     // is kept, and looking for it took most of a second each time)
-                    if few && near.is_some() { Err(Miss::Unlike) } else { find(&pic, art, had).map(|s| (first, s)) }
+                    if few && near.is_some() || quick { Err(Miss::Unlike) } else { find(&pic, art, had).map(|s| (first, s)) }
                 }
             };
             if got.is_err() && !(few && near.is_some()) {
                 for (i, (art, lies)) in arts.iter().enumerate().filter(|(i, _)| *i != first) {
-                    if let Ok(s) = find(&pic, art, near.map(|v| on(v, *lies))) {
+                    let from = near.map(|v| on(v, *lies));
+                    let found = if quick { from.and_then(|v| follow(&pic, art, v, false)).ok_or(Miss::Unlike) } else { find(&pic, art, from) };
+                    if let Ok(s) = found {
                         got = Ok((i, s));
                         break;
                     }
@@ -1698,7 +1944,7 @@ impl Watch {
             }
             // Nothing found, with a view had: a menu may have come up over a map that stands. Where the picture is not
             // the art at that view is told, left out, and the view asked again of the rest.
-            if got.is_err()
+            if got.is_err() && !quick
                 && let Some(v) = had
             {
                 let came = menus(&pic, &arts.iter().map(|(art, lies)| (*art, on(v, (lies.0 - arts[first].1.0, lies.1 - arts[first].1.1)))).collect::<Vec<_>>());
@@ -1724,7 +1970,7 @@ impl Watch {
                 let over: Vec<(&Keys, View)> = std::iter::once((&*keys, s.view)).chain(beside.iter().map(|b| (&*b.1, on(s.view, b.2)))).collect();
                 let menus = Some(menus(&pic, &over)).map(|m| if m == *menus_had { menus_had.clone() } else { Arc::new(m) }).unwrap();
                 let arts = Arc::new(std::iter::once((keys.clone(), (0.0, 0.0))).chain(beside.iter().map(|b| (b.1.clone(), b.2))).collect::<Vec<_>>());
-                *full.lock().unwrap() = Some(Shown { world, view: s.view, size: pic.size, taken, alive: Instant::now(), free: free.clone(), also, menus: menus.clone(), arts });
+                *full.lock().unwrap() = Some(Shown { world, view: s.view, size: pic.size, taken, alive: Instant::now(), free: free.clone(), also, menus: menus.clone(), arts, blind: false });
                 told = Some((icons, free, others, menus));
             }
             (got, told, by_world)
@@ -2033,7 +2279,9 @@ mod tests {
         let pic = Picture::of(&picture(View { by: 1.2, at: (2200.0, 1500.0) }, (1920, 1080)));
         let (alike, parts) = check(&pic, &k, View { by: 1.2, at: (900.0, 700.0) });
         assert!(parts >= 10 && alike < 0.3, "{alike} of {parts}");
-        assert!(follow(&pic, &k, View { by: 1.2, at: (300.0, 200.0) }, false).is_none());
+        let got = follow(&pic, &k, View { by: 1.2, at: (300.0, 200.0) }, false);
+        assert!(got.is_none(), "{:?}; the windows there: {:?}", got.as_ref().map(|s| (s.view, s.alike, s.parts, s.parted, s.clear)),
+            got.as_ref().and_then(|s| slope(&pic, &art_raw(&k, s.view, (pic.half.w, pic.half.h), pic.per()))));
         let plain = Picture::of(&Mat { w: 1920, h: 1080, c: 1, data: vec![40; 1920 * 1080] });
         assert_eq!(check(&plain, &k, View { by: 1.2, at: (900.0, 700.0) }).0, 0.0, "nothing on it: no part alike");
     }
@@ -2107,7 +2355,7 @@ mod tests {
     #[test]
     fn a_map_that_stands_is_not_lined_up_again_until_it_moves() {
         let view = View { by: 1.2, at: (900.0, 700.0) };
-        let seen = |v: View| Seen { view: v, followed: true, agree: 0, matched: 0, alike: 1.0, parts: 100, parted: false };
+        let seen = |v: View| Seen { view: v, followed: true, agree: 0, matched: 0, alike: 1.0, parts: 100, parted: false, clear: 1.0 };
         // the picture at a view, with what a map has and the made-up ground has not (roads and shores: sharp lines),
         // and an icon lit or not in its seventh square across, third down
         let pic = |v: View, lit: bool| {
@@ -2528,6 +2776,119 @@ mod measure_by_hand {
                 errs.len(), of(&mut errs, 0.5), of(&mut errs, 0.9), of(&mut errs, 1.0), errs.iter().filter(|e| **e > 8.0).count(), of(&mut from, 0.5), of(&mut from, 1.0));
         }
         println!("a glance: median {:.1} ms, 90% {:.1}, worst {:.1}", of(&mut ms, 0.5), of(&mut ms, 0.9), of(&mut ms, 1.0));
+    }
+
+    /// By hand: pictures of the game's map at its margins and at its farthest zoom (open water or the dark beyond the
+    /// map over much of the picture, a panel of the game's over its right), each followed on from near the view it
+    /// really shows, as the watch follows on from where the pins have the map: what each step of a look says.
+    /// `OW_DATA`, `OW_WORLD`, `OW_FRAMES` (lines `picture;s;tx;ty`, as `replay`), `OW_GAME`. Never commit the pictures.
+    #[test]
+    #[ignore]
+    fn margins() {
+        let var = |k: &str| std::env::var(k).ok();
+        let data = PathBuf::from(var("OW_DATA").unwrap());
+        let region = world::REGIONS.iter().find(|r| r.id == var("OW_WORLD").unwrap()).unwrap();
+        let w = world::load(&data, region, &|_| {}).unwrap();
+        let keys = Keys::load_or_make(&data.join("maps").join(region.id), &w.art);
+        let size: (usize, usize) = var("OW_GAME").map_or((3840, 2160), |g| { let (a, b) = g.split_once('x').unwrap(); (a.parse().unwrap(), b.parse().unwrap()) });
+        let list = std::fs::read_to_string(var("OW_FRAMES").unwrap()).unwrap();
+        let off = |v: View, t: View| [(0.0, 0.0), (size.0 as f64, 0.0), (0.0, size.1 as f64), (size.0 as f64, size.1 as f64), (size.0 as f64 / 2.0, size.1 as f64 / 2.0)].into_iter()
+            .map(|q| { let s = v.to_screen(t.to_art(q)); (s.0 - q.0).hypot(s.1 - q.1) }).fold(0.0, f64::max);
+        let told = |s: Option<Seen>, t: View| s.map_or("none".to_string(), |s| format!("{:.1} px off (alike {:.2} of {}, parted {})", off(s.view, t), s.alike, s.parts, s.parted));
+        let (mut all, mut followed, mut worst, mut found) = (0usize, [0usize; 4], 0.0f64, 0usize);
+        let (mut tried, mut taken, mut wrong, mut astray, mut found_off) = (0usize, 0usize, 0usize, 0.0f64, 0.0f64);
+        for line in list.lines().filter(|l| !l.trim().is_empty()) {
+            let f: Vec<&str> = line.split(';').collect();
+            if f.len() < 4 {
+                continue;
+            }
+            let s: f64 = f[1].parse().unwrap();
+            let truth = View { by: 1.0 / s, at: (-f[2].parse::<f64>().unwrap() / s, -f[3].parse::<f64>().unwrap() / s) };
+            let m = bgr(Path::new(f[0]));
+            let plain = Picture::sized(&m, size);
+            let came = menus(&plain, &[(&keys, truth)]);
+            let pic = Picture::sized(&m, size).under(&came);
+            let (pw, ph, per) = (pic.half.w, pic.half.h, pic.per());
+            let window = cv2::hanning(pw, ph);
+            let seen = pic.seen(&pic.half, &window);
+            let (alike, parts) = check(&pic, &keys, truth);
+            let on_art = (0..pw * ph).filter(|i| { let (ax, ay) = truth.to_art((((i % pw) as f64 + 0.5) * per, ((i / pw) as f64 + 0.5) * per)); ax >= 0.0 && ay >= 0.0 && ax < keys.size.0 as f64 && ay < keys.size.1 as f64 }).count();
+            println!("{}: x{:.3} at ({:.0}, {:.0}); the art is {:.0}% of the picture; a menu over {} of {} squares; at the view itself the art is alike in {alike:.2} of {parts} squares",
+                Path::new(f[0]).file_name().unwrap().to_string_lossy(), s, truth.at.0, truth.at.1, 100.0 * on_art as f64 / (pw * ph) as f64, came.1.iter().filter(|u| **u).count(), came.1.len());
+            all += 1;
+            for (k, (what, d)) in [("at the view", (0.0, 0.0)), ("12 px off", (10.0, -7.0)), ("40 px off", (-31.0, 25.0)), ("90 px off", (70.0, 56.0))].into_iter().enumerate() {
+                let near = View { by: truth.by, at: (truth.at.0 + d.0 * truth.by, truth.at.1 + d.1 * truth.by) };
+                let (response, moved) = line_up(&keys, near, &seen, per, &window);
+                let raw = art_raw(&keys, moved, (pw, ph), per);
+                let (clear, v) = line_up_shown(&pic, &raw, moved, &seen, &window);
+                let halves = apart(&pic, &raw);
+                let trimmed = trim(&pic, &keys, v);
+                let by_windows = zoomed(&pic, &keys, v, &seen, &window);
+                let (a2, p2) = check(&pic, &keys, v);
+                let t = Instant::now();
+                let settled = follow(&pic, &keys, near, true);
+                let ms = t.elapsed().as_secs_f64() * 1000.0;
+                let unsettled = follow(&pic, &keys, near, false);
+                if let Some(s) = &settled {
+                    followed[k] += 1;
+                    worst = worst.max(off(s.view, truth));
+                }
+                println!("   {what:11}: lined up {response:.2}, then {clear:.2} and {:.1} px off, alike {a2:.2} of {p2}; halves: zoom {} off; parts say {}, windows {}; followed (zoom known): {} in {ms:.0} ms; (zoom not known): {}",
+                    off(v, truth), halves.map_or("-".to_string(), |d| format!("{:.2}% ({:.2} px)", 100.0 * d.0 / d.1, d.0)), trimmed.map_or("nothing".to_string(), |v| format!("{:.1} px off", off(v, truth))),
+                    by_windows.map_or("nothing".to_string(), |v| format!("{:.1} px off", off(v, truth))), told(settled, truth), told(unsettled, truth));
+            }
+            // what the small windows say of a zoom that is right, and of one a little off (lined up first)
+            let mid0 = truth.to_art((size.0 as f64 / 2.0, size.1 as f64 / 2.0));
+            let says: Vec<String> = [1.0, 1.004, 0.99, 1.02].into_iter().map(|k| {
+                let near = View { by: truth.by * k, at: (mid0.0 - truth.by * k * size.0 as f64 / 2.0, mid0.1 - truth.by * k * size.1 as f64 / 2.0) };
+                let moved = line_up(&keys, near, &seen, per, &window).1;
+                let raw = art_raw(&keys, moved, (pw, ph), per);
+                let t = Instant::now();
+                let said = slope(&pic, &raw);
+                let ms = t.elapsed().as_secs_f64() * 1000.0;
+                let halves = apart(&pic, &raw);
+                format!("{:+.1}%: windows {} [{ms:.0} ms], halves {}", 100.0 * (k - 1.0), said.map_or("-".to_string(), |s| format!("{:+.2}% ({} of {}, {:.0} px out)", 100.0 * s.0, s.1, s.2, s.3)), halves.map_or("-".to_string(), |d| format!("{:+.2}%", 100.0 * d.0 / d.1)))
+            }).collect();
+            println!("   the zoom of the art drawn, off by {}", says.join("; "));
+            // and of a view that is not the picture's at all: how many of the windows agree there
+            let wrongly: Vec<String> = [(37.0, -23.0), (-90.0, 60.0), (500.0, 300.0)].into_iter().map(|d: (f64, f64)| {
+                let near = View { by: truth.by, at: (truth.at.0 + d.0 * truth.by, truth.at.1 + d.1 * truth.by) };
+                let raw = art_raw(&keys, near, (pw, ph), per);
+                let (alike, parts) = check(&pic, &keys, near);
+                format!("{:.0} px off: {}, alike {alike:.2} of {parts}", d.0.hypot(d.1), slope(&pic, &raw).map_or("-".to_string(), |s| format!("{} of {} agree", s.1, s.2)))
+            }).collect();
+            println!("   the windows where the art is not lined up: {}", wrongly.join("; "));
+            // from a view that is not the picture's: far off, or at another zoom (about the picture's middle). What is
+            // followed to from there must be the picture's view all the same, or nothing.
+            let mid = truth.to_art((size.0 as f64 / 2.0, size.1 as f64 / 2.0));
+            let zoomed = |k: f64| View { by: truth.by * k, at: (mid.0 - truth.by * k * size.0 as f64 / 2.0, mid.1 - truth.by * k * size.1 as f64 / 2.0) };
+            let wrongs = [("250 px off", View { by: truth.by, at: (truth.at.0 + 210.0 * truth.by, truth.at.1 - 140.0 * truth.by) }), ("600 px off", View { by: truth.by, at: (truth.at.0 - 520.0 * truth.by, truth.at.1 + 300.0 * truth.by) }),
+                ("1300 px off", View { by: truth.by, at: (truth.at.0 + 1100.0 * truth.by, truth.at.1 + 700.0 * truth.by) }), ("zoom 0.4% off", zoomed(1.004)), ("zoom 1% off", zoomed(0.99)), ("zoom 2% off", zoomed(1.02)), ("zoom 5% off", zoomed(0.95)), ("zoom 9% off", zoomed(1.0887))];
+            for (what, near) in wrongs {
+                for known in [true, false] {
+                    tried += 1;
+                    if let Some(s) = follow(&pic, &keys, near, known) {
+                        let e = off(s.view, truth);
+                        taken += 1;
+                        astray = astray.max(e);
+                        if e > 6.0 {
+                            wrong += 1;
+                            println!("   WRONG from {what} (zoom {}): {e:.1} px off, zoom x{:.4} of the true one (alike {:.2} of {}, parted {}, lined up {:.2})", if known { "known" } else { "not known" }, truth.by / s.view.by, s.alike, s.parts, s.parted, s.clear);
+                        }
+                    }
+                }
+            }
+            let t = Instant::now();
+            let got = find(&pic, &keys, Some(truth));
+            let ms = t.elapsed().as_secs_f64() * 1000.0;
+            found += usize::from(got.is_ok());
+            if let Ok(s) = &got {
+                found_off = found_off.max(off(s.view, truth));
+            }
+            println!("   found: {} in {ms:.0} ms", match got { Ok(s) => told(Some(s), truth), Err(why) => format!("{why:?}") });
+        }
+        println!("{all} pictures; followed from at the view {}, 12 px off {}, 40 px off {}, 90 px off {} (the worst {worst:.1} px off); found {found} (the worst {found_off:.1} px off)", followed[0], followed[1], followed[2], followed[3]);
+        println!("from a view not the picture's (far off, or another zoom): {tried} tried, {taken} followed to a view, {wrong} of them over 6 px from the picture's (the worst {astray:.1})");
     }
 
     /// By hand: recorded pictures of the game's full map, in the order they were taken, looked at as the watch looks
