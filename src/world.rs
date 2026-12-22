@@ -713,6 +713,25 @@ fn read_bgr(file: &Path, (w, h): (u32, u32), from: (u64, u64)) -> Option<Mat> {
 mod tests {
     use super::*;
 
+    /// By hand (`OW_DATA`): each world's Journal pins with the site's list as it is now: how many are the site's own
+    /// pin, how many were made here beside it, and how many places have more than one.
+    #[test]
+    #[ignore]
+    fn journal_pins_beside_the_sites() {
+        let data = PathBuf::from(std::env::var("OW_DATA").unwrap());
+        for r in &REGIONS {
+            let w = load(&data, r, &|_| {}).unwrap();
+            let journal: Vec<&Pin> = w.pins.iter().filter(|p| w.kinds[p.kind].name.starts_with("Journal: ")).collect();
+            let of_site = journal.iter().filter(|p| w.icons.get(p.icon).is_some_and(Option::is_some) && p.check.as_ref().is_some_and(|c| c.contains(":journal_")) && p.key.starts_with("journal@")).count();
+            let unmatched_site = journal.iter().filter(|p| !p.key.starts_with("journal@")).count();
+            let mut places: HashMap<(i32, i32, usize), usize> = HashMap::new();
+            for p in &journal {
+                *places.entry((p.x.round() as i32, p.y.round() as i32, p.kind)).or_default() += 1;
+            }
+            println!("{}: {} Journal pins, {of_site} with the site's id, {unmatched_site} of the site's that no row here matched, {} places with more than one of a kind", r.name, journal.len(), places.values().filter(|n| **n > 1).count());
+        }
+    }
+
     #[test]
     fn a_journal_page_the_sites_map_lists_is_that_pin_and_not_a_second_one() {
         let site = Pin { x: 5.0, y: 5.0, layer: "misc".into(), icon: 0, kind: 0, key: "journal_curio@CURRENT_N10_00_20_00".into(), respawn: None,
