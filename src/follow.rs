@@ -474,6 +474,10 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
     let mut inside: Option<Arc<World>> = None;
     // what the game's own map said last (mapcoord.rs), being read, and when it was last looked at
     let mut said: Option<(P2, Instant)> = None;
+    // the last place shown and on which map; and how many looks have asked whether the player is still there since
+    // the minimap came back
+    let mut last_shown: Option<(P2, Instant, Arc<World>)> = None;
+    let mut still_there = 0u32;
     // the words' reader (one Windows OCR for all of them), whether it is reading, and the last picture read with what it said
     let (words_ask, words_read) = words_reader();
     let mut words_busy = false;
@@ -672,6 +676,26 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
                 said = None;
             }
         }
+        // Back from a menu or the game's own map: the player is most often where they were, and the minimap there says
+        // so in one look, as it does of a place the game's map wrote (`checked`: only where the ground pins it down).
+        // A search of the whole map had to say it before: 0.2 to 0.3 s where it found the place, and 1.25 and 1.3 s
+        // on Whisperwake Isles, where the first after the minimap's return gave nothing sure both times (0.6 and 0.8 s
+        // of looking, 0.4 s of waiting, then the second: 22 Dec 2026, the player not having moved). Asked for the
+        // first second and a half; a player who was taken elsewhere is found by the search as before.
+        if !arrow {
+            still_there = 0;
+        } else if !track.going(t1) && still_there < 45
+            && let Some((p, _, _)) = last_shown.as_ref().filter(|l| Arc::ptr_eq(&l.2, &world) && l.1.elapsed() < Duration::from_secs(900))
+        {
+            still_there += 1;
+            if let Some((fit, zoom)) = track.checked(&mm, ui, cone, &world, *p) {
+                Trace::write(format!("place still {}: the minimap is back and shows the place had ({} looks after it)", world.region.scene, still_there));
+                track.set(fit.at, at, t1, zoom);
+                load_in.step(t1, "the place had fits");
+                (misses, found_in, search, found_here) = (0, Some(top.region), None, true);
+                spaces.found(space.as_deref(), top.region.scene);
+            }
+        }
         let mut place = None;
         if let Some((s, taken, looked, h)) = search.take_if(|s| s.3.is_finished()) {
             let got = h.join().ok().flatten();
@@ -776,6 +800,9 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
         trace.shown(&world, track.at.filter(|_| shown), &track, t1);
         if shown {
             load_in.shown(&world, t1);
+            if let Some(p) = track.at {
+                last_shown = Some((p, t1, world.clone()));
+            }
         }
         // a pickup: F on a prompt, the prompt gone: the nearest pin of its name
         if sh.ticks.load(Ordering::Relaxed) {

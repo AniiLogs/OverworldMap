@@ -987,8 +987,8 @@ pub struct Watch {
 /// watch leaves those places out too.
 pub const LINGER: Duration = Duration::from_millis(600);
 /// Our pins as drawn this long before a picture was taken, and this long after, may be the ones in it.
-const BEFORE: Duration = Duration::from_millis(250);
-const AFTER: Duration = Duration::from_millis(80);
+const BEFORE: Duration = Duration::from_millis(150);
+const AFTER: Duration = Duration::from_millis(60);
 /// After a look that found no view the next waits this long, twice as long after each more in a row, up to `SELDOM`;
 /// at once again when the picture has changed in a quarter of its squares (dragged, zoomed, another screen). A look
 /// that finds nothing is the dearest (key points all over the art: half a second of a processor core at 4K), and one

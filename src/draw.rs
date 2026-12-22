@@ -1025,8 +1025,18 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
 struct Over {
     win: Option<Layered>,
     excluded: Option<bool>,
-    /// What is drawn now: the view, the route's and marks' versions, the settings, where the window is.
-    drawn: Option<(crate::fullmap::View, u64, u64, Settings, (i32, i32, i32, i32), bool)>,
+    /// What is drawn now: the view it was read at, the route's and marks' versions, the settings, the game's place on
+    /// the screen, the menu open or not, and which list of pins the game leaves us.
+    drawn: Option<(crate::fullmap::View, u64, u64, Settings, (i32, i32, i32, i32), bool, usize)>,
+    /// Where the window was put when it was drawn, the pins' places in it then, and how far it has been moved on since
+    /// with the map as the mouse drags it (`Drag`).
+    put: (i32, i32),
+    places: Vec<(f32, f32)>,
+    led: (i32, i32),
+    moved: (i32, i32),
+    told: (i32, i32),
+    drag: Drag,
+    seen: Option<Instant>,
     parked: bool,
     out: Vec<u8>,
     /// The menu open: it, and where on the screen the game's picture's corner was.
@@ -1034,6 +1044,71 @@ struct Over {
     right: bool,
     left: bool,
     through: Option<bool>,
+}
+
+/// Our pins over the full map this many times the size of the minimap's: the game's own icons there are about so
+/// large (a chest's 60 px across at 4K, where a pin of the size the plug-in starts with is 32).
+const FULL_MAP_PINS: f64 = 1.75;
+
+/// The mouse while the game's map is dragged with it. A view is read from a picture some 100 to 300 ms old by the time
+/// its pins are drawn (the copy, the look, the drawing), so pins drawn where a view said trailed a dragged map by as
+/// much as it went in that time. Where the game's map goes with the hand (told from each two views in a row and the
+/// mouse's way between their pictures), the pins are moved on by the mouse's way since the view's picture was taken.
+#[derive(Default)]
+struct Drag {
+    /// When, where the cursor was, and whether the left button was down.
+    trail: std::collections::VecDeque<(Instant, Option<(i32, i32)>, bool)>,
+    /// How much of the mouse's way the map goes: nothing until two views have shown that it does.
+    gain: f64,
+    last: Option<(crate::fullmap::View, Instant)>,
+}
+
+impl Drag {
+    fn seen(&mut self, now: Instant, at: Option<(i32, i32)>, down: bool) {
+        self.trail.push_back((now, at, down));
+        while self.trail.front().is_some_and(|t| now.duration_since(t.0) > Duration::from_secs(2)) {
+            self.trail.pop_front();
+        }
+    }
+
+    /// The mouse's way with the button held, between two moments (px).
+    fn way(&self, from: Instant, to: Instant) -> (f64, f64) {
+        let mut sum = (0.0, 0.0);
+        for (a, b) in self.trail.iter().zip(self.trail.iter().skip(1)) {
+            let (Some(p), Some(q), true, true) = (a.1, b.1, a.2, b.2) else { continue };
+            let (t0, t1) = (a.0.max(from), b.0.min(to));
+            let whole = b.0.duration_since(a.0).as_secs_f64();
+            if t1 <= t0 || whole <= 0.0 {
+                continue;
+            }
+            let share = t1.duration_since(t0).as_secs_f64() / whole;
+            sum = (sum.0 + f64::from(q.0 - p.0) * share, sum.1 + f64::from(q.1 - p.1) * share);
+        }
+        sum
+    }
+
+    /// A view read from the picture taken at `taken`: against the one before it, how the map went with the mouse.
+    fn view(&mut self, view: crate::fullmap::View, taken: Instant) {
+        if let Some((had, when)) = self.last.filter(|l| (l.0.by / view.by - 1.0).abs() < 1e-6 && taken > l.1) {
+            let went = ((had.at.0 - view.at.0) / view.by, (had.at.1 - view.at.1) / view.by);
+            let hand = self.way(when, taken);
+            let far = hand.0.hypot(hand.1);
+            if far >= 8.0 {
+                let share = (went.0 * hand.0 + went.1 * hand.1) / (far * far);
+                let beside = (went.0 - share * hand.0).hypot(went.1 - share * hand.1);
+                // with the hand (a little more or less, as the times of the pictures are known), or not: a button held
+                // on something else
+                self.gain = if beside <= 0.35 * far + 3.0 && (0.6..=1.4).contains(&share) { share.clamp(0.8, 1.1) } else { 0.0 };
+            }
+        }
+        self.last = Some((view, taken));
+    }
+
+    /// How far to move the pins on from where the view of the picture taken at `taken` puts them (px).
+    fn lead(&self, taken: Instant, now: Instant) -> (i32, i32) {
+        let way = self.way(taken, now);
+        ((way.0 * self.gain).round() as i32, (way.1 * self.gain).round() as i32)
+    }
 }
 
 /// The pins drawn over the full map: where on the game's picture (px), those of its world shown with these settings,
@@ -1077,10 +1152,20 @@ impl Over {
     fn step(&mut self, sh: &Shared, s: &Settings, way: &Shown, window: Option<(i32, i32, i32, i32)>, hide: bool, events: &[(usize, Mouse, i32, i32)]) {
         let full = sh.full.lock().unwrap().clone();
         // shown while the follower keeps finding the view: a picture at most this old
+        let at = Instant::now();
+        // (whichever button the game drags its map with)
+        self.drag.seen(at, cursor(), button(0x01) || button(0x02) || button(0x04));
         let (Some(f), Some(client), true) = (full.filter(|f| f.taken.elapsed() < Duration::from_millis(700)), window, s.show && s.full_map) else {
             self.park(sh);
             return;
         };
+        if self.seen != Some(f.taken) {
+            self.drag.view(f.view, f.taken);
+            self.seen = Some(f.taken);
+        }
+        // the map dragged on since the picture the view was read from: the pins with it (not under an open menu)
+        let lead = if self.popup.is_some() { (0, 0) } else { self.drag.lead(f.taken, at) };
+        let view = crate::fullmap::View { by: f.view.by, at: (f.view.at.0 - f.view.by * f64::from(lead.0), f.view.at.1 - f.view.by * f64::from(lead.1)) };
         if self.win.is_none() {
             self.win = Layered::new();
             if let Some(w) = &self.win {
@@ -1097,9 +1182,10 @@ impl Over {
         let (none, no_marks) = (Arc::new(HashSet::new()), Arc::new(vec![]));
         let ours = way.map == world.region.id;
         let (hidden, done, marks) = if ours { (&way.hidden, &way.done, &way.marks) } else { (&none, &none, &no_marks) };
-        let look = Look::new(s, world, client, if ours { way.version } else { 0 }, if ours { way.marks_version } else { 0 });
+        let mut look = Look::new(s, world, client, if ours { way.version } else { 0 }, if ours { way.marks_version } else { 0 });
+        look.pin *= FULL_MAP_PINS;
         let ui = ui_scale(client.2.max(1) as usize, client.3.max(1) as usize);
-        let drawn = over_pins(world, &look, hidden, &f.free, f.view, f.size);
+        let drawn = over_pins(world, &look, hidden, &f.free, view, f.size);
         // the menu: a right-click on a pin opens it (the mouse goes on to the game too), a click on it chooses, a click
         // anywhere else closes it
         let mouse = cursor().map(|(x, y)| (x - client.0, y - client.1));
@@ -1164,8 +1250,19 @@ impl Over {
             self.park(sh);
             return;
         }
-        let now = (f.view, look.route, look.marks, s.clone(), (x0, y0, w, h), self.popup.is_some());
+        let now = (f.view, look.route, look.marks, s.clone(), client, self.popup.is_some(), Arc::as_ptr(&f.free) as usize);
         if !changed && !self.parked && self.drawn.as_ref() == Some(&now) {
+            // the same pins of the same view: the window moved with the map as the mouse drags it, nothing drawn anew
+            let moved = (lead.0 - self.led.0, lead.1 - self.led.1);
+            if moved != self.moved {
+                move_to(win.hwnd, self.put.0 + moved.0, self.put.1 + moved.1);
+                self.moved = moved;
+                // told to the watch every few pixels: the pins are in its next picture where they are now
+                if (moved.0 - self.told.0).abs().max((moved.1 - self.told.1).abs()) >= 4 {
+                    Over::tell(sh, self.places.iter().map(|p| (p.0 + moved.0 as f32, p.1 + moved.1 as f32)).collect(), (look.pin * 0.6) as f32);
+                    self.told = moved;
+                }
+            }
             return;
         }
         self.out.clear();
@@ -1173,7 +1270,6 @@ impl Over {
         if let Some(mut to) = PixmapMut::from_bytes(&mut self.out, w as u32, h as u32) {
             let keep: HashSet<usize> = drawn.iter().map(|d| d.0).collect();
             let not_drawn: HashSet<usize> = (0..world.pins.len()).filter(|i| !keep.contains(i)).collect();
-            let view = f.view;
             pins(&mut to, world, &look, &not_drawn, done, marks, |x, y| {
                 let (sx, sy) = view.to_screen((x, y));
                 (sx - f64::from(x0), sy - f64::from(y0))
@@ -1184,14 +1280,27 @@ impl Over {
             }
         }
         // (a pin's picture and its marks lie within three fifths of its size each way)
-        Over::tell(sh, drawn.iter().map(|&(_, x, y)| (x as f32, y as f32)).collect(), (look.pin * 0.6) as f32);
+        self.places = drawn.iter().map(|&(_, x, y)| (x as f32, y as f32)).collect();
+        Over::tell(sh, self.places.clone(), (look.pin * 0.6) as f32);
         win.show_premultiplied(&self.out, w, h, client.0 + x0, client.1 + y0);
+        (self.put, self.led, self.moved, self.told) = ((client.0 + x0, client.1 + y0), lead, (0, 0), (0, 0));
         if self.parked {
             win.set_alpha(255);
         }
         self.parked = false;
         self.drawn = Some(now);
     }
+}
+
+/// A window put somewhere else on the screen, as it is.
+fn move_to(hwnd: usize, x: i32, y: i32) {
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos};
+        SetWindowPos(hwnd as windows_sys::Win32::Foundation::HWND, std::ptr::null_mut(), x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+    #[cfg(not(windows))]
+    let _ = (hwnd, x, y);
 }
 
 /// A mouse button held down now (Windows' virtual key: 1 left, 2 right).
@@ -1210,6 +1319,40 @@ fn button(key: i32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The pins go with the mouse once two views have shown that the map does; a button held on something else moves
+    /// nothing; and only the mouse's way with the button down, since the view's picture, counts.
+    #[test]
+    fn pins_over_a_dragged_map_go_with_the_mouse() {
+        use crate::fullmap::View;
+        let t = Instant::now();
+        let ms = |n: u64| t + Duration::from_millis(n);
+        let mut d = Drag::default();
+        // the mouse goes right, 1 px a ms, the button down from 100 ms on; the map goes with it (its views say so)
+        for n in (0..=400).step_by(10) {
+            d.seen(ms(n), Some((1000 + n as i32, 500)), n >= 100);
+        }
+        let view = |shift: f64| View { by: 0.5, at: (900.0 - 0.5 * shift, 700.0) };
+        d.view(view(0.0), ms(100));
+        assert_eq!(d.lead(ms(100), ms(200)), (0, 0), "not known yet to go with the hand");
+        d.view(view(100.0), ms(200));
+        assert_eq!(d.gain, 1.0);
+        assert_eq!(d.lead(ms(200), ms(330)), (130, 0), "the mouse's way since the picture");
+        assert_eq!(d.lead(ms(50), ms(150)), (50, 0), "only with the button down");
+        // the button held, the mouse going on, the map standing: nothing moves
+        d.view(view(100.0), ms(300));
+        assert_eq!((d.gain, d.lead(ms(300), ms(400))), (0.0, (0, 0)));
+        // let go: the way up to then
+        let mut d = Drag { gain: 1.0, ..Drag::default() };
+        for n in (0..=300).step_by(10) {
+            d.seen(ms(n), Some((1000 + n as i32, 500)), n <= 200);
+        }
+        assert_eq!(d.lead(ms(100), ms(300)), (100, 0));
+        // a zoom between two views says nothing of the hand
+        d.view(View { by: 0.5, at: (0.0, 0.0) }, ms(100));
+        d.view(View { by: 0.4, at: (50.0, 0.0) }, ms(200));
+        assert_eq!(d.gain, 1.0);
+    }
 
     /// What is over the full map is told to the watch as it changes, what was there kept until it is too old to be in
     /// a picture; nothing there is told once.
