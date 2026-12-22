@@ -1583,6 +1583,58 @@ mod tests {
         assert_eq!(sh.over.lock().unwrap().iter().map(|t| t.1.len()).collect::<Vec<_>>(), [0, 1]);
     }
 
+    /// By hand, with the game's full map open on the screen (`OW_DATA`, `OW_WORLD`; `OW_SECONDS`, 8 if not given): the
+    /// watch and the pins over the map run as the plug-in runs them, against the game's own picture. The pins are on
+    /// the owner's screen meanwhile (in copies of it too unless `OW_HIDE` is set, so that one can be taken to look at
+    /// them); `OW_STIR`: the map is said to stir twice a second, so that glances are taken though it stands. Says
+    /// once a second what the watch and the pins have, and at the end what was counted. Presses and moves nothing.
+    #[test]
+    #[ignore]
+    fn over_the_live_map() {
+        use alogs_sanctum::capture::GameWindow;
+        crate::true_pixels();
+        let var = |k: &str| std::env::var(k).ok();
+        let data = std::path::PathBuf::from(var("OW_DATA").unwrap());
+        let region = crate::world::REGIONS.iter().find(|r| r.id == var("OW_WORLD").unwrap()).unwrap();
+        let mut s: Settings = std::fs::read_to_string(data.join("settings.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        (s.show, s.full_map) = (true, true);
+        let world = Arc::new(crate::world::load(&data, region, &|_| {}).unwrap());
+        let sh = Shared::default();
+        sh.full_map.store(true, Ordering::Relaxed);
+        let (mut game, mut watch, mut over, way) = (GameWindow::default(), crate::fullmap::Watch::default(), Over::default(), Shown::default());
+        let (hide, stir) = (var("OW_HIDE").is_some(), var("OW_STIR").is_some());
+        let secs = var("OW_SECONDS").and_then(|v| v.parse().ok()).unwrap_or(8u64);
+        let t0 = Instant::now();
+        let (mut said, mut stirred, mut frames, mut worst) = (Instant::now(), Instant::now(), 0u32, Duration::ZERO);
+        while t0.elapsed() < Duration::from_secs(secs) {
+            let began = Instant::now();
+            game.refresh("Aniimo");
+            sh.game.store(game.handle, Ordering::Relaxed);
+            watch.step(&sh.full, &sh.over, (&sh.near, &sh.stir), sh.dragging.load(Ordering::Relaxed), &data, &world, &game, true, true, true);
+            if stir && stirred.elapsed() > Duration::from_millis(500) {
+                sh.stir.store(true, Ordering::Relaxed);
+                stirred = Instant::now();
+            }
+            let turn = Instant::now();
+            over.step(&sh, &s, &way, Some(game.client), hide, &[]);
+            worst = worst.max(turn.elapsed());
+            layered::pump();
+            frames += 1;
+            if said.elapsed() > Duration::from_secs(1) {
+                said = Instant::now();
+                let full = sh.full.lock().unwrap().clone();
+                println!("{:.1} s: the watch has {}; the pins are {} at {}; {} pins drawn; the slowest turn of the pins so far {:.1} ms", t0.elapsed().as_secs_f64(),
+                    full.as_ref().map_or("no view".to_string(), |f| format!("x{:.3} at ({:.1}, {:.1}), {} pins left to us", 1.0 / f.view.by, f.view.at.0, f.view.at.1, f.free.len() + f.also.iter().map(|a| a.2.len()).sum::<usize>())),
+                    if over.shown() { "shown" } else { "not shown" }, over.track.at(Instant::now()).map_or("no view".to_string(), |v| format!("x{:.3} ({:.1}, {:.1})", 1.0 / v.by, v.at.0, v.at.1)),
+                    over.places.len(), worst.as_secs_f64() * 1000.0);
+            }
+            std::thread::sleep(Duration::from_millis(16).saturating_sub(began.elapsed()));
+        }
+        println!("{frames} turns in {secs} s; {} glances taken in; counted: {}; spent: {:?}", over.glances, crate::cost::take_counted(),
+            crate::cost::take().iter().map(|(what, (cycles, times))| format!("{what}: {times} times, {:.1} million cycles each", *cycles as f64 / (*times).max(1) as f64 / 1e6)).collect::<Vec<_>>());
+        over.park(&sh);
+    }
+
     #[test]
     fn the_spring_arrives_without_overshooting_at_any_frame_rate() {
         for fps in [30.0, 60.0, 144.0] {
