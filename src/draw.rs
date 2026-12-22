@@ -900,7 +900,16 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
                 making = None;
             }
             sheet = None;
-            std::thread::sleep(Duration::from_millis(60));
+            // The pins over the game's full map go with it frame by frame: while they are shown, a turn as often as the
+            // map itself is drawn. (It was every 60 ms and what the turn took, as for a map that shows nothing: ten
+            // times a second by the pins' own trace, 22 Dec 2026, which is what a dragged map's pins looked like.)
+            if over.shown() {
+                did = "drawing: pins over the full map";
+                let each = Duration::from_secs_f64(1.0 / f64::from(s.fps.max(1)));
+                std::thread::sleep(each.saturating_sub(now.elapsed()));
+            } else {
+                std::thread::sleep(Duration::from_millis(60));
+            }
             next = Instant::now();
             continue;
         };
@@ -1197,6 +1206,11 @@ impl Over {
         }
         (self.parked, self.drawn, self.drawn_at, self.popup, self.told_view, self.seen, self.looked, self.going) = (true, None, None, None, None, None, None, None);
         Over::tell(sh, vec![], 0.0);
+    }
+
+    /// Pins are over the full map now.
+    fn shown(&self) -> bool {
+        self.drawn.is_some()
     }
 
     /// Whether the pins' places are being written down (see `trace`).
