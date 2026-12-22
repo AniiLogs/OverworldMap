@@ -1179,7 +1179,11 @@ pub struct Shown {
     pub world: Arc<World>,
     pub view: View,
     pub size: (usize, usize),
+    /// When the picture the view was read from was taken: a new one each time the view is told anew.
     pub taken: Instant,
+    /// When the watch last stood by the view: the same moment, or later while it keeps a view it could not tell
+    /// anew (the pins stay on by it; it is no news of where the map is).
+    pub alive: Instant,
     /// The pins (of `world`) the game's own map shows nothing at: only those are drawn over it.
     pub free: Arc<HashSet<usize>>,
     /// The worlds the game shows on the same map (`Region::beside`): each, where its art lies on `world`'s, and its
@@ -1300,6 +1304,8 @@ pub struct Watch {
     sent: Option<(&'static str, Mat, Vec<bool>)>,
     /// When the last picture read showed the view standing.
     stood: Option<Instant>,
+    /// When a picture that had not changed was last looked at all the same (the pins had the map elsewhere).
+    asked: Option<Instant>,
     /// The picture the last look found no view in: one much unlike it is looked at without waiting.
     missed: Option<Mat>,
     /// When the game's picture was last read.
@@ -1325,11 +1331,13 @@ const AFTER: Duration = Duration::from_millis(25);
 /// one in the plug-in's own count, 22 Dec 2026).
 const SOON: Duration = Duration::from_millis(150);
 const SELDOM: Duration = Duration::from_secs(5);
-/// Looks in a row that may find nothing on a picture little changed from the one the view was had from, with the view
-/// and the pins kept: on a map that stood, one look in some tens found nothing (the game's own icons move, a tip comes
-/// up under the mouse), the pins were taken off at once and were back 140 to 200 ms later (the pins' trace of a map
-/// standing nine minutes, 22 Dec 2026: 45 times). After so many the map is not there.
-const KEPT: usize = 3;
+/// A look that finds nothing on a picture little changed from the one the view was had from leaves the view and the
+/// pins: on a map that stood, one look in some tens found nothing (the game's own icons move, a tip comes up under the
+/// mouse), the pins were taken off at once and were back 140 to 200 ms later (the pins' trace of a map standing nine
+/// minutes, 22 Dec 2026: 45 times). However many in a row: where the map shows a strip of land at the picture's edge
+/// and open water else, a look found the view about every other time, and the pins went and came every second for as
+/// long as the map stood there. The view kept so is not told anew (`Shown::alive`): told anew, the old place of a map
+/// that had been dragged on over open water was news to the pins at every such look, and took them back to it.
 /// Whether a picture changed in these squares is little changed: in fewer than a quarter of them (a menu over the map
 /// covers more; a map dragged by one pixel changes most).
 fn little(touched: &[bool]) -> bool {
@@ -1484,11 +1492,11 @@ impl Watch {
                     // (while the map is dragged with the mouse the view had is kept, to follow on from, and the pins
                     // stay with the mouse until a view is too old: one look that found nothing took them off before,
                     // again and again as the map moved)
-                    if !dragging && self.had.is_some() && self.misses < KEPT && looked_at.as_ref().is_some_and(|l| little(&l.2)) {
+                    if !dragging && self.had.is_some() && looked_at.as_ref().is_some_and(|l| little(&l.2)) {
                         // the picture is all but the one the view was had from: the view and the pins stay
                         crate::cost::count("full map looks: nothing found, the view kept");
                         if let Some(f) = full.lock().unwrap().as_mut() {
-                            f.taken = Instant::now();
+                            f.alive = Instant::now();
                         }
                     } else {
                         self.steady = None;
@@ -1579,26 +1587,46 @@ impl Watch {
         let taken = Instant::now() - reader.age();
         if waiting && self.missed.as_ref().is_some_and(|l| { let c = changed(l, &m); c.iter().filter(|c| **c).count() * 4 < c.len() }) {
             crate::cost::count("full map pictures: no view, waiting");
-            // (a view kept through a look that found nothing: still of this picture)
+            // (a view kept through a look that found nothing: still stood by)
             if !dragging
                 && let Some(f) = full.lock().unwrap().as_mut()
             {
-                f.taken = taken;
+                f.alive = Instant::now();
             }
             return;
         }
         crate::cost::count("full map pictures");
+        // where the pins have the map now (tracker.rs: the views, gone on with the mouse)
+        let hint = hint.lock().unwrap().filter(|h| h.1.elapsed() < Duration::from_millis(250)).map(|h| h.0);
+        let ui = size.1 as f64 / 1080.0;
+        let elsewhere = |had: View, h: View| (h.by / had.by - 1.0).abs() > 1e-6 || (h.at.0 - had.at.0).hypot(h.at.1 - had.at.1) / had.by > 8.0 * ui;
         // a picture changed nowhere but where the map's icons move shows the view it showed: no look (Steady)
-        let touched = match self.steady.as_ref().map(|st| (st.view, st.asks(kid, &m, Instant::now()))) {
-            Some((view, None)) => {
+        let mut unchanged = false;
+        let touched = match self.steady.as_ref().map(|st| (st.view, st.asks(kid, &m, Instant::now()), st.lively.len())) {
+            // Unless the pins have the map elsewhere: dragged on with the mouse while the picture did not change,
+            // as over open water, where the map's picture is the same wherever the map is. Then the picture's not
+            // changing does not tell that the map stands: a look says (three times a second at most), from the
+            // view had; where it finds nothing the pins go on by the mouse and the map's ends.
+            Some((view, None, squares)) if hint.is_some_and(|h| elsewhere(view, h)) => {
+                if self.asked.is_some_and(|t| t.elapsed() < Duration::from_millis(300)) {
+                    if let Some(f) = full.lock().unwrap().as_mut() {
+                        f.alive = Instant::now();
+                    }
+                    self.stood = Some(Instant::now());
+                    return;
+                }
+                (self.asked, unchanged) = (Some(Instant::now()), true);
+                vec![false; squares]
+            }
+            Some((view, None, _)) => {
                 crate::cost::count("full map pictures: the view stands");
                 let also = beside.iter().zip(&self.free_beside).map(|(b, free)| (b.0.clone(), b.2, free.clone())).collect();
                 let arts = Arc::new(std::iter::once((keys.clone(), (0.0, 0.0))).chain(beside.iter().map(|b| (b.1.clone(), b.2))).collect::<Vec<_>>());
-                *full.lock().unwrap() = Some(Shown { world: world.clone(), view, size, taken, free: self.free.clone(), also, menus: self.menus.clone(), arts });
+                *full.lock().unwrap() = Some(Shown { world: world.clone(), view, size, taken, alive: Instant::now(), free: self.free.clone(), also, menus: self.menus.clone(), arts });
                 self.stood = Some(Instant::now());
                 return;
             }
-            Some((_, Some(touched))) => {
+            Some((_, Some(touched), _)) => {
                 // (changed where nothing changes on its own: the map may be moving, said before any look at it)
                 if self.steady.as_ref().is_some_and(|st| st.world == kid && touched.len() == st.lively.len() && touched.iter().zip(&st.lively).any(|(t, l)| *t && !*l)) {
                     stir.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -1613,11 +1641,10 @@ impl Watch {
         self.sent = Some((kid, m.clone(), touched));
         // Followed on from where the pins have the map now when that is not where the last look had it: after a
         // stroke the map is half a picture on, and followed from the old view it was looked for all over the art.
-        let hint = hint.lock().unwrap().filter(|h| h.1.elapsed() < Duration::from_millis(250)).map(|h| h.0);
-        let ui = size.1 as f64 / 1080.0;
+        // (not when the picture has not changed since the view was had: then that view first)
         let own = self.had;
         let near = match (own, hint) {
-            (Some(had), Some(h)) if (h.by / had.by - 1.0).abs() > 1e-6 || (h.at.0 - had.at.0).hypot(h.at.1 - had.at.1) / had.by > 8.0 * ui => Some(h),
+            (Some(had), Some(h)) if !unchanged && elsewhere(had, h) => Some(h),
             (had, _) => had,
         };
         // (the zoom is known to be right as long as it is the one the last looks had, wherever the map has gone at
@@ -1652,14 +1679,16 @@ impl Watch {
                 Some(s) => Ok((first, Seen { view: had.filter(|n| settled && stands(*n, s.view, size)).unwrap_or(s.view), ..s })),
                 None => {
                     // not where it was: nothing is drawn while it is looked for (but a map going with the mouse, and
-                    // a picture all but the one the view was had from: see `KEPT`)
+                    // a picture all but the one the view was had from: see `little`)
                     if near.is_some() && !dragging && !few {
                         *full.lock().unwrap() = None;
                     }
-                    find(&pic, art, had).map(|s| (first, s))
+                    // (a picture all but the one the view was had from is not looked for all over the art: the view
+                    // is kept, and looking for it took most of a second each time)
+                    if few && near.is_some() { Err(Miss::Unlike) } else { find(&pic, art, had).map(|s| (first, s)) }
                 }
             };
-            if got.is_err() {
+            if got.is_err() && !(few && near.is_some()) {
                 for (i, (art, lies)) in arts.iter().enumerate().filter(|(i, _)| *i != first) {
                     if let Ok(s) = find(&pic, art, near.map(|v| on(v, *lies))) {
                         got = Ok((i, s));
@@ -1695,7 +1724,7 @@ impl Watch {
                 let over: Vec<(&Keys, View)> = std::iter::once((&*keys, s.view)).chain(beside.iter().map(|b| (&*b.1, on(s.view, b.2)))).collect();
                 let menus = Some(menus(&pic, &over)).map(|m| if m == *menus_had { menus_had.clone() } else { Arc::new(m) }).unwrap();
                 let arts = Arc::new(std::iter::once((keys.clone(), (0.0, 0.0))).chain(beside.iter().map(|b| (b.1.clone(), b.2))).collect::<Vec<_>>());
-                *full.lock().unwrap() = Some(Shown { world, view: s.view, size: pic.size, taken, free: free.clone(), also, menus: menus.clone(), arts });
+                *full.lock().unwrap() = Some(Shown { world, view: s.view, size: pic.size, taken, alive: Instant::now(), free: free.clone(), also, menus: menus.clone(), arts });
                 told = Some((icons, free, others, menus));
             }
             (got, told, by_world)

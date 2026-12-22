@@ -1151,6 +1151,10 @@ struct Over {
     /// Since when the map has stood (for a new drawing), and when the last drawing was asked for.
     rested: Option<Instant>,
     asked_at: Option<Instant>,
+    /// The pane with the drawing is on the screen (not taken off while the zoom changes): for the trace.
+    seen_now: bool,
+    /// For the trace: why the drawings since its last line were asked for (`step`).
+    why: u32,
     /// The menu open: it, and where on the screen the game's picture's corner was.
     popup: Option<Popup>,
     right: bool,
@@ -1339,7 +1343,9 @@ impl Over {
         for (when, p, down, wheel) in did {
             self.track.mouse(when, Some(p), down != 0 && self.popup.is_none(), on_interface(Some(p)));
             if wheel != 0 {
-                self.track.wheel(when);
+                // (over the map itself, with where on the game's picture the pointer is: the map zooms about it)
+                let on_map = window.filter(|_| !on_interface(Some(p))).map(|c| (f64::from(p.0 - c.0), f64::from(p.1 - c.1)));
+                self.track.wheel(when, f64::from(wheel) / 120.0, on_map);
             }
             self.wheel += wheel;
         }
@@ -1356,7 +1362,7 @@ impl Over {
         // this is only for a follower that has stopped. (700 ms took the pins off a map that stood whenever one look
         // ran long.)
         let fresh = Duration::from_millis(2000);
-        let (Some(f), Some(client), true) = (full.filter(|f| f.taken.elapsed() < fresh), window, s.show && s.full_map) else {
+        let (Some(f), Some(client), true) = (full.filter(|f| f.alive.elapsed() < fresh), window, s.show && s.full_map) else {
             self.park(sh);
             return;
         };
@@ -1407,9 +1413,10 @@ impl Over {
             if let Some(file) = &mut self.trace.1 {
                 let (px, py) = pointer.unwrap_or((-1, -1));
                 let lags = self.track.lags();
-                let _ = writeln!(file, "{ms},{:.6},{:.2},{:.2},{:.6},{:.2},{:.2},{},{},{},{},{},{px},{py},{},{},{},{},{},{},{}", view.by, view.at.0, view.at.1, f.view.by, f.view.at.0, f.view.at.1,
+                let _ = writeln!(file, "{ms},{:.6},{:.2},{:.2},{:.6},{:.2},{:.2},{},{},{},{},{},{px},{py},{},{},{},{},{},{},{},{},{:.6},{}", view.by, view.at.0, view.at.1, f.view.by, f.view.at.0, f.view.at.1,
                     f.taken.elapsed().as_millis(), u8::from(self.track.dragging()), u8::from(held), u8::from(self.track.going()), lags.0.as_millis(),
-                    self.wheel, self.redrawn, u8::from(self.job.is_some()), self.heard, self.glances, u8::from(stirring), lags.1.as_millis());
+                    self.wheel, self.redrawn, u8::from(self.job.is_some()), self.heard, self.glances, u8::from(stirring), lags.1.as_millis(),
+                    u8::from(self.seen_now), self.drawn.as_ref().map_or(0.0, |d| d.0), std::mem::take(&mut self.why));
                 (self.wheel, self.redrawn, self.heard, self.glances) = (0, 0, 0, 0);
             }
         }
@@ -1544,9 +1551,14 @@ impl Over {
         // one that moves. So while the map is dragged or goes the pane seen is only moved, and the pins of the new
         // ground come when the hand lets go; and while the zoom changes the pane, which is of another zoom, is taken
         // off, and the pins come back at the zoom the map stops at.
+        // (Off from the moment the wheel turns: the map zooms at its next frame. And on at a zoom within six parts in
+        // a thousand of the drawing's, 13 px at a 4K picture's corner: a glance tells the zoom the map stops at that
+        // nearly, and the look that then tells it exactly has the drawing made anew where it is, on a map that
+        // stands, without the pins going off again.)
         let zoom_of = self.drawn.as_ref().filter(|_| !self.parked).map(|d| d.0);
-        if let Some(of) = zoom_of {
-            win.show((of / view.by - 1.0).abs() < 1e-6);
+        self.seen_now = zoom_of.is_some_and(|of| (of / view.by - 1.0).abs() < 0.006) && self.track.zoom_stands(at);
+        if zoom_of.is_some() {
+            win.show(self.seen_now);
         }
         let gone_far = f64::from(self.moved.0.abs()) > 0.5 * f64::from(client.2) || f64::from(self.moved.1.abs()) > 0.5 * f64::from(client.3);
         let wanted = self.parked || self.drawn.as_ref() != Some(&now) || self.moved.0.abs().max(self.moved.1.abs()) > (8.0 * ui) as i32;
@@ -1555,10 +1567,24 @@ impl Over {
         // be seen as the next stroke began)
         let first_of_rest = self.rested.is_some_and(|r| self.asked_at.is_none_or(|a| a < r));
         let long_rest = self.rested.is_some_and(|r| at.duration_since(r) >= Duration::from_millis(350)) && self.asked_at.is_none_or(|a| at.duration_since(a) >= Duration::from_millis(350));
-        let may = self.parked || first_of_rest || long_rest || gone_far && self.track.zoom_stands(at);
-        if self.job.is_some() || !wanted || !may {
+        // For another zoom at once, while the map is still on its way there (the wheel says where it is going,
+        // tracker.rs): the drawing is ready when it arrives, and is seen when it stands. One still being made for a
+        // zoom the map is no longer going to gives way to the one for where it is.
+        let hand_off = !self.track.dragging() && !self.track.going();
+        let zoom_new = hand_off && self.drawn.as_ref().is_some_and(|d| (d.0 / now.0 - 1.0).abs() > 1e-9);
+        let overtaken = zoom_new && self.job.as_ref().is_some_and(|j| (j.key.0 / now.0 - 1.0).abs() > 1e-9);
+        let may = self.parked || first_of_rest || long_rest || gone_far && self.track.zoom_stands(at) || zoom_new;
+        if self.job.is_some() && !overtaken || !wanted || !may {
             return;
         }
+        // (for the trace: why this drawing is asked for, a bit for each reason)
+        if let Some(d) = self.drawn.as_ref().filter(|_| !self.parked) {
+            self.why |= u32::from((d.0 / now.0 - 1.0).abs() > 1e-9) | u32::from(d.1 != now.1 || d.2 != now.2) << 1 | u32::from(d.3 != now.3) << 2 | u32::from(d.4 != now.4) << 3
+                | u32::from(d.5 != now.5) << 4 | u32::from(d.6 != now.6) << 5 | u32::from(self.moved.0.abs().max(self.moved.1.abs()) > (8.0 * ui) as i32) << 6;
+        } else {
+            self.why |= 1 << 7;
+        }
+        self.why |= u32::from(first_of_rest) << 8 | u32::from(long_rest) << 9 | u32::from(gone_far) << 10 | u32::from(zoom_new) << 11 | u32::from(overtaken) << 12;
         self.asked_at = Some(at);
         if client.2 <= 0 || client.3 <= 0 {
             self.park(sh);
