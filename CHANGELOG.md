@@ -4,6 +4,27 @@ Each `## x.y.z` section is that version's patch notes: aLogs shows them (General
 the build puts them on the GitHub release. Write for players: what is different for them, not how it was done. Newest
 first; group under **New**, **Improved** and **Fixed**. The build fails when plugin.json's version has no section.
 
+## 0.5.9
+
+### New
+- **Breezy Plains and Whisperwake Isles pins show together on the game's full map,** which draws both worlds as one, once you've been to both.
+- **Collected Alpha and Omega rewards have their own switch** under *Keep showing collected pins*, apart from Lumin's.
+
+### Improved
+- **Pins on the game's full map stay with the map as you drag it,** instead of trailing behind or running ahead of it.
+- **After you zoom the full map, the pins are back a moment after it stops,** in the right place at every zoom.
+- **Pins are larger on the full map,** about the size of the game's own icons there.
+- **A pin steps aside where the game's map already shows its own icon** for the same chest, Lumin or Transporter, and comes back when the game hides it.
+- **Showing many pins on the full map takes far less of your PC,** most of all when zoomed far out.
+- **The settings page is written in plain English.**
+
+### Fixed
+- **Pins on the full map no longer flash on and off,** while you drag the map or while it stands still.
+- **Pins went missing when zoomed close in, and sat in the wrong place while zooming;** they now show in the right place at every zoom, all the way in and all the way out.
+- **Pins no longer show over the game's own menus and panels** on the full map.
+- **Dragging the full map to its edge or out over open water no longer throws the pins off:** they stop where the map stops, and are back as soon as land is on screen.
+- **The settings page now follows your aLogs theme.**
+
 ## 0.5.8
 
 ### New
