@@ -1049,20 +1049,35 @@ fn over_pins(world: &World, look: &Look, hidden: &HashSet<usize>, view: crate::f
 }
 
 impl Over {
-    fn park(&mut self) {
+    fn park(&mut self, sh: &Shared) {
         if !self.parked
             && let Some(w) = &self.win
         {
             w.park();
         }
         (self.parked, self.drawn, self.popup) = (true, None, None);
+        Over::tell(sh, vec![], 0.0);
+    }
+
+    /// What is over the full map from now on, for the watch (fullmap.rs): a copy of the screen it reads may have our
+    /// pins in it. What was there until now is kept a little longer: a picture read now may be that old.
+    fn tell(sh: &Shared, places: Vec<(f32, f32)>, reach: f32) {
+        let mut told = sh.over.lock().unwrap();
+        if places.is_empty() && told.last().is_none_or(|l| l.1.is_empty()) {
+            return;
+        }
+        told.push((Instant::now(), Arc::new(places), reach));
+        // one is over when the next began
+        while told.len() > 1 && told[1].0.elapsed() > crate::fullmap::LINGER {
+            told.remove(0);
+        }
     }
 
     fn step(&mut self, sh: &Shared, s: &Settings, way: &Shown, window: Option<(i32, i32, i32, i32)>, hide: bool, events: &[(usize, Mouse, i32, i32)]) {
         let full = sh.full.lock().unwrap().clone();
         // shown while the follower keeps finding the view: a picture at most this old
         let (Some(f), Some(client), true) = (full.filter(|f| f.taken.elapsed() < Duration::from_millis(700)), window, s.show && s.full_map) else {
-            self.park();
+            self.park(sh);
             return;
         };
         if self.win.is_none() {
@@ -1139,13 +1154,13 @@ impl Over {
             part = Some(part.map_or((x0, y0, x1, y1), |b| (b.0.min(x0), b.1.min(y0), b.2.max(x1), b.3.max(y1))));
         }
         let Some((x0, y0, x1, y1)) = part else {
-            self.park();
+            self.park(sh);
             return;
         };
         let (x0, y0) = (x0.floor().max(0.0) as i32, y0.floor().max(0.0) as i32);
         let (w, h) = ((x1.ceil() as i32).min(client.2) - x0, (y1.ceil() as i32).min(client.3) - y0);
         if w <= 0 || h <= 0 {
-            self.park();
+            self.park(sh);
             return;
         }
         let now = (f.view, look.route, look.marks, s.clone(), (x0, y0, w, h), self.popup.is_some());
@@ -1167,6 +1182,7 @@ impl Over {
                 moved.draw(&mut to, ui as f32);
             }
         }
+        Over::tell(sh, drawn.iter().map(|&(_, x, y)| (x as f32, y as f32)).collect(), r as f32);
         win.show_premultiplied(&self.out, w, h, client.0 + x0, client.1 + y0);
         if self.parked {
             win.set_alpha(255);
@@ -1192,6 +1208,25 @@ fn button(key: i32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What is over the full map is told to the watch as it changes, what was there kept until it is too old to be in
+    /// a picture; nothing there is told once.
+    #[test]
+    fn the_pins_over_the_full_map_are_told_as_they_were_and_are() {
+        let sh = Shared::default();
+        Over::tell(&sh, vec![], 0.0);
+        assert!(sh.over.lock().unwrap().is_empty(), "nothing over it yet");
+        Over::tell(&sh, vec![(10.0, 20.0)], 25.0);
+        Over::tell(&sh, vec![(12.0, 20.0)], 25.0);
+        Over::tell(&sh, vec![], 0.0);
+        Over::tell(&sh, vec![], 0.0);
+        assert_eq!(sh.over.lock().unwrap().iter().map(|t| t.1.len()).collect::<Vec<_>>(), [1, 1, 0], "as they were, as they are, then gone (once)");
+        // made old: only the last is still so
+        let long_ago = Instant::now() - crate::fullmap::LINGER * 2;
+        sh.over.lock().unwrap().iter_mut().for_each(|t| t.0 = long_ago);
+        Over::tell(&sh, vec![(1.0, 1.0)], 25.0);
+        assert_eq!(sh.over.lock().unwrap().iter().map(|t| t.1.len()).collect::<Vec<_>>(), [0, 1]);
+    }
 
     #[test]
     fn the_spring_arrives_without_overshooting_at_any_frame_rate() {

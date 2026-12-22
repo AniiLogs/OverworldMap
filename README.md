@@ -60,7 +60,7 @@ pin's very place (an Alpha's quest gives one where the Alpha is) is a small mark
 | Part | Does | Shares |
 | --- | --- | --- |
 | `mapcoord.rs` | the coordinates the game's full map shows | Windows' text reader, through Sanctum Helper |
-| `fullmap.rs` | which part of the world the game's full map shows: key points matched to the art's, then followed as it is dragged or zoomed; nothing drawn unless the art there looks like the picture | Sanctum Helper's key points (ORB) and phase correlation |
+| `fullmap.rs` | which part of the world the game's full map shows: looked for all over the art (the picture made very small, then key points), then followed as it is dragged or zoomed to any zoom, the zoom itself set right by how the picture's parts lie; our own pins left out of the picture (a copy of the screen has them); nothing drawn unless the picture's parts agree on the view and the art there looks like it | Sanctum Helper's key points (ORB) and phase correlation |
 | `follow.rs` | 30 pictures of the minimap a second, the world, the arrow; each load-in timed in `log.txt` | aLogs' shared capture and log reader; Sanctum Helper's arrow reader |
 | `part.rs` | the parts of the game's picture read seldom (the prompts, the full map's coordinates, the full map itself at a quarter of its size at 4K), each through a reader of its own, so that the minimap alone is copied 30 times a second | aLogs' shared capture |
 | `surface.rs` | the map's picture handed to its window through one kept bitmap (0.4 to 0.6 ms a frame at 4K where a new bitmap each frame took 1.0 to 1.5) | |

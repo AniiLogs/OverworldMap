@@ -86,6 +86,9 @@ pub struct Shared {
     /// Our pins over the game's own full map (the settings' switch), and what it shows (fullmap.rs).
     pub full_map: AtomicBool,
     pub full: Arc<Mutex<Option<crate::fullmap::Shown>>>,
+    /// The pins drawn over the full map of late (draw.rs `Over`): since when, where on the game's picture, and how
+    /// far around each is drawn. The watch leaves those places out of its pictures (fullmap.rs `Picture::without`).
+    pub over: Mutex<Vec<(Instant, Arc<Vec<(f32, f32)>>, f32)>>,
 }
 
 pub fn player_log() -> PathBuf {
@@ -607,7 +610,7 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
         let arrow = facing.arrow();
         // the game's full map open: what part of the world it shows (its own map's, a cave's or a floor's or not)
         let map_said = said.is_some_and(|s| s.1.elapsed() < Duration::from_secs(3));
-        watch.step(&sh.full, &data, &top, &game, sh.full_map.load(Ordering::Relaxed), !arrow, map_said);
+        watch.step(&sh.full, &sh.over, &data, &top, &game, sh.full_map.load(Ordering::Relaxed), !arrow, map_said);
         load_in.minimap(arrow, facing.missed, Instant::now());
         // the game's map open: its coordinates, about once a second, read on a thread of their own
         let mut heard = None;
