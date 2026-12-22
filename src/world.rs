@@ -31,7 +31,32 @@ pub struct Region {
     pub close: Option<(f64, [f64; 4])>,
 }
 
+/// Breezy Plains and Whisperwake Isles are on one map in the game: the second one's places are written moved by this much
+/// (scene_data wholemapOffset, MapHelper.GetSceneOffset).
+pub const SHARED: (f64, f64) = (2048.0, -2048.0);
+
 impl Region {
+    /// How far this world's places are moved on the map the game shows it on with another; None for a world with a
+    /// map of its own (Astra, a cave, a floor).
+    pub fn shared(&self) -> Option<(f64, f64)> {
+        match (self.scene, self.id) {
+            (3000, "country-of-time") => Some((0.0, 0.0)),
+            (3003, "whisperwake-isles") => Some(SHARED),
+            _ => None,
+        }
+    }
+
+    /// Where `other`'s art lies on this one's, for two worlds the game shows on one map: a pixel of the other's art is
+    /// this much from the pixel of this one's that is the same place (Whisperwake Isles' art begins 3488 px right of
+    /// and 3584 px below Breezy Plains' own corner).
+    pub fn beside(&self, other: &Region) -> Option<(f64, f64)> {
+        let (a, b) = (self.shared()?, other.shared()?);
+        if self.id == other.id || (self.lies.1 - other.lies.1).abs() > 1e-9 || (self.lies.3 - other.lies.3).abs() > 1e-9 {
+            return None;
+        }
+        Some((other.lies.0 - self.lies.0 + (a.0 - b.0) * self.lies.1, other.lies.2 - self.lies.2 - (a.1 - b.1) * self.lies.3))
+    }
+
     pub fn to_game(&self, p: (f64, f64)) -> (f64, f64) {
         ((p.0 - self.lies.0) / self.lies.1, (self.lies.2 - p.1) / self.lies.3)
     }
@@ -724,6 +749,22 @@ fn read_bgr(file: &Path, (w, h): (u32, u32), from: (u64, u64)) -> Option<Mat> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Breezy Plains and Whisperwake Isles are one map in the game: the same place is 3488 px further left and 3584 px
+    /// further up on Whisperwake's art than on Breezy Plains', and Astra has a map of its own.
+    #[test]
+    fn the_two_worlds_of_one_map_lie_beside_each_other() {
+        let (plains, isles, astra) = (&REGIONS[0], &REGIONS[1], &REGIONS[2]);
+        assert_eq!(plains.beside(isles), Some((-3488.0, -3584.0)));
+        assert_eq!(isles.beside(plains), Some((3488.0, 3584.0)));
+        assert!(plains.beside(astra).is_none() && astra.beside(plains).is_none() && plains.beside(plains).is_none());
+        // a place the game writes (its shared metres) is the same pixel either way
+        let place = (1011.0, -1588.0);
+        let on_isles = isles.to_art((place.0 - SHARED.0, place.1 - SHARED.1));
+        let on_plains = plains.to_art(place);
+        let lies = plains.beside(isles).unwrap();
+        assert!((on_plains.0 + lies.0 - on_isles.0).abs() < 1e-9 && (on_plains.1 + lies.1 - on_isles.1).abs() < 1e-9);
+    }
 
     /// By hand (`OW_DATA`): each world's Journal pins with the site's list as it is now: how many are the site's own
     /// pin, how many were made here beside it, and how many places have more than one.

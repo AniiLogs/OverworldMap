@@ -204,9 +204,7 @@ pub(crate) fn said_at(world: &World, (x, z): P2) -> Option<P2> {
     (at.0 >= 0.0 && at.1 >= 0.0 && at.0 < world.art.w as f64 && at.1 < world.art.h as f64).then_some(at)
 }
 
-/// Breezy Plains and Whisperwake Isles are on one map in the game: the second one's places are written moved by this much
-/// (scene_data wholemapOffset, MapHelper.GetSceneOffset).
-const SHARED: P2 = (2048.0, -2048.0);
+const SHARED: P2 = crate::world::SHARED;
 
 /// A place of a world's art in the game's own metres, as its map writes them.
 fn metres(world: &World, p: P2) -> (i32, i32) {

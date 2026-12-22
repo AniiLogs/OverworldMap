@@ -1304,6 +1304,15 @@ impl Over {
         let mut look = Look::new(s, world, client, if ours { way.version } else { 0 }, if ours { way.marks_version } else { 0 });
         look.pin *= FULL_MAP_PINS;
         let ui = ui_scale(client.2.max(1) as usize, client.3.max(1) as usize);
+        // the worlds beside this one on the game's map: each with its view (its art lies so far from this one's), and
+        // the route's done and hidden pins when it is the route's world
+        let beside: Vec<_> = f.also.iter().map(|(w, lies, free)| {
+            let theirs = way.map == w.region.id;
+            let mut look = Look::new(s, w, client, if theirs { way.version } else { 0 }, if theirs { way.marks_version } else { 0 });
+            look.pin *= FULL_MAP_PINS;
+            let (hidden, done, marks) = if theirs { (&way.hidden, &way.done, &way.marks) } else { (&none, &none, &no_marks) };
+            (w, crate::fullmap::View { by: view.by, at: (view.at.0 + lies.0, view.at.1 + lies.1) }, look, free, hidden, done, marks)
+        }).collect();
         // the menu: a right-click on a pin opens it (the mouse goes on to the game too), a click on it chooses, a click
         // anywhere else closes it
         let mouse = cursor().map(|(x, y)| (x - client.0, y - client.1));
@@ -1312,11 +1321,13 @@ impl Over {
         if right && !self.right && s.menu
             && let Some((mx, my)) = mouse
         {
-            let at = over_pins(world, &look, hidden, &f.free, view, f.size).into_iter().filter(|(i, _, _)| world.pins[*i].check.is_some() || world.pins[*i].respawn.is_some())
-                .map(|(i, x, y)| (i, (x - f64::from(mx)).hypot(y - f64::from(my))))
-                .filter(|(_, d)| *d <= look.pin * 0.7)
-                .min_by(|a, b| a.1.total_cmp(&b.1));
-            self.popup = at.map(|(i, _)| {
+            // (this world's pins, and those of the worlds beside it)
+            let all = std::iter::once((world, view, &look, &*f.free, hidden, done)).chain(beside.iter().map(|b| (b.0, b.1, &b.2, &**b.3, b.4, b.5)));
+            let at = all.flat_map(|(world, view, look, free, hidden, done)| {
+                over_pins(world, look, hidden, free, view, f.size).into_iter().filter(move |(i, _, _)| world.pins[*i].check.is_some() || world.pins[*i].respawn.is_some())
+                    .map(move |(i, x, y)| (world, done, i, (x - f64::from(mx)).hypot(y - f64::from(my))))
+            }).filter(|(_, _, _, d)| *d <= look.pin * 0.7).min_by(|a, b| a.3.total_cmp(&b.3));
+            self.popup = at.map(|(world, done, i, _)| {
                 let p = &world.pins[i];
                 let is_done = done.contains(&i);
                 let what = if p.layer == "teleports" || p.layer == "misc" { "completed" } else { "collected" };
@@ -1338,7 +1349,9 @@ impl Over {
             front(sh.game.load(Ordering::Relaxed));
         }
         // a click on the game (not on the menu) closes it; so does time
-        if left && !self.left && self.popup.as_ref().is_some_and(|m| !on_popup(m)) || self.popup.as_ref().is_some_and(|m| m.since.elapsed() > Duration::from_secs(8) || m.map != world.region.id) {
+        if left && !self.left && self.popup.as_ref().is_some_and(|m| !on_popup(m))
+            || self.popup.as_ref().is_some_and(|m| m.since.elapsed() > Duration::from_secs(8) || m.map != world.region.id && !beside.iter().any(|b| b.0.region.id == m.map))
+        {
             self.popup = None;
             changed = true;
         }
@@ -1351,7 +1364,9 @@ impl Over {
         // The same pins at the same zoom as were drawn: the window is put where the view now has them, and nothing is
         // drawn anew, until so much new ground has come into the picture that its pins are wanted. Drawing all of a 4K
         // window again at every look (ten a second while the map is dragged) held the pins back between looks.
-        let now = (f.view.by, look.route, look.marks, s.clone(), client, self.popup.is_some(), Arc::as_ptr(&f.free) as usize);
+        // (which lists of pins the game leaves us: this world's and those of the worlds beside it)
+        let lists = f.also.iter().fold(Arc::as_ptr(&f.free) as usize, |all, a| all.wrapping_mul(31).wrapping_add(Arc::as_ptr(&a.2) as usize));
+        let now = (f.view.by, look.route, look.marks, s.clone(), client, self.popup.is_some(), lists);
         if !changed && !self.parked && self.drawn.as_ref() == Some(&now)
             && let Some(was) = self.drawn_at
         {
@@ -1370,9 +1385,10 @@ impl Over {
             }
         }
         let drawn = over_pins(world, &look, hidden, &f.free, view, f.size);
+        let drawn_beside: Vec<Vec<(usize, f64, f64)>> = beside.iter().map(|b| over_pins(b.0, &b.2, b.4, b.3, b.1, f.size)).collect();
         // the part of the game's picture with pins (and the menu) on it
         let r = look.pin * 0.8;
-        let mut part = drawn.iter().fold(None::<(f64, f64, f64, f64)>, |b, &(_, x, y)| {
+        let mut part = drawn.iter().chain(drawn_beside.iter().flatten()).fold(None::<(f64, f64, f64, f64)>, |b, &(_, x, y)| {
             Some(b.map_or((x - r, y - r, x + r, y + r), |b| (b.0.min(x - r), b.1.min(y - r), b.2.max(x + r), b.3.max(y + r))))
         });
         if let Some(m) = &self.popup {
@@ -1398,13 +1414,22 @@ impl Over {
                 let (sx, sy) = view.to_screen((x, y));
                 (sx - f64::from(x0), sy - f64::from(y0))
             });
+            for (b, drawn) in beside.iter().zip(&drawn_beside) {
+                let keep: HashSet<usize> = drawn.iter().map(|d| d.0).collect();
+                let not_drawn: HashSet<usize> = (0..b.0.pins.len()).filter(|i| !keep.contains(i)).collect();
+                let view = b.1;
+                pins(&mut to, b.0, &b.2, &not_drawn, b.5, b.6, |x, y| {
+                    let (sx, sy) = view.to_screen((x, y));
+                    (sx - f64::from(x0), sy - f64::from(y0))
+                });
+            }
             if let Some(m) = &self.popup {
                 let moved = Popup { rect: (m.rect.0 - x0, m.rect.1 - y0, m.rect.2, m.rect.3), map: m.map, key: m.key.clone(), on: m.on, words: m.words.clone(), since: m.since };
                 moved.draw(&mut to, ui as f32);
             }
         }
         // (a pin's picture and its marks lie within three fifths of its size each way)
-        self.places = drawn.iter().map(|&(_, x, y)| (x as f32, y as f32)).collect();
+        self.places = drawn.iter().chain(drawn_beside.iter().flatten()).map(|&(_, x, y)| (x as f32, y as f32)).collect();
         // (in no copy of the screen: nothing of ours is in the watch's pictures)
         Over::tell(sh, if self.unseen { vec![] } else { self.places.clone() }, (look.pin * 0.6) as f32);
         win.show_premultiplied(&self.out, w, h, client.0 + x0, client.1 + y0);

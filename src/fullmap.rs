@@ -951,7 +951,13 @@ pub struct Shown {
     pub taken: Instant,
     /// The pins (of `world`) the game's own map shows nothing at: only those are drawn over it.
     pub free: Arc<HashSet<usize>>,
+    /// The worlds the game shows on the same map (`Region::beside`): each, where its art lies on `world`'s, and its
+    /// pins free to draw.
+    pub also: Vec<(Arc<World>, (f64, f64), Arc<HashSet<usize>>)>,
 }
+
+/// What a look told of the game's own icons: this world's, and those of the worlds beside it.
+type Told = (Icons, Arc<HashSet<usize>>, Vec<(Icons, Arc<HashSet<usize>>)>);
 
 /// The full map's side of the follower: the key points of the world's art, and looks at the game's picture on a thread
 /// of their own, one at a time.
@@ -959,7 +965,16 @@ pub struct Shown {
 pub struct Watch {
     keys: Option<(&'static str, Arc<Keys>)>,
     making: Option<(&'static str, JoinHandle<Keys>)>,
-    looking: Option<JoinHandle<(Result<Seen, Miss>, Option<(Icons, Arc<HashSet<usize>>)>)>>,
+    looking: Option<JoinHandle<(Result<Seen, Miss>, Option<Told>, usize)>>,
+    /// The worlds the game shows on one map with this one (Breezy Plains and Whisperwake Isles are one map: dragged
+    /// from the one into the other, there was no art to line up with and no pin to draw), loaded when the full map is
+    /// first opened: for which world, and each with its key points and where its art lies on this world's.
+    beside: Option<(&'static str, Vec<(Arc<World>, Arc<Keys>, (f64, f64))>)>,
+    loading: Option<(&'static str, JoinHandle<Vec<(World, Keys, (f64, f64))>>)>,
+    /// Which of them the map was last lined up by: 0 this world, then those beside it.
+    by_world: usize,
+    icons_beside: Vec<Icons>,
+    free_beside: Vec<Arc<HashSet<usize>>>,
     /// The world and view of the last look, for following on from it.
     had: Option<View>,
     next: Option<Instant>,
@@ -1118,9 +1133,11 @@ impl Watch {
             self.keys = Some((made, Arc::new(k)));
         }
         if let Some(h) = self.looking.take_if(|h| h.is_finished()) {
-            let joined = h.join().map(|(got, icons)| {
-                if let Some((icons, free)) = icons {
+            let joined = h.join().map(|(got, told, by_world)| {
+                if let Some((icons, free, beside)) = told {
                     (self.icons, self.free) = (icons, free);
+                    (self.icons_beside, self.free_beside) = beside.into_iter().unzip();
+                    self.by_world = by_world;
                 }
                 got
             });
@@ -1170,12 +1187,35 @@ impl Watch {
         if !(on && open) {
             (self.had, self.steady, self.stood, self.missed, self.misses) = (None, None, None, None, 0);
             (self.icons, self.free) = Default::default();
+            (self.icons_beside, self.free_beside, self.by_world) = Default::default();
             if full.lock().unwrap().take().is_some() {
                 Trace::write("full map: closed".into());
             }
             return;
         }
         let Some((kid, keys)) = self.keys.clone().filter(|k| k.0 == id) else { return };
+        // the worlds beside this one on the game's map, once the map is open: only those whose map is kept on this PC
+        // already (a world the player has been to), loaded as it is when the player is there
+        if self.beside.as_ref().is_none_or(|b| b.0 != id) && self.loading.as_ref().is_none_or(|l| l.0 != id) {
+            let (data, from) = (data.to_path_buf(), world.region);
+            self.loading = Some((id, std::thread::spawn(move || {
+                crate::follow::below_normal();
+                crate::world::REGIONS.iter().filter_map(|r| Some((r, from.beside(r)?))).filter(|(r, _)| data.join("maps").join(r.id).join("version.txt").is_file())
+                    .filter_map(|(r, lies)| {
+                        let w = crate::world::load(&data, r, &|_| {}).ok()?;
+                        let k = Keys::load_or_make(&data.join("maps").join(r.id), &w.art);
+                        Some((w, k, lies))
+                    }).collect()
+            })));
+        }
+        if let Some((of, h)) = self.loading.take_if(|l| l.1.is_finished()) {
+            let loaded: Vec<(Arc<World>, Arc<Keys>, (f64, f64))> = h.join().unwrap_or_default().into_iter().map(|(w, k, lies)| (Arc::new(w), Arc::new(k), lies)).collect();
+            if !loaded.is_empty() {
+                Trace::write(format!("full map: {} is on the same map, its pins are shown there too", loaded.iter().map(|l| l.0.region.name).collect::<Vec<_>>().join(", ")));
+            }
+            self.beside = Some((of, loaded));
+        }
+        let beside = self.beside.as_ref().filter(|b| b.0 == id).map(|b| b.1.clone()).unwrap_or_default();
         if self.looking.is_some() || self.stood.is_some_and(|t| t.elapsed() < REST) {
             return;
         }
@@ -1207,7 +1247,8 @@ impl Watch {
         let touched = match self.steady.as_ref().map(|st| (st.view, st.asks(kid, &m, Instant::now()))) {
             Some((view, None)) => {
                 crate::cost::count("full map pictures: the view stands");
-                *full.lock().unwrap() = Some(Shown { world: world.clone(), view, size, taken, free: self.free.clone() });
+                let also = beside.iter().zip(&self.free_beside).map(|(b, free)| (b.0.clone(), b.2, free.clone())).collect();
+                *full.lock().unwrap() = Some(Shown { world: world.clone(), view, size, taken, free: self.free.clone(), also });
                 self.stood = Some(Instant::now());
                 return;
             }
@@ -1218,6 +1259,9 @@ impl Watch {
         self.stood = None;
         self.sent = Some((kid, m.clone(), touched));
         let (near, settled, full, world, icons, free_had) = (self.had, self.settled.0, full.clone(), world.clone(), self.icons.clone(), self.free.clone());
+        let (by_world, mut icons_beside, mut free_beside) = (self.by_world, self.icons_beside.clone(), self.free_beside.clone());
+        icons_beside.resize(beside.len(), Icons::default());
+        free_beside.resize(beside.len(), Arc::default());
         // our own pins over the map as they were when the picture was taken, and a little before and after: what was
         // drawn from `BEFORE` ahead of it (the screen is copied a frame or two after a window changes) to `AFTER` past it
         let ours: Vec<(Arc<Vec<(f32, f32)>>, f32)> = {
@@ -1229,24 +1273,46 @@ impl Watch {
             let mut m = m;
             crate::part::to_bgr(&mut m);
             let pic = ours.iter().fold(Picture::sized(&m, size), |p, (places, reach)| p.without(places, *reach));
-            let got = match near.and_then(|v| follow(&pic, &keys, v, settled)) {
+            // The arts the picture may be of: this world's, and those of the worlds beside it on the game's map, each
+            // where it lies on this one's. The one it was lined up by last comes first, and is followed on from; the
+            // others are only looked for when that finds nothing.
+            let on = |v: View, lies: (f64, f64)| View { by: v.by, at: (v.at.0 + lies.0, v.at.1 + lies.1) };
+            let arts: Vec<(&Keys, (f64, f64))> = std::iter::once((&*keys, (0.0, 0.0))).chain(beside.iter().map(|b| (&*b.1, b.2))).collect();
+            let first = by_world.min(arts.len() - 1);
+            let (art, lies) = arts[first];
+            let had = near.map(|v| on(v, lies));
+            let mut got = match had.and_then(|v| follow(&pic, art, v, settled)) {
                 // where it was: the view is kept as it was
-                Some(s) => Ok(Seen { view: near.filter(|n| settled && stands(*n, s.view, size)).unwrap_or(s.view), ..s }),
+                Some(s) => Ok((first, Seen { view: had.filter(|n| settled && stands(*n, s.view, size)).unwrap_or(s.view), ..s })),
                 None => {
                     // not where it was: nothing is drawn while it is looked for (but a map going with the mouse)
                     if near.is_some() && !dragging {
                         *full.lock().unwrap() = None;
                     }
-                    find(&pic, &keys, near)
+                    find(&pic, art, had).map(|s| (first, s))
                 }
             };
+            if got.is_err() {
+                for (i, (art, lies)) in arts.iter().enumerate().filter(|(i, _)| *i != first) {
+                    if let Ok(s) = find(&pic, art, near.map(|v| on(v, *lies))) {
+                        got = Ok((i, s));
+                        break;
+                    }
+                }
+            }
+            // as a view of this world's art, whichever it was lined up by
+            let by_world = got.as_ref().map_or(first, |g| g.0);
+            let got = got.map(|(i, s)| Seen { view: on(s.view, (-arts[i].1.0, -arts[i].1.1)), ..s });
             let mut told = None;
             if let Ok(s) = &got {
                 let (icons, free) = icons.after(kid, &world, &pic, &keys, s.view, &free_had);
-                *full.lock().unwrap() = Some(Shown { world, view: s.view, size: pic.size, taken, free: free.clone() });
-                told = Some((icons, free));
+                let others: Vec<(Icons, Arc<HashSet<usize>>)> = beside.iter().zip(icons_beside).zip(&free_beside)
+                    .map(|((b, icons), had)| icons.after(b.0.region.id, &b.0, &pic, &b.1, on(s.view, b.2), had)).collect();
+                let also = beside.iter().zip(&others).map(|(b, o)| (b.0.clone(), b.2, o.1.clone())).collect();
+                *full.lock().unwrap() = Some(Shown { world, view: s.view, size: pic.size, taken, free: free.clone(), also });
+                told = Some((icons, free, others));
             }
-            (got, told)
+            (got, told, by_world)
         }));
     }
 }
@@ -1833,6 +1899,11 @@ mod measure_by_hand {
         let keys = Keys::load_or_make(&data.join("maps").join(region.id), &w.art);
         let size: (usize, usize) = var("OW_GAME").map_or((3840, 2160), |g| { let (a, b) = g.split_once('x').unwrap(); (a.parse().unwrap(), b.parse().unwrap()) });
         let list = std::fs::read_to_string(var("OW_FRAMES").unwrap()).unwrap();
+        // the worlds beside it on the game's map, as the watch has them
+        let beside: Vec<(World, Keys, (f64, f64))> = world::REGIONS.iter().filter_map(|r| Some((r, region.beside(r)?))).filter(|(r, _)| data.join("maps").join(r.id).join("version.txt").is_file())
+            .filter_map(|(r, lies)| { let w = world::load(&data, r, &|_| {}).ok()?; let k = Keys::load_or_make(&data.join("maps").join(r.id), &w.art); Some((w, k, lies)) }).collect();
+        println!("beside {}: {:?}", region.name, beside.iter().map(|b| (b.0.region.name, b.2)).collect::<Vec<_>>());
+        let mut by_world = 0usize;
         let mut had: Option<View> = None;
         let mut settled = (false, 0u8);
         let (mut icons, mut free) = (Icons::default(), Arc::new(HashSet::new()));
@@ -1868,7 +1939,22 @@ mod measure_by_hand {
             }
             let t = Instant::now();
             let pic = if var("OW_PINS").as_deref() == Some("told") { Picture::sized(&m, size).without(&ours, (pin * 0.6) as f32) } else { Picture::sized(&m, size) };
-            let got = super::watch_look(&pic, &keys, had.filter(|_| var("OW_COLD").is_none()), settled.0, size);
+            // (as the watch's own thread looks: the art it was lined up by last first, then the others)
+            let on = |v: View, lies: (f64, f64)| View { by: v.by, at: (v.at.0 + lies.0, v.at.1 + lies.1) };
+            let arts: Vec<(&Keys, (f64, f64))> = std::iter::once((&keys, (0.0, 0.0))).chain(beside.iter().map(|b| (&b.1, b.2))).collect();
+            let first = by_world.min(arts.len() - 1);
+            let near = had.filter(|_| var("OW_COLD").is_none());
+            let mut got = super::watch_look(&pic, arts[first].0, near.map(|v| on(v, arts[first].1)), settled.0, size).map(|s| (first, s));
+            if got.is_err() {
+                for (i, (art, lies)) in arts.iter().enumerate().filter(|(i, _)| *i != first) {
+                    if let Ok(s) = find(&pic, art, near.map(|v| on(v, *lies))) {
+                        got = Ok((i, s));
+                        break;
+                    }
+                }
+            }
+            by_world = got.as_ref().map_or(first, |g| g.0);
+            let got = got.map(|(i, s)| Seen { view: on(s.view, (-arts[i].1.0, -arts[i].1.1)), ..s });
             let took = t.elapsed().as_secs_f64() * 1000.0;
             ms.push(took);
             let name = Path::new(f[0]).file_name().unwrap().to_string_lossy().to_string();
@@ -1922,7 +2008,8 @@ mod measure_by_hand {
                         errs.push(e);
                         wrong += usize::from(e > 8.0);
                     }
-                    (format!("{} x{:.3} alike {:.2}/{}{} agree {}/{}{}", if s.followed { "followed" } else { "found" }, 1.0 / s.view.by, s.alike, s.parts, if s.parted { " parted" } else { "" }, s.agree, s.matched, e.map_or(String::new(), |e| format!(" off {e:.1} px{}", if e > 8.0 { " WRONG" } else { "" }))), true)
+                    (format!("{} x{:.3} alike {:.2}/{}{}{} agree {}/{}{}", if s.followed { "followed" } else { "found" }, 1.0 / s.view.by, s.alike, s.parts, if s.parted { " parted" } else { "" },
+                        if by_world > 0 { format!(" by {}", beside[by_world - 1].0.region.name) } else { String::new() }, s.agree, s.matched, e.map_or(String::new(), |e| format!(" off {e:.1} px{}", if e > 8.0 { " WRONG" } else { "" }))), true)
                 }
                 Err(why) => {
                     had = None;
