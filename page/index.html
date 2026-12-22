@@ -43,10 +43,10 @@
     <label class="check"><input type="checkbox" id="collecting"> Guide me to each item</label>
     <p id="route" class="state"></p>
     <p class="buttons">
-      <button type="button" data-do="collected">Mark as collected</button>
+      <button type="button" class="primary" data-do="collected">Mark as collected</button>
       <button type="button" data-do="skip">Skip for now</button>
-      <button type="button" data-do="undo" class="quiet">Undo</button>
-      <button type="button" id="over" class="quiet">Start over</button>
+      <button type="button" data-do="undo">Undo</button>
+      <button type="button" id="over">Start over</button>
     </p>
     <p class="note" id="keys"></p>
     <label class="check"><input type="checkbox" id="sync"> Sync with my checklist on aniilogs.app</label>
@@ -68,7 +68,7 @@
     <label class="check"><input type="checkbox" data-key="turn"> Rotate the map with the camera <span class="note">(when off, north is always up)</span></label>
     <label class="check"><input type="checkbox" data-key="cone"> Show which way the camera is facing</label>
     <label class="check"><input type="checkbox" data-key="locked"> Lock the map <span class="note">(prevents moving, zooming or resizing it in the game)</span></label>
-    <p class="buttons"><button type="button" id="move">Move the map</button></p>
+    <p class="buttons"><button type="button" class="primary" id="move">Move the map</button></p>
     <p class="note" id="moving">Click the button, then drag the map where you want it. Scroll over it to zoom, or hold Shift and scroll to resize it. You can also do this in the game whenever the cursor is showing (hold Alt).</p>
   </div>
   <div class="card">

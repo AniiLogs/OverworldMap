@@ -2,7 +2,7 @@
 //
 // The page runs in a sandboxed frame: scripts run, but it can't reach aLogs, the player's files or the network beyond
 // what HTML allows. It asks aLogs with postMessage; each answer carries back the `request` number it was sent with:
-//   {type: "state"}                    -> {ok, state: {id, version, language, running, status, settings}}
+//   {type: "state"}                    -> {ok, state: {id, version, language, theme, running, status, settings}}
 //   {type: "command", body: {command}} -> {ok}: a hosted\cmd-*.json file for the plug-in's program
 //   {type: "save", changes: {...}}     -> {ok, settings}: merged into its settings.json
 // `status` is the program's hosted\status.json (null while it isn't running or the file is older than 5 s).
@@ -14,12 +14,20 @@ const alogs = (() => {
   window.addEventListener("message", (event) => {
     const data = event.data;
     if (!data || data.alogs !== 1) return;
+    look(data.theme || data.state?.theme);
     const done = waiting.get(data.request);
     if (!done) return;
     waiting.delete(data.request);
     if (data.ok) done.resolve(data);
     else done.reject(new Error(data.error || "aLogs said no"));
   });
+  // the theme the player chose for aLogs (older versions send none: style.css has the Night theme)
+  function look(theme) {
+    if (!theme?.colors) return;
+    const root = document.documentElement.style;
+    for (const [name, color] of Object.entries(theme.colors)) if (name.startsWith("--")) root.setProperty(name, color);
+    root.colorScheme = theme.scheme === "light" ? "light" : "dark";
+  }
   function ask(message) {
     const request = ++next;
     return new Promise((resolve, reject) => {
