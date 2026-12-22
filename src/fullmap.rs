@@ -1356,6 +1356,11 @@ impl Watch {
             if !loaded.is_empty() {
                 Trace::write(format!("full map: {} is on the same map, its pins are shown there too", loaded.iter().map(|l| l.0.region.name).collect::<Vec<_>>().join(", ")));
             }
+            // (a map opened on the world beside this one found nothing until now, and waited longer after each look:
+            // 12 s to the first pins, 22 Dec 2026. With that world's art there, a look at once.)
+            if !loaded.is_empty() {
+                (self.next, self.misses, self.missed) = (None, 0, None);
+            }
             self.beside = Some((of, loaded));
         }
         let beside = self.beside.as_ref().filter(|b| b.0 == id).map(|b| b.1.clone()).unwrap_or_default();
