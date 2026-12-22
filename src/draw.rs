@@ -1183,7 +1183,8 @@ impl Over {
                 moved.draw(&mut to, ui as f32);
             }
         }
-        Over::tell(sh, drawn.iter().map(|&(_, x, y)| (x as f32, y as f32)).collect(), r as f32);
+        // (a pin's picture and its marks lie within three fifths of its size each way)
+        Over::tell(sh, drawn.iter().map(|&(_, x, y)| (x as f32, y as f32)).collect(), (look.pin * 0.6) as f32);
         win.show_premultiplied(&self.out, w, h, client.0 + x0, client.1 + y0);
         if self.parked {
             win.set_alpha(255);

@@ -495,32 +495,7 @@ fn trim(pic: &Picture, keys: &Keys, mut v: View) -> Option<View> {
         let mut parts: Vec<(f64, f64, f64, f64, f64)> = vec![];
         for (ix, iy) in (0..9).map(|i| (i % 3, i / 3)) {
             let (x0, y0) = (ix * (w - ww) / 2, iy * (h - wh) / 2);
-            let at = |x: usize, y: usize| (y0 + y) * w + x0 + x;
-            let told = |i: usize| !art[i].is_nan() && !pic.out[i];
-            let (mut sa, mut sb, mut n) = (0.0, 0.0, 0usize);
-            for y in 0..wh {
-                for x in 0..ww {
-                    let i = at(x, y);
-                    if told(i) {
-                        (sa, sb, n) = (sa + f64::from(art[i]), sb + f64::from(pic.half.data[i]), n + 1);
-                    }
-                }
-            }
-            if n * 5 < ww * wh * 2 {
-                continue;
-            }
-            let (ma, mb) = (sa / n as f64, sb / n as f64);
-            let (mut a, mut b) = (MatF::new(ww, wh, 1), MatF::new(ww, wh, 1));
-            for y in 0..wh {
-                for x in 0..ww {
-                    let i = at(x, y);
-                    if told(i) {
-                        let k = y * ww + x;
-                        a.data[k] = ((f64::from(art[i]) - ma) * f64::from(window.data[k])) as f32;
-                        b.data[k] = ((f64::from(pic.half.data[i]) - mb) * f64::from(window.data[k])) as f32;
-                    }
-                }
-            }
+            let Some((a, b)) = pair(pic, &art, &window, (x0, y0)) else { continue };
             let (dx, dy, response) = cv2::phase_correlate(&a, &b, None);
             if response > 0.05 {
                 parts.push(((x0 + ww / 2) as f64, (y0 + wh / 2) as f64, dx, dy, response));
@@ -577,35 +552,52 @@ fn apart(pic: &Picture, art: &[f32]) -> Option<f64> {
     let ww = w / 2;
     let window = cv2::hanning(ww, h);
     let side = |x0: usize| -> Option<f64> {
-        let told = |i: usize| !art[i].is_nan() && !pic.out[i];
-        let (mut sa, mut sb, mut n) = (0.0, 0.0, 0usize);
-        for y in 0..h {
-            for x in 0..ww {
-                let i = y * w + x0 + x;
-                if told(i) {
-                    (sa, sb, n) = (sa + f64::from(art[i]), sb + f64::from(pic.half.data[i]), n + 1);
-                }
-            }
-        }
-        if n * 5 < ww * h * 2 {
-            return None;
-        }
-        let (ma, mb) = (sa / n as f64, sb / n as f64);
-        let (mut a, mut b) = (MatF::new(ww, h, 1), MatF::new(ww, h, 1));
-        for y in 0..h {
-            for x in 0..ww {
-                let i = y * w + x0 + x;
-                if told(i) {
-                    let k = y * ww + x;
-                    a.data[k] = ((f64::from(art[i]) - ma) * f64::from(window.data[k])) as f32;
-                    b.data[k] = ((f64::from(pic.half.data[i]) - mb) * f64::from(window.data[k])) as f32;
-                }
-            }
-        }
+        let (a, b) = pair(pic, art, &window, (x0, 0))?;
         let (dx, _, response) = cv2::phase_correlate(&a, &b, None);
         (response > 0.05).then_some(dx)
     };
     Some(side(w - ww)? - side(0)?)
+}
+
+/// A window of the art drawn (`art_raw`) and the same of the picture, its corner at `x0`, `y0` of `half`, each less
+/// its mean and windowed, for lining the one up with the other. The art whole, nothing where it ends; the picture
+/// nothing where a look leaves it out. (Not the art left out there too: what both lack lines them up as they are,
+/// whatever they show, and with our pins all over a map zoomed far out, a third of the picture, that said "no shift"
+/// of a zoom 3% off.) None when under two fifths of the window show both.
+fn pair(pic: &Picture, art: &[f32], window: &MatF, (x0, y0): (usize, usize)) -> Option<(MatF, MatF)> {
+    let (w, ww, wh) = (pic.half.w, window.w, window.h);
+    let at = |x: usize, y: usize| (y0 + y) * w + x0 + x;
+    let (mut sa, mut na, mut sb, mut nb, mut both) = (0.0, 0usize, 0.0, 0usize, 0usize);
+    for y in 0..wh {
+        for x in 0..ww {
+            let i = at(x, y);
+            let (on, kept) = (!art[i].is_nan(), !pic.out[i]);
+            if on {
+                (sa, na) = (sa + f64::from(art[i]), na + 1);
+            }
+            if kept {
+                (sb, nb) = (sb + f64::from(pic.half.data[i]), nb + 1);
+            }
+            both += usize::from(on && kept);
+        }
+    }
+    if both * 5 < ww * wh * 2 {
+        return None;
+    }
+    let (ma, mb) = (sa / na as f64, sb / nb as f64);
+    let (mut a, mut b) = (MatF::new(ww, wh, 1), MatF::new(ww, wh, 1));
+    for y in 0..wh {
+        for x in 0..ww {
+            let (i, k) = (at(x, y), y * ww + x);
+            if !art[i].is_nan() {
+                a.data[k] = ((f64::from(art[i]) - ma) * f64::from(window.data[k])) as f32;
+            }
+            if !pic.out[i] {
+                b.data[k] = ((f64::from(pic.half.data[i]) - mb) * f64::from(window.data[k])) as f32;
+            }
+        }
+    }
+    Some((a, b))
 }
 
 /// The art (gray) at a view, `w` x `h` pixels of `per` game pixels each, less its mean, windowed; outside the art, its
@@ -1402,7 +1394,8 @@ mod tests {
             assert!(s.parted && !s.followed);
             for q in [(0.0, 0.0), (1920.0, 1080.0)] {
                 let (a, b) = (s.view.to_screen(truth.to_art(q)), q);
-                assert!((a.0 - b.0).hypot(a.1 - b.1) <= 2.0, "{truth:?}: {a:?} for {b:?}");
+                // (a view half off the art, the last of them, a little more: the made-up ground goes on where the art ends)
+                assert!((a.0 - b.0).hypot(a.1 - b.1) <= 2.5, "{truth:?}: {a:?} for {b:?}");
             }
         }
         let other = keys(4000, 3000);
@@ -1866,7 +1859,7 @@ mod measure_by_hand {
                 }
             }
             let t = Instant::now();
-            let pic = if var("OW_PINS").as_deref() == Some("told") { Picture::sized(&m, size).without(&ours, (pin * 0.8) as f32) } else { Picture::sized(&m, size) };
+            let pic = if var("OW_PINS").as_deref() == Some("told") { Picture::sized(&m, size).without(&ours, (pin * 0.6) as f32) } else { Picture::sized(&m, size) };
             let got = super::watch_look(&pic, &keys, had.filter(|_| var("OW_COLD").is_none()), settled.0, size);
             let took = t.elapsed().as_secs_f64() * 1000.0;
             ms.push(took);
