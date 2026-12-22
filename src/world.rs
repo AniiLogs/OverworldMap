@@ -83,6 +83,13 @@ pub struct Pin {
 }
 
 impl Pin {
+    /// What the game's own map has a mark for: its map marks ("current-poi-<mark kind>"), its chests and its field
+    /// bosses, by the site's ids for them. It may show its own icon there (fullmap.rs `shown_by_game`).
+    pub fn marked(&self) -> bool {
+        ["current-poi-", "chest:", "current-field-boss-"].iter().any(|p| self.key.starts_with(p))
+    }
+
+
     /// A page of the Journey Journal (journal_pins): pinned by this plug-in, not on the game's own map.
     pub fn page(&self) -> bool {
         self.key.starts_with("journal@")

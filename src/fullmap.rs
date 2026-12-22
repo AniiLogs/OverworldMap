@@ -10,6 +10,7 @@ use crate::world::World;
 use alogs_sanctum::capture::GameWindow;
 use alogs_sanctum::features::{self, Desc};
 use crate::part::Part;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -47,6 +48,9 @@ pub struct Keys {
     across: usize,
     pub size: (usize, usize),
     small: Mat,
+    /// The art as small, in colour (BGR), and half that again: for telling the game's own icons from it
+    /// (`shown_by_game`), the smaller where the game shows the art small.
+    colours: [Mat; 2],
 }
 
 impl Keys {
@@ -63,10 +67,10 @@ impl Keys {
             desc.extend(d);
         }
         let small = cv::resize(&gray, 0, 0, 1.0 / SMALL, 1.0 / SMALL, Interp::Area);
-        Keys::with(pts, desc, (art.w, art.h), small)
+        Keys::with(pts, desc, (art.w, art.h), small, cv::resize(art, 0, 0, 1.0 / SMALL, 1.0 / SMALL, Interp::Area))
     }
 
-    fn with(pts: Vec<(f32, f32)>, desc: Vec<Desc>, size: (usize, usize), small: Mat) -> Keys {
+    fn with(pts: Vec<(f32, f32)>, desc: Vec<Desc>, size: (usize, usize), small: Mat, colours: Mat) -> Keys {
         let across = (size.0 as f64 / CELL).ceil().max(1.0) as usize;
         let down = (size.1 as f64 / CELL).ceil().max(1.0) as usize;
         let mut cells = vec![vec![]; across * down];
@@ -74,7 +78,8 @@ impl Keys {
             let (cx, cy) = (((f64::from(p.0) / CELL) as usize).min(across - 1), ((f64::from(p.1) / CELL) as usize).min(down - 1));
             cells[cy * across + cx].push(i as u32);
         }
-        Keys { pts, desc, cells, across, size, small }
+        let less = cv::resize(&colours, 0, 0, 0.5, 0.5, Interp::Area);
+        Keys { pts, desc, cells, across, size, small, colours: [colours, less] }
     }
 
     /// Those within an art rectangle (left, top, right, bottom), or all.
@@ -147,7 +152,7 @@ impl Keys {
             desc.push(std::array::from_fn(|j| u64::from_le_bytes(b[at + 8 + j * 8..at + 16 + j * 8].try_into().unwrap())));
         }
         let small = cv::resize(&cv::bgr2gray(art), 0, 0, 1.0 / SMALL, 1.0 / SMALL, Interp::Area);
-        Some(Keys::with(pts, desc, (art.w, art.h), small))
+        Some(Keys::with(pts, desc, (art.w, art.h), small, cv::resize(art, 0, 0, 1.0 / SMALL, 1.0 / SMALL, Interp::Area)))
     }
 }
 
@@ -198,6 +203,8 @@ pub struct Picture {
     f: f64,
     gray: Mat,
     half: Mat,
+    /// `half` in colour (BGR).
+    colours: Mat,
     /// The pixels of `half` a look leaves out: under the game's interface, and under our own pins (`without`).
     out: Vec<bool>,
     keys: std::sync::OnceLock<(Vec<(f64, f64)>, Vec<Desc>)>,
@@ -217,11 +224,13 @@ impl Picture {
         // straight to a quarter of 4K, then gray (four times fewer pixels to make gray); one that came at that size is
         // taken as it is
         let small = cv::resize(game, LOOK_W, h, 0.0, 0.0, Interp::Area);
+        let colours = cv::resize(&small, LOOK_W / 2, h / 2, 0.0, 0.0, Interp::Area);
+        let colours = if colours.c == 1 { cv::gray2bgr(&colours) } else { colours };
         let gray = if small.c == 1 { small } else { cv::bgr2gray(&small) };
         let half = cv::resize(&gray, LOOK_W / 2, h / 2, 0.0, 0.0, Interp::Area);
         let per = size.0 as f64 / half.w as f64;
         let out = (0..half.w * half.h).map(|i| covered((((i % half.w) as f64 + 0.5) * per, ((i / half.w) as f64 + 0.5) * per), size)).collect();
-        Picture { size, f, gray, half, out, keys: std::sync::OnceLock::new() }
+        Picture { size, f, gray, half, colours, out, keys: std::sync::OnceLock::new() }
     }
 
     /// With our own pins left out: squares `reach` game pixels each way around these places of the game's picture.
@@ -787,6 +796,158 @@ pub fn check(pic: &Picture, keys: &Keys, view: View) -> (f64, usize) {
     (if parts == 0 { 0.0 } else { good as f64 / parts as f64 }, parts)
 }
 
+/// A picture's colour is off the art's by more than this (of 255, either with what lies around it taken off) where
+/// the game draws something of its own over its map.
+const ICON_OFF: f32 = 24.0;
+/// What lies around a pixel, for `ICON_OFF`: this far each way (pixels of `half`).
+const AROUND: usize = 12;
+
+/// Sums of a `w` x `h` field over any rectangle of it.
+struct Sums {
+    w: usize,
+    s: Vec<f64>,
+}
+
+impl Sums {
+    fn of(w: usize, h: usize, at: impl Fn(usize) -> f64) -> Sums {
+        let mut s = vec![0.0; (w + 1) * (h + 1)];
+        for y in 0..h {
+            let mut row = 0.0;
+            for x in 0..w {
+                row += at(y * w + x);
+                s[(y + 1) * (w + 1) + x + 1] = s[y * (w + 1) + x + 1] + row;
+            }
+        }
+        Sums { w, s }
+    }
+
+    /// Over x0..x1, y0..y1 (the ends not in it).
+    fn over(&self, x0: usize, y0: usize, x1: usize, y1: usize) -> f64 {
+        let w = self.w + 1;
+        self.s[y1 * w + x1] - self.s[y0 * w + x1] - self.s[y1 * w + x0] + self.s[y0 * w + x0]
+    }
+}
+
+/// Whether the game's own map shows something of its own at each of these places of its picture (the pin's number,
+/// where, and whether the game has a map mark for what the pin is): our pin is not drawn over it. Told from the
+/// picture, not from the game's tables: the game shows its chests, Lumin and challenges only at its two closest zooms
+/// and by the player's own filters, and what a player has yet to find not at all (22 Dec 2026: 83 to 86% of the chest
+/// pins in view had the game's icon on them at 2.81 and 3.2 times the art, 17% at 2.42).
+///
+/// Something of the game's own: the picture's colour off the art's there, each less what lies around it (the art's
+/// tones are not the picture's to the last shade, and an icon is small). Under a pin the game has a mark for, three
+/// tenths of the 7 x 7 pixels (of `half`) around it are; under any other, half of the 5 x 5 at its very place (an icon
+/// beside it is not on it). None where too little of that is to be seen: under the game's interface, or our own pins.
+pub fn shown_by_game(pic: &Picture, keys: &Keys, view: View, pins: &[(usize, (f64, f64), bool)]) -> Vec<(usize, Option<bool>)> {
+    let (w, h, per) = (pic.half.w, pic.half.h, pic.per());
+    // the art at the view, in colour; not a number off it. From the smaller art where a pixel here is more than one
+    // and a half of the other's (the farthest zooms): between four pixels of an art much finer than the picture, its
+    // fine lines come and go from pixel to pixel and look like something drawn over it
+    let (art, shrunk) = if per * view.by / SMALL > 1.5 { (&keys.colours[1], SMALL * 2.0) } else { (&keys.colours[0], SMALL) };
+    let mut drawn = vec![f32::NAN; w * h * 3];
+    for y in 0..h {
+        for x in 0..w {
+            let (ax, ay) = view.to_art(((x as f64 + 0.5) * per, (y as f64 + 0.5) * per));
+            let (sx, sy) = (ax / shrunk - 0.5, ay / shrunk - 0.5);
+            let (x0, y0) = (sx.floor(), sy.floor());
+            if x0 < 0.0 || y0 < 0.0 || x0 as usize + 1 >= art.w || y0 as usize + 1 >= art.h {
+                continue;
+            }
+            let (fx, fy) = ((sx - x0) as f32, (sy - y0) as f32);
+            let i = (y0 as usize * art.w + x0 as usize) * 3;
+            for c in 0..3 {
+                let v = |j: usize| f32::from(art.data[j + c]);
+                drawn[(y * w + x) * 3 + c] = (v(i) * (1.0 - fx) + v(i + 3) * fx) * (1.0 - fy) + (v(i + art.w * 3) * (1.0 - fx) + v(i + art.w * 3 + 3) * fx) * fy;
+            }
+        }
+    }
+    let on_art = |i: usize| !drawn[i * 3].is_nan();
+    let told = |i: usize| on_art(i) && !pic.out[i];
+    // each colour less its mean around: of the art where it is drawn, of the picture everywhere
+    let there = Sums::of(w, h, |i| f64::from(u8::from(on_art(i))));
+    let mut off = vec![false; w * h];
+    let mut most = vec![0f32; w * h];
+    for c in 0..3 {
+        let a = Sums::of(w, h, |i| if on_art(i) { f64::from(drawn[i * 3 + c]) } else { 0.0 });
+        let p = Sums::of(w, h, |i| f64::from(pic.colours.data[i * 3 + c]));
+        for y in 0..h {
+            for x in 0..w {
+                let i = y * w + x;
+                if !told(i) {
+                    continue;
+                }
+                let (x0, y0, x1, y1) = (x.saturating_sub(AROUND), y.saturating_sub(AROUND), (x + AROUND + 1).min(w), (y + AROUND + 1).min(h));
+                let n = there.over(x0, y0, x1, y1);
+                let art_lifted = drawn[i * 3 + c] - (a.over(x0, y0, x1, y1) / n) as f32;
+                let pic_lifted = f32::from(pic.colours.data[i * 3 + c]) - (p.over(x0, y0, x1, y1) / ((x1 - x0) * (y1 - y0)) as f64) as f32;
+                most[i] = most[i].max((pic_lifted - art_lifted).abs());
+            }
+        }
+    }
+    for i in 0..w * h {
+        off[i] = told(i) && most[i] > ICON_OFF;
+    }
+    let (off, seen) = (Sums::of(w, h, |i| f64::from(u8::from(off[i]))), Sums::of(w, h, |i| f64::from(u8::from(told(i)))));
+    pins.iter().map(|&(pin, (x, y), marked)| {
+        let (cx, cy) = ((x / per).floor() as i64, (y / per).floor() as i64);
+        let r = if marked { 3 } else { 2 };
+        if cx < 0 || cy < 0 || cx >= w as i64 || cy >= h as i64 {
+            return (pin, None);
+        }
+        let (x0, y0, x1, y1) = ((cx - r).max(0) as usize, (cy - r).max(0) as usize, ((cx + r + 1) as usize).min(w), ((cy + r + 1) as usize).min(h));
+        let n = seen.over(x0, y0, x1, y1);
+        if n * 10.0 < ((2 * r + 1) * (2 * r + 1)) as f64 * 6.0 {
+            return (pin, None);
+        }
+        (pin, Some(off.over(x0, y0, x1, y1) >= n * if marked { 0.3 } else { 0.5 }))
+    }).collect()
+}
+
+/// Which of the world's pins the game's own map shows itself, as its pictures told (`shown_by_game`), for one zoom of
+/// one world's map: at another the game shows others.
+#[derive(Clone, Default)]
+pub struct Icons {
+    world: &'static str,
+    by: f64,
+    /// Told: the game shows its own there, or not.
+    shown: HashMap<usize, bool>,
+    /// Not told yet, and how many pictures could not say.
+    asked: HashMap<usize, u8>,
+}
+
+impl Icons {
+    /// After a look at `pic` gave `view` of `world`: every pin in the picture asked again but those we draw (our own
+    /// pin is over them: left out of the picture, they cannot be told, and stay as they were told). One that three
+    /// pictures could not tell is drawn. The pins free to draw.
+    pub fn after(mut self, id: &'static str, world: &World, pic: &Picture, keys: &Keys, view: View) -> (Icons, Arc<HashSet<usize>>) {
+        if self.world != id || (self.by / view.by - 1.0).abs() > 0.005 {
+            self = Icons { world: id, by: view.by, ..Icons::default() };
+        }
+        let in_view: Vec<(usize, (f64, f64), bool)> = world.pins.iter().enumerate().filter_map(|(i, p)| {
+            let q = view.to_screen((f64::from(p.x), f64::from(p.y)));
+            (q.0 >= 0.0 && q.1 >= 0.0 && q.0 < pic.size.0 as f64 && q.1 < pic.size.1 as f64 && !covered(q, pic.size)).then(|| (i, q, p.marked()))
+        }).collect();
+        for (i, said) in shown_by_game(pic, keys, view, &in_view) {
+            match said {
+                Some(shown) => {
+                    self.shown.insert(i, shown);
+                    self.asked.remove(&i);
+                }
+                None if !self.shown.contains_key(&i) => {
+                    let n = self.asked.entry(i).or_default();
+                    *n += 1;
+                    if *n >= 3 {
+                        self.shown.insert(i, false);
+                    }
+                }
+                None => {}
+            }
+        }
+        let free = self.shown.iter().filter(|(_, shown)| !**shown).map(|(i, _)| *i).collect();
+        (self, Arc::new(free))
+    }
+}
+
 /// What the full map shows, for the drawing: the world, the view, and when the picture it was read from was taken.
 #[derive(Clone)]
 pub struct Shown {
@@ -794,6 +955,8 @@ pub struct Shown {
     pub view: View,
     pub size: (usize, usize),
     pub taken: Instant,
+    /// The pins (of `world`) the game's own map shows nothing at: only those are drawn over it.
+    pub free: Arc<HashSet<usize>>,
 }
 
 /// The full map's side of the follower: the key points of the world's art, and looks at the game's picture on a thread
@@ -802,7 +965,7 @@ pub struct Shown {
 pub struct Watch {
     keys: Option<(&'static str, Arc<Keys>)>,
     making: Option<(&'static str, JoinHandle<Keys>)>,
-    looking: Option<JoinHandle<Result<Seen, Miss>>>,
+    looking: Option<JoinHandle<(Result<Seen, Miss>, Option<(Icons, Arc<HashSet<usize>>)>)>>,
     /// The world and view of the last look, for following on from it.
     had: Option<View>,
     next: Option<Instant>,
@@ -820,6 +983,9 @@ pub struct Watch {
     missed: Option<Mat>,
     /// When the game's picture was last read.
     read: Option<Instant>,
+    /// Which pins the game's own map shows itself, and so those free to draw.
+    icons: Icons,
+    free: Arc<HashSet<usize>>,
     /// The zoom of the view had is known to be right: the picture's parts said so (`Seen::parted`), or were asked
     /// three times at this zoom and could not say.
     settled: (bool, u8),
@@ -828,6 +994,9 @@ pub struct Watch {
 /// How long after our pins over the map were drawn anew or taken off a picture may still show them as they were: the
 /// watch leaves those places out too.
 pub const LINGER: Duration = Duration::from_millis(600);
+/// Our pins as drawn this long before a picture was taken, and this long after, may be the ones in it.
+const BEFORE: Duration = Duration::from_millis(250);
+const AFTER: Duration = Duration::from_millis(80);
 /// After a look that found no view the next waits this long, twice as long after each more in a row, up to `SELDOM`;
 /// at once again when the picture has changed in a quarter of its squares (dragged, zoomed, another screen). A look
 /// that finds nothing is the dearest (key points all over the art: half a second of a processor core at 4K), and one
@@ -955,7 +1124,13 @@ impl Watch {
             self.keys = Some((made, Arc::new(k)));
         }
         if let Some(h) = self.looking.take_if(|h| h.is_finished()) {
-            match h.join() {
+            let joined = h.join().map(|(got, icons)| {
+                if let Some((icons, free)) = icons {
+                    (self.icons, self.free) = (icons, free);
+                }
+                got
+            });
+            match joined {
                 Ok(Ok(seen)) => {
                     self.settled = match (seen.parted, self.had) {
                         (true, _) => (true, 0),
@@ -994,6 +1169,7 @@ impl Watch {
         }
         if !(on && open) {
             (self.had, self.steady, self.stood, self.missed, self.misses) = (None, None, None, None, 0);
+            (self.icons, self.free) = Default::default();
             if full.lock().unwrap().take().is_some() {
                 Trace::write("full map: closed".into());
             }
@@ -1031,7 +1207,7 @@ impl Watch {
         let touched = match self.steady.as_ref().map(|st| (st.view, st.asks(kid, &m, Instant::now()))) {
             Some((view, None)) => {
                 crate::cost::count("full map pictures: the view stands");
-                *full.lock().unwrap() = Some(Shown { world: world.clone(), view, size, taken });
+                *full.lock().unwrap() = Some(Shown { world: world.clone(), view, size, taken, free: self.free.clone() });
                 self.stood = Some(Instant::now());
                 return;
             }
@@ -1041,9 +1217,13 @@ impl Watch {
         crate::cost::count("full map looks");
         self.stood = None;
         self.sent = Some((kid, m.clone(), touched));
-        let (near, settled, full, world) = (self.had, self.settled.0, full.clone(), world.clone());
-        // our own pins over the map, as they are and as they were a moment ago
-        let ours: Vec<(Arc<Vec<(f32, f32)>>, f32)> = { let o = over.lock().unwrap(); o.iter().enumerate().filter(|(i, _)| o.get(i + 1).is_none_or(|n| n.0.elapsed() <= LINGER)).map(|(_, p)| (p.1.clone(), p.2)).collect() };
+        let (near, settled, full, world, icons) = (self.had, self.settled.0, full.clone(), world.clone(), self.icons.clone());
+        // our own pins over the map as they were when the picture was taken, and a little before and after: what was
+        // drawn from `BEFORE` ahead of it (the screen is copied a frame or two after a window changes) to `AFTER` past it
+        let ours: Vec<(Arc<Vec<(f32, f32)>>, f32)> = {
+            let o = over.lock().unwrap();
+            o.iter().enumerate().filter(|(i, p)| p.0 <= taken + AFTER && o.get(i + 1).is_none_or(|n| n.0 + BEFORE >= taken)).map(|(_, p)| (p.1.clone(), p.2)).collect()
+        };
         self.looking = Some(std::thread::spawn(move || {
             crate::follow::below_normal();
             let mut m = m;
@@ -1060,10 +1240,13 @@ impl Watch {
                     find(&pic, &keys, near)
                 }
             };
+            let mut told = None;
             if let Ok(s) = &got {
-                *full.lock().unwrap() = Some(Shown { world, view: s.view, size: pic.size, taken });
+                let (icons, free) = icons.after(kid, &world, &pic, &keys, s.view);
+                *full.lock().unwrap() = Some(Shown { world, view: s.view, size: pic.size, taken, free: free.clone() });
+                told = Some((icons, free));
             }
-            got
+            (got, told)
         }));
     }
 }
@@ -1095,7 +1278,8 @@ mod tests {
 
     fn keys(w: usize, h: usize) -> Keys {
         let small = Mat { w: w / 4, h: h / 4, c: 1, data: (0..w / 4 * h / 4).map(|i| ground(((i % (w / 4)) * 4) as f64 + 1.5, ((i / (w / 4)) * 4) as f64 + 1.5) as u8).collect() };
-        Keys::with(vec![], vec![], (w, h), small)
+        let colours = cv::gray2bgr(&small);
+        Keys::with(vec![], vec![], (w, h), small, colours)
     }
 
     /// The game's picture of the art at a view, with the interface's corners dark.
@@ -1224,6 +1408,71 @@ mod tests {
         let other = keys(4000, 3000);
         let elsewhere = Mat { w: 1920, h: 1080, c: 1, data: (0..1920 * 1080).map(|i| (((i % 1920) / 60 + (i / 1920) / 45) % 2 * 120 + 60) as u8).collect() };
         assert!(find(&Picture::of(&elsewhere), &other, None).is_err(), "a chequered picture is no view of the art");
+    }
+
+    /// The game's own icons on its map: a pin under one is left to it, a pin on the bare map is ours to draw, an icon
+    /// beside a pin the game has no mark for is not on it, and where our own pin lies nothing can be told.
+    #[test]
+    fn a_pin_the_games_map_shows_itself_is_told_from_the_picture() {
+        let k = keys(4000, 3000);
+        let view = View { by: 1.2, at: (900.0, 700.0) };
+        let mut m = picture(view, (1920, 1080));
+        // the game's icons: white, 36 px across, at these places of the picture
+        let icon = |m: &mut Mat, (x, y): (usize, usize)| {
+            for py in y - 18..y + 18 {
+                for px in x - 18..x + 18 {
+                    m.data[py * 1920 + px] = 252;
+                }
+            }
+        };
+        for at in [(600, 400), (1000, 500), (1300, 300), (700, 800)] {
+            icon(&mut m, at);
+        }
+        let pins = [
+            (0, (600.0, 400.0), true),    // the game's mark, its icon on it
+            (1, (1004.0, 497.0), false),  // none of the game's marks, an icon right on it
+            (2, (820.0, 620.0), true),    // the game's mark, nothing shown (zoomed out, or not found yet)
+            (3, (1500.0, 700.0), false),  // the bare map
+            (4, (1330.0, 300.0), false),  // an icon beside it: its edge 12 px away
+            (5, (1322.0, 300.0), true),   // the game's mark, its icon a little off it
+            (6, (700.0, 800.0), true),    // under our own pin
+        ];
+        let pic = Picture::of(&m).without(&[(700.0, 800.0)], 26.0);
+        let said: Vec<Option<bool>> = shown_by_game(&pic, &k, view, &pins).into_iter().map(|s| s.1).collect();
+        assert_eq!(said, [Some(true), Some(true), Some(false), Some(false), Some(false), Some(true), None]);
+    }
+
+    /// What was told holds while we draw over it and cannot see; another zoom forgets it all (the game shows other
+    /// icons there); a pin no picture could tell is drawn after three.
+    #[test]
+    fn pins_are_freed_as_the_pictures_tell() {
+        let k = keys(4000, 3000);
+        let view = View { by: 1.2, at: (900.0, 700.0) };
+        let pin = |x: f64, y: f64, key: &str| crate::world::Pin { x: (view.at.0 + view.by * x) as f32, y: (view.at.1 + view.by * y) as f32, layer: "items".into(), icon: 0, kind: 0, key: key.into(), respawn: None, check: None, height: None, badge: None };
+        let mut world = World::of(&crate::world::REGIONS[0], vec![pin(600.0, 400.0, "chest:treasure@a"), pin(1500.0, 700.0, "source:hollow_stump@b"), pin(700.0, 800.0, "chest:treasure@c")], vec![]);
+        world.pins.push(pin(5000.0, 400.0, "chest:treasure@off the picture"));
+        let mut m = picture(view, (1920, 1080));
+        for py in 382..418 {
+            for px in 582..618 {
+                m.data[py * 1920 + px] = 252;
+            }
+        }
+        let bare = Picture::of(&m);
+        let (icons, free) = Icons::default().after("a", &world, &bare, &k, view);
+        assert_eq!(*free, HashSet::from([1, 2]), "the chest under the game's icon is left to it");
+        // we draw the two: they cannot be told any more, and stay; the icon goes: the chest is ours too
+        let ours = [(1500.0, 700.0), (700.0, 800.0)];
+        let (icons, free) = icons.after("a", &world, &Picture::of(&picture(view, (1920, 1080))).without(&ours, 26.0), &k, view);
+        assert_eq!(*free, HashSet::from([0, 1, 2]));
+        // another zoom: all asked anew, those under our pins not told until three pictures could not
+        let zoomed = View { by: 1.0, at: (view.at.0 + 0.2 * 960.0, view.at.1 + 0.2 * 540.0) };
+        let covering: Vec<(f32, f32)> = world.pins.iter().map(|p| zoomed.to_screen((f64::from(p.x), f64::from(p.y)))).map(|q| (q.0 as f32, q.1 as f32)).collect();
+        let pic = || Picture::of(&picture(zoomed, (1920, 1080))).without(&covering[1..2], 26.0);
+        let (icons, free) = icons.after("a", &world, &pic(), &k, zoomed);
+        assert_eq!(*free, HashSet::from([0, 2]), "the one under our pin waits");
+        let (icons, _) = icons.after("a", &world, &pic(), &k, zoomed);
+        let (_, free) = icons.after("a", &world, &pic(), &k, zoomed);
+        assert_eq!(*free, HashSet::from([0, 1, 2]), "drawn after three pictures that could not tell");
     }
 
     #[test]
@@ -1585,6 +1834,10 @@ mod measure_by_hand {
         let list = std::fs::read_to_string(var("OW_FRAMES").unwrap()).unwrap();
         let mut had: Option<View> = None;
         let mut settled = (false, 0u8);
+        let (mut icons, mut free) = (Icons::default(), Arc::new(HashSet::new()));
+        let (mut asked_ms, mut shares) = (vec![], BTreeMap::<String, (usize, usize, usize, usize)>::new());
+        let out = var("OW_OUT").map(PathBuf::from);
+        let mut n = 0usize;
         let (mut errs, mut ms) = (vec![], vec![]);
         let mut tally: BTreeMap<String, usize> = BTreeMap::new();
         let (mut shown_last, mut flips, mut wrong) = (false, 0usize, 0usize);
@@ -1595,7 +1848,7 @@ mod measure_by_hand {
             // OW_PINS: our own pins as they would be over the map now (those of the view the last look gave), drawn
             // into the picture as a copy of the screen has them, and told to the look as the watch is told
             let ours: Vec<(f32, f32)> = match (var("OW_PINS"), had) {
-                (Some(_), Some(v)) => w.pins.iter().filter(|p| p.layer != "aniimo").map(|p| v.to_screen((f64::from(p.x), f64::from(p.y))))
+                (Some(_), Some(v)) => w.pins.iter().enumerate().filter(|(i, p)| p.layer != "aniimo" && free.contains(i)).map(|(_, p)| v.to_screen((f64::from(p.x), f64::from(p.y))))
                     .filter(|q| q.0 >= 0.0 && q.1 >= 0.0 && q.0 < size.0 as f64 && q.1 < size.1 as f64 && !covered(*q, size)).map(|q| (q.0 as f32, q.1 as f32)).collect(),
                 _ => vec![],
             };
@@ -1628,6 +1881,41 @@ mod measure_by_hand {
                         _ => (false, 0),
                     };
                     had = Some(s.view);
+                    // which pins the game's own map shows itself
+                    let t = Instant::now();
+                    (icons, free) = icons.clone().after(region.id, &w, &pic, &keys, s.view);
+                    asked_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+                    let zoom = format!("x{:.2}", 1.0 / s.view.by);
+                    let tally = shares.entry(zoom).or_default();
+                    for (i, p) in w.pins.iter().enumerate().filter(|(_, p)| p.layer != "aniimo") {
+                        let q = s.view.to_screen((f64::from(p.x), f64::from(p.y)));
+                        if q.0 < 0.0 || q.1 < 0.0 || q.0 >= size.0 as f64 || q.1 >= size.1 as f64 || covered(q, size) {
+                            continue;
+                        }
+                        match (p.marked(), free.contains(&i)) {
+                            (true, true) => tally.0 += 1,
+                            (true, false) => tally.1 += 1,
+                            (false, true) => tally.2 += 1,
+                            (false, false) => tally.3 += 1,
+                        }
+                    }
+                    n += 1;
+                    if let Some(o) = out.as_ref().filter(|_| n % 40 == 1) {
+                        // the picture with a ring at each pin: green where we draw, red where the game shows its own
+                        let scale = m.w as f64 / size.0 as f64;
+                        let mut img = image::RgbImage::from_fn(m.w as u32, m.h as u32, |x, y| { let i = (y as usize * m.w + x as usize) * 3; image::Rgb([m.data[i + 2], m.data[i + 1], m.data[i]]) });
+                        for (i, p) in w.pins.iter().enumerate().filter(|(_, p)| p.layer != "aniimo") {
+                            let q = s.view.to_screen((f64::from(p.x), f64::from(p.y)));
+                            let (cx, cy) = (q.0 * scale, q.1 * scale);
+                            for a in 0..40 {
+                                let (x, y) = (cx + 5.0 * (f64::from(a) * 0.157).cos(), cy + 5.0 * (f64::from(a) * 0.157).sin());
+                                if x >= 0.0 && y >= 0.0 && (x as u32) < img.width() && (y as u32) < img.height() {
+                                    img.put_pixel(x as u32, y as u32, if free.contains(&i) { image::Rgb([0, 230, 0]) } else { image::Rgb([255, 0, 0]) });
+                                }
+                            }
+                        }
+                        img.save(o.join(Path::new(f[0]).file_name().unwrap())).unwrap();
+                    }
                     let e = truth.map(|t| off(s.view, t));
                     if let Some(e) = e {
                         errs.push(e);
@@ -1652,6 +1940,13 @@ mod measure_by_hand {
             println!("off (game px, worst of the corners and the middle), {} shown with a known view: median {:.1}, 90% {:.1}, worst {:.1}; over 8 px: {wrong}", errs.len(), errs[errs.len() / 2], errs[errs.len() * 9 / 10], errs[errs.len() - 1]);
         }
         println!("a look: median {:.0} ms, 90% {:.0} ms, worst {:.0} ms", ms[ms.len() / 2], ms[ms.len() * 9 / 10], ms[ms.len() - 1]);
+        asked_ms.sort_by(f64::total_cmp);
+        if !asked_ms.is_empty() {
+            println!("telling the game's own icons: median {:.1} ms, 90% {:.1} ms", asked_ms[asked_ms.len() / 2], asked_ms[asked_ms.len() * 9 / 10]);
+        }
+        for (zoom, (mf, mt, of, ot)) in shares {
+            println!("{zoom}: pins the game has a mark for: {mf} drawn, {mt} left to the game's own icon ({:.0}%); others: {of} drawn, {ot} left ({:.0}%)", 100.0 * mt as f64 / (mf + mt).max(1) as f64, 100.0 * ot as f64 / (of + ot).max(1) as f64);
+        }
     }
 
     /// By hand, with the game open on its full map: the picture the watch's reader brings (averaged down by the card)

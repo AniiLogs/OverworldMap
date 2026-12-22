@@ -12,8 +12,10 @@ page there, under Settings. Move the map shows it over the game to be dragged; i
 cursor shows (Alt). Scroll on it to zoom, Shift and scroll to resize it.
 
 **On the game's full map (M)** the same pins show where you look, dragged and zoomed with it, with the same switches and
-the right-click menu. They show only once the part of the world on screen is found for sure, and never under the game's
-own buttons. *Also on the game's full map* on the plug-in's page turns them off.
+the right-click menu. They show only once the part of the world on screen is found for sure, never under the game's
+own buttons, and only where the game's map shows nothing of its own: a chest, a Lumin or a Transporter the game already
+draws there is left to its icon (it draws most of them only when zoomed close in, so the pins step back as you zoom in
+and come back as you zoom out). *Also on the game's full map* on the plug-in's page turns them off.
 
 ## Collecting
 
@@ -60,7 +62,7 @@ pin's very place (an Alpha's quest gives one where the Alpha is) is a small mark
 | Part | Does | Shares |
 | --- | --- | --- |
 | `mapcoord.rs` | the coordinates the game's full map shows | Windows' text reader, through Sanctum Helper |
-| `fullmap.rs` | which part of the world the game's full map shows: looked for all over the art (the picture made very small, then key points), then followed as it is dragged or zoomed to any zoom, the zoom itself set right by how the picture's parts lie; our own pins left out of the picture (a copy of the screen has them); nothing drawn unless the picture's parts agree on the view and the art there looks like it | Sanctum Helper's key points (ORB) and phase correlation |
+| `fullmap.rs` | which part of the world the game's full map shows: looked for all over the art (the picture made very small, then key points), then followed as it is dragged or zoomed to any zoom, the zoom itself set right by how the picture's parts lie; our own pins left out of the picture (a copy of the screen has them); nothing drawn unless the picture's parts agree on the view and the art there looks like it; and which pins the game's map shows itself (the picture's colour off the art's at the pin), which are not drawn | Sanctum Helper's key points (ORB) and phase correlation |
 | `follow.rs` | 30 pictures of the minimap a second, the world, the arrow; each load-in timed in `log.txt` | aLogs' shared capture and log reader; Sanctum Helper's arrow reader |
 | `part.rs` | the parts of the game's picture read seldom (the prompts, the full map's coordinates, the full map itself at a quarter of its size at 4K), each through a reader of its own, so that the minimap alone is copied 30 times a second | aLogs' shared capture |
 | `surface.rs` | the map's picture handed to its window through one kept bitmap (0.4 to 0.6 ms a frame at 4K where a new bitmap each frame took 1.0 to 1.5) | |

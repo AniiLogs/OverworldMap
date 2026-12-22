@@ -1038,10 +1038,11 @@ struct Over {
 
 /// The pins drawn over the full map: where on the game's picture (px), those of its world shown with these settings,
 /// none under the game's interface.
-fn over_pins(world: &World, look: &Look, hidden: &HashSet<usize>, view: crate::fullmap::View, size: (usize, usize)) -> Vec<(usize, f64, f64)> {
+fn over_pins(world: &World, look: &Look, hidden: &HashSet<usize>, free: &HashSet<usize>, view: crate::fullmap::View, size: (usize, usize)) -> Vec<(usize, f64, f64)> {
     let chosen: Vec<bool> = world.kinds.iter().map(|k| look.settings.kinds().contains(&k.id)).collect();
     let r = look.pin / 2.0;
-    world.pins.iter().enumerate().filter(|(i, p)| !hidden.contains(i) && (look.settings.layer(&p.layer) || chosen[p.kind])).filter_map(|(i, p)| {
+    // only where the game's own map shows nothing of its own (`free`)
+    world.pins.iter().enumerate().filter(|(i, p)| free.contains(i) && !hidden.contains(i) && (look.settings.layer(&p.layer) || chosen[p.kind])).filter_map(|(i, p)| {
         let (x, y) = view.to_screen((f64::from(p.x), f64::from(p.y)));
         let inside = x >= r && y >= r && x <= size.0 as f64 - r && y <= size.1 as f64 - r;
         (inside && !crate::fullmap::covered((x, y), size)).then_some((i, x, y))
@@ -1098,7 +1099,7 @@ impl Over {
         let (hidden, done, marks) = if ours { (&way.hidden, &way.done, &way.marks) } else { (&none, &none, &no_marks) };
         let look = Look::new(s, world, client, if ours { way.version } else { 0 }, if ours { way.marks_version } else { 0 });
         let ui = ui_scale(client.2.max(1) as usize, client.3.max(1) as usize);
-        let drawn = over_pins(world, &look, hidden, f.view, f.size);
+        let drawn = over_pins(world, &look, hidden, &f.free, f.view, f.size);
         // the menu: a right-click on a pin opens it (the mouse goes on to the game too), a click on it chooses, a click
         // anywhere else closes it
         let mouse = cursor().map(|(x, y)| (x - client.0, y - client.1));
