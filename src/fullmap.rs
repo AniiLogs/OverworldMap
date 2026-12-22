@@ -911,7 +911,7 @@ impl Icons {
     /// After a look at `pic` gave `view` of `world`: every pin in the picture asked again but those we draw (our own
     /// pin is over them: left out of the picture, they cannot be told, and stay as they were told). One that three
     /// pictures could not tell is drawn. The pins free to draw.
-    pub fn after(mut self, id: &'static str, world: &World, pic: &Picture, keys: &Keys, view: View) -> (Icons, Arc<HashSet<usize>>) {
+    pub fn after(mut self, id: &'static str, world: &World, pic: &Picture, keys: &Keys, view: View, had: &Arc<HashSet<usize>>) -> (Icons, Arc<HashSet<usize>>) {
         if self.world != id || (self.by / view.by - 1.0).abs() > 0.005 {
             self = Icons { world: id, by: view.by, ..Icons::default() };
         }
@@ -935,8 +935,10 @@ impl Icons {
                 None => {}
             }
         }
-        let free = self.shown.iter().filter(|(_, shown)| !**shown).map(|(i, _)| *i).collect();
-        (self, Arc::new(free))
+        let free: HashSet<usize> = self.shown.iter().filter(|(_, shown)| !**shown).map(|(i, _)| *i).collect();
+        // the same list as before stays the very same: the drawing tells by that that nothing is to be drawn anew
+        let free = if free == **had { had.clone() } else { Arc::new(free) };
+        (self, free)
     }
 }
 
@@ -987,8 +989,8 @@ pub struct Watch {
 /// watch leaves those places out too.
 pub const LINGER: Duration = Duration::from_millis(600);
 /// Our pins as drawn this long before a picture was taken, and this long after, may be the ones in it.
-const BEFORE: Duration = Duration::from_millis(150);
-const AFTER: Duration = Duration::from_millis(60);
+const BEFORE: Duration = Duration::from_millis(80);
+const AFTER: Duration = Duration::from_millis(25);
 /// After a look that found no view the next waits this long, twice as long after each more in a row, up to `SELDOM`;
 /// at once again when the picture has changed in a quarter of its squares (dragged, zoomed, another screen). A look
 /// that finds nothing is the dearest (key points all over the art: half a second of a processor core at 4K), and one
@@ -1101,7 +1103,7 @@ impl Watch {
     /// Each turn of the follower's loop, with the world (its own map, not a cave's or a floor's: the full map shows the
     /// world). `open`: the minimap is gone, so the full map may be open; `map_said`: the game's map wrote the player's
     /// place a moment ago (only it does), so it is open for sure.
-    pub fn step(&mut self, full: &Arc<Mutex<Option<Shown>>>, over: &Mutex<Vec<(Instant, Arc<Vec<(f32, f32)>>, f32)>>, data: &Path, world: &Arc<World>, game: &GameWindow, on: bool, open: bool, map_said: bool) {
+    pub fn step(&mut self, full: &Arc<Mutex<Option<Shown>>>, over: &Mutex<Vec<(Instant, Arc<Vec<(f32, f32)>>, f32)>>, dragging: bool, data: &Path, world: &Arc<World>, game: &GameWindow, on: bool, open: bool, map_said: bool) {
         let id = world.region.id;
         if self.keys.as_ref().is_none_or(|k| k.0 != id) && self.making.as_ref().is_none_or(|m| m.0 != id) && on {
             let (home, w) = (data.join("maps").join(id), world.clone());
@@ -1139,8 +1141,14 @@ impl Watch {
                 }
                 Ok(Err(why)) => {
                     let looked_at = self.sent.take();
-                    (self.had, self.steady) = (None, None);
-                    *full.lock().unwrap() = None;
+                    self.steady = None;
+                    // (while the map is dragged with the mouse the view had is kept, to follow on from, and the pins
+                    // stay with the mouse until a view is too old: one look that found nothing took them off before,
+                    // again and again as the map moved)
+                    if !dragging {
+                        self.had = None;
+                        *full.lock().unwrap() = None;
+                    }
                     self.misses += 1;
                     // on the game's map, soon again, then less and less often; elsewhere (another menu) seldom: a look
                     // there costs most of a second
@@ -1209,7 +1217,7 @@ impl Watch {
         crate::cost::count("full map looks");
         self.stood = None;
         self.sent = Some((kid, m.clone(), touched));
-        let (near, settled, full, world, icons) = (self.had, self.settled.0, full.clone(), world.clone(), self.icons.clone());
+        let (near, settled, full, world, icons, free_had) = (self.had, self.settled.0, full.clone(), world.clone(), self.icons.clone(), self.free.clone());
         // our own pins over the map as they were when the picture was taken, and a little before and after: what was
         // drawn from `BEFORE` ahead of it (the screen is copied a frame or two after a window changes) to `AFTER` past it
         let ours: Vec<(Arc<Vec<(f32, f32)>>, f32)> = {
@@ -1225,8 +1233,8 @@ impl Watch {
                 // where it was: the view is kept as it was
                 Some(s) => Ok(Seen { view: near.filter(|n| settled && stands(*n, s.view, size)).unwrap_or(s.view), ..s }),
                 None => {
-                    // not where it was: nothing is drawn while it is looked for
-                    if near.is_some() {
+                    // not where it was: nothing is drawn while it is looked for (but a map going with the mouse)
+                    if near.is_some() && !dragging {
                         *full.lock().unwrap() = None;
                     }
                     find(&pic, &keys, near)
@@ -1234,7 +1242,7 @@ impl Watch {
             };
             let mut told = None;
             if let Ok(s) = &got {
-                let (icons, free) = icons.after(kid, &world, &pic, &keys, s.view);
+                let (icons, free) = icons.after(kid, &world, &pic, &keys, s.view, &free_had);
                 *full.lock().unwrap() = Some(Shown { world, view: s.view, size: pic.size, taken, free: free.clone() });
                 told = Some((icons, free));
             }
@@ -1451,20 +1459,20 @@ mod tests {
             }
         }
         let bare = Picture::of(&m);
-        let (icons, free) = Icons::default().after("a", &world, &bare, &k, view);
+        let (icons, free) = Icons::default().after("a", &world, &bare, &k, view, &Arc::default());
         assert_eq!(*free, HashSet::from([1, 2]), "the chest under the game's icon is left to it");
         // we draw the two: they cannot be told any more, and stay; the icon goes: the chest is ours too
         let ours = [(1500.0, 700.0), (700.0, 800.0)];
-        let (icons, free) = icons.after("a", &world, &Picture::of(&picture(view, (1920, 1080))).without(&ours, 26.0), &k, view);
+        let (icons, free) = icons.after("a", &world, &Picture::of(&picture(view, (1920, 1080))).without(&ours, 26.0), &k, view, &free);
         assert_eq!(*free, HashSet::from([0, 1, 2]));
         // another zoom: all asked anew, those under our pins not told until three pictures could not
         let zoomed = View { by: 1.0, at: (view.at.0 + 0.2 * 960.0, view.at.1 + 0.2 * 540.0) };
         let covering: Vec<(f32, f32)> = world.pins.iter().map(|p| zoomed.to_screen((f64::from(p.x), f64::from(p.y)))).map(|q| (q.0 as f32, q.1 as f32)).collect();
         let pic = || Picture::of(&picture(zoomed, (1920, 1080))).without(&covering[1..2], 26.0);
-        let (icons, free) = icons.after("a", &world, &pic(), &k, zoomed);
+        let (icons, free) = icons.after("a", &world, &pic(), &k, zoomed, &free);
         assert_eq!(*free, HashSet::from([0, 2]), "the one under our pin waits");
-        let (icons, _) = icons.after("a", &world, &pic(), &k, zoomed);
-        let (_, free) = icons.after("a", &world, &pic(), &k, zoomed);
+        let (icons, _) = icons.after("a", &world, &pic(), &k, zoomed, &free);
+        let (_, free) = icons.after("a", &world, &pic(), &k, zoomed, &free);
         assert_eq!(*free, HashSet::from([0, 1, 2]), "drawn after three pictures that could not tell");
     }
 
@@ -1876,7 +1884,7 @@ mod measure_by_hand {
                     had = Some(s.view);
                     // which pins the game's own map shows itself
                     let t = Instant::now();
-                    (icons, free) = icons.clone().after(region.id, &w, &pic, &keys, s.view);
+                    (icons, free) = icons.clone().after(region.id, &w, &pic, &keys, s.view, &free);
                     asked_ms.push(t.elapsed().as_secs_f64() * 1000.0);
                     let zoom = format!("x{:.2}", 1.0 / s.view.by);
                     let tally = shares.entry(zoom).or_default();
