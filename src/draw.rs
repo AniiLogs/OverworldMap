@@ -25,11 +25,21 @@ const JUMP: f64 = 60.0;
 /// The place read is this old at most when it is carried on along the player's speed.
 const AHEAD: f64 = 0.15;
 
+/// The same for which way the player and the camera look. (They are read 30 times a second. Closing in on each reading
+/// by a share of what was left, the arrow went nearly twice as far in one frame as in the next, over and over, while
+/// the camera turned evenly: `an_even_turn_is_shown_evenly`.)
+const TURN: f64 = 36.0;
+
 /// One step of the spring towards `target`: (place, speed).
 pub fn spring(at: f64, speed: f64, target: f64, dt: f64) -> (f64, f64) {
+    springs(SPRING, at, speed, target, dt)
+}
+
+/// The same, as stiff as told.
+fn springs(k: f64, at: f64, speed: f64, target: f64, dt: f64) -> (f64, f64) {
     let x = at - target;
-    let e = (-SPRING * dt).exp();
-    (target + (x + (speed + SPRING * x) * dt) * e, (speed - (speed + SPRING * x) * SPRING * dt) * e)
+    let e = (-k * dt).exp();
+    (target + (x + (speed + k * x) * dt) * e, (speed - (speed + k * x) * k * dt) * e)
 }
 
 /// The shortest way from one angle to another, in degrees.
@@ -45,6 +55,8 @@ struct Glide {
     speed: P2,
     heading: Option<f64>,
     camera: Option<f64>,
+    /// How fast the two turn, degrees a second.
+    turning: (f64, f64),
 }
 
 impl Glide {
@@ -73,19 +85,20 @@ impl Glide {
                 moved = true;
             }
         }
-        let a = 1.0 - (-dt / 0.03).exp();
-        for (shown, read) in [(&mut self.heading, seen.heading), (&mut self.camera, seen.camera)] {
+        for (shown, speed, read) in [(&mut self.heading, &mut self.turning.0, seen.heading), (&mut self.camera, &mut self.turning.1, seen.camera)] {
             match (*shown, read) {
-                (Some(s), Some(r)) if way(r, s).abs() > 0.25 => {
-                    *shown = Some((s + way(r, s) * a).rem_euclid(360.0));
+                (Some(s), Some(r)) if way(r, s).abs() > 0.25 || speed.abs() > 4.0 => {
+                    let (to, v) = springs(TURN, 0.0, *speed, way(r, s), dt);
+                    (*shown, *speed) = (Some((s + to).rem_euclid(360.0)), v);
                     moved = true;
                 }
+                (Some(_), Some(_)) => *speed = 0.0,
                 (None, Some(r)) => {
-                    *shown = Some(r);
+                    (*shown, *speed) = (Some(r), 0.0);
                     moved = true;
                 }
                 (Some(_), None) => {
-                    *shown = None;
+                    (*shown, *speed) = (None, 0.0);
                     moved = true;
                 }
                 _ => {}
@@ -875,7 +888,7 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
     let mut parked = true;
     let mut alpha = -1;
     let mut last = Instant::now();
-    let mut next = last;
+    let mut pace = Pace::new();
     let mut spot = (0, 0);
     let mut was = Shown::default();
     // the size and zoom of the frame last shown; since when another is asked for whose sharp sheet is not there yet
@@ -952,7 +965,6 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
                     (alpha, parked, placing, spot) = (235, false, true, (x, y));
                 }
                 std::thread::sleep(Duration::from_millis(10));
-                next = Instant::now();
                 continue;
             }
             placing = false;
@@ -986,7 +998,6 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
             } else {
                 std::thread::sleep(Duration::from_millis(60));
             }
-            next = Instant::now();
             continue;
         };
         if std::mem::take(&mut placing) {
@@ -1094,9 +1105,7 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
                 alpha = a;
             }
         }
-        let each = Duration::from_secs_f64(1.0 / f64::from(s.fps));
-        next = (next + each).max(Instant::now());
-        std::thread::sleep(next.saturating_duration_since(Instant::now()).min(each));
+        pace.wait(s.fps);
     }
     win.park();
     if let Some(w) = &over.win {
@@ -1108,7 +1117,7 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
 /// are in (redrawn only when the view or the pins change), and their right-click menu.
 #[derive(Default)]
 struct Over {
-    win: Option<crate::keyed::Keyed>,
+    win: Option<crate::card::Window>,
     excluded: Option<bool>,
     /// The window is kept out of copies of the screen now (asked for, and Windows did it): the pictures the full map
     /// is read from have no pin of ours in them, and nothing need be left out of them.
@@ -1117,12 +1126,14 @@ struct Over {
     /// the screen, the menu open or not, and which list of pins the game leaves us.
     drawn: Option<Key>,
     /// The view the pins were drawn at, where the window was put then, the pins' places in it, and how far it has been
-    /// moved on since with the map (a later view of the same zoom, and the mouse dragging it: `Drag`).
+    /// moved on since with the map (a later view, and the mouse dragging it: `Drag`).
     drawn_at: Option<crate::fullmap::View>,
     put: (i32, i32),
     places: Vec<(f32, f32)>,
     moved: (i32, i32),
     told: (i32, i32),
+    /// The graphics card let go of the window: the one with a see-through colour from then on (card.rs).
+    plain: bool,
     /// Where the map is now: by the views read off its pictures and by the mouse (tracker.rs).
     track: crate::tracker::Tracker,
     /// The last look taken in (when its picture was taken).
@@ -1201,10 +1212,17 @@ impl Drawing {
     /// (`sprite`), and only the boxes around the pins and the menu are made the window's: all 8 million pixels of a 4K
     /// picture took 17 ms whatever was on them, and the pins 38 millionths of a second each on top
     /// (full_map_drawing_cost, 22 Dec 2026).
-    fn bits(self) -> crate::keyed::Bits {
+    fn bits(&self) -> crate::keyed::Bits {
+        let mut bits = None;
+        self.made(&mut |canvas, w, h, boxes| bits = Some(crate::keyed::ready_in(canvas, w, h, boxes)));
+        bits.expect("made() hands the drawing on once")
+    }
+
+    /// The drawing made and handed on: its pixels (premultiplied RGBA), its size, and the boxes around the pins.
+    fn made(&self, to: crate::card::Take) {
         let (w, h) = (self.size.0.max(1) as usize, self.size.1.max(1) as usize);
         let (mut canvas, boxes) = self.canvas(true);
-        let bits = crate::keyed::ready_in(&canvas, w, h, &boxes);
+        to(&canvas, w, h, &boxes);
         // the drawing's own pixels are kept for the next, nothing in them again
         for [x0, y0, x1, y1] in boxes {
             for y in y0..y1 {
@@ -1212,7 +1230,6 @@ impl Drawing {
             }
         }
         *CANVAS.lock().unwrap() = Some((canvas, w, h));
-        bits
     }
 
     /// The drawing (premultiplied RGBA, `size`), and the boxes (left, top, right, bottom) outside which it is nothing.
@@ -1273,6 +1290,16 @@ impl Drawing {
             }
         }
         (out, boxes)
+    }
+}
+
+impl crate::card::Picture for Drawing {
+    fn bits(self: Box<Self>) -> crate::keyed::Bits {
+        Drawing::bits(&self)
+    }
+
+    fn hand(self: Box<Self>, to: crate::card::Take) {
+        self.made(to);
     }
 }
 
@@ -1452,8 +1479,13 @@ impl Over {
                 (self.wheel, self.redrawn, self.heard, self.glances) = (0, 0, 0, 0);
             }
         }
+        // (the graphics card let go of it: the pins off, and another window from the next turn)
+        if self.win.as_ref().is_some_and(crate::card::Window::gone) {
+            self.park(sh);
+            (self.win, self.excluded, self.through, self.plain) = (None, None, None, true);
+        }
         if self.win.is_none() {
-            self.win = crate::keyed::Keyed::new();
+            self.win = if self.plain { crate::card::Window::plain() } else { crate::card::Window::new() };
             if let Some(w) = &self.win {
                 w.click_through(true);
             }
@@ -1560,13 +1592,24 @@ impl Over {
             let there = from.to_screen(view.to_art(middle));
             ((middle.0 - there.0).round() as i32, (middle.1 - there.1).round() as i32)
         };
+        // The card's window shows a drawing at any zoom: at its own, whole pixels off (each pin as sharp as drawn);
+        // at another, as much larger or smaller as the map is now, all of it where it belongs.
+        let free = win.free();
+        let lies = |from: crate::fullmap::View| {
+            let by = from.by / view.by;
+            if !free || (by - 1.0).abs() < 1e-6 {
+                let m = gone(from);
+                return crate::card::Lies { by: 1.0, at: (f64::from(m.0), f64::from(m.1)) };
+            }
+            crate::card::Lies { by, at: view.to_screen(from.at) }
+        };
         // The map stands (for the drawing: neither dragged, nor going, nor its zoom changing), and since when.
         let moving = self.track.dragging() || self.track.going() || !self.track.zoom_stands(at);
         self.rested = if moving { None } else { self.rested.or(Some(at)) };
         // the drawing asked for is painted: put where it belongs now, and seen from the turn after; not while the
         // map moves (it comes to be seen at a cost to the whole screen, see below), unless there is none yet
         let none_yet = self.parked;
-        if let Some(job) = self.job.take_if(|j| (!moving || none_yet) && { let m = gone(j.view); win.turn(client.0 + m.0, client.1 + m.1) }) {
+        if let Some(job) = self.job.take_if(|j| (!moving || none_yet || free) && win.turn(client, lies(j.view))) {
             let moved = gone(job.view);
             (self.put, self.drawn_at, self.moved, self.told, self.places) = ((client.0, client.1), Some(job.view), moved, moved, job.places);
             (self.parked, self.drawn, self.redrawn) = (false, Some(job.key), 1);
@@ -1577,8 +1620,11 @@ impl Over {
             && let Some(was) = self.drawn_at
         {
             let moved = gone(was);
+            if free {
+                win.move_to(client, lies(was));
+            }
             if moved != self.moved {
-                win.move_to(client.0 + moved.0, client.1 + moved.1);
+                win.move_to(client, lies(was));
                 self.moved = moved;
                 // told to the watch every few pixels: the pins are in its next picture where they are now
                 if !self.unseen && (moved.0 - self.told.0).abs().max((moved.1 - self.told.1).abs()) >= 4 {
@@ -1587,7 +1633,7 @@ impl Over {
                 }
             }
         }
-        // A new drawing only while the map stands, or when there is none, or when the one there has gone half out of
+        // In the window with a see-through colour: a new drawing only while the map stands, or when there is none, or when the one there has gone half out of
         // the picture: a window as large as the screen that comes to show a new picture costs the whole screen a
         // frame or four (keyed.rs), which is not seen on a map that stands and is a jolt of the game's own picture on
         // one that moves. So while the map is dragged or goes the pane seen is only moved, and the pins of the new
@@ -1598,12 +1644,12 @@ impl Over {
         // nearly, and the look that then tells it exactly has the drawing made anew where it is, on a map that
         // stands, without the pins going off again.)
         let zoom_of = self.drawn.as_ref().filter(|_| !self.parked).map(|d| d.0);
-        self.seen_now = zoom_of.is_some_and(|of| (of / view.by - 1.0).abs() < 0.006) && self.track.zoom_stands(at);
+        self.seen_now = zoom_of.is_some_and(|of| free || (of / view.by - 1.0).abs() < 0.006) && self.track.zoom_stands(at);
         if zoom_of.is_some() {
             win.show(self.seen_now);
         }
         let gone_far = f64::from(self.moved.0.abs()) > 0.5 * f64::from(client.2) || f64::from(self.moved.1.abs()) > 0.5 * f64::from(client.3);
-        let wanted = self.parked || self.drawn.as_ref() != Some(&now) || self.moved.0.abs().max(self.moved.1.abs()) > (8.0 * ui) as i32;
+        let wanted = self.parked || self.drawn.as_ref() != Some(&now) || self.moved.0.abs().max(self.moved.1.abs()) > (if moving { 40.0 } else { 8.0 } * ui) as i32;
         // (one at once when the map comes to stand, for the ground that came into the picture; another only when it
         // has stood a third of a second: between two strokes a quarter of a second apart the second drawing came to
         // be seen as the next stroke began)
@@ -1615,7 +1661,8 @@ impl Over {
         let hand_off = !self.track.dragging() && !self.track.going();
         let zoom_new = hand_off && self.drawn.as_ref().is_some_and(|d| (d.0 / now.0 - 1.0).abs() > 1e-9);
         let overtaken = zoom_new && self.job.as_ref().is_some_and(|j| (j.key.0 / now.0 - 1.0).abs() > 1e-9);
-        let may = self.parked || first_of_rest || long_rest || gone_far && self.track.zoom_stands(at) || zoom_new;
+        // The card's window: whenever other pins are wanted, moving or not (none of this costs the screen anything).
+        let may = free || self.parked || first_of_rest || long_rest || gone_far && self.track.zoom_stands(at) || zoom_new;
         if self.job.is_some() && !overtaken || !wanted || !may {
             return;
         }
@@ -1657,7 +1704,7 @@ impl Over {
             ui: ui as f32,
             mark: self.marked,
         };
-        win.draw(move || drawing.bits(), client.0, client.1);
+        win.draw(Box::new(drawing), client);
         self.job = Some(Job { view, key: now, places });
     }
 }
@@ -1669,6 +1716,52 @@ impl Over {
 /// the pane's middle left in copies of the screen, beside the map's own way in them, 22 Dec 2026). What is left is
 /// the game's frames against the screen's, some 4 ms either way from one frame to the next.
 const PANE_AHEAD: Duration = Duration::from_millis(12);
+
+/// The map's frames, each begun as the screen shows one of its own: every one, or every second, third... so that there
+/// are about as many a second as asked for. (Begun by the clock instead, 60 a second on a screen that draws 120, some
+/// frames of the map were on the screen for one of the screen's, some for two or three: `frames_go_with_the_screen`.)
+struct Pace {
+    /// When the last frame began, and how long the screen takes over one of its own (seconds, as last measured).
+    last: Instant,
+    screen: f64,
+    flushed: Option<Instant>,
+}
+
+impl Pace {
+    fn new() -> Pace {
+        Pace { last: Instant::now(), screen: 1.0 / 60.0, flushed: None }
+    }
+
+    /// Waits for the frame of the screen the next of the map's is to begin with.
+    fn wait(&mut self, fps: u32) {
+        let each = 1.0 / f64::from(fps.max(1));
+        // (never more than a few: a screen that says nothing holds nothing up)
+        for _ in 0..16 {
+            let asked = Instant::now();
+            if !screen_drawn() || asked.elapsed() < Duration::from_micros(200) && self.flushed.is_some_and(|f| asked.duration_since(f) < Duration::from_millis(1)) {
+                // (Windows does not draw its windows together now: by the clock)
+                std::thread::sleep(Duration::from_secs_f64(each).saturating_sub(self.last.elapsed()));
+                (self.last, self.flushed) = (Instant::now(), None);
+                return;
+            }
+            let now = Instant::now();
+            // (two in a row, nothing between them: a frame of the screen's)
+            if let Some(took) = self.flushed.map(|f| now.duration_since(f).as_secs_f64()).filter(|t| (0.002..0.035).contains(t)) {
+                self.screen += (took.min(self.screen * 1.5) - self.screen) * 0.1;
+            }
+            self.flushed = Some(now);
+            if self.enough(now.duration_since(self.last).as_secs_f64(), each) {
+                break;
+            }
+        }
+        self.last = Instant::now();
+    }
+
+    /// So long since the last frame, this one of the screen's is nearer to when the next is wanted than the one after.
+    fn enough(&self, since: f64, each: f64) -> bool {
+        since + self.screen / 2.0 >= each
+    }
+}
 
 /// Waits until the screen has drawn its next frame (Windows' own drawing of all its windows together). Whether it
 /// did: not where Windows does not draw its windows together.
@@ -1783,6 +1876,101 @@ mod tests {
         println!("{frames} turns in {secs} s; {} glances taken in; counted: {}; spent: {:?}", over.glances, crate::cost::take_counted(),
             crate::cost::take().iter().map(|(what, (cycles, times))| format!("{what}: {times} times, {:.1} million cycles each", *cycles as f64 / (*times).max(1) as f64 / 1e6)).collect::<Vec<_>>());
         over.park(&sh);
+    }
+
+    /// A camera that turns evenly, read 30 times a second (each reading a little early or late), is shown turning
+    /// evenly at every frame; and it is where the camera is a moment after that stops, without going past it.
+    #[test]
+    fn an_even_turn_is_shown_evenly() {
+        let world = Arc::new(World::of(&crate::world::REGIONS[0], vec![], vec![]));
+        for fps in [60.0, 120.0, 144.0] {
+            let (t0, mut g, mut before, mut steps) = (Instant::now(), Glide::default(), None::<f64>, vec![]);
+            // (as it was: a share of what is left, each frame)
+            let (mut old, mut olds) = (350.0f64, vec![]);
+            // 90 degrees a second for two seconds from 350, through north
+            let real = |t: f64| 350.0 + 90.0 * t.min(2.0);
+            for f in 0..(fps * 3.0) as usize {
+                let t = f as f64 / fps;
+                let read = ((t * 30.0).floor() / 30.0 - 0.002 * ((t * 30.0).floor() % 3.0)).max(0.0);
+                let seen = Seen { world: Some(world.clone()), place: Some((100.0, 100.0)), camera: Some(real(read).rem_euclid(360.0)), ..Default::default() };
+                g.step(&seen, t0 + Duration::from_secs_f64(t), 1.0 / fps);
+                let now = g.camera.unwrap();
+                let went = way(real(read), old) * (1.0 - (-1.0 / fps / 0.03f64).exp());
+                old += went;
+                if (0.5..2.0).contains(&t) {
+                    olds.push(went);
+                }
+                if let Some(b) = before.replace(now)
+                    && (0.5..2.0).contains(&t)
+                {
+                    steps.push(way(now, b));
+                }
+                if t > 2.0 {
+                    assert!(way(now, real(9.0)) < 0.6, "{fps}: past where the camera stopped, by {}", way(now, real(9.0)));
+                }
+            }
+            let (least, most) = (steps.iter().copied().fold(f64::MAX, f64::min), steps.iter().copied().fold(0.0, f64::max));
+            println!("{fps} frames a second: {least:.2} to {most:.2} degrees a frame (as it was {:.2} to {:.2}), {:.2} the camera's own", olds.iter().copied().fold(f64::MAX, f64::min), olds.iter().copied().fold(0.0, f64::max), 90.0 / fps);
+            assert!(most / least < 1.35, "{fps}: {least} to {most} degrees a frame");
+            assert!(way(g.camera.unwrap(), real(9.0)).abs() < 0.3);
+        }
+    }
+
+    /// The map's frames fall on the screen's: every second one on a screen that draws 120 a second when 60 are asked
+    /// for, each one on one that draws 60, and as near as whole ones come on the others.
+    #[test]
+    fn frames_go_with_the_screen() {
+        for (screen, fps, every) in [(120.0, 60, 2), (60.0, 60, 1), (144.0, 60, 2), (165.0, 60, 3), (240.0, 60, 4), (75.0, 60, 1), (120.0, 30, 4), (59.94, 30, 2)] {
+            let pace = Pace { last: Instant::now(), screen: 1.0 / screen, flushed: None };
+            // (a frame of the screen told of half a thousandth early or late)
+            for off in [-0.0005, 0.0, 0.0005] {
+                let n = (1..20).find(|n| pace.enough(f64::from(*n) / screen + off, 1.0 / f64::from(fps))).unwrap();
+                assert_eq!(n, every, "{screen} a second, {fps} asked for");
+            }
+        }
+    }
+
+    /// By hand (a screen is needed; 13 s, nothing is shown): how many of the screen's frames each frame of the map stays
+    /// on it, begun by the clock as it was and by the screen as it is, 60 a second asked for.
+    #[test]
+    #[ignore]
+    fn how_evenly_frames_come() {
+        crate::true_pixels();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let shown = { let stop = stop.clone(); std::thread::spawn(move || { let mut v = vec![]; while !stop.load(Ordering::Relaxed) { screen_drawn(); v.push(Instant::now()); } v }) };
+        let work = |n: usize| { let t = Instant::now(); while t.elapsed() < Duration::from_micros(2000 + (n as u64 * 37 % 5) * 250) {} };
+        let (mut clock, mut screen) = (vec![], vec![]);
+        // (begun at sixteen moments of the screen's frame, half a second each: the clock's own does not stay at one)
+        let (each, mut n) = (Duration::from_secs_f64(1.0 / 60.0), 0);
+        for late in 0..16 {
+            screen_drawn();
+            std::thread::sleep(Duration::from_micros(520 * late));
+            let (t, mut next, mut put) = (Instant::now(), Instant::now(), vec![]);
+            while t.elapsed() < Duration::from_millis(500) {
+                (work(n), put.push(Instant::now()), n += 1);
+                next = (next + each).max(Instant::now());
+                std::thread::sleep(next.saturating_duration_since(Instant::now()).min(each));
+            }
+            clock.push(put);
+        }
+        let (t, mut pace) = (Instant::now(), Pace::new());
+        while t.elapsed() < Duration::from_secs(4) {
+            (work(n), screen.push(Instant::now()), n += 1);
+            pace.wait(60);
+        }
+        stop.store(true, Ordering::Relaxed);
+        let frames = shown.join().unwrap();
+        for (name, runs) in [("by the clock", clock), ("by the screen", vec![screen])] {
+            let mut many = std::collections::BTreeMap::<usize, usize>::new();
+            let mut worst = 0;
+            for put in &runs {
+                let at: Vec<usize> = put.iter().skip(4).map(|p| frames.partition_point(|f| f < p)).collect();
+                at.windows(2).for_each(|w| *many.entry(w[1] - w[0]).or_default() += 1);
+                worst = worst.max(100 * at.windows(2).filter(|w| w[1] - w[0] != 2).count() / (at.len() - 1).max(1));
+            }
+            let (all, usual) = (many.values().sum::<usize>(), many.values().max().unwrap());
+            println!("{name}: {all} frames; on the screen for so many of its own: {many:?}; {:.1}% not as the rest, {worst}% in the worst run", 100.0 * (1.0 - *usual as f64 / all as f64));
+        }
     }
 
     #[test]

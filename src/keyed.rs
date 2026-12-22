@@ -1,4 +1,5 @@
-//! The window our pins over the game's full map are drawn in: one Windows can keep out of copies of the screen.
+//! The window our pins over the game's full map are drawn in where the graphics card's (card.rs) cannot be had: one
+//! Windows can keep out of copies of the screen.
 //!
 //! aLogs' own overlay window (`alogs_capture::layered`) is drawn with a see-through value for every pixel, and Windows
 //! 10 keeps no such window out of a copy of the screen: `SetWindowDisplayAffinity` fails on it with error 8 (tried on

@@ -4,6 +4,7 @@
 //!
 //! By hand: `overworld-map --data <folder>`; `--try <seconds>` follows without drawing and prints what it reads.
 
+mod card;
 mod cost;
 mod draw;
 mod follow;

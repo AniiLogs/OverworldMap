@@ -4,6 +4,17 @@ Each `## x.y.z` section is that version's patch notes: aLogs shows them (General
 the build puts them on the GitHub release. Write for players: what is different for them, not how it was done. Newest
 first; group under **New**, **Improved** and **Fixed**. The build fails when plugin.json's version has no section.
 
+## 0.5.10
+
+### Improved
+- **Pins for new ground show while you drag the full map,** instead of only after you let go.
+- **Pins on the full map have smooth edges.**
+- **Your arrow and view cone turn evenly on the small map.**
+
+### Fixed
+- **The game no longer hitches for a moment when pins on the full map are redrawn,** for example after a drag or a zoom.
+- **The small map no longer stutters now and then while you move:** its frames now follow your screen's.
+
 ## 0.5.9
 
 ### New
