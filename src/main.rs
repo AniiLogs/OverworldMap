@@ -211,7 +211,7 @@ fn main() {
             let mut now = route.step(world, found, file.now.kinds(), &marks);
             (now.me, now.marks_version) = (me, version);
             // done ones stay, ticked, where the settings keep them; the others go
-            now.hidden = Arc::new(now.done.iter().copied().filter(|i| world.pins.get(*i).is_none_or(|p| !file.now.keep(&p.layer))).collect());
+            now.hidden = Arc::new(now.done.iter().copied().filter(|i| world.pins.get(*i).is_none_or(|p| !file.now.keeps(p))).collect());
             if file.now.walk {
                 now.path = walker.step(world.region, found, now.stops.first().copied(), now.height).unwrap_or_default();
                 now.below = walker.below;

@@ -64,6 +64,8 @@ pub struct Settings {
     /// Done ones stay on the map with a tick, by layer (off: they go); Aniimo can't be done.
     pub keep_travel: bool,
     pub keep_lumin: bool,
+    /// An Alpha's or an Omega's reward, done: a switch of its own, apart from Lumin's (they are on Lumin's layer).
+    pub keep_alphas: bool,
     pub keep_eggs: bool,
     pub keep_explore: bool,
     pub keep_items: bool,
@@ -76,7 +78,7 @@ impl Default for Settings {
         Settings {
             show: true, shape: "square".into(), size: 320.0, x: 3.0, y: 67.0, zoom: 0.5, opacity: 0.95, turn: false, cone: true, fps: 60,
             recordable: true, travel: true, lumin: true, eggs: true, explore: true, items: false, aniimo: false, alphas: true, pin_size: 16.0,
-            collecting: false, collect: vec![], way: true, walk: true, sync: true, key_done: 0xDD, key_skip: 0xDB, locked: false, menu: true, ticks: true, keep_travel: true, keep_lumin: true, keep_eggs: true, keep_explore: true, keep_items: true,
+            collecting: false, collect: vec![], way: true, walk: true, sync: true, key_done: 0xDD, key_skip: 0xDB, locked: false, menu: true, ticks: true, keep_travel: true, keep_lumin: true, keep_alphas: true, keep_eggs: true, keep_explore: true, keep_items: true,
             full_map: true,
         }
     }
@@ -126,6 +128,11 @@ impl Settings {
     /// Whether a pin is on the map by its layer's switch (what is being collected shows besides: draw.rs).
     pub fn shows(&self, p: &crate::world::Pin) -> bool {
         self.layer(&p.layer) || self.alphas && p.boss()
+    }
+
+    /// This pin, done, stays on the map, ticked: by its layer's switch, an Alpha's or an Omega's reward by its own.
+    pub fn keeps(&self, p: &crate::world::Pin) -> bool {
+        if p.field_boss() { self.keep_alphas } else { self.keep(&p.layer) }
     }
 
     /// Done ones of this layer stay on the map, ticked.
@@ -244,6 +251,19 @@ fn parse(text: &str) -> Option<Settings> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A done Alpha's or Omega's reward stays or goes by its own switch, not by Lumin's, though it is on Lumin's layer.
+    #[test]
+    fn an_alphas_reward_done_is_kept_by_its_own_switch() {
+        let pin = |key: &str| crate::world::Pin { x: 0.0, y: 0.0, layer: "ambers".into(), icon: 0, kind: 0, key: key.into(), respawn: None, check: None, height: None, badge: None };
+        let (alpha, amber) = (pin("current-field-boss-lumin-rewards@CURRENT_1_2"), pin("current-poi-10505@CURRENT_3_4"));
+        let all = Settings::default();
+        assert!(all.keeps(&alpha) && all.keeps(&amber), "all kept as it starts");
+        let only_alphas = Settings { keep_lumin: false, ..Settings::default() };
+        assert!(only_alphas.keeps(&alpha) && !only_alphas.keeps(&amber));
+        let no_alphas = Settings { keep_alphas: false, ..Settings::default() };
+        assert!(!no_alphas.keeps(&alpha) && no_alphas.keeps(&amber));
+    }
 
     #[test]
     fn a_wrong_value_keeps_the_others() {

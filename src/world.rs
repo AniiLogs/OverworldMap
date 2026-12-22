@@ -95,6 +95,11 @@ impl Pin {
         self.key.starts_with("journal@")
     }
 
+    /// An Alpha's or an Omega's reward (the site's "current-field-boss-lumin-rewards"): done once it is beaten.
+    pub fn field_boss(&self) -> bool {
+        self.key.starts_with("current-field-boss-")
+    }
+
     /// An Alpha or an Omega where it roams: an Aniimo's pin with that badge.
     pub fn boss(&self) -> bool {
         self.badge.is_some() && self.layer == "aniimo"
