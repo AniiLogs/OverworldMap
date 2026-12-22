@@ -5,7 +5,7 @@
 use crate::follow::{Seen, Shared, below_normal};
 use crate::route::Shown;
 use crate::settings::Settings;
-use crate::world::World;
+use crate::world::{Pin, World};
 use alogs_capture::layered::{self, Layered, Mouse};
 use alogs_sanctum::cv::Mat;
 use alogs_sanctum::overlay::text;
@@ -151,76 +151,139 @@ impl Sheet {
     }
 }
 
-/// The art (BGR) around `centre` at `scale`, as RGBA; outside the art, its dark ground. Shrunk art is averaged.
+/// The art (BGR) around `centre` at `scale`, as RGBA; outside the art, its dark ground. Shrunk art is averaged: each
+/// pixel is the mean of n x n places of the art, each between its four pixels. A place's share along x is the same in
+/// every row and along y in every column, so each row of the art is mixed along x once (and kept for the next pixel
+/// rows that need it) and those rows then along y: the same sums as place by place (`art_place_by_place` in the tests,
+/// which this must equal to the last bit). A sheet on a 1440p screen then takes 4 to 28 ms where it took 21 to 242
+/// (zoom_cost, 21 Dec 2026): the time a new zoom's sharp picture is behind the wheel.
 fn art_into(art: &Mat, centre: P2, scale: f64, side: usize, out: &mut [u8]) {
     let n = if scale < 0.75 { (1.0 / scale).ceil().min(4.0) as usize } else { 1 };
-    for (y, row) in out.chunks_exact_mut(side * 4).enumerate() {
-        for (x, p) in row.chunks_exact_mut(4).enumerate() {
+    // along one axis, for each pixel's n places: the art pixel before it and how far past it in 16ths; none off the art
+    let along = |c: f64, len: usize| -> Vec<Option<(usize, u32)>> {
+        (0..side * n).map(|k| {
+            let at = c + ((k / n) as f64 + ((k % n) as f64 + 0.5) / n as f64 - side as f64 / 2.0) / scale - 0.5;
+            let before = at.floor();
+            (before >= 0.0 && before as usize + 1 < len).then(|| (before as usize, ((at - before) * 16.0) as u32))
+        }).collect()
+    };
+    let (xs, ys) = (along(centre.0, art.w), along(centre.1, art.h));
+    // a row of the art mixed along x: for each pixel, the sum over its n places (x 16)
+    let mixed = |r: usize, to: &mut [u32]| {
+        let line = &art.data[r * art.w * 3..(r + 1) * art.w * 3];
+        for (o, places) in to.chunks_exact_mut(3).zip(xs.chunks_exact(n)) {
             let mut sum = [0u32; 3];
-            for j in 0..n {
-                for i in 0..n {
-                    let f = |v: usize, k: usize| v as f64 + (k as f64 + 0.5) / n as f64 - side as f64 / 2.0;
-                    let c = sample(art, centre.0 + f(x, i) / scale - 0.5, centre.1 + f(y, j) / scale - 0.5);
-                    for (s, v) in sum.iter_mut().zip(c) {
-                        *s += v;
+            for place in places {
+                match *place {
+                    Some((x, fx)) => {
+                        for (c, v) in sum.iter_mut().enumerate() {
+                            *v += u32::from(line[x * 3 + c]) * (16 - fx) + u32::from(line[x * 3 + 3 + c]) * fx;
+                        }
                     }
+                    None => sum.iter_mut().for_each(|v| *v += GROUND * 16),
                 }
             }
-            let d = (n * n) as u32 * 256;
-            p.copy_from_slice(&[(sum[2] / d) as u8, (sum[1] / d) as u8, (sum[0] / d) as u8, 255]);
+            o.copy_from_slice(&sum);
+        }
+    };
+    // the mixed rows last used, by their number: a pixel row needs those of its n places, and the next one mostly the same
+    const KEPT: usize = 16;
+    let mut rows: Vec<(usize, Vec<u32>)> = (0..KEPT).map(|_| (usize::MAX, vec![0u32; side * 3])).collect();
+    let mut sum = vec![0u32; side * 3];
+    let d = (n * n) as u32 * 256;
+    for (row, places) in out.chunks_exact_mut(side * 4).zip(ys.chunks_exact(n)) {
+        sum.fill(0);
+        for place in places {
+            let Some((y, fy)) = *place else {
+                sum.iter_mut().for_each(|v| *v += n as u32 * GROUND * 256);
+                continue;
+            };
+            for (r, share) in [(y, 16 - fy), (y + 1, fy)] {
+                if share == 0 {
+                    continue;
+                }
+                let kept = &mut rows[r % KEPT];
+                if kept.0 != r {
+                    mixed(r, &mut kept.1);
+                    kept.0 = r;
+                }
+                for (v, m) in sum.iter_mut().zip(&kept.1) {
+                    *v += m * share;
+                }
+            }
+        }
+        for (p, v) in row.chunks_exact_mut(4).zip(sum.chunks_exact(3)) {
+            p.copy_from_slice(&[(v[2] / d) as u8, (v[1] / d) as u8, (v[0] / d) as u8, 255]);
         }
     }
 }
 
-/// Between four pixels of the art, x 256.
-fn sample(m: &Mat, x: f64, y: f64) -> [u32; 3] {
-    const GROUND: [u32; 3] = [20 * 256; 3];
-    let (x0, y0) = (x.floor(), y.floor());
-    if x0 < 0.0 || y0 < 0.0 || x0 as usize + 1 >= m.w || y0 as usize + 1 >= m.h {
-        return GROUND;
-    }
-    let (fx, fy) = (((x - x0) * 16.0) as u32, ((y - y0) * 16.0) as u32);
-    let at = (y0 as usize * m.w + x0 as usize) * 3;
-    let below = at + m.w * 3;
-    std::array::from_fn(|c| {
-        let v = |i: usize| u32::from(m.data[i + c]);
-        (v(at) * (16 - fx) + v(at + 3) * fx) * (16 - fy) + (v(below) * (16 - fx) + v(below + 3) * fx) * fy
-    })
+/// What lies outside the art: a dark grey.
+const GROUND: u32 = 20;
+
+/// The Journey Journal's pages that lie at another pin's very place (World::beside), each with the first pin there that
+/// `shows`: the page is a small mark on that pin while both show, not a pin over it.
+fn pages_on(world: &World, shows: impl Fn(usize) -> bool) -> Vec<(usize, usize)> {
+    world.beside.iter().filter(|(page, _)| shows(*page)).filter_map(|(page, there)| Some((*page, *there.iter().find(|j| shows(**j))?))).collect()
+}
+
+/// A page's mark on a pin at (x, y), `r` half the pin's width: its middle and its width. The pin's upper left; its
+/// Alpha badge is at the lower left, its tick at the lower right, up or down at the upper right.
+fn page_mark(x: f64, y: f64, r: f64) -> (P2, f64) {
+    ((x - r * 0.62, y - r * 0.62), r * 1.1)
 }
 
 fn pins(to: &mut PixmapMut, world: &World, look: &Look, hidden: &HashSet<usize>, done: &HashSet<usize>, marks: &[i8], place: impl Fn(f64, f64) -> P2) {
     let (w, h, r) = (f64::from(to.width()), f64::from(to.height()), look.pin / 2.0);
     let paint = PixmapPaint { quality: FilterQuality::Bilinear, ..PixmapPaint::default() };
+    let faint = PixmapPaint { opacity: 0.4, ..paint };
     // what is being collected shows whatever its layer's switch says; collected ones don't
     let chosen: Vec<bool> = world.kinds.iter().map(|k| look.settings.kinds().contains(&k.id)).collect();
-    for (i, p) in world.pins.iter().enumerate() {
-        if hidden.contains(&i) || !(look.settings.layer(&p.layer) || chosen[p.kind]) {
-            continue;
+    let shows = |i: usize| !hidden.contains(&i) && (look.settings.shows(&world.pins[i]) || chosen[world.pins[i].kind]);
+    let on = pages_on(world, shows);
+    let on_sheet = |x: f64, y: f64| x >= -r && y >= -r && x <= w + r && y <= h + r;
+    // the Journal's pages first: they are ours, and what the game's own map pins (a Lumin Amber a few metres off) lies
+    // over them, not under
+    for pages in [true, false] {
+        for (i, p) in world.pins.iter().enumerate() {
+            if p.page() != pages || !shows(i) || (pages && on.iter().any(|(page, _)| *page == i)) {
+                continue;
+            }
+            let (x, y) = place(f64::from(p.x), f64::from(p.y));
+            if !on_sheet(x, y) {
+                continue;
+            }
+            let Some(icon) = world.icons.get(p.icon).and_then(Option::as_ref) else { continue };
+            let k = (look.pin / f64::from(icon.width().max(icon.height()))) as f32;
+            let at = Transform::from_translate((x - f64::from(icon.width()) * f64::from(k) / 2.0) as f32, (y - f64::from(icon.height()) * f64::from(k) / 2.0) as f32).pre_scale(k, k);
+            // where the player can't walk to (a cave below, a ledge above; height.rs): faint, with which way
+            let other = marks.get(i).copied().filter(|m| *m != 0);
+            to.draw_pixmap(0, 0, icon.as_ref(), if other.is_some() { &faint } else { &paint }, at, None);
+            // an Alpha's or an Omega's badge, at its lower left as on the game's map
+            if let Some(b) = p.badge.and_then(|b| world.icons.get(b)).and_then(Option::as_ref) {
+                let kb = (look.pin * 0.55 / f64::from(b.width().max(b.height()))) as f32;
+                let at = Transform::from_translate((x - r * 1.05) as f32, (y + r * 0.45 - f64::from(b.height()) * f64::from(kb) / 2.0) as f32).pre_scale(kb, kb);
+                to.draw_pixmap(0, 0, b.as_ref(), if other.is_some() { &faint } else { &paint }, at, None);
+            }
+            if let Some(d) = other {
+                updown(to, x + r * 0.62, y - r * 0.62, r * 0.42, d > 0);
+            }
+            // done and kept on the map: the game's green tick at its lower right
+            if done.contains(&i) {
+                tick(to, x + r * 0.62, y + r * 0.62, r * 0.42);
+            }
         }
-        let (x, y) = place(f64::from(p.x), f64::from(p.y));
-        if x < -r || y < -r || x > w + r || y > h + r {
-            continue;
-        }
-        let Some(icon) = world.icons.get(p.icon).and_then(Option::as_ref) else { continue };
-        let k = (look.pin / f64::from(icon.width().max(icon.height()))) as f32;
-        let at = Transform::from_translate((x - f64::from(icon.width()) * f64::from(k) / 2.0) as f32, (y - f64::from(icon.height()) * f64::from(k) / 2.0) as f32).pre_scale(k, k);
-        // where the player can't walk to (a cave below, a ledge above; height.rs): faint, with which way
-        let other = marks.get(i).copied().filter(|m| *m != 0);
-        let faint = PixmapPaint { opacity: 0.4, ..paint };
-        to.draw_pixmap(0, 0, icon.as_ref(), if other.is_some() { &faint } else { &paint }, at, None);
-        // an Alpha's or an Omega's badge, at its lower left as on the game's map
-        if let Some(b) = p.badge.and_then(|b| world.icons.get(b)).and_then(Option::as_ref) {
-            let kb = (look.pin * 0.55 / f64::from(b.width().max(b.height()))) as f32;
-            let at = Transform::from_translate((x - r * 1.05) as f32, (y + r * 0.45 - f64::from(b.height()) * f64::from(kb) / 2.0) as f32).pre_scale(kb, kb);
-            to.draw_pixmap(0, 0, b.as_ref(), if other.is_some() { &faint } else { &paint }, at, None);
-        }
-        if let Some(d) = other {
-            updown(to, x + r * 0.62, y - r * 0.62, r * 0.42, d > 0);
-        }
-        // done and kept on the map: the game's green tick at its lower right
-        if done.contains(&i) {
-            tick(to, x + r * 0.62, y + r * 0.62, r * 0.42);
-        }
+    }
+    // a page given where another pin is: small, on that pin's upper left; faint once found
+    for &(page, pin) in &on {
+        let (p, q) = (&world.pins[page], &world.pins[pin]);
+        let (x, y) = place(f64::from(q.x), f64::from(q.y));
+        let Some(icon) = world.icons.get(p.icon).and_then(Option::as_ref).filter(|_| on_sheet(x, y)) else { continue };
+        let ((mx, my), wide) = page_mark(x, y, r);
+        let k = (wide / f64::from(icon.width().max(icon.height()))) as f32;
+        let at = Transform::from_translate((mx - f64::from(icon.width()) * f64::from(k) / 2.0) as f32, (my - f64::from(icon.height()) * f64::from(k) / 2.0) as f32).pre_scale(k, k);
+        let pale = done.contains(&page) || marks.get(pin).is_some_and(|m| *m != 0);
+        to.draw_pixmap(0, 0, icon.as_ref(), if pale { &faint } else { &paint }, at, None);
     }
 }
 
@@ -268,28 +331,39 @@ fn shape(side: usize, circle: bool) -> Vec<u8> {
     }).collect()
 }
 
-/// One frame: the sheet around `at`, cut to the shape, turned by `turn` degrees (what is up on the map).
-fn frame(sheet: &Sheet, mask: &[u8], at: P2, turn: f64, out: &mut [u8]) {
-    let side = sheet.look.side;
+/// One frame of `look`: the sheet around `at`, cut to the shape, turned by `turn` degrees (what is up on the map). The
+/// sheet may be one made for another zoom or size (the wheel was turned and the new sheet is not there yet): it is drawn
+/// at this look's, every place of it where it belongs, so the map answers the wheel in the same frame. What the sheet
+/// doesn't reach is the dark ground outside the art, never a place drawn where it isn't.
+fn frame(sheet: &Sheet, look: &Look, mask: &[u8], at: P2, turn: f64, out: &mut [u8]) {
+    let side = look.side;
     let half = side as f64 / 2.0;
     let mid = sheet.side as f64 / 2.0;
+    // sheet pixels a pixel of the frame
+    let by = sheet.look.scale / look.scale;
     let (ox, oy) = ((at.0 - sheet.centre.0) * sheet.look.scale + mid, (at.1 - sheet.centre.1) * sheet.look.scale + mid);
-    if turn == 0.0 {
+    // the sheet made for this look, north up, and all of the frame on it: whole rows at once
+    let most = sheet.side as f64 - side as f64 - 1.01;
+    if turn == 0.0 && by == 1.0 && sheet.look.side == side && (0.0..=most).contains(&(ox - half)) && (0.0..=most).contains(&(oy - half)) {
         return straight(sheet, mask, ox - half, oy - half, out);
     }
     let (sin, cos) = turn.to_radians().sin_cos();
     const ONE: f64 = 65536.0;
-    let (du, dv) = ((cos * ONE) as i64, (sin * ONE) as i64);
+    let (du, dv) = ((cos * by * ONE) as i64, (sin * by * ONE) as i64);
     let last = sheet.side as i64 - 2;
     for (y, (row, mask)) in out.chunks_exact_mut(side * 4).zip(mask.chunks_exact(side)).enumerate() {
         let (dx, dy) = (0.5 - half, y as f64 + 0.5 - half);
-        let mut u = ((ox + dx * cos - dy * sin - 0.5) * ONE) as i64;
-        let mut v = ((oy + dx * sin + dy * cos - 0.5) * ONE) as i64;
+        let mut u = ((ox + (dx * cos - dy * sin) * by - 0.5) * ONE) as i64;
+        let mut v = ((oy + (dx * sin + dy * cos) * by - 0.5) * ONE) as i64;
         for (p, &m) in row.chunks_exact_mut(4).zip(mask) {
             if m == 0 {
                 p.copy_from_slice(&[0; 4]);
+            } else if !(0..=last).contains(&(u >> 16)) || !(0..=last).contains(&(v >> 16)) {
+                // off the sheet: the ground outside the art (art_into's), in the shape
+                let g = (GROUND * u32::from(m) / 255) as u8;
+                p.copy_from_slice(&[g, g, g, m]);
             } else {
-                let (ux, vy) = ((u >> 16).clamp(0, last) as usize, (v >> 16).clamp(0, last) as usize);
+                let (ux, vy) = ((u >> 16) as usize, (v >> 16) as usize);
                 let (fx, fy) = (((u >> 8) & 255) as u32, ((v >> 8) & 255) as u32);
                 let i = (vy * sheet.side + ux) * 4;
                 let j = i + sheet.side * 4;
@@ -308,12 +382,10 @@ fn frame(sheet: &Sheet, mask: &[u8], at: P2, turn: f64, out: &mut [u8]) {
     }
 }
 
-/// `frame` with north up, from (x, y) of the sheet on: every pixel lies between its four the same way, so whole rows
-/// are mixed at once (the compiler makes it work on many bytes a step).
+/// `frame` with north up, from (x, y) of the sheet on (all of the frame on the sheet): every pixel lies between its
+/// four the same way, so whole rows are mixed at once (the compiler makes it work on many bytes a step).
 fn straight(sheet: &Sheet, mask: &[u8], x: f64, y: f64, out: &mut [u8]) {
     let side = sheet.look.side;
-    let most = (sheet.side - side - 1) as f64;
-    let (x, y) = (x.clamp(0.0, most - 0.01), y.clamp(0.0, most - 0.01));
     let (x0, y0) = (x as usize, y as usize);
     let (fx, fy) = (((x - x0 as f64) * 16.0) as u16, ((y - y0 as f64) * 16.0) as u16);
     let part = [(16 - fx) * (16 - fy), fx * (16 - fy), (16 - fx) * fy, fx * fy];
@@ -407,7 +479,7 @@ pub(crate) fn picture(world: &World, s: &Settings, client: (i32, i32, i32, i32),
     let mask = shape(look.side, s.shape != "square");
     let ui = ui_scale(client.2 as usize, client.3 as usize);
     let mut out = Pixmap::new(look.side as u32, (look.side + strip(route, ui)) as u32)?;
-    compose(world, &sheet, &mask, at, heading, camera, client, route, out.data_mut());
+    compose(world, &sheet, &look, &mask, at, heading, camera, client, route, out.data_mut());
     Some(out)
 }
 
@@ -417,13 +489,12 @@ fn strip(route: &Shown, ui: f64) -> usize {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn compose(world: &World, sheet: &Sheet, mask: &[u8], at: P2, heading: Option<f64>, camera: Option<f64>, client: (i32, i32, i32, i32), route: &Shown, out: &mut [u8]) {
-    let side = sheet.look.side;
+fn compose(world: &World, sheet: &Sheet, look: &Look, mask: &[u8], at: P2, heading: Option<f64>, camera: Option<f64>, client: (i32, i32, i32, i32), route: &Shown, out: &mut [u8]) {
+    let side = look.side;
     let (out, under) = out.split_at_mut(side * side * 4);
     under.fill(0);
-    let look = &sheet.look;
     let turn = if look.settings.turn { camera.or(heading).unwrap_or(0.0) } else { 0.0 };
-    frame(sheet, mask, at, turn, out);
+    frame(sheet, look, mask, at, turn, out);
     let side = look.side as u32;
     if look.settings.turn {
         // turning: the pins stay upright, so they are drawn on the frame, then cut to the shape
@@ -581,7 +652,7 @@ struct Hand {
 impl Hand {
     /// `spot`: where the map is now and its side, when it shows. What changed is in `s` at once and in the file once the
     /// hand rests.
-    fn step(&mut self, win: &Layered, s: &mut Settings, client: (i32, i32, i32, i32), spot: Option<(i32, i32, i32)>, locked: bool, save: &dyn Fn(&Settings)) {
+    fn step(&mut self, win: &Layered, events: &[(usize, Mouse, i32, i32)], s: &mut Settings, client: (i32, i32, i32, i32), spot: Option<(i32, i32, i32)>, locked: bool, save: &dyn Fn(&Settings)) {
         let reach = spot.is_some_and(|(x, y, side)| cursor().is_some_and(|(cx, cy)| (x..x + side).contains(&cx) && (y..y + side).contains(&cy)));
         // locked (settings): the mouse always goes through to the game
         let through = locked || self.held.is_none() && !reach;
@@ -592,7 +663,7 @@ impl Hand {
             win.click_through(through);
             self.through = Some(through);
         }
-        for (hwnd, what, x, y) in layered::take_events() {
+        for &(hwnd, what, x, y) in events {
             let (true, Some((sx, sy, side))) = (hwnd == win.hwnd, spot) else { continue };
             match what {
                 _ if locked => {}
@@ -622,7 +693,9 @@ impl Hand {
                             *v = (at / (f64::from(all - side) - grown).max(1.0) * 100.0).clamp(0.0, 100.0);
                         }
                     } else {
-                        s.zoom = (s.zoom * if up { 1.15 } else { 1.0 / 1.15 }).clamp(0.3, 4.0);
+                        // to the hundredth the file keeps (settings::keep_hand): read back from it, the zoom is the same, and
+                        // the map doesn't shift a hair a moment after the wheel stopped
+                        s.zoom = ((s.zoom * if up { 1.15 } else { 1.0 / 1.15 }).clamp(0.3, 4.0) * 100.0).round() / 100.0;
                     }
                     self.changed = Some(Instant::now());
                 }
@@ -637,20 +710,33 @@ impl Hand {
 }
 
 /// The pin drawn under a spot of the map (pixels from its corner), of those the player can mark: one-time finds and what
-/// comes back, not where an Aniimo lives.
+/// comes back, not where an Aniimo lives. A Journal page drawn as a mark on another pin is found at that mark.
 fn pin_under(world: &World, look: &Look, way: &Shown, at: P2, turn: f64, (sx, sy): P2) -> Option<usize> {
     let c = look.side as f64 / 2.0;
     let (sin, cos) = turn.to_radians().sin_cos();
     let chosen = look.settings.kinds();
+    let shows = |i: usize| !way.hidden.contains(&i) && (look.settings.shows(&world.pins[i]) || chosen.contains(&world.kinds[world.pins[i].kind].id));
+    let on = pages_on(world, shows);
+    let drawn = |p: &Pin| {
+        let (x, y) = ((f64::from(p.x) - at.0) * look.scale, (f64::from(p.y) - at.1) * look.scale);
+        (c + x * cos + y * sin, c - x * sin + y * cos)
+    };
     world.pins.iter().enumerate()
-        .filter(|(i, p)| !way.hidden.contains(i) && (p.check.is_some() || p.respawn.is_some()) && (look.settings.layer(&p.layer) || chosen.contains(&world.kinds[p.kind].id)))
-        .map(|(i, p)| {
-            let (x, y) = ((f64::from(p.x) - at.0) * look.scale, (f64::from(p.y) - at.1) * look.scale);
-            (i, (c + x * cos + y * sin - sx).hypot(c - x * sin + y * cos - sy))
+        .filter(|(i, p)| shows(*i) && (p.check.is_some() || p.respawn.is_some()))
+        .map(|(i, p)| match on.iter().find(|(page, _)| *page == i) {
+            Some(&(_, pin)) => {
+                let (x, y) = drawn(&world.pins[pin]);
+                let ((mx, my), wide) = page_mark(x, y, look.pin / 2.0);
+                (i, (mx - sx).hypot(my - sy), wide * 0.7)
+            }
+            None => {
+                let (x, y) = drawn(p);
+                (i, (x - sx).hypot(y - sy), look.pin * 0.7)
+            }
         })
-        .filter(|(_, d)| *d <= look.pin * 0.7)
+        .filter(|(_, d, reach)| d <= reach)
         .min_by(|a, b| a.1.total_cmp(&b.1))
-        .map(|(i, _)| i)
+        .map(|(i, _, _)| i)
 }
 
 
@@ -713,6 +799,8 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
     let mut hand = Hand::default();
     let mut placing = false;
     let mut excluded = None;
+    // aLogs was seen copying the screen
+    let mut copied = false;
     let mut glide = Glide::default();
     let mut sheet: Option<Sheet> = None;
     let mut making: Option<JoinHandle<Sheet>> = None;
@@ -724,10 +812,19 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
     let mut next = last;
     let mut spot = (0, 0);
     let mut was = Shown::default();
+    // the size and zoom of the frame last shown; since when another is asked for whose sharp sheet is not there yet
+    let mut drew: Option<(usize, f64)> = None;
+    let mut turned: Option<Instant> = None;
     let mut popup: Option<Popup> = None;
     let (mut since, mut frames, mut spent) = (last, 0u32, Duration::ZERO);
+    let mut over = Over::default();
+    let (mut turns, mut did) = (crate::cost::Turns::default(), "drawing: nothing shown");
+    let mut surface = crate::surface::Surface::new();
     while !sh.quit.load(Ordering::Relaxed) {
+        turns.turn(did);
+        did = "drawing: nothing shown";
         layered::pump();
+        let events = layered::take_events();
         let now = Instant::now();
         let dt = now.duration_since(last).as_secs_f64().min(0.1);
         last = now;
@@ -742,15 +839,32 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
             let mut s = settings.lock().unwrap();
             let side = (s.size * ui_scale(client.2.max(1) as usize, client.3.max(1) as usize)).round() as i32;
             let locked = s.locked && !unlocked;
-            hand.step(&win, &mut s, client, (!parked).then_some((spot.0, spot.1, side)), locked, &save);
+            hand.step(&win, &events, &mut s, client, (!parked).then_some((spot.0, spot.1, side)), locked, &save);
         }
         let s = settings.lock().unwrap().clone();
         let seen = sh.seen.lock().unwrap().clone();
-        // the copy of the screen other readers use must not have this map in it; a window's own picture never does
-        let hide = !s.recordable || seen.screen_copy || alogs_sanctum::shared_capture::clean_now();
+        // The copy of the screen other readers use must not have this map in it; a window's own picture never does.
+        // aLogs lists no place for this window that readers could cover (shared-capture.md: the meter, Sanctum Helper
+        // and the app's button only), so it stays out itself. That aLogs copies the screen is known from the first
+        // such picture read, a frame or two after it began: once it did, the map stays out for as long as the plug-in
+        // runs, so that no later change back and forth (Windows 10: every time the game comes to the front) leaves it
+        // in a copy for those frames.
+        copied |= seen.screen_copy;
+        let hide = !s.recordable || copied || alogs_sanctum::shared_capture::clean_now();
         if excluded != Some(hide) {
             win.hide_from_capture(hide);
             excluded = Some(hide);
+            crate::proof::line(match (hide, s.recordable, copied) {
+                (false, ..) => "the map is in screenshots and recordings",
+                (true, false, _) => "the map is out of screenshots and recordings: its setting is off",
+                (true, true, true) => "the map is out of screenshots and recordings: aLogs copies the screen to read the game",
+                (true, true, false) => "the map is out of screenshots and recordings for a moment: the meter takes a proof",
+            });
+        }
+        // the pins over the game's own full map, in a window of their own
+        {
+            let way = route.lock().unwrap().clone();
+            over.step(&sh, &s, &way, window, hide, &events);
         }
         let mut moved = glide.step(&seen, now, dt);
         let (Some(client), Some(world), Some(at), true) = (seen.client, &seen.world, glide.at, s.show) else {
@@ -779,6 +893,7 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
             if !parked {
                 win.park();
                 parked = true;
+                crate::proof::line(&format!("the map is taken off: {}", if !s.show { "switched off" } else if seen.client.is_none() { "the game is not in front" } else if seen.world.is_none() { "no world's map yet" } else { "no place" }));
             }
             // hidden for a while: the big pictures go
             if making.as_ref().is_some_and(JoinHandle::is_finished) {
@@ -798,12 +913,25 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
             moved = true;
         }
         let look = Look::new(&s, world, client, way.version, way.marks_version);
+        // a sheet made for a look that has changed since (the wheel went on) is still nearer to it than the one before
         if let Some(h) = making.take_if(|h| h.is_finished())
             && let Ok(made) = h.join()
-            && made.look == look
+            && made.look.scene == look.scene
+            && (made.look == look || !sheet.as_ref().is_some_and(|h| h.holds(&look, at)))
         {
             sheet = Some(made);
             moved = true;
+        }
+        // the wheel turned (closer, further, bigger, smaller): shown in this frame, from the sheet there is
+        if drew != Some((look.side, look.scale)) {
+            moved = true;
+            if drew.is_some() {
+                turned.get_or_insert(now);
+            }
+        }
+        if let Some(since) = turned.filter(|_| sheet.as_ref().is_some_and(|h| h.holds(&look, at))) {
+            turned = None;
+            crate::proof::line(&format!("the map's zoom or size changed (zoom {:.2}, {} px): shown in the same frame, sharp {} ms later", s.zoom, look.side, since.elapsed().as_millis()));
         }
         if !sheet.as_ref().is_some_and(|h| h.holds(&look, at)) && making.is_none() {
             let (world, look) = (world.clone(), look.clone());
@@ -813,11 +941,12 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
             let (hidden, done, marks) = (way.hidden.clone(), way.done.clone(), way.marks.clone());
             making = Some(std::thread::spawn(move || {
                 below_normal();
-                Sheet::make(&world, look, to, &hidden, &done, &marks)
+                crate::cost::spent("map sheet", || Sheet::make(&world, look, to, &hidden, &done, &marks))
             }));
         }
-        // the old sheet serves until the new one is there, unless it is for another look or too far behind
-        let usable = sheet.as_ref().filter(|h| h.look.scene == look.scene && h.look.side == look.side && h.look.scale == look.scale && h.off(at) < look.side as f64 * 0.8);
+        // the old sheet serves until the new one is there, at this look's zoom and size (`frame`), unless it is of another
+        // world or the player is no longer on it
+        let usable = sheet.as_ref().filter(|h| h.look.scene == look.scene && h.off(at) < h.side as f64 / 2.0);
         if let Some(h) = usable {
             let circle = s.shape != "square";
             if (mask.0, mask.1) != (look.side, circle) {
@@ -859,13 +988,20 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
             if moved || parked || spot != (x, y) {
                 let t0 = Instant::now();
                 out.resize(look.side * high * 4, 0);
-                compose(world, h, &mask.2, at, glide.heading, glide.camera, client, &way, &mut out);
+                compose(world, h, &look, &mask.2, at, glide.heading, glide.camera, client, &way, &mut out);
                 if let (Some(m), Some(mut to)) = (&popup, PixmapMut::from_bytes(&mut out, look.side as u32, high as u32)) {
                     m.draw(&mut to, ui as f32);
                 }
-                win.show_premultiplied(&out, look.side as i32, high as i32, x, y);
-                (spot, parked) = ((x, y), false);
+                // through one kept bitmap (surface.rs), not a new one a frame
+                surface.show(win.hwnd, &out, look.side as i32, high as i32, x, y);
+                if parked {
+                    crate::proof::line(&format!("the map is shown: {} at zoom {:.2}, {} px, at {x},{y} of the screen", world.region.name, s.zoom, look.side));
+                }
+                (spot, parked, drew) = ((x, y), false, Some((look.side, look.scale)));
                 (frames, spent) = (frames + 1, spent + t0.elapsed());
+                did = "drawing: a frame";
+            } else {
+                did = "drawing: nothing moved";
             }
             let a = (s.opacity * 255.0) as i32;
             if a != alpha {
@@ -878,6 +1014,179 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
         std::thread::sleep(next.saturating_duration_since(Instant::now()).min(each));
     }
     win.park();
+    if let Some(w) = &over.win {
+        w.park();
+    }
+}
+
+/// Our pins over the game's own full map (fullmap.rs): a window of their own over the part of the game's picture they
+/// are in (redrawn only when the view or the pins change), and their right-click menu.
+#[derive(Default)]
+struct Over {
+    win: Option<Layered>,
+    excluded: Option<bool>,
+    /// What is drawn now: the view, the route's and marks' versions, the settings, where the window is.
+    drawn: Option<(crate::fullmap::View, u64, u64, Settings, (i32, i32, i32, i32), bool)>,
+    parked: bool,
+    out: Vec<u8>,
+    /// The menu open: it, and where on the screen the game's picture's corner was.
+    popup: Option<Popup>,
+    right: bool,
+    left: bool,
+    through: Option<bool>,
+}
+
+/// The pins drawn over the full map: where on the game's picture (px), those of its world shown with these settings,
+/// none under the game's interface.
+fn over_pins(world: &World, look: &Look, hidden: &HashSet<usize>, view: crate::fullmap::View, size: (usize, usize)) -> Vec<(usize, f64, f64)> {
+    let chosen: Vec<bool> = world.kinds.iter().map(|k| look.settings.kinds().contains(&k.id)).collect();
+    let r = look.pin / 2.0;
+    world.pins.iter().enumerate().filter(|(i, p)| !hidden.contains(i) && (look.settings.layer(&p.layer) || chosen[p.kind])).filter_map(|(i, p)| {
+        let (x, y) = view.to_screen((f64::from(p.x), f64::from(p.y)));
+        let inside = x >= r && y >= r && x <= size.0 as f64 - r && y <= size.1 as f64 - r;
+        (inside && !crate::fullmap::covered((x, y), size)).then_some((i, x, y))
+    }).collect()
+}
+
+impl Over {
+    fn park(&mut self) {
+        if !self.parked
+            && let Some(w) = &self.win
+        {
+            w.park();
+        }
+        (self.parked, self.drawn, self.popup) = (true, None, None);
+    }
+
+    fn step(&mut self, sh: &Shared, s: &Settings, way: &Shown, window: Option<(i32, i32, i32, i32)>, hide: bool, events: &[(usize, Mouse, i32, i32)]) {
+        let full = sh.full.lock().unwrap().clone();
+        // shown while the follower keeps finding the view: a picture at most this old
+        let (Some(f), Some(client), true) = (full.filter(|f| f.taken.elapsed() < Duration::from_millis(700)), window, s.show && s.full_map) else {
+            self.park();
+            return;
+        };
+        if self.win.is_none() {
+            self.win = Layered::new();
+            if let Some(w) = &self.win {
+                w.click_through(true);
+            }
+        }
+        let Some(win) = &self.win else { return };
+        if self.excluded != Some(hide) {
+            win.hide_from_capture(hide);
+            self.excluded = Some(hide);
+        }
+        let world = &f.world;
+        // the route's done and hidden pins when they are this world's
+        let (none, no_marks) = (Arc::new(HashSet::new()), Arc::new(vec![]));
+        let ours = way.map == world.region.id;
+        let (hidden, done, marks) = if ours { (&way.hidden, &way.done, &way.marks) } else { (&none, &none, &no_marks) };
+        let look = Look::new(s, world, client, if ours { way.version } else { 0 }, if ours { way.marks_version } else { 0 });
+        let ui = ui_scale(client.2.max(1) as usize, client.3.max(1) as usize);
+        let drawn = over_pins(world, &look, hidden, f.view, f.size);
+        // the menu: a right-click on a pin opens it (the mouse goes on to the game too), a click on it chooses, a click
+        // anywhere else closes it
+        let mouse = cursor().map(|(x, y)| (x - client.0, y - client.1));
+        let (right, left) = (button(0x02), button(0x01));
+        let mut changed = false;
+        if right && !self.right && s.menu
+            && let Some((mx, my)) = mouse
+        {
+            let at = drawn.iter().filter(|(i, _, _)| world.pins[*i].check.is_some() || world.pins[*i].respawn.is_some())
+                .map(|&(i, x, y)| (i, (x - f64::from(mx)).hypot(y - f64::from(my))))
+                .filter(|(_, d)| *d <= look.pin * 0.7)
+                .min_by(|a, b| a.1.total_cmp(&b.1));
+            self.popup = at.map(|(i, _)| {
+                let p = &world.pins[i];
+                let is_done = done.contains(&i);
+                let what = if p.layer == "teleports" || p.layer == "misc" { "completed" } else { "collected" };
+                let name = &world.kinds[p.kind].name;
+                let words = if is_done { format!("{name}: mark as not {what}") } else { format!("{name}: mark as {what}") };
+                Popup::within(world.region.id, p.key.clone(), !is_done, words, (mx, my), (client.2 as usize, client.3 as usize), ui)
+            });
+            changed = true;
+        }
+        let on_popup = |m: &Popup| mouse.is_some_and(|(x, y)| (m.rect.0..m.rect.0 + m.rect.2).contains(&x) && (m.rect.1..m.rect.1 + m.rect.3).contains(&y));
+        for &(hwnd, what, _, _) in events {
+            if hwnd == win.hwnd && what == Mouse::Down
+                && let Some(m) = self.popup.take()
+            {
+                if on_popup(&m) {
+                    sh.marking.lock().unwrap().push((m.map, m.key, m.on));
+                }
+                changed = true;
+                front(sh.game.load(Ordering::Relaxed));
+            }
+        }
+        // a click on the game (not on the menu) closes it; so does time
+        if left && !self.left && self.popup.as_ref().is_some_and(|m| !on_popup(m)) || self.popup.as_ref().is_some_and(|m| m.since.elapsed() > Duration::from_secs(8) || m.map != world.region.id) {
+            self.popup = None;
+            changed = true;
+        }
+        (self.right, self.left) = (right, left);
+        let through = !self.popup.as_ref().is_some_and(on_popup);
+        if self.through != Some(through) {
+            win.click_through(through);
+            self.through = Some(through);
+        }
+        // the part of the game's picture with pins (and the menu) on it
+        let r = look.pin * 0.8;
+        let mut part = drawn.iter().fold(None::<(f64, f64, f64, f64)>, |b, &(_, x, y)| {
+            Some(b.map_or((x - r, y - r, x + r, y + r), |b| (b.0.min(x - r), b.1.min(y - r), b.2.max(x + r), b.3.max(y + r))))
+        });
+        if let Some(m) = &self.popup {
+            let (x0, y0, x1, y1) = (f64::from(m.rect.0) - 4.0, f64::from(m.rect.1) - 4.0, f64::from(m.rect.0 + m.rect.2) + 4.0, f64::from(m.rect.1 + m.rect.3) + 4.0);
+            part = Some(part.map_or((x0, y0, x1, y1), |b| (b.0.min(x0), b.1.min(y0), b.2.max(x1), b.3.max(y1))));
+        }
+        let Some((x0, y0, x1, y1)) = part else {
+            self.park();
+            return;
+        };
+        let (x0, y0) = (x0.floor().max(0.0) as i32, y0.floor().max(0.0) as i32);
+        let (w, h) = ((x1.ceil() as i32).min(client.2) - x0, (y1.ceil() as i32).min(client.3) - y0);
+        if w <= 0 || h <= 0 {
+            self.park();
+            return;
+        }
+        let now = (f.view, look.route, look.marks, s.clone(), (x0, y0, w, h), self.popup.is_some());
+        if !changed && !self.parked && self.drawn.as_ref() == Some(&now) {
+            return;
+        }
+        self.out.clear();
+        self.out.resize(w as usize * h as usize * 4, 0);
+        if let Some(mut to) = PixmapMut::from_bytes(&mut self.out, w as u32, h as u32) {
+            let keep: HashSet<usize> = drawn.iter().map(|d| d.0).collect();
+            let not_drawn: HashSet<usize> = (0..world.pins.len()).filter(|i| !keep.contains(i)).collect();
+            let view = f.view;
+            pins(&mut to, world, &look, &not_drawn, done, marks, |x, y| {
+                let (sx, sy) = view.to_screen((x, y));
+                (sx - f64::from(x0), sy - f64::from(y0))
+            });
+            if let Some(m) = &self.popup {
+                let moved = Popup { rect: (m.rect.0 - x0, m.rect.1 - y0, m.rect.2, m.rect.3), map: m.map, key: m.key.clone(), on: m.on, words: m.words.clone(), since: m.since };
+                moved.draw(&mut to, ui as f32);
+            }
+        }
+        win.show_premultiplied(&self.out, w, h, client.0 + x0, client.1 + y0);
+        if self.parked {
+            win.set_alpha(255);
+        }
+        self.parked = false;
+        self.drawn = Some(now);
+    }
+}
+
+/// A mouse button held down now (Windows' virtual key: 1 left, 2 right).
+fn button(key: i32) -> bool {
+    #[cfg(windows)]
+    unsafe {
+        return windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(key) < 0;
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = key;
+        false
+    }
 }
 
 #[cfg(test)]
@@ -923,21 +1232,160 @@ mod tests {
         Sheet { look: Look { scene: 1, side: 100, scale: 2.0, pin: 10.0, settings, route: 0, marks: 0 }, centre: (500.0, 500.0), side, data }
     }
 
+    /// The art around a place as it was made up to 0.5.6, place by place: what `art_into` must equal.
+    fn art_place_by_place(art: &Mat, centre: P2, scale: f64, side: usize, out: &mut [u8]) {
+        let n = if scale < 0.75 { (1.0 / scale).ceil().min(4.0) as usize } else { 1 };
+        for (y, row) in out.chunks_exact_mut(side * 4).enumerate() {
+            for (x, p) in row.chunks_exact_mut(4).enumerate() {
+                let mut sum = [0u32; 3];
+                for j in 0..n {
+                    for i in 0..n {
+                        let f = |v: usize, k: usize| v as f64 + (k as f64 + 0.5) / n as f64 - side as f64 / 2.0;
+                        let c = sample(art, centre.0 + f(x, i) / scale - 0.5, centre.1 + f(y, j) / scale - 0.5);
+                        for (s, v) in sum.iter_mut().zip(c) {
+                            *s += v;
+                        }
+                    }
+                }
+                let d = (n * n) as u32 * 256;
+                p.copy_from_slice(&[(sum[2] / d) as u8, (sum[1] / d) as u8, (sum[0] / d) as u8, 255]);
+            }
+        }
+    }
+
+    /// Between four pixels of the art, x 256.
+    fn sample(m: &Mat, x: f64, y: f64) -> [u32; 3] {
+        const GROUND: [u32; 3] = [super::GROUND * 256; 3];
+        let (x0, y0) = (x.floor(), y.floor());
+        if x0 < 0.0 || y0 < 0.0 || x0 as usize + 1 >= m.w || y0 as usize + 1 >= m.h {
+            return GROUND;
+        }
+        let (fx, fy) = (((x - x0) * 16.0) as u32, ((y - y0) * 16.0) as u32);
+        let at = (y0 as usize * m.w + x0 as usize) * 3;
+        let below = at + m.w * 3;
+        std::array::from_fn(|c| {
+            let v = |i: usize| u32::from(m.data[i + c]);
+            (v(at) * (16 - fx) + v(at + 3) * fx) * (16 - fy) + (v(below) * (16 - fx) + v(below + 3) * fx) * fy
+        })
+    }
+
+    #[test]
+    fn the_art_mixed_row_by_row_is_the_art_mixed_place_by_place() {
+        // art with no pattern to it, so a place taken from the wrong pixel shows
+        let (w, h) = (97, 61);
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let data = (0..w * h * 3).map(|_| { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; (seed >> 24) as u8 }).collect();
+        let art = Mat { w, h, c: 3, data };
+        // every way of shrinking (1 to 4 places a side), kept as it is and enlarged; in the art, over each edge, and off it
+        for scale in [0.2, 0.26, 0.3, 0.4, 0.53, 0.67, 0.74, 0.75, 1.0, 1.33, 2.7, 5.3] {
+            for centre in [(48.3, 30.9), (0.0, 0.0), (96.6, 60.2), (-40.0, 20.0), (50.0, 400.0), (13.37, 58.01)] {
+                for side in [1, 2, 37, 120] {
+                    let (mut a, mut b) = (vec![0u8; side * side * 4], vec![7u8; side * side * 4]);
+                    art_place_by_place(&art, centre, scale, side, &mut a);
+                    art_into(&art, centre, scale, side, &mut b);
+                    assert!(a == b, "scale {scale} around {centre:?}, {side} px");
+                }
+            }
+        }
+    }
+
     #[test]
     fn a_frame_is_the_sheet_around_the_player() {
         let mut out = vec![0; 100 * 100 * 4];
         let mask = shape(100, true);
         let mid = |out: &[u8], x: usize, y: usize| (out[(y * 100 + x) * 4], out[(y * 100 + x) * 4 + 1], out[(y * 100 + x) * 4 + 3]);
-        frame(&sheet(false), &mask, (500.0, 500.0), 0.0, &mut out);
+        let (north, turning) = (sheet(false), sheet(true));
+        frame(&north, &north.look, &mask, (500.0, 500.0), 0.0, &mut out);
         assert_eq!(mid(&out, 50, 50), (100, 100, 255));
         assert_eq!(mid(&out, 0, 0).2, 0, "outside the circle");
         // five map pixels east are ten on the screen
-        frame(&sheet(false), &mask, (505.0, 500.0), 0.0, &mut out);
+        frame(&north, &north.look, &mask, (505.0, 500.0), 0.0, &mut out);
         assert_eq!(mid(&out, 50, 50), (110, 100, 255));
         // looking east: east is up, so what is above the player has the larger x
-        frame(&sheet(true), &mask, (500.0, 500.0), 90.0, &mut out);
+        frame(&turning, &turning.look, &mask, (500.0, 500.0), 90.0, &mut out);
         let (x, y, _) = mid(&out, 50, 20);
         assert!((129..=131).contains(&x) && (99..=101).contains(&y), "{x} {y}");
+    }
+
+    #[test]
+    fn a_turn_of_the_wheel_shows_at_once_from_the_sheet_there_is() {
+        // the sheet was made at 2 screen pixels a map pixel, 100 across; its red is its x and its green its y
+        let made = sheet(false);
+        let px = |out: &[u8], side: usize, x: usize, y: usize| (i32::from(out[(y * side + x) * 4]), i32::from(out[(y * side + x) * 4 + 1]), out[(y * side + x) * 4 + 3]);
+        let near = |got: (i32, i32, u8), want: (i32, i32)| (got.0 - want.0).abs() <= 1 && (got.1 - want.1).abs() <= 1 && got.2 == 255;
+        let show = |scale: f64, side: usize, at: P2| {
+            let look = Look { scale, side, ..made.look.clone() };
+            let mut out = vec![0; side * side * 4];
+            frame(&made, &look, &shape(side, false), at, 0.0, &mut out);
+            out
+        };
+        // closer (4 a map pixel): the player still in the middle, and 20 screen pixels east now 5 map pixels, 10 of the sheet
+        let out = show(4.0, 100, (500.0, 500.0));
+        assert!(near(px(&out, 100, 50, 50), (100, 100)) && near(px(&out, 100, 70, 50), (110, 100)) && near(px(&out, 100, 50, 30), (100, 90)), "{:?} {:?}", px(&out, 100, 50, 50), px(&out, 100, 70, 50));
+        // further (1 a map pixel): 20 screen pixels east are 20 map pixels, 40 of the sheet
+        let out = show(1.0, 100, (500.0, 500.0));
+        assert!(near(px(&out, 100, 50, 50), (100, 100)) && near(px(&out, 100, 70, 50), (140, 100)), "{:?}", px(&out, 100, 70, 50));
+        // further than the sheet reaches (60 map pixels east of the player; it has 50): the ground, not the sheet's edge
+        let out = show(0.5, 100, (500.0, 500.0));
+        assert!(near(px(&out, 100, 60, 50), (141, 101)), "{:?}", px(&out, 100, 60, 50));
+        assert_eq!(px(&out, 100, 80, 50), (20, 20, 255));
+        // bigger (150 across) at the same zoom: the middle the same, and what the sheet has around it
+        let out = show(2.0, 150, (500.0, 500.0));
+        assert!(near(px(&out, 150, 75, 75), (100, 100)) && near(px(&out, 150, 95, 75), (120, 100)) && near(px(&out, 150, 5, 75), (30, 100)), "{:?}", px(&out, 150, 5, 75));
+        // the player walked on meanwhile: the place under them is the one shown
+        let out = show(4.0, 100, (510.0, 495.0));
+        assert!(near(px(&out, 100, 50, 50), (120, 90)), "{:?}", px(&out, 100, 50, 50));
+        // and the frame of the look it was made for is the one the fast way gives, to the last bit
+        let (mut fast, mut slow) = (vec![0; 100 * 100 * 4], vec![0; 100 * 100 * 4]);
+        let mask = shape(100, false);
+        straight(&made, &mask, 37.3, 61.8, &mut fast);
+        frame(&made, &made.look, &mask, (500.0 + (37.3 + 50.0 - 100.0) / 2.0, 500.0 + (61.8 + 50.0 - 100.0) / 2.0), 0.0, &mut slow);
+        assert!(fast == slow);
+    }
+
+    /// A world with a Lumin Amber at (40, 40) and (100, 40), a Journal page at the first one's very place and one 5 map
+    /// pixels west of the second; the Ambers' icon red, the pages' purple.
+    fn pages() -> World {
+        use crate::world::{Kind, Pin};
+        let pin = |x: f32, layer: &str, icon: usize, key: &str| Pin { x, y: 40.0, layer: layer.into(), icon, kind: icon, key: key.into(), respawn: Some(crate::world::NEVER), check: None, height: None, badge: None };
+        let kind = |layer: &str, name: &str| Kind { id: format!("{layer}|{name}"), name: name.into(), layer: layer.into() };
+        let pins = vec![pin(40.0, "ambers", 0, "a@1"), pin(100.0, "ambers", 0, "a@2"), pin(40.0, "misc", 1, "journal@1@3000_1"), pin(95.0, "misc", 1, "journal@2@3000_2")];
+        let mut world = World::of(&crate::world::REGIONS[0], pins, vec![kind("ambers", "Lumin Amber"), kind("misc", "Journal: Curio")]);
+        world.icons = [(255, 0, 0), (150, 80, 200)].into_iter().map(|(r, g, b)| {
+            let mut p = Pixmap::new(16, 16)?;
+            p.fill(Color::from_rgba8(r, g, b, 255));
+            Some(p)
+        }).collect();
+        world
+    }
+
+    #[test]
+    fn a_journal_page_never_covers_what_the_games_map_pins() {
+        let world = pages();
+        assert_eq!(world.beside, vec![(2, vec![0])], "only the page at a pin's very place is its mark");
+        let draw = |settings: Settings, done: &[usize]| {
+            let look = Look { scene: 3000, side: 140, scale: 1.0, pin: 16.0, settings, route: 0, marks: 0 };
+            let mut to = Pixmap::new(140, 80).unwrap();
+            pins(&mut to.as_mut(), &world, &look, &HashSet::new(), &done.iter().copied().collect(), &[], |x, y| (x, y));
+            to
+        };
+        let at = |p: &Pixmap, x: u32, y: u32| { let c = p.pixel(x, y).unwrap(); (c.red(), c.green(), c.blue(), c.alpha()) };
+        let (amber, page) = ((255, 0, 0, 255), (150, 80, 200, 255));
+        let shown = draw(Settings::default(), &[]);
+        // the Amber with a page at its place: the Amber itself, whole but for the page's mark on its upper left
+        assert_eq!((at(&shown, 40, 40), at(&shown, 46, 46), at(&shown, 46, 34), at(&shown, 34, 46)), (amber, amber, amber, amber));
+        assert_eq!(at(&shown, 35, 35), page);
+        // the Amber with a page 5 pixels west: over the page, which shows beside it
+        assert_eq!((at(&shown, 100, 40), at(&shown, 93, 40), at(&shown, 89, 40)), (amber, amber, page));
+        // found and kept on the map: the mark pale
+        assert!(at(&draw(Settings::default(), &[2]), 35, 35) != page);
+        // the Lumin layer off: the page at the Amber's place is a pin of its own again, where it is
+        let alone = draw(Settings { lumin: false, ..Settings::default() }, &[]);
+        assert_eq!((at(&alone, 40, 40), at(&alone, 46, 46), at(&alone, 105, 40).3), (page, page, 0));
+        // a right-click finds each where it is drawn: the mark at the mark, the Amber on the rest of it
+        let look = Look { scene: 3000, side: 140, scale: 1.0, pin: 16.0, settings: Settings::default(), route: 0, marks: 0 };
+        let under = |x: f64, y: f64| pin_under(&world, &look, &Shown::default(), (70.0, 70.0), 0.0, (x, y));
+        assert_eq!((under(35.0, 35.0), under(41.0, 41.0), under(46.0, 44.0), under(100.0, 40.0), under(90.0, 40.0), under(70.0, 70.0)), (Some(2), Some(0), Some(0), Some(1), Some(3), None));
     }
 
     #[test]
@@ -986,9 +1434,53 @@ mod tests {
             let mut buf = vec![0; look.side * (look.side + strip(&route, 2.0)) * 4];
             let t = Instant::now();
             for n in 0..100 {
-                compose(&world, &sheet, &mask, (at.0 + f64::from(n) * 0.3, at.1), Some(60.0), Some(35.0), client, &route, &mut buf);
+                compose(&world, &sheet, &look, &mask, (at.0 + f64::from(n) * 0.3, at.1), Some(60.0), Some(35.0), client, &route, &mut buf);
             }
             println!("{} {} px: a frame {:.2} ms, a sheet {} ms, {} pins", world.region.name, look.side, t.elapsed().as_secs_f64() * 10.0, made.as_millis(), world.pins.len());
+        }
+    }
+
+    /// By hand: the map as a new install shows it on a 1440p screen around places of Breezy Plains' art, and closer
+    /// (`OW_DATA`; `OW_AT`: "x,y;x,y"; `OW_OUT`: a folder).
+    #[test]
+    #[ignore]
+    fn around() {
+        let data = std::path::PathBuf::from(std::env::var("OW_DATA").unwrap());
+        let out = std::path::PathBuf::from(std::env::var("OW_OUT").unwrap());
+        let world = crate::world::load(&data, &crate::world::REGIONS[0], &|_| {}).unwrap();
+        println!("pages at another pin's place: {:?}", world.beside.iter().map(|(p, there)| (world.pins[*p].key.clone(), there.iter().map(|j| world.kinds[world.pins[*j].kind].name.clone()).collect::<Vec<_>>())).collect::<Vec<_>>());
+        for (n, at) in std::env::var("OW_AT").unwrap().split(';').enumerate() {
+            let (x, y) = at.split_once(',').unwrap();
+            let at = (x.parse().unwrap(), y.parse().unwrap());
+            for (name, zoom) in [("far", 0.5), ("close", 1.6)] {
+                let p = picture(&world, &Settings { zoom, ..Settings::default() }, (0, 0, 2560, 1440), at, Some(0.0), None, &Shown::default()).unwrap();
+                p.save_png(out.join(format!("around-{n}-{name}.png"))).unwrap();
+            }
+        }
+    }
+
+    /// By hand: what a turn of the wheel costs before the map shows it, at each step from far to close, on a 1440p
+    /// screen (`OW_DATA`; `OW_AT`: "x,y" on Breezy Plains' art, its middle if not given).
+    #[test]
+    #[ignore]
+    fn zoom_cost() {
+        let data = std::path::PathBuf::from(std::env::var("OW_DATA").unwrap());
+        let world = crate::world::load(&data, &crate::world::REGIONS[0], &|_| {}).unwrap();
+        let at = std::env::var("OW_AT").ok().and_then(|v| v.split_once(',').map(|(x, y)| (x.parse().unwrap(), y.parse().unwrap()))).unwrap_or((world.art.w as f64 / 2.0, world.art.h as f64 / 2.0));
+        let client = (0, 0, 2560, 1440);
+        let route = Shown::default();
+        for (name, settings) in [("as installed", Settings::default()), ("every layer", Settings { items: true, aniimo: true, ..Settings::default() }), ("turning", Settings { turn: true, ..Settings::default() })] {
+            let mut zoom = 0.3;
+            let mut line = String::new();
+            while zoom <= 4.0 {
+                let s = Settings { zoom, ..settings.clone() };
+                let look = Look::new(&s, &world, client, 0, 0);
+                let t = Instant::now();
+                let sheet = Sheet::make(&world, look, at, &route.hidden, &route.done, &route.marks);
+                line += &format!(" {zoom:.2}:{:.0}ms/{}px", t.elapsed().as_secs_f64() * 1000.0, sheet.side);
+                zoom *= 1.15;
+            }
+            println!("{name}:{line}");
         }
     }
 
@@ -1024,12 +1516,17 @@ struct Popup {
 impl Popup {
     /// Beside the spot right-clicked (`at`, from the map's corner), inside a map `side` across.
     fn new(map: &'static str, key: String, on: bool, words: String, at: (i32, i32), side: usize, ui: f64) -> Popup {
+        Popup::within(map, key, on, words, at, (side, side), ui)
+    }
+
+    /// The same inside an area `room` wide and high.
+    fn within(map: &'static str, key: String, on: bool, words: String, at: (i32, i32), room: (usize, usize), ui: f64) -> Popup {
         let size = 14.0 * ui;
         let (wide, _) = text::measure(&words, size);
-        let (w, h) = ((wide + 20.0 * ui).min(side as f64 - 8.0) as i32, (28.0 * ui) as i32);
-        let side = side as i32;
-        let x = (at.0 + (10.0 * ui) as i32).min(side - w - 4).max(4);
-        let y = (at.1 - h / 2).clamp(4, (side - h - 4).max(4));
+        let (w, h) = ((wide + 20.0 * ui).min(room.0 as f64 - 8.0) as i32, (28.0 * ui) as i32);
+        let (rw, rh) = (room.0 as i32, room.1 as i32);
+        let x = (at.0 + (10.0 * ui) as i32).min(rw - w - 4).max(4);
+        let y = (at.1 - h / 2).clamp(4, (rh - h - 4).max(4));
         Popup { map, key, on, words, rect: (x, y, w, h), since: Instant::now() }
     }
 
@@ -1059,6 +1556,77 @@ impl Popup {
         let Some((words, _, high)) = text::label_path(&self.words, size, false) else { return };
         let t = Transform::from_translate(rect.x() + w / 2.0, y + (h - high as f32) / 2.0);
         to.fill_path(&words, &paint(Color::from_rgba8(255, 244, 214, 255)), FillRule::Winding, t, None);
+    }
+}
+
+#[cfg(test)]
+mod cost_by_hand {
+    use super::*;
+    use alogs_capture::shared::SharedCapture;
+    use alogs_sanctum::capture::GameWindow;
+
+    /// By hand, with the game open: what the map's window costs the game, by how it is shown, for `OW_SECONDS` (12).
+    /// `OW_CASE`: `none`; `60` (a 640 x 680 window at the map's usual place, a new picture 60 times a second, kept out
+    /// of screen copies as the map is); `60seen` (the same, not kept out); `60kept` (through surface.rs's kept bitmap);
+    /// `30`; `still` (shown once). The game's frames
+    /// a second are read off Steam's counter (top right) once a second.
+    #[test]
+    #[ignore]
+    fn window_cost() {
+        crate::true_pixels();
+        let case = std::env::var("OW_CASE").unwrap_or_else(|_| "60".into());
+        let secs: u64 = std::env::var("OW_SECONDS").ok().and_then(|s| s.parse().ok()).unwrap_or(12);
+        let mut game = GameWindow::default();
+        game.refresh("Aniimo");
+        let (gx, gy, _, gh) = game.client;
+        let ocr = alogs_sanctum::ocr::OcrService::new(Some("en-US"));
+        let mut counter = SharedCapture::new(2);
+        let win = Layered::new().unwrap();
+        win.click_through(true);
+        win.hide_from_capture(case != "60seen");
+        let (w, h) = (640usize, 680usize);
+        let mut out = vec![0u8; w * h * 4];
+        let every = match case.as_str() { "60" | "60seen" | "60kept" => Some(Duration::from_secs_f64(1.0 / 60.0)), "30" => Some(Duration::from_secs_f64(1.0 / 30.0)), _ => None };
+        let mut kept = crate::surface::Surface::new();
+        let t0 = Instant::now();
+        let (mut frames, mut fps, mut said, mut spent) = (0u32, vec![], Instant::now(), Duration::ZERO);
+        while t0.elapsed() < Duration::from_secs(secs) {
+            let t = Instant::now();
+            layered::pump();
+            if case != "none" && (every.is_some() || frames == 0) {
+                // a picture that differs each time, as the map does while the player moves
+                let k = frames as usize;
+                for (i, p) in out.chunks_exact_mut(4).enumerate() {
+                    let v = ((i % w + i / w + k * 3) & 0xFF) as u8;
+                    p.copy_from_slice(&[v, 255 - v, 90, 255]);
+                }
+                let shown = Instant::now();
+                if case == "60kept" {
+                    kept.show(win.hwnd, &out, w as i32, h as i32, gx + 96, gy + gh * 55 / 100);
+                } else {
+                    win.show_premultiplied(&out, w as i32, h as i32, gx + 96, gy + gh * 55 / 100);
+                }
+                frames += 1;
+                spent += shown.elapsed();
+            }
+            if said.elapsed() >= Duration::from_secs(1) {
+                said = Instant::now();
+                if let Some(im) = counter.read_area(game.handle, (0.82, 0.0, 0.94, 0.03), 0) {
+                    let m = Mat { w: im.width, h: im.height, c: 3, data: im.data.chunks_exact(3).flat_map(|p| [p[2], p[1], p[0]]).collect() };
+                    let text = ocr.read(&m);
+                    if let Some(v) = text.split("FPS").nth(1).and_then(|r| r.split_whitespace().next()).filter(|n| (2..=3).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_digit())).and_then(|n| n.parse::<f64>().ok()) {
+                        fps.push(v);
+                    }
+                }
+            }
+            std::thread::sleep(every.unwrap_or(Duration::from_millis(16)).saturating_sub(t.elapsed()));
+        }
+        win.park();
+        fps.drain(..fps.len().min(2));
+        fps.sort_by(f64::total_cmp);
+        let mean = if fps.is_empty() { 0.0 } else { fps.iter().sum::<f64>() / fps.len() as f64 };
+        println!("{case}: {frames} pictures shown ({:.2} ms each); the game {:.0} frames a second usually (mean {mean:.1}, lowest {:.0}, {} readings)",
+            spent.as_secs_f64() * 1000.0 / f64::from(frames.max(1)), fps.get(fps.len() / 2).copied().unwrap_or(0.0), fps.first().copied().unwrap_or(0.0), fps.len());
     }
 }
 

@@ -2,7 +2,7 @@
 "use strict";
 (() => {
 // the same as Settings::default() in src/settings.rs (a test there compares them)
-const DEFAULTS = { "show": true, "shape": "square", "size": 320, "x": 3, "y": 67, "zoom": 0.5, "opacity": 0.95, "turn": false, "cone": true, "fps": 60, "recordable": false, "travel": true, "lumin": true, "eggs": true, "explore": true, "items": false, "aniimo": false, "pin_size": 16, "collecting": false, "collect": [], "way": true, "walk": true, "sync": true, "key_done": 221, "key_skip": 219, "locked": false, "menu": true, "ticks": true, "keep_travel": true, "keep_lumin": true, "keep_eggs": true, "keep_explore": true, "keep_items": true };
+const DEFAULTS = { "show": true, "shape": "square", "size": 320, "x": 3, "y": 67, "zoom": 0.5, "opacity": 0.95, "turn": false, "cone": true, "fps": 60, "recordable": true, "travel": true, "lumin": true, "eggs": true, "explore": true, "items": false, "aniimo": false, "alphas": true, "pin_size": 16, "collecting": false, "collect": [], "way": true, "walk": true, "sync": true, "key_done": 221, "key_skip": 219, "locked": false, "menu": true, "ticks": true, "keep_travel": true, "keep_lumin": true, "keep_eggs": true, "keep_explore": true, "keep_items": true, "full_map": true };
 const fields = [...document.querySelectorAll("[data-key]:not(.key)")];
 const keys = [...document.querySelectorAll(".key")];
 let picking = null, touched = 0;

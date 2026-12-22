@@ -11,6 +11,10 @@ Plains, Whisperwake Isles and Astra.
 page there, under Settings. Move the map shows it over the game to be dragged; in the game it can be dragged any time the
 cursor shows (Alt). Scroll on it to zoom, Shift and scroll to resize it.
 
+**On the game's full map (M)** the same pins show where you look, dragged and zoomed with it, with the same switches and
+the right-click menu. They show only once the part of the world on screen is found for sure, and never under the game's
+own buttons. *Also on the game's full map* on the plug-in's page turns them off.
+
 ## Collecting
 
 Choose what to collect on the plug-in's page (chests, ambers, eggs, a plant, an Aniimo: anything with a pin) and it takes you
@@ -21,7 +25,8 @@ here are marked on the site for the character you play, and the other way round 
 
 ## What it reads, writes and sends
 
-- **Reads:** the minimap, and the coordinates on the game's full map when it is open (the map is put right by them), in the picture of the game aLogs already takes (its shared capture), and the game's own text log,
+- **Reads:** the minimap, and the game's full map when it is open (its coordinates put the map right; its picture says
+  where to draw the pins on it), in the picture of the game aLogs already takes (its shared capture), and the game's own text log,
   to know when you change worlds. Never the game's memory or network traffic, and it never presses anything. While you are
   collecting, it watches its two keys (only with the map following you in the game).
 - **Reads, when you enter a space:** the bundle of scenes the game's log names for it, in the game's installed files, to know
@@ -29,7 +34,8 @@ here are marked on the site for the character you play, and the other way round 
 - **Reads, while you collect:** the ground in the game's installed files (`AssetsExtra\Voxel`), to lead you around cliffs and
   water. They are only read.
 - **Writes:** its own data folder (`%LOCALAPPDATA%\aLogs\plugin-data\overworld-map`): settings, status, what you
-  marked collected (`done.json`), and the maps it got.
+  marked collected (`done.json`), and the maps it got (with their pixels and key points, `art.bgr` and `keys.bin`, made
+  ready once).
   aLogs' updates don't touch that folder or the installed plug-in.
 - **Gets from the internet:** each world's map and pins from the AniiLogs website, the first time you are there and when the
   site has a newer one. Nothing about you is sent, but for one thing you can switch off: the pins you mark collected go to
@@ -43,22 +49,31 @@ cave entrances, overworld rewards and Aniimo. The website's lists still say how 
 checklist id) and keep the kinds the game's rows can't say (seasonal Prismana, field-boss rewards, area pins).
 
 The Journey Journal's Writings, Landscapes and Curio are pinned where the game gives them (Explore: "Journal: ..."):
-the chest that holds the page's item, or the place of the quest that gives or unlocks it. They are marked here only; the
-website's checklist has no such entries.
+the chest that holds the page's item, or the place of the quest that gives or unlocks it (a Landscape taken at one
+thing of the world: that thing's place). They are marked here only; the
+website's checklist has no such entries. Each has the picture the game's own Journal shows for it (a Curio's and a
+Writing's item, a Landscape's picture in a frame), read out of your installed game and kept on your PC. They lie under the pins the game's own map has, and a page given at another
+pin's very place (an Alpha's quest gives one where the Alpha is) is a small mark on that pin's upper left.
 
 ## How it works
 
 | Part | Does | Shares |
 | --- | --- | --- |
 | `mapcoord.rs` | the coordinates the game's full map shows | Windows' text reader, through Sanctum Helper |
+| `fullmap.rs` | which part of the world the game's full map shows: key points matched to the art's, then followed as it is dragged or zoomed; nothing drawn unless the art there looks like the picture | Sanctum Helper's key points (ORB) and phase correlation |
 | `follow.rs` | 30 pictures of the minimap a second, the world, the arrow; each load-in timed in `log.txt` | aLogs' shared capture and log reader; Sanctum Helper's arrow reader |
+| `part.rs` | the parts of the game's picture read seldom (the prompts, the full map's coordinates, the full map itself at a quarter of its size at 4K), each through a reader of its own, so that the minimap alone is copied 30 times a second | aLogs' shared capture |
+| `surface.rs` | the map's picture handed to its window through one kept bitmap (0.4 to 0.6 ms a frame at 4K where a new bitmap each frame took 1.0 to 1.5) | |
+| `cost.rs` | what the plug-in costs: each thread's processor time by kind of work, the pictures asked for, the memory held, one line of `log.txt` a minute | |
+| `pictures.rs` | the Journal pages' own pictures out of the installed game's bundles (64 of them in 1.2 s, once a build of the game), kept small in the data folder | aLogs' reader of the game's bundles |
+| `proof.rs` | for a problem report: every decision as a line of `log.txt` (turned over to `log.txt.1` at 1.5 MB), and, only while aLogs' Diagnostic mode is on, the minimap as it was when the place was lost or refused and the game's full map when our pins could not be lined up with it, the newest 10 in `report\` | aLogs' Diagnostic mode switch |
 | `scenes.rs` | which world a space is, from the bundle of scenes the game's log names for it | aLogs' reader of the game's bundles |
 | `track.rs` | following from picture to picture, the whole map asked now and then | |
 | `place.rs` | the place on the map: about 1 ms when following with the camera's way, 0.1 to 0.2 s for a search of a whole world | Sanctum Helper's picture library |
 | `route.rs` | collecting: a short way through the nearest (nearest next, then shortened), what is done | |
 | `ground.rs` | the way over the ground to the target: A* on 2 m cells, easy walking first, climbing and swimming at a price | finding the game's folder |
 | `sync.rs` | the marks and the player's checklist as one | aLogs' checklist service |
-| `draw.rs` | the map over the game, up to 60 frames a second (about 1 ms each at 4K), none while nothing moves | aLogs' overlay window |
+| `draw.rs` | the map over the game, up to 60 frames a second (about 1 ms each at 4K), none while nothing moves; a turn of the wheel shown in the same frame | aLogs' overlay window |
 | `world.rs` | the maps and pins from the website, kept on the PC | the website's map data |
 | `live.rs` | the pins where the installed game puts them: each site pin at its game row's place, gone ones out, new ones in, the checklist ids the site's | the game's data tables, through aLogs' reader |
 | `journal.rs` | the Journey Journal's pages where the open world gives them: a chest, a quest's place | the game's data tables, through aLogs' reader |

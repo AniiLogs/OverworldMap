@@ -4,20 +4,26 @@
 //!
 //! By hand: `overworld-map --data <folder>`; `--try <seconds>` follows without drawing and prints what it reads.
 
+mod cost;
 mod draw;
 mod follow;
 mod ground;
 mod journal;
 mod live;
 mod height;
+mod fullmap;
 mod mapcoord;
 #[cfg(test)]
 mod measure;
+mod part;
+mod pictures;
 mod place;
 mod prompt;
+mod proof;
 mod route;
 mod scenes;
 mod settings;
+mod surface;
 mod sync;
 mod ticks;
 mod track;
@@ -50,7 +56,13 @@ fn main() {
     let assets = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("assets"))).filter(|d| d.is_dir())
         .unwrap_or_else(|| PathBuf::from("assets"));
 
+    // (its version is plugin.json's, beside the program)
+    let version = std::env::current_exe().ok().and_then(|p| std::fs::read(p.with_file_name("plugin.json")).ok())
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok()).and_then(|v| v["version"].as_str().map(str::to_string)).unwrap_or_else(|| "of no known version".into());
+    proof::start(&data, &version);
+    let mut diagnostics = proof::Switch::new(&data);
     let mut file = settings::File::open(&data);
+    proof::line(&format!("settings: {}", settings::told(&file.now)));
     let settings = Arc::new(Mutex::new(file.now.clone()));
     let shared = Arc::new(follow::Shared::default());
     shared.behind.store(try_for.is_some(), Ordering::Relaxed);
@@ -77,11 +89,26 @@ fn main() {
     let mut route = route::Route::new(route::Done::open(data.join("done.json")));
 
     let begun = Instant::now();
+    // what all this costs, written once a minute (cost.rs)
+    let mut turns = cost::Turns::default();
+    let mut costed = { let p = cost::process(); (Instant::now(), p.0, p.1) };
     let mut placing: Option<Instant> = None;
     let mut said = Instant::now() - Duration::from_secs(1);
     loop {
         if parent.is_some_and(|p| !process_alive(p)) || try_for.is_some_and(|t| begun.elapsed() > t) || follower.is_finished() {
             break;
+        }
+        turns.turn("marks, route, page");
+        if costed.0.elapsed() >= Duration::from_secs(60) {
+            let (all, cycles, held) = cost::process();
+            let over = costed.0.elapsed();
+            let line = cost::line(&cost::take(), over, all.saturating_sub(costed.1), cycles.saturating_sub(costed.2), held);
+            let counted = cost::take_counted();
+            // nothing to say of a minute the game wasn't there for
+            if !counted.starts_with(';') || all.saturating_sub(costed.1) > Duration::from_millis(300) {
+                crate::proof::line(&format!("cost, last minute: {line}; {counted}"));
+            }
+            costed = (Instant::now(), all, cycles);
         }
         let asked = commands(&hosted);
         if asked.iter().any(|c| c["command"] == "quit") {
@@ -98,13 +125,20 @@ fn main() {
         placing = placing.filter(|t| t.elapsed() < Duration::from_secs(8));
         shared.placing.store(placing.is_some(), Ordering::Relaxed);
         shared.ticks.store(file.now.ticks, Ordering::Relaxed);
+        shared.full_map.store(file.now.full_map, Ordering::Relaxed);
+        let before = file.now.clone();
         if file.reload() {
+            proof::line(&format!("settings changed: {}", settings::changes(&before, &file.now)));
             *settings.lock().unwrap() = file.now.clone();
         }
+        diagnostics.look(&data);
         // the map the player is followed on (a cave's or a floor's in one) with the place on it, taken together; the
         // world's own before the first place
         let (followed, found) = { let s = shared.seen.lock().unwrap(); (s.world.clone(), s.place) };
-        let world = followed.or_else(|| shared.world.lock().unwrap().clone());
+        // the game's full map open with our pins on it: its world's (the world's own map, never a cave's or a floor's)
+        let full = shared.full.lock().unwrap().as_ref().map(|f| f.world.clone());
+        let found = found.filter(|_| full.as_ref().is_none_or(|f| followed.as_ref().is_some_and(|w| Arc::ptr_eq(f, w))));
+        let world = full.or(followed).or_else(|| shared.world.lock().unwrap().clone());
         if let Some(world) = &world {
             for c in &asked {
                 match c["command"].as_str() {
@@ -121,7 +155,7 @@ fn main() {
                 let far = |i: usize| (f64::from(world.pins[i].x) - at.0).hypot(f64::from(world.pins[i].y) - at.1);
                 if let Some(i) = (0..world.pins.len()).filter(|&i| map == world.region.id && world.pins[i].kind == kind && far(i) <= reach && !route.is_marked(world, i)).min_by(|a, b| far(*a).total_cmp(&far(*b))) {
                     route.mark(world, i, true);
-                    alogs_sanctum::settings::log(&format!("marked on the map: {} picked up", world.kinds[kind].name));
+                    crate::proof::line(&format!("marked on the map: {} picked up", world.kinds[kind].name));
                 }
             }
             // marked or unmarked on the map (its right-click menu)
@@ -130,7 +164,7 @@ fn main() {
                     && (!on || !route.is_marked(world, i))
                 {
                     route.mark(world, i, on);
-                    alogs_sanctum::settings::log(&format!("marked on the map: {} {}", world.kinds[world.pins[i].kind].name, if on { "done" } else { "not done" }));
+                    crate::proof::line(&format!("marked on the map: {} {}", world.kinds[world.pins[i].kind].name, if on { "done" } else { "not done" }));
                 }
             }
             if pressed.done.swap(0, Ordering::Relaxed) > 0 {
@@ -172,7 +206,7 @@ fn main() {
             if me.map(f32::round) != level_said.map(f32::round) {
                 level_said = me;
                 let (up, down) = (marks.iter().filter(|m| **m > 0).count(), marks.iter().filter(|m| **m < 0).count());
-                alogs_sanctum::settings::log(&format!("height on {}: {}; pins above {up}, below {down}", world.region.name, me.map_or("not known".into(), |h| format!("{h:.1} m"))));
+                crate::proof::line(&format!("height on {}: {}; pins above {up}, below {down}", world.region.name, me.map_or("not known".into(), |h| format!("{h:.1} m"))));
             }
             let mut now = route.step(world, found, file.now.kinds(), &marks);
             (now.me, now.marks_version) = (me, version);

@@ -137,7 +137,10 @@ impl Heights {
             // what was walked last: from where, at what height, on which map
             let mut walked: Option<(&'static str, Cell, i32)> = None;
             let mut out = Levels::default();
+            let mut turns = crate::cost::Turns::default();
+            turns.turn("heights");
             while let Ok(mut a) = asks.recv() {
+                turns.turn("heights");
                 // only the newest
                 while let Ok(n) = asks.try_recv() {
                     a = n;

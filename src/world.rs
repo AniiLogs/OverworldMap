@@ -82,6 +82,18 @@ pub struct Pin {
     pub badge: Option<usize>,
 }
 
+impl Pin {
+    /// A page of the Journey Journal (journal_pins): pinned by this plug-in, not on the game's own map.
+    pub fn page(&self) -> bool {
+        self.key.starts_with("journal@")
+    }
+
+    /// An Alpha or an Omega where it roams: an Aniimo's pin with that badge.
+    pub fn boss(&self) -> bool {
+        self.badge.is_some() && self.layer == "aniimo"
+    }
+}
+
 #[cfg(test)]
 impl Pin {
     pub fn kind_is_chest(&self, world: &World) -> bool {
@@ -115,6 +127,10 @@ pub struct World {
     pub outline: Vec<(f64, f64)>,
     /// A floor's: the heights of the game's area for it (metres, lowest and highest).
     pub within: Option<(f32, f32)>,
+    /// The Journey Journal's pages given at another pin's very place (an Alpha's quest gives one where the Alpha is):
+    /// the page, and the pins there. Such a page is a small mark on the first of them that shows, not a pin over it
+    /// (draw.rs).
+    pub beside: Vec<(usize, Vec<usize>)>,
 }
 
 impl World {
@@ -142,7 +158,9 @@ impl World {
 impl World {
     pub fn of(region: &'static Region, pins: Vec<Pin>, kinds: Vec<Kind>) -> World {
         let art = Arc::new(Mat::filled(64, 64, 3, 90));
-        World { region, small: crate::place::Small::new(&art), art, pins, icons: vec![], kinds, links: HashMap::new(), floors: vec![], outline: vec![], within: None }
+        let mut world = World { region, small: crate::place::Small::new(&art), art, pins, icons: vec![], kinds, links: HashMap::new(), floors: vec![], outline: vec![], within: None, beside: vec![] };
+        pair_pages(&mut world);
+        world
     }
 }
 
@@ -204,7 +222,7 @@ pub fn load(data: &Path, region: &'static Region, said: &dyn Fn(String)) -> Resu
     }
     // the site's pins laid over the game's of this build, once a build (and a site's list)
     if home.join("version.txt").is_file()
-        && let Err(why) = make_pins(&home, region, game.as_ref(), said)
+        && let Err(why) = make_pins(&home, region, game.as_ref(), index.is_ok(), said)
     {
         said(format!("{}: the kept pins are used ({why})", region.name));
     }
@@ -213,7 +231,9 @@ pub fn load(data: &Path, region: &'static Region, said: &dyn Fn(String)) -> Resu
     let game_spots = game.unwrap_or_else(|| serde_json::from_str(SPOTS).unwrap_or_default());
     spots(&mut world, &game_spots, region.scene, &|_, _, _| true);
     // the Journey Journal's pages, where the game gives them (read from the game installed only)
-    journal_pins(&mut world, &game_spots, region.scene);
+    crate::pictures::ensure(data, &game_spots);
+    journal_pins(&mut world, &game_spots, region.scene, &crate::pictures::home(data));
+    pair_pages(&mut world);
     // its caves, interiors and floors: as the site lists them now, else as it did last time
     let list = match &index {
         Ok(i) => {
@@ -241,13 +261,28 @@ pub fn load(data: &Path, region: &'static Region, said: &dyn Fn(String)) -> Resu
         if !fhome.join("version.txt").is_file() {
             continue;
         }
+        // (its pins are as fetch made them; this asks again for an icon that could not be had then, once a start)
+        if index.is_ok() && !asked(&fhome) {
+            let _ = make_pins(&fhome, r, None, true, said);
+        }
         if let Ok(mut w) = open(&fhome, r) {
             w.outline = f["outline"].as_array().into_iter().flatten().filter_map(|p| Some((p[0].as_f64()?, p[1].as_f64()?))).collect();
             w.within = f["low"].as_f64().zip(f["high"].as_f64()).map(|(l, h)| (l as f32, h as f32));
             // the floor's own pins get the game's respawn times; its dig spots come from the world's, with the rest
             spots(&mut w, &game_spots, region.scene, &|_, _, _| false);
             take_in(&world, &mut w);
+            pair_pages(&mut w);
             world.floors.push(Arc::new(w));
+        }
+    }
+    // what each kind is drawn with, into the log: the first time this world is loaded since the plug-in started
+    static TOLD: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+    let first = { let mut told = TOLD.lock().unwrap(); !told.contains(&region.id) && { told.push(region.id); true } };
+    if first {
+        let names: Vec<String> = std::fs::read(home.join("pins.json")).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+            .map(|k| k["icons"].as_array().into_iter().flatten().filter_map(|i| i.as_str().map(str::to_string)).collect()).unwrap_or_default();
+        for line in told(&world, &names) {
+            crate::proof::line(&line);
         }
     }
     Ok(world)
@@ -321,7 +356,7 @@ fn fetch(index: &Value, home: &Path, region: &Region, game: Option<&Value>, said
         // a copy kept before the site's list was: only the list is fetched
         said(format!("Getting the pins of {}", region.name));
         keep_list(home, data_url)?;
-        return make_pins(home, region, game, said);
+        return make_pins(home, region, game, true, said);
     }
     let side = |v: &Value| v.as_u64().filter(|n| *n > 0 && *n <= 12_000).map(|n| n as u32).ok_or("the site's map has no size");
     let (w, h) = (side(&map["width"])?, side(&map["height"])?);
@@ -347,7 +382,7 @@ fn fetch(index: &Value, home: &Path, region: &Region, game: Option<&Value>, said
     art.write_to(&mut out, image::ImageFormat::Png).map_err(|e| e.to_string())?;
     let _ = std::fs::remove_file(home.join("version.txt"));
     whole(&home.join("art.png"), out.get_ref())?;
-    make_pins(home, region, game, said)?;
+    make_pins(home, region, game, true, said)?;
     whole(&home.join("version.txt"), version.as_bytes())
 }
 
@@ -364,13 +399,23 @@ fn keep_list(home: &Path, data_url: &str) -> Result<(), String> {
 
 /// The kept pins (pins.json) from the site's list, with the kinds in live.rs read from the game's data (`game`, from
 /// live_spots) when there is one; remade when the list or the game's data changes. Icons not kept yet are fetched.
-fn make_pins(home: &Path, region: &Region, game: Option<&Value>, said: &dyn Fn(String)) -> Result<(), String> {
+/// One that could not be had (the site not answering for it) leaves its pins undrawn: up to 0.5.6 for as long as the
+/// list and the game stayed the same, since nothing asked again. Now it is asked for again once each time the plug-in
+/// starts, while the site answers (`online`).
+fn make_pins(home: &Path, region: &Region, game: Option<&Value>, online: bool, said: &dyn Fn(String)) -> Result<(), String> {
     let url = std::fs::read_to_string(home.join("site-url.txt")).map_err(|e| e.to_string())?;
     let data_links: Value = std::fs::read(home.join("lumin-data.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
     let made = key(&format!("3 {url} {} {}", game.map_or("site".to_string(), |g| g["build"].to_string()), if data_links.is_null() { String::new() } else { data_links.to_string() }));
     let kept: Option<Value> = std::fs::read(home.join("pins.json")).ok().and_then(|b| serde_json::from_slice(&b).ok());
-    if kept.is_some_and(|k| k["made"] == made.as_str()) {
-        return Ok(());
+    if let Some(k) = kept.filter(|k| k["made"] == made.as_str()) {
+        // (the folder listed once: looking for each of Breezy Plains' 256 icons by itself took 50 to 90 ms beside the game)
+        let lacks = || {
+            let have: HashSet<String> = std::fs::read_dir(home.join("icons")).into_iter().flatten().flatten().filter_map(|e| e.file_name().into_string().ok()).collect();
+            k["icons"].as_array().into_iter().flatten().filter_map(Value::as_str).any(|i| !have.contains(&format!("{i}.png")))
+        };
+        if !(online && first_time(home) && lacks()) {
+            return Ok(());
+        }
     }
     let (aw, ah) = image::image_dimensions(home.join("art.png")).map_err(|e| e.to_string())?;
     let mut pins: Value = serde_json::from_slice(&std::fs::read(home.join("site.json")).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
@@ -423,6 +468,23 @@ fn make_pins(home: &Path, region: &Region, game: Option<&Value>, said: &dyn Fn(S
         "links": lumin.links.iter().filter(|(id, _)| pins.iter().any(|p| p.check.as_ref() == Some(id))).collect::<HashMap<_, _>>(),
         "kinds": kinds.iter().map(|k| serde_json::json!([k.id, k.name, k.layer])).collect::<Vec<_>>() });
     whole(&home.join("pins.json"), kept.to_string().as_bytes())
+}
+
+/// The maps whose icons were looked for since the plug-in started.
+static ASKED: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// Whether this is the first call for `home` since the plug-in started.
+fn first_time(home: &Path) -> bool {
+    let mut seen = ASKED.lock().unwrap();
+    let new = !seen.iter().any(|h| h == home);
+    if new {
+        seen.push(home.to_path_buf());
+    }
+    new
+}
+
+fn asked(home: &Path) -> bool {
+    ASKED.lock().unwrap().iter().any(|h| h == home)
 }
 
 /// The site's index's Lumin links (map_site_data.json `lumin_links`: a puzzle's id -> its Amber's ids, written by the
@@ -577,7 +639,7 @@ fn open(home: &Path, region: &'static Region) -> Result<World, String> {
     let icons = kept["icons"].as_array().into_iter().flatten().map(|i| pixmap(&home.join("icons").join(format!("{}.png", i.as_str()?)))).collect();
     let art = art_of(home, region.scene, (w, h))?;
     let small = crate::place::Small::new(&art);
-    Ok(World { region, art, small, pins, icons, kinds, links, floors: vec![], outline: vec![], within: None })
+    Ok(World { region, art, small, pins, icons, kinds, links, floors: vec![], outline: vec![], within: None, beside: vec![] })
 }
 
 /// The `art.png` kept in `home`, `size` big, as place.rs reads art. Decoding the PNG takes seconds (Whisperwake's about
@@ -676,18 +738,33 @@ mod tests {
             check: Some("pin:country-of-time:journal_curio:CURRENT_N10_00_20_00:collected".into()), height: None, badge: None };
         let mut w = World::of(&REGIONS[0], vec![site], vec![Kind { id: "misc|Journal: Curio".into(), name: "Journal: Curio".into(), layer: "misc".into() }]);
         // a Curio the site lists, another quest's Curio at the very same place (one pin on the site), and a Writing it doesn't list
-        let game = serde_json::json!({ "journal": [["Curio", "chest", 3000, 5, -10.0, 20.0, 3.0, [100], 0], ["Curio", "quest", 3000, 6, -10.0, 20.0, 3.0, [101], 9],
-            ["Writings", "chest", 3000, 7, 30.0, 40.0, 1.0, [200], 0], ["Writings", "chest", 3003, 8, 1.0, 2.0, 1.0, [300], 0]] });
-        journal_pins(&mut w, &game, 3000);
-        let got: Vec<(&str, Option<&str>)> = w.pins.iter().map(|p| (p.key.as_str(), p.check.as_deref())).collect();
-        assert_eq!(got, [("journal@100@3000_5", Some("pin:country-of-time:journal_curio:CURRENT_N10_00_20_00:collected")),
-            ("journal@200@3000_7", Some("pin:country-of-time:journal_writings:CURRENT_30_00_40_00:collected"))]);
+        let game = serde_json::json!({ "journal": [["Curio", "chest", 3000, 5, -10.0, 20.0, 3.0, [100], 0, null], ["Curio", "quest", 3000, 6, -10.0, 20.0, 3.0, [101], 9, null],
+            ["Writings", "chest", 3000, 7, 30.0, 40.0, 1.0, [200], 0, null], ["Writings", "chest", 3003, 8, 1.0, 2.0, 1.0, [300], 0, null]] });
+        journal_pins(&mut w, &game, 3000, Path::new("no such folder"));
+        let got: Vec<(&str, Option<&str>, bool)> = w.pins.iter().map(|p| (p.key.as_str(), p.check.as_deref(), p.page())).collect();
+        assert_eq!(got, [("journal@100@3000_5", Some("pin:country-of-time:journal_curio:CURRENT_N10_00_20_00:collected"), true),
+            ("journal@200@3000_7", Some("pin:country-of-time:journal_writings:CURRENT_30_00_40_00:collected"), true)]);
         // the site's pin stays where the site has it, found once
         assert_eq!((w.pins[0].x, w.pins[0].respawn), (5.0, Some(NEVER)));
         // Whisperwake's places are written in its map's own numbers (x + 2048, z - 2048)
         let mut isles = World::of(&REGIONS[1], vec![], vec![]);
-        journal_pins(&mut isles, &game, 3003);
+        journal_pins(&mut isles, &game, 3003, Path::new("no such folder"));
         assert_eq!(isles.pins[0].check.as_deref(), Some("pin:whisperwake-isles:journal_writings:CURRENT_2049_00_N2046_00:collected"));
+    }
+
+    #[test]
+    fn the_log_says_which_kind_is_drawn_with_which_picture() {
+        let pin = |layer: &str, icon: usize, kind: usize| Pin { x: 1.0, y: 1.0, layer: layer.into(), icon, kind, key: format!("{kind}@{icon}"), respawn: None, check: None, height: None, badge: None };
+        let kind = |layer: &str, name: &str| Kind { id: format!("{layer}|{name}"), name: name.into(), layer: layer.into() };
+        let mut w = World::of(&REGIONS[0], vec![pin("ambers", 0, 0), pin("ambers", 0, 0), pin("ambers", 1, 1), pin("misc", 2, 2)], vec![kind("ambers", "Lumin Amber"), kind("ambers", "Lumin Marking"), kind("misc", "Journal: Curio")]);
+        // the Marking's picture could not be had; the Journal's is drawn here
+        w.icons = vec![tiny_skia::Pixmap::new(4, 4), None, tiny_skia::Pixmap::new(4, 4)];
+        let names = vec!["5f2c24daf4f6a549".to_string(), "e91f0f38b0065b30".to_string()];
+        assert_eq!(told(&w, &names), vec![
+            "pins of Breezy Plains, ambers (2 kinds): Lumin Amber x2 [5f2c24da]; Lumin Marking x1 [e91f0f38 NOT THERE]".to_string(),
+            "pins of Breezy Plains, misc (1 kinds): Journal: Curio x1 [the game's own or drawn here]".to_string(),
+        ]);
+        assert_eq!(summed(&w), "4 pins of 3 kinds (1 without a picture: not drawn), 0 floors, 0 Journal pages at another pin's place");
     }
 
     #[test]
@@ -892,8 +969,14 @@ fn spots(world: &mut World, all: &Value, scene: i64, inside: &dyn Fn(&World, (f6
 /// The Journey Journal's pages a world gives (live_spots' `journal`, from journal.rs) as pins of the Explore layer,
 /// one kind a part: "Journal: Writings" and "Journal: Curio" where a chest gives the page, "... (quest)" where a quest
 /// does (the pin: the quest's first place). Found once; kept here by its key (`journal@<page>@<scene>_<row>`, its
-/// first page the journal's own id for it), not on the site's checklist, which has no such entries.
-fn journal_pins(world: &mut World, all: &Value, scene: i64) {
+/// first page the journal's own id for it). Its id on the site's checklist is the one the site's map gives such a pin
+/// (`pin:<map>:journal_<part>:CURRENT_<x>_<z>:collected`, the place in the site's numbers): where the site's list has
+/// that pin (its map update pins the same rows: map_rules.py), that pin is it, drawn once and ticked on both; where it
+/// hasn't, the pin made here carries the id all the same, as a dig spot's does.
+///
+/// Each has the picture the game's own Journal shows for it, taken out of the installed game (pictures.rs: `pictures`
+/// the folder they are kept in); until that is there, this plug-in's drawing of its part.
+fn journal_pins(world: &mut World, all: &Value, scene: i64, pictures: &Path) {
     let mut icon_of: HashMap<String, usize> = HashMap::new();
     for r in all["journal"].as_array().into_iter().flatten() {
         let (Some(part), Some(how), Some(id), Some(x), Some(z), Some(h)) = (r[0].as_str(), r[1].as_str(), r[3].as_i64(), r[4].as_f64(), r[5].as_f64(), r[6].as_f64()) else { continue };
@@ -901,15 +984,12 @@ fn journal_pins(world: &mut World, all: &Value, scene: i64) {
         if r[2].as_i64() != Some(scene) {
             continue;
         }
-        // Its id on the site's checklist, as the site's map gives it to such a pin (the place in the site's numbers).
-        // The site's map lists the Journal's pages too since 21 Dec 2026 (the same rows, by its map update): where its
-        // list has a pin of this id, that pin is the page, drawn once and ticked on both, under the key marks here
-        // were made by. Two rows at one very place are one pin there, and here.
         let (sx, sz) = crate::live::site_frame(scene, (x, z));
         let check = format!("pin:{}:journal_{}:CURRENT_{}_{}:collected", world.region.id, part.to_lowercase(), crate::live::current(sx), crate::live::current(sz));
         let key = format!("journal@{page}@{scene}_{id}");
         if let Some(p) = world.pins.iter_mut().find(|p| p.check.as_deref() == Some(check.as_str())) {
-            if !p.key.starts_with("journal@") {
+            // the site's pin, or the one made for another row at this very place (the site has one pin for both)
+            if !p.page() {
                 (p.key, p.respawn) = (key, Some(NEVER));
             }
             continue;
@@ -919,16 +999,73 @@ fn journal_pins(world: &mut World, all: &Value, scene: i64) {
             world.kinds.push(Kind { id: format!("misc|{name}"), name: name.clone(), layer: "misc".into() });
             world.kinds.len() - 1
         });
-        let icon = *icon_of.entry(part.to_string()).or_insert_with(|| {
-            world.icons.push(journal_icon(part));
-            world.icons.len() - 1
-        });
+        let picture = r[9].as_str().and_then(|name| Some((name, crate::pictures::kept(pictures, name)?)));
+        let icon = match picture {
+            Some((name, p)) => *icon_of.entry(name.to_string()).or_insert_with(|| {
+                world.icons.push(Some(p));
+                world.icons.len() - 1
+            }),
+            None => *icon_of.entry(format!("drawn {part}")).or_insert_with(|| {
+                world.icons.push(journal_icon(part));
+                world.icons.len() - 1
+            }),
+        };
         let (ax, ay) = world.region.to_art((x, z));
         world.pins.push(Pin { x: ax as f32, y: ay as f32, layer: "misc".into(), icon, kind, key, respawn: Some(NEVER), check: Some(check), height: Some(h as f32), badge: None });
     }
 }
 
-/// A journal page's pin: a book (Writings), a framed picture (Landscapes), a gem (Curio), outlined dark.
+/// A loaded world in a few words, for the log.
+pub fn summed(w: &World) -> String {
+    let bare = w.pins.iter().filter(|p| w.icons.get(p.icon).is_none_or(Option::is_none)).count();
+    format!("{} pins of {} kinds ({bare} without a picture: not drawn), {} floors, {} Journal pages at another pin's place", w.pins.len(), w.kinds.len(), w.floors.len(), w.beside.len())
+}
+
+/// For the log, once each start: what each kind of a world's pins is drawn with, a line a layer. `names`: the kept
+/// icons' file names (pins.json), in World::icons' order; an icon after them is a Journal page's from the installed game
+/// (pictures.rs) or one this plug-in draws itself (a dig spot's, a page's whose picture is not there). A tester saw "purple diamonds where Lumins should be": this says which kind has which
+/// picture, and which picture is not there.
+pub fn told(world: &World, names: &[String]) -> Vec<String> {
+    let mut kinds: std::collections::BTreeMap<usize, (usize, std::collections::BTreeSet<usize>)> = Default::default();
+    for p in &world.pins {
+        let k = kinds.entry(p.kind).or_default();
+        k.0 += 1;
+        k.1.insert(p.icon);
+    }
+    let there = |i: usize| world.icons.get(i).is_some_and(Option::is_some);
+    let icon = |i: usize| match (names.get(i), there(i)) {
+        (Some(n), true) => n.get(..8).unwrap_or(n).to_string(),
+        (Some(n), false) => format!("{} NOT THERE", n.get(..8).unwrap_or(n)),
+        (None, true) => "the game's own or drawn here".into(),
+        (None, false) => "none".into(),
+    };
+    let mut layers: std::collections::BTreeMap<&str, Vec<String>> = Default::default();
+    for (k, (pins, icons)) in &kinds {
+        let with = match icons.len() {
+            1 | 2 => icons.iter().map(|i| icon(*i)).collect::<Vec<_>>().join(", "),
+            n => format!("{n} icons, {} not there", icons.iter().filter(|i| !there(**i)).count()),
+        };
+        layers.entry(world.kinds[*k].layer.as_str()).or_default().push(format!("{} x{pins} [{with}]", world.kinds[*k].name));
+    }
+    layers.into_iter().map(|(layer, kinds)| format!("pins of {}, {layer} ({} kinds): {}", world.region.name, kinds.len(), kinds.join("; "))).collect()
+}
+
+/// Which of the Journey Journal's pages lie at another pin's very place (World::beside): within a metre and a half, as
+/// one thing's two rows do (`spots`). In Breezy Plains on 21 Dec 2026: the pages of the quests of the Alphas Scorchhowl
+/// and Glynsera and of an Elite Pathfinder Challenge, and a chest's at the Omega Infergon (0.0 to 0.1 m); the next
+/// nearest is 4.2 m off. Drawn as pins of their own they covered those, as a tester reported.
+pub fn pair_pages(world: &mut World) {
+    let near = 1.5 * world.region.metre;
+    world.beside = world.pins.iter().enumerate().filter(|(_, p)| p.page()).filter_map(|(i, p)| {
+        let there: Vec<usize> = world.pins.iter().enumerate()
+            .filter(|(_, q)| !q.page() && f64::from(q.x - p.x).hypot(f64::from(q.y - p.y)) <= near)
+            .map(|(j, _)| j).collect();
+        (!there.is_empty()).then_some((i, there))
+    }).collect();
+}
+
+/// A journal page's pin while its own picture is not there (pictures.rs): a book (Writings), a framed picture
+/// (Landscapes), a gem (Curio), outlined dark.
 fn journal_icon(part: &str) -> Option<tiny_skia::Pixmap> {
     use tiny_skia::{Color, FillRule, PathBuilder, Rect, Stroke, Transform};
     let mut p = tiny_skia::Pixmap::new(64, 64)?;
@@ -1091,7 +1228,7 @@ pub fn live_spots(data: &Path) -> Option<Value> {
 }
 
 /// What the kept copy of the game's data holds: a new one is read when this changes.
-const GAME_FORMAT: u32 = 3;
+const GAME_FORMAT: u32 = 5;
 
 #[cfg(test)]
 mod live_by_hand {
@@ -1465,6 +1602,17 @@ mod site_update {
                 let t = std::time::Instant::now();
                 let w = load(&data, r, &|_| {}).unwrap();
                 println!("  {}: {:?} ({} floors)", r.name, t.elapsed(), w.floors.len());
+                // of that, looking whether a floor's icons are all there (the world's own are looked for in passing)
+                let home = data.join("maps").join(r.id);
+                let t = std::time::Instant::now();
+                let floors: Vec<PathBuf> = std::fs::read_dir(home.join("floors")).into_iter().flatten().flatten().map(|e| e.path()).collect();
+                let again = floors.iter().filter(|f| !asked(f)).count();
+                let of_floors = t.elapsed();
+                let kept: Value = serde_json::from_slice(&std::fs::read(home.join("pins.json")).unwrap()).unwrap();
+                let t = std::time::Instant::now();
+                let have: HashSet<String> = std::fs::read_dir(home.join("icons")).into_iter().flatten().flatten().filter_map(|e| e.file_name().into_string().ok()).collect();
+                let there = kept["icons"].as_array().unwrap().iter().filter(|i| have.contains(&format!("{}.png", i.as_str().unwrap()))).count();
+                println!("    its {} floors ({again} not looked at yet) asked about in {of_floors:?}; its own {there} icons looked for in {:?}", floors.len(), t.elapsed());
             }
         }
     }

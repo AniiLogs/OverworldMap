@@ -11,7 +11,8 @@
 //!
 //! An item comes from a drop (drop_data) that a chest gives (chest_data.reward: its Chest entities are the places) or a
 //! quest rewards (quest_reward), or a quest's `getItem` event. A quest is placed where its first objective is (a
-//! spawner, a sandbox, a dialogue's NPC or level item, a chest) or its first entity (Quest.quest_entity_data), its
+//! spawner, a sandbox, a dialogue's NPC or level item, a chest, the thing of the world whose doing sets the variable
+//! the quest waits for: `variables_set`) or its first entity (Quest.quest_entity_data), its
 //! sub-quests in turn, else its parent's.
 //!
 //! Not placed: Landscapes' item-viewer pages (Astra, Idyll, Vein, Aniimo, Twine), which the story unlocks as it goes,
@@ -80,6 +81,45 @@ fn place_of(scene: i64, id: i64, row: &V) -> Option<Place> {
     Some((scene, id, n(1)?, n(3)?, n(2)?))
 }
 
+/// The custom variables a script of a world's scene (a row of `Scene.<world>.scene_graph_data`) sets when something is
+/// done with one thing there: each SetCustomVariableNode whose way back along the script's flow meets the listener of
+/// exactly one entity (a ListenerEventNode, its eventParams.staticId), with that entity. Three of Breezy Plains'
+/// Landscapes are given this way: each by a quest nobody sees that waits for such a variable, set at one thing of a
+/// sandbox (three of them there, and a fourth variable once all three are done, which has no one place).
+fn variables_set(graph: &V) -> Vec<(i64, i64)> {
+    let nodes = graph.get("nodes");
+    let mut before: HashMap<i64, Vec<i64>> = HashMap::new();
+    for c in vals(graph.get("connections")) {
+        if let (false, Some(from), Some(to)) = (c.get("isValuePort").truthy(), int(c.get("sourceNode")), int(c.get("targetNode"))) {
+            before.entry(to).or_default().push(from);
+        }
+    }
+    let mut out = Vec::new();
+    for (id, n) in rows(nodes) {
+        let (Some("SetCustomVariableNode"), Some(variable)) = (n.get("className").as_str(), int(n.get("Variable"))) else { continue };
+        let (mut seen, mut now, mut things) = (HashSet::from([id]), vec![id], BTreeSet::new());
+        // (as far back as a script goes from a listener to what it sets: 4 or 5 nodes in the three known)
+        for _ in 0..16 {
+            let mut next = Vec::new();
+            for from in now.iter().flat_map(|n| before.get(n).into_iter().flatten()).copied() {
+                if !seen.insert(from) {
+                    continue;
+                }
+                let node = at(nodes, from);
+                match (node.get("className").as_str(), int(node.get("eventParams").get("staticId"))) {
+                    (Some("ListenerEventNode"), Some(thing)) => { things.insert(thing); }
+                    _ => next.push(from),
+                }
+            }
+            now = next;
+        }
+        if things.len() == 1 {
+            out.extend(things.into_iter().map(|t| (variable, t)));
+        }
+    }
+    out
+}
+
 /// How a page is found: `how` "chest" or "quest", `quest` the quest (0 for a chest).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Find {
@@ -88,6 +128,9 @@ pub struct Find {
     pub how: &'static str,
     pub quest: i64,
     pub place: Place,
+    /// The page's picture as the game's Journal shows it (pictures.rs `name_of`): a Curio's and a Writing's is its
+    /// item's (item_data.icon), a Landscape's the picture itself (knowledge_assets_data.resLink).
+    pub picture: Option<String>,
 }
 
 /// Every journal page the open world gives, with where (one Find a place; a page a chest gives in several places has
@@ -187,6 +230,17 @@ pub fn finds(table: &mut dyn FnMut(&str) -> Option<V>, scenes: &[i64]) -> Vec<Fi
         book.entry((part, list)).or_default().extend(items_of[&page].iter().copied());
     }
     let wanted: HashSet<i64> = items_of.values().flatten().copied().chain(book.values().flatten().copied()).collect();
+    // each page's picture: its item's (a book's later pages their book's first item's), or the picture it is
+    let (item_data, assets) = (get("item_data"), get("knowledge_assets_data"));
+    let list_of: HashMap<i64, (usize, i64)> = pages.iter().map(|&(part, list, page)| (page, (part, list))).collect();
+    let picture_of = |page: i64| -> Option<String> {
+        let written = match kind_of(page).0 {
+            4 => at(&assets, page).get("resLink").as_str().map(str::to_string),
+            _ => items_of.get(&page).into_iter().flatten().chain(list_of.get(&page).and_then(|l| book.get(l)).into_iter().flatten())
+                .find_map(|item| at(&item_data, *item).get("icon").as_str().map(str::to_string)),
+        };
+        written.as_deref().and_then(crate::pictures::name_of)
+    };
     // 3. the drops that give them, the chests and quests that give the drops
     let mut drops_of: HashMap<i64, Vec<i64>> = HashMap::new();
     for (drop, d) in rows(&get("drop_data")) {
@@ -220,7 +274,14 @@ pub fn finds(table: &mut dyn FnMut(&str) -> Option<V>, scenes: &[i64]) -> Vec<Fi
     let (mut entity, mut spawner, mut sandbox) = (HashMap::new(), HashMap::new(), HashMap::new());
     let mut npc_at: HashMap<i64, Vec<Place>> = HashMap::new();
     let mut graph_at: HashMap<i64, Vec<Place>> = HashMap::new();
+    // a custom variable -> the one thing of a world whose doing sets it (variables_set)
+    let mut set_at: HashMap<i64, BTreeSet<i64>> = HashMap::new();
     for &scene in scenes {
+        for (_, graph) in rows(&get(&format!("Scene.{scene}.scene_graph_data"))) {
+            for (variable, thing) in variables_set(graph) {
+                set_at.entry(variable).or_default().insert(thing);
+            }
+        }
         for (id, e) in rows(&get(&format!("Scene.{scene}.scene_entity_data"))) {
             let Some(p) = place_of(scene, id, e) else { continue };
             let sort = int(e.get("idInType")).unwrap_or(0);
@@ -288,6 +349,7 @@ pub fn finds(table: &mut dyn FnMut(&str) -> Option<V>, scenes: &[i64]) -> Vec<Fi
                 "SANDBOX_QUEST_EVENT" | "TRIGGER_SANDBOX_SUCCESS" | "TRIGGER_TARGET_SANDBOX_PHASE" => out.extend(look("sandbox", arg)),
                 "OPEN_CHEST_BY_STATICID" => out.extend(look("entity", arg)),
                 "UNLOCK_DIALOGUE_GRAPH" => out.extend(look("graph", arg)),
+                "CHECK_CUSTOM_VARIABLE" => out.extend(look("variable", arg)),
                 _ => {}
             }
         }
@@ -305,6 +367,8 @@ pub fn finds(table: &mut dyn FnMut(&str) -> Option<V>, scenes: &[i64]) -> Vec<Fi
             "spawner" => spawner.get(&id).copied().into_iter().collect(),
             "sandbox" => sandbox.get(&id).copied().into_iter().collect(),
             "entity" => entity.get(&id).copied().into_iter().collect(),
+            // only where one thing sets it: the place it is taken at
+            "variable" => set_at.get(&id).filter(|things| things.len() == 1).and_then(|things| entity.get(things.iter().next()?)).copied().into_iter().collect(),
             _ => graph_at.get(&id).cloned().unwrap_or_default(),
         }
     };
@@ -359,28 +423,35 @@ pub fn finds(table: &mut dyn FnMut(&str) -> Option<V>, scenes: &[i64]) -> Vec<Fi
             qs.extend(trigger_quests.get(&page).into_iter().flatten());
         }
         if !chests.is_empty() {
-            out.extend(chests.into_iter().map(|place| Find { part, page, how: "chest", quest: 0, place }));
+            out.extend(chests.into_iter().map(|place| Find { part, page, how: "chest", quest: 0, place, picture: picture_of(page) }));
             continue;
         }
         if let Some((q, place)) = qs.into_iter().filter(|q| is_quest(*q)).find_map(|q| Some((q, quest_place(q)?))) {
-            out.push(Find { part, page, how: "quest", quest: q, place });
+            out.push(Find { part, page, how: "quest", quest: q, place, picture: picture_of(page) });
         }
     }
     out
 }
 
 /// The finds as kept with the game's data (live_spots): one row a part and place, its pages together,
-/// `[part, how, scene, id, x, z, height, [pages], quest]`.
+/// `[part, how, scene, id, x, z, height, [pages], quest, picture]`: the picture its first page's that has one.
 pub fn rows_of(finds: &[Find]) -> Vec<Value> {
     /// Part, how, scene, row.
     type At<'a> = (usize, &'a str, i64, i64);
     let round = |v: f64| (v * 100.0).round() / 100.0;
     let mut by: BTreeMap<At, (Place, BTreeSet<i64>, i64)> = BTreeMap::new();
+    let mut pictures: HashMap<i64, &str> = HashMap::new();
     for f in finds {
         let e = by.entry((f.part, f.how, f.place.0, f.place.1)).or_insert((f.place, BTreeSet::new(), f.quest));
         e.1.insert(f.page);
+        if let Some(p) = &f.picture {
+            pictures.insert(f.page, p);
+        }
     }
-    by.into_iter().map(|((part, how, scene, id), (p, pages, quest))| json!([PARTS[part], how, scene, id, round(p.2), round(p.3), round(p.4), pages, quest])).collect()
+    by.into_iter().map(|((part, how, scene, id), (p, pages, quest))| {
+        let picture = pages.iter().find_map(|page| pictures.get(page));
+        json!([PARTS[part], how, scene, id, round(p.2), round(p.3), round(p.4), pages, quest, picture])
+    }).collect()
 }
 
 #[cfg(test)]
@@ -397,19 +468,30 @@ mod tests {
     fn pages_are_found_where_the_game_gives_them() {
         let tables: HashMap<&str, V> = HashMap::from([
             ("knowledge_total_data", v(json!({ "1": { "5006": { "1001": { "100": { "pageId": 1 }, "101": { "pageId": 2 }, "name": 5 }, "sort": 3 } },
-                "2": { "5003": { "1002": { "200": { "pageId": 1 } } }, "5022": { "1003": { "201": { "pageId": 1 } } } },
+                "2": { "5003": { "1002": { "200": { "pageId": 1 } } }, "5022": { "1003": { "201": { "pageId": 1 } } }, "5023": { "1005": { "202": { "pageId": 1 } } } },
                 "3": { "5005": { "1004": { "300": { "pageId": 1 } } } } }))),
-            ("knowledge_index_data", v(json!({ "100": { "id": 14, "type": 2 }, "101": { "id": 15, "type": 2 }, "200": { "type": 4 }, "201": { "id": 300, "type": 2 }, "300": { "id": 913120, "type": 1 } }))),
+            ("knowledge_index_data", v(json!({ "100": { "id": 14, "type": 2 }, "101": { "id": 15, "type": 2 }, "200": { "type": 4 }, "201": { "id": 300, "type": 2 }, "202": { "type": 4 }, "300": { "id": 913120, "type": 1 } }))),
             ("item_viewer_data", v(json!({}))),
+            ("item_data", v(json!({ "913064": { "icon": "$UI_Item_913064.png" }, "913120": { "icon": "$ui_item_400001.png" } }))),
+            ("knowledge_assets_data", v(json!({ "200": { "resLink": "$UI_Img_ItemView_Mural01.png", "resType": 1 } }))),
             ("sys_event_data", v(json!({ "80118": { "eventParam": { "1": 14 }, "eventType": "showContent" },
-                "9": { "context": { "1": 7000 }, "eventParam": { "1": 200 }, "eventType": "knowledgeUnlock" } }))),
+                "9": { "context": { "1": 7000 }, "eventParam": { "1": 200 }, "eventType": "knowledgeUnlock" },
+                "10": { "context": { "1": 8000 }, "eventParam": { "1": 202 }, "eventType": "knowledgeUnlock" } }))),
+            // a Landscape taken at one thing of the world: its quest waits for a variable the scene's script sets there
+            ("Scene.3000.scene_graph_data", v(json!({ "500": { "graphId": 500, "isSandbox": true,
+                "connections": { "1": { "isValuePort": false, "sourceNode": 0, "targetNode": 1 }, "2": { "isValuePort": false, "sourceNode": 1, "targetNode": 2 },
+                    "3": { "isValuePort": false, "sourceNode": 0, "targetNode": 4 }, "4": { "isValuePort": false, "sourceNode": 3, "targetNode": 4 }, "5": { "isValuePort": true, "sourceNode": 3, "targetNode": 2 } },
+                "nodes": { "0": { "className": "ListenerEventNode", "eventParams": { "specialState": 111, "staticId": 77 } }, "1": { "className": "ServerFlowSplit" },
+                    "2": { "className": "SetCustomVariableNode", "Variable": 1049 }, "3": { "className": "ListenerEventNode", "eventParams": { "specialState": 111, "staticId": 78 } },
+                    "4": { "className": "SetCustomVariableNode", "Variable": 1057 } } } }))),
             ("item_effect_data", v(json!({ "913064": { "eventId": 80118, "id": 913064 } }))),
             ("custom_trigger_data", v(json!({ "600001.0": { "condition": { "1": { "1": "QUEST_STATE", "2": 7000, "4": ">=", "5": 2 } }, "event": { "1": { "1": "knowledgeUnlock", "2": { "1": 201 } } } } }))),
             ("drop_data", v(json!({ "14012": { "fixedDrop": { "1": { "1": 913064, "2": 1, "3": 1 } } }, "3502147": { "fixedDrop": { "1": { "1": 913120, "2": 1 } } } }))),
             ("chest_data", v(json!({ "14012": { "reward": 14012 } }))),
             ("quest_reward", v(json!({ "3502147": { "questId": 3502147, "rewardId": 3502147 } }))),
             ("Quest.quest_base", v(json!({ "3502147": { "id": 3502147, "objectives": { "101": { "pathfindingID": 55 } }, "objectivesIDs": { "1": 101 } },
-                "7000": { "id": 7000, "subQuests": { "all": { "1": 7001 } } }, "7001": { "id": 7001, "parentQuest": 7000 } }))),
+                "7000": { "id": 7000, "subQuests": { "all": { "1": 7001 } } }, "7001": { "id": 7001, "parentQuest": 7000 },
+                "8000": { "id": 8000, "objectives": { "101": { "paramVals": { "1": "CHECK_CUSTOM_VARIABLE", "2": 1049, "4": ">=", "5": 1 } } }, "objectivesIDs": { "1": 101 }, "visible": false } }))),
             ("Quest.quest_entity_data", v(json!({ "7001": { "1": { "staticId": 77 } } }))),
             ("Scene.3000.scene_entity_data", v(json!({ "88286088": { "subType": "Chest", "idInType": 14012, "position": { "1": -978.53, "2": 94.5, "3": 1147.14 } },
                 "77": { "subType": "Puppet", "idInType": 5, "position": { "1": 1.0, "2": 2.0, "3": 3.0 } } }))),
@@ -417,10 +499,16 @@ mod tests {
         ]);
         let f = finds(&mut |t| tables.get(t).cloned(), &[3000]);
         let got: Vec<(i64, &str, i64, i64)> = f.iter().map(|f| (f.page, f.how, f.place.1, f.quest)).collect();
-        assert_eq!(got, [(100, "chest", 88286088, 0), (101, "chest", 88286088, 0), (200, "quest", 77, 7000), (300, "quest", 55, 3502147)]);
+        assert_eq!(got, [(100, "chest", 88286088, 0), (101, "chest", 88286088, 0), (200, "quest", 77, 7000), (202, "quest", 77, 8000), (300, "quest", 55, 3502147)]);
+        // the script's variables: 1049 set at thing 77 alone (the value port from 78 is no way of the flow); 1057 once
+        // both are done, which is no one place
+        assert_eq!(variables_set(at(&tables["Scene.3000.scene_graph_data"], 500)), [(1049, 77)]);
         assert_eq!((f[0].place.2, f[0].place.3, f[0].place.4), (-978.53, 1147.14, 94.5));
         let rows = rows_of(&f);
-        assert_eq!(rows[0], json!(["Writings", "chest", 3000, 88286088, -978.53, 1147.14, 94.5, [100, 101], 0]));
+        // each with its picture: a Writing's and a Curio's their item's (a book's second page its book's), a
+        // Landscape's the picture itself
+        assert_eq!(f.iter().map(|f| f.picture.as_deref()).collect::<Vec<_>>(), [Some("ui_item_913064"), Some("ui_item_913064"), Some("ui_img_itemview_mural01"), None, Some("ui_item_400001")]);
+        assert_eq!(rows[0], json!(["Writings", "chest", 3000, 88286088, -978.53, 1147.14, 94.5, [100, 101], 0, "ui_item_913064"]));
         assert_eq!(rows.len(), 3);
         // the journal's own table unread: the same, from the index
         assert_eq!(finds(&mut |t| (t != "knowledge_total_data").then(|| tables.get(t).cloned()).flatten(), &[3000]), f);

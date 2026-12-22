@@ -298,7 +298,10 @@ impl Walker {
         std::thread::spawn(move || {
             crate::follow::below_normal();
             let mut level: Option<(&'static str, Option<Level>)> = None;
+            let mut turns = crate::cost::Turns::default();
+            turns.turn("way over the ground");
             while let Ok((region, from, to, height)) = asks.recv() {
+                turns.turn("way over the ground");
                 if level.as_ref().is_none_or(|l| l.0 != region.ground) {
                     level = Some((region.ground, folder(region.ground).map(Level::new)));
                 }
