@@ -29,6 +29,7 @@ mod surface;
 mod sync;
 mod ticks;
 mod track;
+mod tracker;
 mod world;
 
 use serde_json::{Value, json};

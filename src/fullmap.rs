@@ -252,10 +252,27 @@ impl Picture {
     /// Of a part of the game's picture, `span` game pixels across and down, as it came (`m`, any size): the map's
     /// middle, for a glance. Its own corner is its (0, 0); none of the game's interface is in it.
     pub fn part(m: &Mat, span: (usize, usize)) -> Picture {
-        let gray = if m.c == 1 { m.clone() } else { cv::bgr2gray(m) };
-        let w = GLANCE_W.min(gray.w).max(1);
-        let h = (gray.h * w / gray.w.max(1)).max(1);
-        let half = if (w, h) == (gray.w, gray.h) { gray } else { cv::resize(&gray, w, h, 0.0, 0.0, Interp::Area) };
+        let w = GLANCE_W.min(m.w).max(1);
+        let h = (m.h * w / m.w.max(1)).max(1);
+        // Gray and small in one go, each pixel the mean of its square of the part (a million pixels made gray and
+        // then averaged down, one after the other, took 11 of a glance's 19 ms: glance_live, 22 Dec 2026).
+        let mut half = Mat { w, h, c: 1, data: vec![0u8; w * h] };
+        for y in 0..h {
+            let (y0, y1) = (y * m.h / h, ((y + 1) * m.h / h).max(y * m.h / h + 1).min(m.h));
+            for x in 0..w {
+                let (x0, x1) = (x * m.w / w, ((x + 1) * m.w / w).max(x * m.w / w + 1).min(m.w));
+                let (mut sum, mut n) = (0u32, 0u32);
+                for sy in y0..y1 {
+                    for sx in x0..x1 {
+                        let i = (sy * m.w + sx) * m.c;
+                        // (blue, green, red as 29, 150 and 77 of 256, as gray is made of them)
+                        sum += if m.c >= 3 { (u32::from(m.data[i]) * 29 + u32::from(m.data[i + 1]) * 150 + u32::from(m.data[i + 2]) * 77) >> 8 } else { u32::from(m.data[i]) };
+                        n += 1;
+                    }
+                }
+                half.data[y * w + x] = (sum / n.max(1)) as u8;
+            }
+        }
         Picture { size: span, f: w as f64 / span.0 as f64, gray: half.clone(), colours: cv::gray2bgr(&half), out: vec![false; w * h], plain: vec![], keys: std::sync::OnceLock::new(), half, part: true }
     }
 
@@ -1170,6 +1187,84 @@ pub struct Shown {
     pub also: Vec<(Arc<World>, (f64, f64), Arc<HashSet<usize>>)>,
     /// Where the game has a menu of its own over the map (`menus`): no pin there.
     pub menus: Arc<(usize, Vec<bool>)>,
+    /// The arts on the game's map, for glances: `world`'s, and those of the worlds beside it with where each lies.
+    pub arts: Arc<Vec<(Arc<Keys>, (f64, f64))>>,
+}
+
+/// What a glance is asked of: the game's window and its picture's size, the view the pins have now, the arts, and
+/// whether the zoom may be changing.
+#[derive(Clone)]
+pub struct Ask {
+    pub game: usize,
+    pub size: (i32, i32),
+    pub near: View,
+    pub arts: Arc<Vec<(Arc<Keys>, (f64, f64))>>,
+    pub zooming: bool,
+}
+
+/// The share of the picture's height a glance reads, across and down, about its middle.
+const GLANCED: f64 = 0.474;
+
+/// Glances on a thread of their own, while they are asked for: at the last ask, twenty-five a second at most, each read
+/// through a reader of its own (part.rs: the app copies that part of the picture only while it is read).
+pub struct Glancer {
+    ask: Arc<Mutex<Option<Ask>>>,
+    got: Arc<Mutex<Vec<(View, Instant)>>>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    run: Option<JoinHandle<()>>,
+}
+
+impl Glancer {
+    pub fn start() -> Glancer {
+        let (ask, got, stop) = (Arc::new(Mutex::new(None::<Ask>)), Arc::new(Mutex::new(vec![])), Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        let (a, g, s) = (ask.clone(), got.clone(), stop.clone());
+        let run = std::thread::spawn(move || {
+            crate::follow::below_normal();
+            let mut reader = Part::new(7);
+            let mut last = 0.0f64;
+            while !s.load(std::sync::atomic::Ordering::Relaxed) {
+                let began = Instant::now();
+                let Some(ask) = a.lock().unwrap().clone() else {
+                    std::thread::sleep(Duration::from_millis(15));
+                    continue;
+                };
+                let (w, h) = (ask.size.0.max(1), ask.size.1.max(1));
+                let side = ((f64::from(h) * GLANCED / 4.0).round() as i32 * 4).clamp(16, w);
+                let sub = ((w - side) / 2, (h - side) / 2, side, side);
+                if let Some(m) = reader.read(ask.game, (w, h), sub).filter(|_| reader.stamp() != last) {
+                    last = reader.stamp();
+                    let taken = Instant::now() - reader.age();
+                    let arts: Vec<(&Keys, (f64, f64))> = ask.arts.iter().map(|(k, lies)| (&**k, *lies)).collect();
+                    match crate::cost::spent("full map glances", || glance(&m, (f64::from(sub.0), f64::from(sub.1)), (side as usize, side as usize), &arts, ask.near, ask.zooming)) {
+                        Some(seen) => g.lock().unwrap().push((seen.view, taken)),
+                        None => crate::cost::count("full map glances: no view"),
+                    }
+                }
+                // (one every 40 ms at most: each is 7 ms of this thread, glance_live, 22 Dec 2026)
+                std::thread::sleep(Duration::from_millis(40).saturating_sub(began.elapsed()).max(Duration::from_millis(3)));
+            }
+        });
+        Glancer { ask, got, stop, run: Some(run) }
+    }
+
+    /// What to glance at from now on; None: nothing, until asked again.
+    pub fn ask(&self, ask: Option<Ask>) {
+        *self.ask.lock().unwrap() = ask;
+    }
+
+    /// The views glanced since this was last asked, each with when its picture was taken.
+    pub fn take(&self) -> Vec<(View, Instant)> {
+        std::mem::take(&mut *self.got.lock().unwrap())
+    }
+}
+
+impl Drop for Glancer {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(run) = self.run.take() {
+            let _ = run.join();
+        }
+    }
 }
 
 /// What a look told of the game's own icons: this world's, and those of the worlds beside it.
@@ -1345,7 +1440,8 @@ impl Watch {
     /// Each turn of the follower's loop, with the world (its own map, not a cave's or a floor's: the full map shows the
     /// world). `open`: the minimap is gone, so the full map may be open; `map_said`: the game's map wrote the player's
     /// place a moment ago (only it does), so it is open for sure.
-    pub fn step(&mut self, full: &Arc<Mutex<Option<Shown>>>, over: &Mutex<Vec<(Instant, Arc<Vec<(f32, f32)>>, f32)>>, dragging: bool, data: &Path, world: &Arc<World>, game: &GameWindow, on: bool, open: bool, map_said: bool) {
+    #[allow(clippy::too_many_arguments)]
+    pub fn step(&mut self, full: &Arc<Mutex<Option<Shown>>>, over: &Mutex<Vec<(Instant, Arc<Vec<(f32, f32)>>, f32)>>, (hint, stir): (&Mutex<Option<(View, Instant)>>, &std::sync::atomic::AtomicBool), dragging: bool, data: &Path, world: &Arc<World>, game: &GameWindow, on: bool, open: bool, map_said: bool) {
         let id = world.region.id;
         if self.keys.as_ref().is_none_or(|k| k.0 != id) && self.making.as_ref().is_none_or(|m| m.0 != id) && on {
             let (home, w) = (data.join("maps").join(id), world.clone());
@@ -1437,8 +1533,11 @@ impl Watch {
                 crate::follow::below_normal();
                 crate::world::REGIONS.iter().filter_map(|r| Some((r, from.beside(r)?))).filter(|(r, _)| data.join("maps").join(r.id).join("version.txt").is_file())
                     .filter_map(|(r, lies)| {
-                        let w = crate::world::load(&data, r, &|_| {}).ok()?;
+                        let mut w = crate::world::load(&data, r, &|_| {}).ok()?;
                         let k = Keys::load_or_make(&data.join("maps").join(r.id), &w.art);
+                        // (its art is only for its key points and the small arts kept with them: 110 MB for Breezy
+                        // Plains', held for as long as the map had been opened once)
+                        w.art = Arc::new(Mat { w: 0, h: 0, c: 3, data: vec![] });
                         Some((w, k, lies))
                     }).collect()
             })));
@@ -1494,18 +1593,34 @@ impl Watch {
             Some((view, None)) => {
                 crate::cost::count("full map pictures: the view stands");
                 let also = beside.iter().zip(&self.free_beside).map(|(b, free)| (b.0.clone(), b.2, free.clone())).collect();
-                *full.lock().unwrap() = Some(Shown { world: world.clone(), view, size, taken, free: self.free.clone(), also, menus: self.menus.clone() });
+                let arts = Arc::new(std::iter::once((keys.clone(), (0.0, 0.0))).chain(beside.iter().map(|b| (b.1.clone(), b.2))).collect::<Vec<_>>());
+                *full.lock().unwrap() = Some(Shown { world: world.clone(), view, size, taken, free: self.free.clone(), also, menus: self.menus.clone(), arts });
                 self.stood = Some(Instant::now());
                 return;
             }
-            Some((_, Some(touched))) => touched,
+            Some((_, Some(touched))) => {
+                // (changed where nothing changes on its own: the map may be moving, said before any look at it)
+                if self.steady.as_ref().is_some_and(|st| st.world == kid && touched.len() == st.lively.len() && touched.iter().zip(&st.lively).any(|(t, l)| *t && !*l)) {
+                    stir.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                touched
+            }
             None => vec![],
         };
         crate::cost::count("full map looks");
         self.stood = None;
         let few = little(&touched);
         self.sent = Some((kid, m.clone(), touched));
-        let (near, settled, full, world, icons, free_had) = (self.had, self.settled.0, full.clone(), world.clone(), self.icons.clone(), self.free.clone());
+        // Followed on from where the pins have the map now when that is not where the last look had it: after a
+        // stroke the map is half a picture on, and followed from the old view it was looked for all over the art.
+        let hint = hint.lock().unwrap().filter(|h| h.1.elapsed() < Duration::from_millis(250)).map(|h| h.0);
+        let ui = size.1 as f64 / 1080.0;
+        let own = self.had;
+        let near = match (own, hint) {
+            (Some(had), Some(h)) if (h.by / had.by - 1.0).abs() > 1e-6 || (h.at.0 - had.at.0).hypot(h.at.1 - had.at.1) / had.by > 8.0 * ui => Some(h),
+            (had, _) => had,
+        };
+        let (settled, full, world, icons, free_had) = (self.settled.0 && near == own, full.clone(), world.clone(), self.icons.clone(), self.free.clone());
         let (by_world, mut icons_beside, mut free_beside, menus_had) = (self.by_world, self.icons_beside.clone(), self.free_beside.clone(), self.menus.clone());
         icons_beside.resize(beside.len(), Icons::default());
         free_beside.resize(beside.len(), Arc::default());
@@ -1567,7 +1682,7 @@ impl Watch {
             let mut told = None;
             if let Ok(s) = &got {
                 // (the map moved since the last look, at the same zoom: only the pins not told yet are asked)
-                let moving = near.is_some_and(|n| (n.by / s.view.by - 1.0).abs() < 1e-6 && !stands(n, s.view, size));
+                let moving = own.is_some_and(|n| (n.by / s.view.by - 1.0).abs() < 1e-6 && !stands(n, s.view, size));
                 let (icons, free) = icons.after(kid, &world, &pic, &keys, s.view, &free_had, moving);
                 let others: Vec<(Icons, Arc<HashSet<usize>>)> = beside.iter().zip(icons_beside).zip(&free_beside)
                     .map(|((b, icons), had)| icons.after(b.0.region.id, &b.0, &pic, &b.1, on(s.view, b.2), had, moving)).collect();
@@ -1575,7 +1690,8 @@ impl Watch {
                 // the game's own menus over its map; the very same list while nothing in it changes
                 let over: Vec<(&Keys, View)> = std::iter::once((&*keys, s.view)).chain(beside.iter().map(|b| (&*b.1, on(s.view, b.2)))).collect();
                 let menus = Some(menus(&pic, &over)).map(|m| if m == *menus_had { menus_had.clone() } else { Arc::new(m) }).unwrap();
-                *full.lock().unwrap() = Some(Shown { world, view: s.view, size: pic.size, taken, free: free.clone(), also, menus: menus.clone() });
+                let arts = Arc::new(std::iter::once((keys.clone(), (0.0, 0.0))).chain(beside.iter().map(|b| (b.1.clone(), b.2))).collect::<Vec<_>>());
+                *full.lock().unwrap() = Some(Shown { world, view: s.view, size: pic.size, taken, free: free.clone(), also, menus: menus.clone(), arts });
                 told = Some((icons, free, others, menus));
             }
             (got, told, by_world)
@@ -2021,10 +2137,110 @@ mod tests {
 
 #[cfg(test)]
 mod record_by_hand {
+    use super::{Keys, Picture, View, find, glance, shrink};
+    use crate::world;
     use alogs_sanctum::capture::GameWindow;
     use alogs_sanctum::cv::{self, Interp, Mat};
     use std::path::PathBuf;
     use std::time::{Duration, Instant};
+
+    /// By hand, with the game's full map open and standing (`OW_DATA`, `OW_WORLD`): the view found from the whole
+    /// picture as the watch reads it, then forty glances at its middle as the glancer takes them, each from that view
+    /// and from one 60 px beside it. How many gave a view, how far each is from the whole picture's at the picture's
+    /// corners, and what one costs.
+    #[test]
+    #[ignore]
+    fn glance_live() {
+        crate::true_pixels();
+        let var = |k: &str| std::env::var(k).ok();
+        let data = PathBuf::from(var("OW_DATA").unwrap());
+        let region = world::REGIONS.iter().find(|r| r.id == var("OW_WORLD").unwrap()).unwrap();
+        let w = world::load(&data, region, &|_| {}).unwrap();
+        let keys = Keys::load_or_make(&data.join("maps").join(region.id), &w.art);
+        let beside: Vec<(Keys, (f64, f64))> = world::REGIONS.iter().filter_map(|r| Some((r, region.beside(r)?))).filter(|(r, _)| data.join("maps").join(r.id).join("version.txt").is_file())
+            .filter_map(|(r, lies)| { let w = world::load(&data, r, &|_| {}).ok()?; Some((Keys::load_or_make(&data.join("maps").join(r.id), &w.art), lies)) }).collect();
+        let arts: Vec<(&Keys, (f64, f64))> = std::iter::once((&keys, (0.0, 0.0))).chain(beside.iter().map(|b| (&b.0, b.1))).collect();
+        let mut game = GameWindow::default();
+        game.refresh("Aniimo");
+        let (_, _, gw, gh) = game.client;
+        let size = (gw as usize, gh as usize);
+        let mut whole = crate::part::Part::new(5);
+        let m = (0..40).find_map(|_| { std::thread::sleep(Duration::from_millis(100)); whole.whole(game.handle, shrink(size.0)) }).expect("a picture of the game");
+        let pic = Picture::sized(&m, size);
+        let found = arts.iter().find_map(|(k, lies)| find(&pic, k, None).ok().map(|s| (View { by: s.view.by, at: (s.view.at.0 - lies.0, s.view.at.1 - lies.1) }, s)));
+        let Some((view, seen)) = found else { println!("the whole picture shows no view of these arts: is the full map open?"); return };
+        println!("the whole picture ({} x {} of {gw} x {gh}): x{:.3} at ({:.1}, {:.1}), alike {:.2} of {}", m.w, m.h, 1.0 / view.by, view.at.0, view.at.1, seen.alike, seen.parts);
+        let side = ((f64::from(gh) * super::GLANCED / 4.0).round() as i32 * 4).clamp(16, gw.max(16));
+        let sub = ((gw - side) / 2, (gh - side) / 2, side, side);
+        let corners = [(0.0, 0.0), (size.0 as f64, 0.0), (0.0, size.1 as f64), (size.0 as f64, size.1 as f64)];
+        let off = |got: View| corners.iter().map(|c| { let a = got.to_screen(view.to_art(*c)); (a.0 - c.0).hypot(a.1 - c.1) }).fold(0.0, f64::max);
+        let mut reader = crate::part::Part::new(7);
+        let (mut gave, mut offs, mut ms) = ([0usize; 2], [vec![], vec![]], vec![]);
+        for n in 0..40 {
+            std::thread::sleep(Duration::from_millis(40));
+            let Some(part) = reader.read(game.handle, (gw, gh), sub) else { continue };
+            // from the view itself, and from one 60 px to the right and 25 down of it
+            let beside = View { by: view.by, at: (view.at.0 + 60.0 * view.by, view.at.1 + 25.0 * view.by) };
+            for (k, near) in [view, beside].into_iter().enumerate() {
+                let t = Instant::now();
+                let got = glance(&part, (f64::from(sub.0), f64::from(sub.1)), (side as usize, side as usize), &arts, near, false);
+                ms.push(t.elapsed().as_secs_f64() * 1000.0);
+                if let Some(s) = got {
+                    gave[k] += 1;
+                    offs[k].push(off(s.view));
+                    if n == 0 {
+                        println!("  a glance from {}: off {:.1} px at the corners, alike {:.2} of {}, parted {}", if k == 0 { "the view" } else { "60 px beside it" }, off(s.view), s.alike, s.parts, s.parted);
+                    }
+                }
+            }
+        }
+        let of = |v: &mut Vec<f64>, share: f64| { v.sort_by(f64::total_cmp); if v.is_empty() { f64::NAN } else { v[((v.len() - 1) as f64 * share) as usize] } };
+        for (k, name) in ["from the view", "from 60 px beside it"].into_iter().enumerate() {
+            println!("{name}: {} of 40 gave a view; off the whole picture's at the corners: median {:.1} px, worst {:.1}", gave[k], of(&mut offs[k], 0.5), of(&mut offs[k], 1.0));
+        }
+        println!("a glance: median {:.1} ms, 90% {:.1}, worst {:.1}", of(&mut ms, 0.5), of(&mut ms, 0.9), of(&mut ms, 1.0));
+    }
+
+    /// By hand, with the game running (whatever it shows): the part of its picture a glance reads, read as often as a
+    /// glance is taken for three seconds. How many reads gave a picture, how many of those were new ones, how old
+    /// they were and what a read cost; the last one saved small to `OW_OUT` when that is set.
+    #[test]
+    #[ignore]
+    fn glance_reads() {
+        crate::true_pixels();
+        let mut game = GameWindow::default();
+        game.refresh("Aniimo");
+        let (_, _, w, h) = game.client;
+        let side = ((f64::from(h) * super::GLANCED / 4.0).round() as i32 * 4).clamp(16, w.max(16));
+        let sub = ((w - side) / 2, (h - side) / 2, side, side);
+        println!("the game's picture {w} x {h}; a glance reads {sub:?}");
+        let mut reader = crate::part::Part::new(7);
+        let (mut reads, mut got, mut new, mut last, mut ages, mut cost, mut kept) = (0, 0, 0, 0.0f64, vec![], vec![], None);
+        let t0 = Instant::now();
+        while t0.elapsed() < Duration::from_secs(3) {
+            let began = Instant::now();
+            let m = reader.read(game.handle, (w, h), sub);
+            cost.push(began.elapsed().as_secs_f64() * 1000.0);
+            reads += 1;
+            if let Some(m) = m {
+                got += 1;
+                if reader.stamp() != last {
+                    (last, new) = (reader.stamp(), new + 1);
+                    ages.push(reader.age().as_secs_f64() * 1000.0);
+                    kept = Some(m);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(33).saturating_sub(began.elapsed()).max(Duration::from_millis(3)));
+        }
+        let of = |v: &mut Vec<f64>, share: f64| { v.sort_by(f64::total_cmp); if v.is_empty() { f64::NAN } else { v[((v.len() - 1) as f64 * share) as usize] } };
+        println!("{reads} reads in 3 s, {got} gave a picture, {new} new ones; age when read: median {:.0} ms, 90% {:.0}; a read: median {:.1} ms, 90% {:.1}, worst {:.1}",
+            of(&mut ages, 0.5), of(&mut ages, 0.9), of(&mut cost, 0.5), of(&mut cost, 0.9), of(&mut cost, 1.0));
+        if let (Some(m), Ok(out)) = (kept, std::env::var("OW_OUT")) {
+            println!("a picture of the part: {} x {}", m.w, m.h);
+            let small = cv::resize(&m, 384, 384, 0.0, 0.0, Interp::Area);
+            image::RgbImage::from_fn(384, 384, |x, y| { let i = (y as usize * 384 + x as usize) * 3; image::Rgb([small.data[i + 2], small.data[i + 1], small.data[i]]) }).save(PathBuf::from(out).join("glance-part.png")).unwrap();
+        }
+    }
 
     /// By hand, with the game open: the whole game picture at 1920 across into `OW_OUT` for `OW_SECONDS` (600),
     /// through a reader of its own and at half its size from the app where that is enough (part.rs), so that the app

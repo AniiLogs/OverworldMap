@@ -57,6 +57,21 @@ impl Region {
         Some((other.lies.0 - self.lies.0 + (a.0 - b.0) * self.lies.1, other.lies.2 - self.lies.2 - (a.1 - b.1) * self.lies.3))
     }
 
+    /// Where the map the game shows this world on with another ends, on this world's art (left, top, right, bottom):
+    /// a square 6144 m a side from 2048 m west and north of Breezy Plains' own (0, 0). The game does not let its
+    /// picture of the map reach past it: dragged further, the map stands. (A recording of the owner's map, 22 Dec
+    /// 2026: at the farthest zoom the picture's edge came to lie at -3584 or 5632 of Whisperwake Isles' art on each
+    /// of the four sides, within a pixel, in the eight strokes where the mouse went on and the map did not.) None for
+    /// a world with a map of its own.
+    pub fn map_ends(&self) -> Option<(f64, f64, f64, f64)> {
+        let breezy = &REGIONS[0];
+        // (Breezy Plains' art px = this world's + lies)
+        let lies = if self.id == breezy.id { (0.0, 0.0) } else { self.beside(breezy)? };
+        self.shared()?;
+        let (left, top, side) = (breezy.lies.0 - 2048.0 * breezy.lies.1, breezy.lies.2 - 2048.0 * breezy.lies.3, 6144.0 * breezy.lies.1);
+        Some((left - lies.0, top - lies.1, left + side - lies.0, top + side - lies.1))
+    }
+
     pub fn to_game(&self, p: (f64, f64)) -> (f64, f64) {
         ((p.0 - self.lies.0) / self.lies.1, (self.lies.2 - p.1) / self.lies.3)
     }
@@ -749,6 +764,15 @@ fn read_bgr(file: &Path, (w, h): (u32, u32), from: (u64, u64)) -> Option<Mat> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The map the game shows Breezy Plains and Whisperwake Isles on ends at the same places on each one's art; a world
+    /// with a map of its own has no such ends.
+    #[test]
+    fn the_games_map_ends_on_each_worlds_art() {
+        assert_eq!(REGIONS[1].map_ends(), Some((-3584.0, -3584.0, 5632.0, 5632.0)), "as recorded on Whisperwake Isles' art");
+        assert_eq!(REGIONS[0].map_ends(), Some((-96.0, 0.0, 9120.0, 9216.0)));
+        assert_eq!(REGIONS[2].map_ends(), None);
+    }
 
     /// Breezy Plains and Whisperwake Isles are one map in the game: the same place is 3488 px further left and 3584 px
     /// further up on Whisperwake's art than on Breezy Plains', and Astra has a map of its own.
