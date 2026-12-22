@@ -11,9 +11,12 @@
 //! is behind it: tried the same day). So this one is such a window: every pixel is either a pin's colour or the
 //! see-through one. Soft edges and half-seen pins are drawn as a fine pattern of the two.
 
-/// The window. `hwnd` for moving it (draw.rs `move_to`).
+/// The window: two of them, one on the screen and one waiting off it. What is to be shown next is drawn in the one
+/// waiting, which is then put on the screen as the other is taken off: a window given another size and place shows what
+/// it had, there, until it is drawn anew, and that was a flash at every new drawing.
 pub struct Keyed {
-    pub hwnd: usize,
+    windows: [usize; 2],
+    front: std::cell::Cell<usize>,
 }
 
 /// How see-through a pixel may be and still be drawn, by where it is in a 4 x 4 square: more of them the more solid it
@@ -40,7 +43,7 @@ fn keyed(rgba: &[u8], w: usize, out: &mut Vec<u8>) {
 
 impl Keyed {
     pub fn new() -> Option<Keyed> {
-        imp::create().map(|hwnd| Keyed { hwnd })
+        Some(Keyed { windows: [imp::create()?, imp::create()?], front: std::cell::Cell::new(0) })
     }
 
     /// Show premultiplied RGBA pixels (`w` x `h`) as the whole window, at screen (x, y).
@@ -48,28 +51,41 @@ impl Keyed {
         if w <= 0 || h <= 0 || rgba.len() < (w * h * 4) as usize {
             return false;
         }
+        let (next, last) = (self.windows[1 - self.front.get()], self.windows[self.front.get()]);
         {
             // (kept for the window to draw itself from whenever Windows asks it to)
-            let mut shown = imp::SHOWN.lock().unwrap();
-            keyed(&rgba[..(w * h * 4) as usize], w as usize, &mut shown.0);
-            (shown.1, shown.2) = (w, h);
+            let mut all = imp::SHOWN.lock().unwrap();
+            if !all.iter().any(|a| a.0 == next) {
+                all.push((next, vec![], 0, 0));
+            }
+            let shown = all.iter_mut().find(|a| a.0 == next).unwrap();
+            keyed(&rgba[..(w * h * 4) as usize], w as usize, &mut shown.1);
+            (shown.2, shown.3) = (w, h);
         }
-        imp::show(self.hwnd, w, h, x, y)
+        let ok = imp::show(next, w, h, x, y);
+        imp::park(last);
+        self.front.set(1 - self.front.get());
+        ok
+    }
+
+    /// The one on the screen put somewhere else, as it is.
+    pub fn move_to(&self, x: i32, y: i32) {
+        imp::move_to(self.windows[self.front.get()], x, y);
     }
 
     /// Off the screen, kept for the next time.
     pub fn park(&self) -> bool {
-        imp::park(self.hwnd)
+        self.windows.iter().fold(true, |ok, w| imp::park(*w) && ok)
     }
 
     /// Clicks go to whatever is under the window (on), or the window takes them (off: its menu).
     pub fn click_through(&self, on: bool) {
-        imp::click_through(self.hwnd, on);
+        self.windows.iter().for_each(|w| imp::click_through(*w, on));
     }
 
     /// Out of (or back in) copies of the screen. Whether it is so now.
     pub fn hide_from_capture(&self, on: bool) -> bool {
-        imp::hide_from_capture(self.hwnd, on)
+        self.windows.iter().fold(true, |ok, w| imp::hide_from_capture(*w, on) && ok)
     }
 
     /// Clicked since this was last asked.
@@ -80,7 +96,7 @@ impl Keyed {
 
 impl Drop for Keyed {
     fn drop(&mut self) {
-        imp::destroy(self.hwnd);
+        self.windows.iter().for_each(|w| imp::destroy(*w));
     }
 }
 
@@ -93,8 +109,8 @@ mod imp {
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
     pub static CLICKED: AtomicBool = AtomicBool::new(false);
-    /// The window's pixels (blue, green, red, nothing), and how many across and down.
-    pub static SHOWN: std::sync::Mutex<(Vec<u8>, i32, i32)> = std::sync::Mutex::new((Vec::new(), 0, 0));
+    /// Each window's pixels (blue, green, red, nothing), and how many across and down.
+    pub static SHOWN: std::sync::Mutex<Vec<(usize, Vec<u8>, i32, i32)>> = std::sync::Mutex::new(Vec::new());
     /// WDA_EXCLUDEFROMCAPTURE: shown on the screen, in no copy of it.
     const OUT_OF_COPIES: u32 = 0x11;
 
@@ -111,12 +127,12 @@ mod imp {
             WM_PAINT => unsafe {
                 let mut ps: PAINTSTRUCT = std::mem::zeroed();
                 let dc = BeginPaint(h, &mut ps);
-                let shown = SHOWN.lock().unwrap();
-                if !dc.is_null() && shown.1 > 0 && shown.2 > 0 && shown.0.len() >= (shown.1 * shown.2 * 4) as usize {
+                let all = SHOWN.lock().unwrap();
+                if let Some((_, bits, w, h)) = all.iter().find(|a| a.0 == h as usize).filter(|a| !dc.is_null() && a.2 > 0 && a.3 > 0 && a.1.len() >= (a.2 * a.3 * 4) as usize) {
                     let mut bmi: BITMAPINFO = std::mem::zeroed();
-                    bmi.bmiHeader = BITMAPINFOHEADER { biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32, biWidth: shown.1, biHeight: -shown.2, biPlanes: 1, biBitCount: 32,
+                    bmi.bmiHeader = BITMAPINFOHEADER { biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32, biWidth: *w, biHeight: -*h, biPlanes: 1, biBitCount: 32,
                         biCompression: 0, biSizeImage: 0, biXPelsPerMeter: 0, biYPelsPerMeter: 0, biClrUsed: 0, biClrImportant: 0 };
-                    SetDIBitsToDevice(dc, 0, 0, shown.1 as u32, shown.2 as u32, 0, 0, 0, shown.2 as u32, shown.0.as_ptr().cast(), &bmi, DIB_RGB_COLORS);
+                    SetDIBitsToDevice(dc, 0, 0, *w as u32, *h as u32, 0, 0, 0, *h as u32, bits.as_ptr().cast(), &bmi, DIB_RGB_COLORS);
                 }
                 EndPaint(h, &ps);
                 0
@@ -151,12 +167,16 @@ mod imp {
     pub fn show(hwnd: usize, w: i32, h: i32, x: i32, y: i32) -> bool {
         unsafe {
             let hwnd = hwnd as HWND;
-            let ok = SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE) != 0;
-            // all of it anew, now (proc_'s WM_PAINT)
+            // its size off the screen, drawn there (proc_'s WM_PAINT, now), then where it is wanted
+            SetWindowPos(hwnd, HWND_TOPMOST, -32000, -32000, w, h, SWP_NOACTIVATE);
             InvalidateRect(hwnd, std::ptr::null(), 0);
             UpdateWindow(hwnd);
-            ok
+            SetWindowPos(hwnd, HWND_TOPMOST, x, y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE) != 0
         }
+    }
+
+    pub fn move_to(hwnd: usize, x: i32, y: i32) {
+        unsafe { SetWindowPos(hwnd as HWND, std::ptr::null_mut(), x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE) };
     }
 
     pub fn park(hwnd: usize) -> bool {
@@ -192,10 +212,11 @@ mod imp {
     pub fn create() -> Option<usize> {
         None
     }
-    pub static SHOWN: std::sync::Mutex<(Vec<u8>, i32, i32)> = std::sync::Mutex::new((Vec::new(), 0, 0));
+    pub static SHOWN: std::sync::Mutex<Vec<(usize, Vec<u8>, i32, i32)>> = std::sync::Mutex::new(Vec::new());
     pub fn show(_: usize, _: i32, _: i32, _: i32, _: i32) -> bool {
         false
     }
+    pub fn move_to(_: usize, _: i32, _: i32) {}
     pub fn park(_: usize) -> bool {
         false
     }

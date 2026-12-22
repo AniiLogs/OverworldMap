@@ -1042,6 +1042,9 @@ struct Over {
     seen: Option<Instant>,
     /// The view the last pictures told, and the mouse's moment it is of: the view now is that, gone on with the mouse.
     told_view: Option<(crate::fullmap::View, Instant)>,
+    /// For measuring by hand: while a file `trace-full-map` lies beside the program, where the pins are put, frame by
+    /// frame, into `full-map-trace.csv` there (looked for once a second).
+    trace: (Option<Instant>, Option<std::fs::File>),
     /// The view the last picture showed as it was read, and when; and how fast the map was going between the last two
     /// (art pixels a second) when no mouse was dragging it: moved by the controller's stick or the keys, it goes on
     /// at that speed until the next view says otherwise.
@@ -1173,14 +1176,15 @@ impl Drag {
 
 /// The pins drawn over the full map: where on the game's picture (px), those of its world shown with these settings,
 /// none under the game's interface.
-fn over_pins(world: &World, look: &Look, hidden: &HashSet<usize>, free: &HashSet<usize>, view: crate::fullmap::View, size: (usize, usize)) -> Vec<(usize, f64, f64)> {
+fn over_pins(world: &World, look: &Look, hidden: &HashSet<usize>, free: &HashSet<usize>, menus: &(usize, Vec<bool>), view: crate::fullmap::View, size: (usize, usize)) -> Vec<(usize, f64, f64)> {
     let chosen: Vec<bool> = world.kinds.iter().map(|k| look.settings.kinds().contains(&k.id)).collect();
     let r = look.pin / 2.0;
     // only where the game's own map shows nothing of its own (`free`)
     world.pins.iter().enumerate().filter(|(i, p)| free.contains(i) && !hidden.contains(i) && (look.settings.layer(&p.layer) || chosen[p.kind])).filter_map(|(i, p)| {
         let (x, y) = view.to_screen((f64::from(p.x), f64::from(p.y)));
         let inside = x >= r && y >= r && x <= size.0 as f64 - r && y <= size.1 as f64 - r;
-        (inside && !crate::fullmap::covered((x, y), size)).then_some((i, x, y))
+        // (not under the game's own buttons, nor under a menu it has open over its map)
+        (inside && !crate::fullmap::covered((x, y), size) && !crate::fullmap::under_menu(menus, (x, y), size)).then_some((i, x, y))
     }).collect()
 }
 
@@ -1193,6 +1197,21 @@ impl Over {
         }
         (self.parked, self.drawn, self.drawn_at, self.popup, self.told_view, self.seen, self.looked, self.going) = (true, None, None, None, None, None, None, None);
         Over::tell(sh, vec![], 0.0);
+    }
+
+    /// Whether the pins' places are being written down (see `trace`).
+    fn trace(&mut self) -> bool {
+        if self.trace.0.is_none_or(|t| t.elapsed() > Duration::from_secs(1)) {
+            self.trace.0 = Some(Instant::now());
+            let beside = std::env::current_exe().ok().and_then(|e| e.parent().map(std::path::Path::to_path_buf));
+            let wanted = beside.as_ref().is_some_and(|d| d.join("trace-full-map").is_file());
+            if wanted && self.trace.1.is_none() {
+                self.trace.1 = beside.and_then(|d| std::fs::OpenOptions::new().create(true).append(true).open(d.join("full-map-trace.csv")).ok());
+            } else if !wanted {
+                self.trace.1 = None;
+            }
+        }
+        self.trace.1.is_some()
     }
 
     /// What is over the full map from now on, for the watch (fullmap.rs): a copy of the screen it reads may have our
@@ -1269,6 +1288,7 @@ impl Over {
             });
         }
         // the map dragged on since: the pins with it
+        let traced = self.trace();
         let view = match self.told_view {
             Some((told, when)) => {
                 let mut v = on(told, self.drag.way(when, self.drag.now(at)));
@@ -1280,6 +1300,14 @@ impl Over {
             }
             None => f.view,
         };
+        if traced {
+            use std::io::Write;
+            let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
+            if let Some(file) = &mut self.trace.1 {
+                let _ = writeln!(file, "{ms},{:.6},{:.2},{:.2},{:.6},{:.2},{:.2},{},{},{},{},{}", view.by, view.at.0, view.at.1, f.view.by, f.view.at.0, f.view.at.1,
+                    f.taken.elapsed().as_millis(), u8::from(self.drag.dragging()), u8::from(held), u8::from(self.going.is_some()), self.drag.lag().as_millis());
+            }
+        }
         if self.win.is_none() {
             self.win = crate::keyed::Keyed::new();
             if let Some(w) = &self.win {
@@ -1324,7 +1352,7 @@ impl Over {
             // (this world's pins, and those of the worlds beside it)
             let all = std::iter::once((world, view, &look, &*f.free, hidden, done)).chain(beside.iter().map(|b| (b.0, b.1, &b.2, &**b.3, b.4, b.5)));
             let at = all.flat_map(|(world, view, look, free, hidden, done)| {
-                over_pins(world, look, hidden, free, view, f.size).into_iter().filter(move |(i, _, _)| world.pins[*i].check.is_some() || world.pins[*i].respawn.is_some())
+                over_pins(world, look, hidden, free, &f.menus, view, f.size).into_iter().filter(move |(i, _, _)| world.pins[*i].check.is_some() || world.pins[*i].respawn.is_some())
                     .map(move |(i, x, y)| (world, done, i, (x - f64::from(mx)).hypot(y - f64::from(my))))
             }).filter(|(_, _, _, d)| *d <= look.pin * 0.7).min_by(|a, b| a.3.total_cmp(&b.3));
             self.popup = at.map(|(world, done, i, _)| {
@@ -1365,7 +1393,7 @@ impl Over {
         // drawn anew, until so much new ground has come into the picture that its pins are wanted. Drawing all of a 4K
         // window again at every look (ten a second while the map is dragged) held the pins back between looks.
         // (which lists of pins the game leaves us: this world's and those of the worlds beside it)
-        let lists = f.also.iter().fold(Arc::as_ptr(&f.free) as usize, |all, a| all.wrapping_mul(31).wrapping_add(Arc::as_ptr(&a.2) as usize));
+        let lists = f.also.iter().fold(Arc::as_ptr(&f.free) as usize, |all, a| all.wrapping_mul(31).wrapping_add(Arc::as_ptr(&a.2) as usize)).wrapping_mul(31).wrapping_add(Arc::as_ptr(&f.menus) as usize);
         let now = (f.view.by, look.route, look.marks, s.clone(), client, self.popup.is_some(), lists);
         if !changed && !self.parked && self.drawn.as_ref() == Some(&now)
             && let Some(was) = self.drawn_at
@@ -1373,7 +1401,7 @@ impl Over {
             let moved = (((was.at.0 - view.at.0) / view.by).round() as i32, ((was.at.1 - view.at.1) / view.by).round() as i32);
             if f64::from(moved.0.abs().max(moved.1.abs())) <= 320.0 * ui {
                 if moved != self.moved {
-                    move_to(win.hwnd, self.put.0 + moved.0, self.put.1 + moved.1);
+                    win.move_to(self.put.0 + moved.0, self.put.1 + moved.1);
                     self.moved = moved;
                     // told to the watch every few pixels: the pins are in its next picture where they are now
                     if !self.unseen && (moved.0 - self.told.0).abs().max((moved.1 - self.told.1).abs()) >= 4 {
@@ -1384,8 +1412,8 @@ impl Over {
                 return;
             }
         }
-        let drawn = over_pins(world, &look, hidden, &f.free, view, f.size);
-        let drawn_beside: Vec<Vec<(usize, f64, f64)>> = beside.iter().map(|b| over_pins(b.0, &b.2, b.4, b.3, b.1, f.size)).collect();
+        let drawn = over_pins(world, &look, hidden, &f.free, &f.menus, view, f.size);
+        let drawn_beside: Vec<Vec<(usize, f64, f64)>> = beside.iter().map(|b| over_pins(b.0, &b.2, b.4, b.3, &f.menus, b.1, f.size)).collect();
         // the part of the game's picture with pins (and the menu) on it
         let r = look.pin * 0.8;
         let mut part = drawn.iter().chain(drawn_beside.iter().flatten()).fold(None::<(f64, f64, f64, f64)>, |b, &(_, x, y)| {
@@ -1437,17 +1465,6 @@ impl Over {
         self.parked = false;
         self.drawn = Some(now);
     }
-}
-
-/// A window put somewhere else on the screen, as it is.
-fn move_to(hwnd: usize, x: i32, y: i32) {
-    #[cfg(windows)]
-    unsafe {
-        use windows_sys::Win32::UI::WindowsAndMessaging::{SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos};
-        SetWindowPos(hwnd as windows_sys::Win32::Foundation::HWND, std::ptr::null_mut(), x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-    }
-    #[cfg(not(windows))]
-    let _ = (hwnd, x, y);
 }
 
 /// A mouse button held down now (Windows' virtual key: 1 left, 2 right).
