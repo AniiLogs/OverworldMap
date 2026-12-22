@@ -1023,8 +1023,11 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
 /// are in (redrawn only when the view or the pins change), and their right-click menu.
 #[derive(Default)]
 struct Over {
-    win: Option<Layered>,
+    win: Option<crate::keyed::Keyed>,
     excluded: Option<bool>,
+    /// The window is kept out of copies of the screen now (asked for, and Windows did it): the pictures the full map
+    /// is read from have no pin of ours in them, and nothing need be left out of them.
+    unseen: bool,
     /// What is drawn now: the view it was read at, the route's and marks' versions, the settings, the game's place on
     /// the screen, the menu open or not, and which list of pins the game leaves us.
     drawn: Option<(f64, u64, u64, Settings, (i32, i32, i32, i32), bool, usize)>,
@@ -1278,15 +1281,20 @@ impl Over {
             None => f.view,
         };
         if self.win.is_none() {
-            self.win = Layered::new();
+            self.win = crate::keyed::Keyed::new();
             if let Some(w) = &self.win {
                 w.click_through(true);
             }
         }
         let Some(win) = &self.win else { return };
         if self.excluded != Some(hide) {
-            win.hide_from_capture(hide);
+            self.unseen = win.hide_from_capture(hide);
             self.excluded = Some(hide);
+            crate::proof::line(match (hide, self.unseen) {
+                (false, _) => "the pins over the full map are in screenshots and recordings",
+                (true, true) => "the pins over the full map are out of screenshots and recordings: aLogs' pictures of the map have none of them",
+                (true, false) => "the pins over the full map could not be kept out of copies of the screen: their places are left out of the pictures the map is read from",
+            });
         }
         let world = &f.world;
         // the route's done and hidden pins when they are this world's
@@ -1319,16 +1327,15 @@ impl Over {
             changed = true;
         }
         let on_popup = |m: &Popup| mouse.is_some_and(|(x, y)| (m.rect.0..m.rect.0 + m.rect.2).contains(&x) && (m.rect.1..m.rect.1 + m.rect.3).contains(&y));
-        for &(hwnd, what, _, _) in events {
-            if hwnd == win.hwnd && what == Mouse::Down
-                && let Some(m) = self.popup.take()
-            {
-                if on_popup(&m) {
-                    sh.marking.lock().unwrap().push((m.map, m.key, m.on));
-                }
-                changed = true;
-                front(sh.game.load(Ordering::Relaxed));
+        let _ = events;
+        if win.clicked()
+            && let Some(m) = self.popup.take()
+        {
+            if on_popup(&m) {
+                sh.marking.lock().unwrap().push((m.map, m.key, m.on));
             }
+            changed = true;
+            front(sh.game.load(Ordering::Relaxed));
         }
         // a click on the game (not on the menu) closes it; so does time
         if left && !self.left && self.popup.as_ref().is_some_and(|m| !on_popup(m)) || self.popup.as_ref().is_some_and(|m| m.since.elapsed() > Duration::from_secs(8) || m.map != world.region.id) {
@@ -1354,7 +1361,7 @@ impl Over {
                     move_to(win.hwnd, self.put.0 + moved.0, self.put.1 + moved.1);
                     self.moved = moved;
                     // told to the watch every few pixels: the pins are in its next picture where they are now
-                    if (moved.0 - self.told.0).abs().max((moved.1 - self.told.1).abs()) >= 4 {
+                    if !self.unseen && (moved.0 - self.told.0).abs().max((moved.1 - self.told.1).abs()) >= 4 {
                         Over::tell(sh, self.places.iter().map(|p| (p.0 + moved.0 as f32, p.1 + moved.1 as f32)).collect(), (look.pin * 0.6) as f32);
                         self.told = moved;
                     }
@@ -1398,12 +1405,10 @@ impl Over {
         }
         // (a pin's picture and its marks lie within three fifths of its size each way)
         self.places = drawn.iter().map(|&(_, x, y)| (x as f32, y as f32)).collect();
-        Over::tell(sh, self.places.clone(), (look.pin * 0.6) as f32);
+        // (in no copy of the screen: nothing of ours is in the watch's pictures)
+        Over::tell(sh, if self.unseen { vec![] } else { self.places.clone() }, (look.pin * 0.6) as f32);
         win.show_premultiplied(&self.out, w, h, client.0 + x0, client.1 + y0);
         (self.put, self.drawn_at, self.moved, self.told) = ((client.0 + x0, client.1 + y0), Some(view), (0, 0), (0, 0));
-        if self.parked {
-            win.set_alpha(255);
-        }
         self.parked = false;
         self.drawn = Some(now);
     }

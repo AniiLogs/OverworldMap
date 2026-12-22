@@ -9,6 +9,7 @@ mod draw;
 mod follow;
 mod ground;
 mod journal;
+mod keyed;
 mod live;
 mod height;
 mod fullmap;
