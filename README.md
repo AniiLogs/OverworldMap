@@ -113,7 +113,7 @@ chosen on sets 0 to 2 and checked on set 9. What matters most is that none is fo
 `cargo build --release`, `cargo test --release`. `overworld-map --data data --try 30` follows for 30 seconds and prints what it
 reads, with no map over the game. The tests marked "by hand" time a frame.
 
-Raise `version` in `plugin.json` and merge: the workflow publishes the release, and aLogs offers it to everyone who has the
+Raise `version` in `plugin.json`, add its patch notes to `CHANGELOG.md` and merge: the workflow publishes the release, and aLogs offers it to everyone who has the
 plug-in.
 
 ## License
