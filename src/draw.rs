@@ -1133,6 +1133,10 @@ struct Over {
     /// For measuring by hand: while a file `trace-full-map` lies beside the program, where the pins are put, frame by
     /// frame, into `full-map-trace.csv` there (looked for once a second).
     trace: (Option<Instant>, Option<std::fs::File>),
+    /// For measuring by hand: while a file `mark-full-map` lies there too, the pins are left in copies of the
+    /// screen and a green square is drawn in the middle of each drawing, so that a copy of the screen shows where
+    /// the pane really is on it beside where the game's map is (not what a player has: no glance is taken so).
+    marked: bool,
     /// With the trace: each view taken in, into `full-map-views.csv` (when, a look's 1 or a glance's 0, how old its
     /// picture was, the zoom, the place).
     views: Option<std::fs::File>,
@@ -1188,6 +1192,8 @@ struct Drawing {
     popup: Option<Popup>,
     size: (i32, i32),
     ui: f32,
+    /// A green square in its middle (`Over::marked`).
+    mark: bool,
 }
 
 impl Drawing {
@@ -1242,6 +1248,13 @@ impl Drawing {
                 m.draw(&mut to, self.ui);
                 touched(f64::from(m.rect.0) - 8.0, f64::from(m.rect.1) - 8.0, f64::from(m.rect.0 + m.rect.2) + 8.0, f64::from(m.rect.1 + m.rect.3) + 8.0);
             }
+        }
+        if self.mark {
+            let (cx, cy) = (w / 2, h / 2);
+            for y in cy.saturating_sub(12)..(cy + 12).min(h) {
+                out[(y * w + cx.saturating_sub(12)) * 4..(y * w + (cx + 12).min(w)) * 4].chunks_exact_mut(4).for_each(|p| p.copy_from_slice(&[0, 255, 0, 255]));
+            }
+            touched(cx as f64 - 12.0, cy as f64 - 12.0, cx as f64 + 12.0, cy as f64 + 12.0);
         }
         // each run of squares in a row is one box
         let mut boxes = vec![];
@@ -1327,6 +1340,7 @@ impl Over {
             self.trace.0 = Some(Instant::now());
             let beside = std::env::current_exe().ok().and_then(|e| e.parent().map(std::path::Path::to_path_buf));
             let wanted = beside.as_ref().is_some_and(|d| d.join("trace-full-map").is_file());
+            self.marked = beside.as_ref().is_some_and(|d| d.join("mark-full-map").is_file());
             if wanted && self.trace.1.is_none() {
                 let open = |name: &str| beside.as_ref().and_then(|d| std::fs::OpenOptions::new().create(true).append(true).open(d.join(name)).ok());
                 (self.trace.1, self.views) = (open("full-map-trace.csv"), open("full-map-views.csv"));
@@ -1413,14 +1427,14 @@ impl Over {
             wrote(&mut self.views, false, view, taken);
             (self.glanced, self.glances) = (Some(at), self.glances + 1);
         }
-        // the map dragged on since: the pins with it
-        let view = self.track.at(at).unwrap_or(f.view);
+        // the map dragged on since: the pins with it, where the mouse had the map `PANE_AHEAD` ago
+        let view = self.track.at(at.checked_sub(PANE_AHEAD).unwrap_or(at)).unwrap_or(f.view);
         *sh.near.lock().unwrap() = Some((view, at));
         // Glances while the map moves or may be about to, when no pin of ours is in a copy of the screen (a glance
         // leaves nothing out of its picture).
         let stirring = self.track.stirring(at);
         if self.unseen && stirring && !f.blind {
-            let ask = crate::fullmap::Ask { game: sh.game.load(Ordering::Relaxed), size: (client.2, client.3), near: view, arts: f.arts.clone(), zooming: self.track.zooming(at) };
+            let ask = crate::fullmap::Ask { game: sh.game.load(Ordering::Relaxed), size: (client.2, client.3), near: view, arts: f.arts.clone(), zooming: self.track.zooming(at), fast: self.track.let_go_lately(at) };
             self.glancer.get_or_insert_with(crate::fullmap::Glancer::start).ask(Some(ask));
         } else if let Some(g) = &self.glancer {
             g.ask(None);
@@ -1445,6 +1459,7 @@ impl Over {
             }
         }
         let Some(win) = &self.win else { return };
+        let hide = hide && !self.marked;
         // Nothing in the picture tells where the map is (fullmap.rs `Shown::blind`): no pins by a place only the
         // mouse knows. The place is kept, above, for the watch to follow on from.
         if f.blind {
@@ -1629,7 +1644,10 @@ impl Over {
         }
         self.empty = None;
         // (a pin's picture and its marks lie within three fifths of its size each way)
-        let places: Vec<(f32, f32)> = drawn.iter().chain(drawn_beside.iter().flatten()).map(|&(_, x, y)| (x as f32, y as f32)).collect();
+        let mut places: Vec<(f32, f32)> = drawn.iter().chain(drawn_beside.iter().flatten()).map(|&(_, x, y)| (x as f32, y as f32)).collect();
+        if self.marked {
+            places.push((client.2 as f32 / 2.0, client.3 as f32 / 2.0));
+        }
         let keep = |d: &[(usize, f64, f64)]| d.iter().map(|d| d.0).collect::<HashSet<usize>>();
         let drawing = Drawing {
             worlds: std::iter::once((world.clone(), view, look.clone(), keep(&drawn), done.clone(), marks.clone()))
@@ -1637,11 +1655,20 @@ impl Over {
             popup: self.popup.clone(),
             size: (client.2, client.3),
             ui: ui as f32,
+            mark: self.marked,
         };
         win.draw(move || drawing.bits(), client.0, client.1);
         self.job = Some(Job { view, key: now, places });
     }
 }
+
+/// The pane is put where the mouse had the map this long ago. A pane moved now is on the screen at its next frame;
+/// the game's map takes a frame of the game's to take the mouse's place, another to draw it, and then the screen's:
+/// put by the mouse at once, the pane was ahead of the map on the screen by 8 to 15 ms in 14 strokes as a hand makes
+/// them, 12 in the middle, which is 21 px in the middle of such a stroke and 30 at one copy in ten (a green mark in
+/// the pane's middle left in copies of the screen, beside the map's own way in them, 22 Dec 2026). What is left is
+/// the game's frames against the screen's, some 4 ms either way from one frame to the next.
+const PANE_AHEAD: Duration = Duration::from_millis(12);
 
 /// Waits until the screen has drawn its next frame (Windows' own drawing of all its windows together). Whether it
 /// did: not where Windows does not draw its windows together.
@@ -2076,7 +2103,7 @@ mod tests {
             }).collect();
             let chosen = t.elapsed();
             let pins_drawn: usize = worlds.iter().map(|w| w.3.len()).sum();
-            let drawing = Drawing { worlds, popup: None, size: (3840, 2160), ui: 2.0 };
+            let drawing = Drawing { worlds, popup: None, size: (3840, 2160), ui: 2.0, mark: false };
             let lit = |b: &[u8]| b.chunks_exact(4).filter(|p| p[..3] != [255, 0, 255]).count();
             // as before: each pin's picture made smaller as it is drawn, every pixel of the drawing looked at
             let t = Instant::now();
@@ -2106,7 +2133,7 @@ mod tests {
             let unlike = whole.chunks_exact(4).zip(slow.chunks_exact(4)).filter(|(a, b)| (a[..3] == [255, 0, 255]) != (b[..3] == [255, 0, 255])).count();
             let mut times = vec![];
             for _ in 0..4 {
-                let again = Drawing { worlds: drawing.worlds.iter().map(|w| (w.0.clone(), w.1, w.2.clone(), w.3.clone(), w.4.clone(), w.5.clone())).collect(), popup: None, size: (3840, 2160), ui: 2.0 };
+                let again = Drawing { worlds: drawing.worlds.iter().map(|w| (w.0.clone(), w.1, w.2.clone(), w.3.clone(), w.4.clone(), w.5.clone())).collect(), popup: None, size: (3840, 2160), ui: 2.0, mark: false };
                 let t = Instant::now();
                 let bits = again.bits();
                 times.push(t.elapsed().as_secs_f64() * 1e3);

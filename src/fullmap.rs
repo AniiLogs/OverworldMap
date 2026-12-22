@@ -552,22 +552,34 @@ pub fn follow(pic: &Picture, keys: &Keys, had: View, settled: bool) -> Option<Se
         // the picture's parts say (a zoom a little off, or the game's icons all over its map)
         // (a glance's small part is asked of its halves alone, as it was: the windows are 2 to 3 ms more of each)
         let said = (!pic.part).then(|| slope(pic, &raw)).flatten();
-        let off = said.map(|s| s.0).or_else(|| apart(pic, &raw).map(|d| d.0 / d.1));
         // A zoom known is the zoom unless the picture says clearly otherwise. Where the land is only part of the
         // picture the windows tell it to 0.1 or 0.2%, and what they say within 0.6% of a zoom known is their own
         // doubt, not the map's zoom: the game zooms by 9% a notch, in glides of 2% a frame. (Taken at their word, a
         // view at the map's margin had its zoom set 0.2% off, 9 px at the picture's far corner, and kept it until
         // land filled the picture again.) Forty windows 80 px out, a picture full of land, are taken at their word.
-        let few = !pic.part && said.is_none_or(|s| s.1 < 40 || s.3 < 80.0);
-        let same = off.is_some_and(|e| e.abs() <= ZOOM_SAME) || settled && few && off.is_some_and(|e| e.abs() <= ZOOM_OFF);
-        // (lined up clearly is only enough with the zoom right: known, or as the picture's windows say)
-        let plain = taken(v, false, if settled || same { clear } else { 0.0 });
+        // Where the windows cannot say, and of a glance's part always, the two halves do, by how many pixels of
+        // `half` they lie apart: half a pixel is the zoom had, a pixel and a half is not the view (as it was before
+        // there were windows: a glance's part held to the windows' 0.15% was sent on to its nine parts nearly every
+        // time, which on so small a picture said the map was a fifth of that part away, 205 px, and were believed:
+        // the pins leapt there and back with every look, 22 Dec 2026).
+        // (Sixty windows 100 px out tell the zoom to 0.03%, and are held to 0.06%: within the 0.15% the first zoom
+        // told of a map was kept as it was for as long as the map stood at it, 0.1% off and 4 px at the corners of
+        // 559 pictures of the recording, `replay`.)
+        let (same, wrong) = match said {
+            Some(s) if s.1 >= 60 && s.3 >= 100.0 => (s.0.abs() <= 0.0006, s.0.abs() > ZOOM_OFF),
+            Some(s) => (s.0.abs() <= ZOOM_SAME || settled && (s.1 < 40 || s.3 < 80.0) && s.0.abs() <= ZOOM_OFF, s.0.abs() > ZOOM_OFF),
+            None => apart(pic, &raw).map_or((false, false), |d| (d.0.abs() <= 0.5, d.0.abs() > 1.5)),
+        };
+        // (lined up clearly is only enough of a whole picture whose zoom its own windows or halves do not gainsay:
+        // where nothing of the picture can say, a zoom that glides on unknown, as the game's own buttons set it
+        // going, lined up as clearly 2% off, 73 px at the far corner)
+        let plain = taken(v, false, if !pic.part && same { clear } else { 0.0 });
         if settled && same && plain.is_some() {
             return plain;
         }
         // (a zoom 0.6% off: then the art "alike" all the same is not the view, whether the parts can say which is
         // or not)
-        let plain = plain.filter(|_| off.is_none_or(|e| e.abs() <= ZOOM_OFF));
+        let plain = plain.filter(|_| !wrong);
         if let Some(s) = (!pic.part).then(|| zoomed(pic, keys, v, &seen, &window)).flatten().or_else(|| trim(pic, keys, v)).and_then(|v| taken(v, true, clear)) {
             return Some(s);
         }
@@ -654,6 +666,10 @@ fn trim(pic: &Picture, keys: &Keys, mut v: View) -> Option<View> {
             let (x0, y0) = (bx + ix * (bw - ww) / 2, by + iy * (bh - wh) / 2);
             let Some((a, b)) = pair(pic, &art, &window, (x0, y0)) else { continue };
             let (dx, dy, response) = cv2::phase_correlate(&a, &b, None);
+            // (Every window that tells anything is asked, also one that lies half of itself away, the edge of what
+            // it can tell: it weighs against the rest. Left out, the rest agreed on a zoom 0.5% off for islands in
+            // open water with a panel of the game's coming up beside them: 16 pictures of the recording of 1248
+            // were 13 to 20 px off at their corners, `replay`, 22 Dec 2026.)
             if response > 0.05 {
                 parts.push(((x0 + ww / 2) as f64, (y0 + wh / 2) as f64, dx, dy, response));
             }
@@ -697,6 +713,10 @@ fn line_up(keys: &Keys, v: View, seen: &MatF, per: f64, window: &MatF) -> (f64, 
 /// `line_up` with the art at `v` drawn already (`windowed`).
 fn line_up_drawn(drawn: &MatF, v: View, seen: &MatF, per: f64) -> (f64, View) {
     let (dx, dy, response) = cv2::phase_correlate(drawn, seen, None);
+    // (a shift of two fifths of the picture and more is the edge of what lining up can tell, not a shift)
+    if dx.abs() >= 0.4 * seen.w as f64 || dy.abs() >= 0.4 * seen.h as f64 {
+        return (0.0, v);
+    }
     // the picture is the art moved by (dx, dy) of its pixels: the art's place there is that much back
     (response, View { by: v.by, at: (v.at.0 - dx * per * v.by, v.at.1 - dy * per * v.by) })
 }
@@ -706,13 +726,19 @@ fn line_up_drawn(drawn: &MatF, v: View, seen: &MatF, per: f64) -> (f64, View) {
 fn line_up_shown(pic: &Picture, raw: &[f32], v: View, seen: &MatF, window: &MatF) -> (f64, View) {
     let (w, h, per) = (pic.half.w, pic.half.h, pic.per());
     match shows(pic, raw) {
-        Some((x0, y0, x1, y1)) if (x1 - x0) * (y1 - y0) * 5 < w * h * 4 => {
+        // (a glance's small part is lined up whole, as it was)
+        Some((x0, y0, x1, y1)) if !pic.part && (x1 - x0) * (y1 - y0) * 5 < w * h * 4 => {
             let within = cv2::hanning(x1 - x0, y1 - y0);
             match pair(pic, raw, &within, (x0, y0)) {
-                Some((a, b)) => {
-                    let (dx, dy, response) = cv2::phase_correlate(&a, &b, None);
-                    (response, View { by: v.by, at: (v.at.0 - dx * per * v.by, v.at.1 - dy * per * v.by) })
-                }
+                // (A shift of two fifths of the window and more is not one: the two do not go together, and what
+                // comes out is the edge of what a window can tell. Taken as a shift, glances at a part of the
+                // picture with a coast in it said the map was half that part away, 512 px, every 30 ms, with the
+                // looks saying where it was in between: the pins leapt to and fro. 22 Dec 2026, a day's work lost
+                // had it gone out.)
+                Some((a, b)) => match cv2::phase_correlate(&a, &b, None) {
+                    (dx, dy, response) if dx.abs() < 0.4 * (x1 - x0) as f64 && dy.abs() < 0.4 * (y1 - y0) as f64 => (response, View { by: v.by, at: (v.at.0 - dx * per * v.by, v.at.1 - dy * per * v.by) }),
+                    _ => (0.0, v),
+                },
                 None => (0.0, v),
             }
         }
@@ -822,6 +848,10 @@ fn slope(pic: &Picture, art: &[f32]) -> Option<(f64, usize, usize, f64)> {
 /// picture either way.
 fn shows(pic: &Picture, art: &[f32]) -> Option<(usize, usize, usize, usize)> {
     let (w, h) = (pic.half.w, pic.half.h);
+    // (all of a glance's part, as it was: it is too small to be asked of less)
+    if pic.part {
+        return Some((0, 0, w, h));
+    }
     let both = |x: usize, y: usize| !art[y * w + x].is_nan() && !pic.out[y * w + x];
     let cols: Vec<usize> = (0..w).map(|x| (0..h).filter(|y| both(x, *y)).count()).collect();
     let (x0, x1) = (cols.iter().position(|c| c * 5 >= h)?, cols.iter().rposition(|c| c * 5 >= h)? + 1);
@@ -843,7 +873,7 @@ fn apart(pic: &Picture, art: &[f32]) -> Option<(f64, f64)> {
     let side = |x0: usize, y0: usize, ww: usize, wh: usize| -> Option<(f64, f64)> {
         let (a, b) = pair(pic, art, &cv2::hanning(ww, wh), (x0, y0))?;
         let (dx, dy, response) = cv2::phase_correlate(&a, &b, None);
-        (response > 0.05).then_some((dx, dy))
+        (response > 0.05 && dx.abs() < 0.4 * ww as f64 && dy.abs() < 0.4 * wh as f64).then_some((dx, dy))
     };
     let across = || {
         let ww = bw / 2;
@@ -853,7 +883,7 @@ fn apart(pic: &Picture, art: &[f32]) -> Option<(f64, f64)> {
         let wh = bh / 2;
         Some(side(bx, by1 - wh, bw, wh)?.1 - side(bx, by, bw, wh)?.1).filter(|d: &f64| d.abs() <= 8.0).map(|d| (d, (bh - wh) as f64))
     };
-    if bw >= bh { across().or_else(down) } else { down().or_else(across) }
+    if pic.part { across() } else if bw >= bh { across().or_else(down) } else { down().or_else(across) }
 }
 
 /// A window of the art drawn (`art_raw`) and the same of the picture, its corner at `x0`, `y0` of `half`, each less
@@ -1405,6 +1435,8 @@ pub struct Ask {
     pub near: View,
     pub arts: Arc<Vec<(Arc<Keys>, (f64, f64))>>,
     pub zooming: bool,
+    /// As fast as they come, not one every 40 ms: for the quarter of a second after a stroke let go on the move.
+    pub fast: bool,
 }
 
 /// The share of the picture's height a glance reads, across and down, about its middle.
@@ -1435,6 +1467,11 @@ impl Glancer {
                 };
                 let (w, h) = (ask.size.0.max(1), ask.size.1.max(1));
                 let side = ((f64::from(h) * GLANCED / 4.0).round() as i32 * 4).clamp(16, w);
+                // (Always the picture's middle. Another part where the middle is over open water was tried, 22 Dec
+                // 2026: the app copies for a reader the box around all it asked for in the last two seconds and
+                // gives that box, not the part asked for, so a part that changed place came back as a larger
+                // picture from another corner, and the glances had the map a fifth and a half of the part away. A
+                // reader for each place would do it.)
                 let sub = ((w - side) / 2, (h - side) / 2, side, side);
                 if let Some(m) = reader.read(ask.game, (w, h), sub).filter(|_| reader.stamp() != last) {
                     last = reader.stamp();
@@ -1445,8 +1482,9 @@ impl Glancer {
                         None => crate::cost::count("full map glances: no view"),
                     }
                 }
-                // (one every 40 ms at most: each is 7 ms of this thread, glance_live, 22 Dec 2026)
-                std::thread::sleep(Duration::from_millis(40).saturating_sub(began.elapsed()).max(Duration::from_millis(3)));
+                // (one every 40 ms at most: each is 7 ms of this thread, glance_live, 22 Dec 2026; one every 12 for the
+                // moment after a stroke let go on the move, when where the map stopped is not known to a frame)
+                std::thread::sleep(Duration::from_millis(if ask.fast { 12 } else { 40 }).saturating_sub(began.elapsed()).max(Duration::from_millis(3)));
             }
         });
         Glancer { ask, got, stop, run: Some(run) }
