@@ -1606,6 +1606,9 @@ mod tests {
         let secs = var("OW_SECONDS").and_then(|v| v.parse().ok()).unwrap_or(8u64);
         let t0 = Instant::now();
         let (mut said, mut stirred, mut frames, mut worst) = (Instant::now(), Instant::now(), 0u32, Duration::ZERO);
+        // how often the pins went off or came on, how often they were put somewhere else, and the furthest they were
+        // from where they first were (px)
+        let (mut was_shown, mut flips, mut first, mut last_at, mut moves, mut furthest) = (false, 0u32, None::<crate::fullmap::View>, None::<crate::fullmap::View>, 0u32, 0.0f64);
         while t0.elapsed() < Duration::from_secs(secs) {
             let began = Instant::now();
             game.refresh("Aniimo");
@@ -1620,6 +1623,18 @@ mod tests {
             worst = worst.max(turn.elapsed());
             layered::pump();
             frames += 1;
+            if over.shown() != was_shown {
+                (was_shown, flips) = (over.shown(), flips + 1);
+                println!("  {:.2} s: the pins {}", t0.elapsed().as_secs_f64(), if was_shown { "came on" } else { "went off" });
+            }
+            if let Some(v) = over.track.at(Instant::now()).filter(|_| over.shown()) {
+                let from = *first.get_or_insert(v);
+                if last_at.is_some_and(|l| (l.by / v.by - 1.0).abs() > 1e-9 || (l.at.0 - v.at.0).hypot(l.at.1 - v.at.1) / v.by > 0.25) {
+                    moves += 1;
+                }
+                furthest = furthest.max(if (from.by / v.by - 1.0).abs() > 1e-9 { f64::INFINITY } else { (from.at.0 - v.at.0).hypot(from.at.1 - v.at.1) / v.by });
+                last_at = Some(v);
+            }
             if said.elapsed() > Duration::from_secs(1) {
                 said = Instant::now();
                 let full = sh.full.lock().unwrap().clone();
@@ -1630,6 +1645,7 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(16).saturating_sub(began.elapsed()));
         }
+        println!("the pins came on or went off {flips} times, were put somewhere else {moves} times, and were at most {furthest:.2} px from where they first were");
         println!("{frames} turns in {secs} s; {} glances taken in; counted: {}; spent: {:?}", over.glances, crate::cost::take_counted(),
             crate::cost::take().iter().map(|(what, (cycles, times))| format!("{what}: {times} times, {:.1} million cycles each", *cycles as f64 / (*times).max(1) as f64 / 1e6)).collect::<Vec<_>>());
         over.park(&sh);
