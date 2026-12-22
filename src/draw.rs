@@ -1037,6 +1037,13 @@ struct Over {
     told: (i32, i32),
     drag: Drag,
     seen: Option<Instant>,
+    /// The view the last pictures told, and the mouse's moment it is of: the view now is that, gone on with the mouse.
+    told_view: Option<(crate::fullmap::View, Instant)>,
+    /// The view the last picture showed as it was read, and when; and how fast the map was going between the last two
+    /// (art pixels a second) when no mouse was dragging it: moved by the controller's stick or the keys, it goes on
+    /// at that speed until the next view says otherwise.
+    looked: Option<(crate::fullmap::View, Instant)>,
+    going: Option<(f64, f64)>,
     parked: bool,
     out: Vec<u8>,
     /// The menu open: it, and where on the screen the game's picture's corner was.
@@ -1050,35 +1057,58 @@ struct Over {
 /// large (a chest's 60 px across at 4K, where a pin of the size the plug-in starts with is 32).
 const FULL_MAP_PINS: f64 = 1.75;
 
-/// The mouse while the game's map is dragged with it. A view is read from a picture some 100 to 300 ms old by the time
-/// its pins are drawn (the copy, the look, the drawing), so pins drawn where a view said trailed a dragged map by as
-/// much as it went in that time. Where the game's map goes with the hand (told from each two views in a row and the
-/// mouse's way between their pictures), the pins are moved on by the mouse's way since the view's picture was taken.
+/// The mouse while the game's map is dragged with it. The game's map goes with the hand, pixel for pixel (a recording
+/// of 150 s of dragging on Whisperwake Isles with the mouse's path beside it, 22 Dec 2026), in strokes a fifth to half
+/// a second long, hundreds of pixels each. A view is read from a picture 100 to 300 ms old by the time its pins are
+/// drawn, so pins drawn where the views said were a stroke behind: 89 px off in the middle of that recording, 434 at
+/// the worst, and half a second catching up after it. So from the moment a button goes down on the map the pins go
+/// with the mouse, and the views only set right what is left; a button held while the map stands (told from two views)
+/// moves nothing more until it is let go.
 #[derive(Default)]
 struct Drag {
-    /// When, where the cursor was, and whether a button was down.
+    /// When, where the cursor was, and whether the map was being dragged.
     trail: std::collections::VecDeque<(Instant, Option<(i32, i32)>, bool)>,
-    /// How much of the mouse's way the map goes: nothing until two views have shown that it does.
-    gain: f64,
+    /// A button is down, and went down on the map (not on the game's own buttons, where a look leaves out).
+    down: bool,
+    on_map: bool,
+    /// Held and moved while the map stood: not the map dragged. Until the button is let go.
+    not_the_map: bool,
     last: Option<(crate::fullmap::View, Instant)>,
-    /// How far each of `LAGS` has put the mouse's way from the map's, of late: the least is how long before a
-    /// picture's time the mouse was where its map shows it (the game draws a frame or two after the hand, and the
-    /// screen is copied after that).
+    /// How far each of `LAGS` has put the mouse's way from the map's, of late, and from how many pairs of views: the
+    /// least is how long before a picture's time the mouse was where its map shows it (the game draws a frame or two
+    /// after the hand, and the screen is copied after that).
     off: [f64; LAGS.len()],
+    pairs: u32,
 }
 
-/// How long before a picture was taken the mouse may have been where its map shows it (ms).
-const LAGS: [u64; 6] = [0, 15, 30, 45, 60, 80];
+/// How long before a picture was taken the mouse may have been where its map shows it (ms), and which is taken until
+/// the views have said.
+const LAGS: [u64; 7] = [0, 20, 40, 60, 80, 100, 130];
+const LAG_AT_FIRST: Duration = Duration::from_millis(30);
+/// A map moved without the mouse goes on at the speed its last two pictures showed for this long past the last one at
+/// most (seconds): a look comes every tenth of a second or so while it moves; let go, it has stopped by the next.
+const GOES_ON: f64 = 0.25;
+/// Our window moved is on the screen about this long after (a frame of the desktop's).
+const SHOWN_AFTER: Duration = Duration::from_millis(15);
 
 impl Drag {
-    fn seen(&mut self, now: Instant, at: Option<(i32, i32)>, down: bool) {
-        self.trail.push_back((now, at, down));
+    fn seen(&mut self, now: Instant, at: Option<(i32, i32)>, down: bool, on_interface: bool) {
+        if down && !self.down {
+            (self.on_map, self.not_the_map) = (at.is_some() && !on_interface, false);
+        }
+        self.down = down;
+        self.trail.push_back((now, at, self.dragging()));
         while self.trail.front().is_some_and(|t| now.duration_since(t.0) > Duration::from_secs(3)) {
             self.trail.pop_front();
         }
     }
 
-    /// The mouse's way with the button held, between two moments (px).
+    /// The map is being dragged with the mouse now.
+    fn dragging(&self) -> bool {
+        self.down && self.on_map && !self.not_the_map
+    }
+
+    /// The mouse's way while it dragged the map, between two moments (px).
     fn way(&self, from: Instant, to: Instant) -> (f64, f64) {
         let mut sum = (0.0, 0.0);
         for (a, b) in self.trail.iter().zip(self.trail.iter().skip(1)) {
@@ -1094,10 +1124,24 @@ impl Drag {
         sum
     }
 
-    /// The lag the views have agreed with best.
+    /// How long before a picture's time the mouse was where its map shows it.
     fn lag(&self) -> Duration {
+        if self.pairs < 4 {
+            return LAG_AT_FIRST;
+        }
         let best = (0..LAGS.len()).min_by(|a, b| self.off[*a].total_cmp(&self.off[*b])).unwrap_or(0);
         Duration::from_millis(LAGS[best])
+    }
+
+    /// The mouse's moment a picture taken at `taken` shows the map of.
+    fn moment(&self, taken: Instant) -> Instant {
+        taken.checked_sub(self.lag()).unwrap_or(taken)
+    }
+
+    /// The mouse's moment the pins are to be put for now: the game's map is as far behind the hand as its pictures
+    /// say, less what our own window takes to show.
+    fn now(&self, now: Instant) -> Instant {
+        now.checked_sub(self.lag().saturating_sub(SHOWN_AFTER)).unwrap_or(now)
     }
 
     /// A view read from the picture taken at `taken`: against the one before it, how the map went with the mouse.
@@ -1106,28 +1150,21 @@ impl Drag {
             let went = ((had.at.0 - view.at.0) / view.by, (had.at.1 - view.at.1) / view.by);
             let back = |t: Instant, ms: u64| t.checked_sub(Duration::from_millis(ms)).unwrap_or(t);
             let hands: Vec<(f64, f64)> = LAGS.iter().map(|ms| self.way(back(when, *ms), back(taken, *ms))).collect();
-            if hands.iter().any(|h| h.0.hypot(h.1) >= 8.0) {
+            let far = hands.iter().map(|h| h.0.hypot(h.1)).fold(0.0, f64::max);
+            if far >= 8.0 {
                 for (off, hand) in self.off.iter_mut().zip(&hands) {
                     *off = 0.8 * *off + 0.2 * (went.0 - hand.0).hypot(went.1 - hand.1);
                 }
-                let best = (0..LAGS.len()).min_by(|a, b| self.off[*a].total_cmp(&self.off[*b])).unwrap_or(0);
-                let hand = hands[best];
-                let far = hand.0.hypot(hand.1);
-                if far >= 8.0 {
-                    let share = (went.0 * hand.0 + went.1 * hand.1) / (far * far);
-                    let beside = (went.0 - share * hand.0).hypot(went.1 - share * hand.1);
-                    // with the hand, or not: a button held on something else
-                    self.gain = if beside <= 0.35 * far + 3.0 && (0.6..=1.4).contains(&share) { share.clamp(0.8, 1.1) } else { 0.0 };
+                self.pairs += 1;
+                // a long way of the hand and the map all but stood, whichever lag: something else is held (the
+                // game's own menu, a window over it)
+                if far >= 60.0 && went.0.hypot(went.1) < 0.2 * far && hands.iter().all(|h| h.0.hypot(h.1) >= 0.5 * far) {
+                    self.not_the_map = true;
+                    self.trail.iter_mut().rev().take_while(|t| t.2).for_each(|t| t.2 = false);
                 }
             }
         }
         self.last = Some((view, taken));
-    }
-
-    /// How far the map has gone on from where the view of the picture taken at `taken` shows it (px).
-    fn lead(&self, taken: Instant, now: Instant) -> (f64, f64) {
-        let way = self.way(taken.checked_sub(self.lag()).unwrap_or(taken), now);
-        (way.0 * self.gain, way.1 * self.gain)
     }
 }
 
@@ -1151,7 +1188,7 @@ impl Over {
         {
             w.park();
         }
-        (self.parked, self.drawn, self.drawn_at, self.popup) = (true, None, None, None);
+        (self.parked, self.drawn, self.drawn_at, self.popup, self.told_view, self.seen, self.looked, self.going) = (true, None, None, None, None, None, None, None);
         Over::tell(sh, vec![], 0.0);
     }
 
@@ -1174,10 +1211,13 @@ impl Over {
         let at = Instant::now();
         // (whichever button the game drags its map with)
         let held = button(0x01) || button(0x02) || button(0x04);
-        self.drag.seen(at, cursor(), held);
+        let pointer = cursor();
+        let on_interface = window.is_some_and(|c| pointer.is_none_or(|(x, y)| x < c.0 || y < c.1 || x >= c.0 + c.2 || y >= c.1 + c.3
+            || crate::fullmap::covered((f64::from(x - c.0), f64::from(y - c.1)), (c.2.max(1) as usize, c.3.max(1) as usize))));
+        self.drag.seen(at, pointer, held && self.popup.is_none(), on_interface);
         // the map going with the hand: the watch keeps the view it has through a look that finds none (the mouse says
         // where the map is), and the view may be a little older
-        let dragging = held && self.drag.gain > 0.0 && self.popup.is_none();
+        let dragging = self.drag.dragging() || self.going.is_some();
         sh.dragging.store(dragging, Ordering::Relaxed);
         // shown while the follower keeps finding the view: a picture at most this old
         let fresh = Duration::from_millis(if dragging { 1500 } else { 700 });
@@ -1185,13 +1225,58 @@ impl Over {
             self.park(sh);
             return;
         };
+        let on = |v: crate::fullmap::View, way: (f64, f64)| crate::fullmap::View { by: v.by, at: (v.at.0 - v.by * way.0, v.at.1 - v.by * way.1) };
         if self.seen != Some(f.taken) {
             self.drag.view(f.view, f.taken);
             self.seen = Some(f.taken);
+            // A new view: of the mouse's moment its picture shows. While the map is dragged, the view had, gone on
+            // with the mouse to that moment, is where the pins are; what the new one says otherwise is set right by
+            // half each time (all of it at once made the pins jump at every look: neither the pictures' times nor the
+            // views are that exact), or at once when it is far, another zoom, or nothing is dragged.
+            let moment = self.drag.moment(f.taken);
+            let ui = window.map_or(1.0, |c| ui_scale(c.2.max(1) as usize, c.3.max(1) as usize));
+            let by_mouse = self.drag.way(moment.checked_sub(Duration::from_millis(250)).unwrap_or(moment), at) != (0.0, 0.0);
+            // Not dragged by the mouse and yet moved between the last two pictures (the controller's stick, the
+            // keys): how fast. Under 40 px a second (1080p) it stands.
+            let was_going = self.going;
+            self.going = match self.looked.filter(|l| !by_mouse && (l.0.by / f.view.by - 1.0).abs() < 1e-6) {
+                Some((had, when)) if (0.03..0.5).contains(&f.taken.saturating_duration_since(when).as_secs_f64()) => {
+                    let dt = f.taken.duration_since(when).as_secs_f64();
+                    let v = ((f.view.at.0 - had.at.0) / dt, (f.view.at.1 - had.at.1) / dt);
+                    (v.0.hypot(v.1) / f.view.by >= 40.0 * ui).then_some(match was_going {
+                        Some(w) => (0.5 * (v.0 + w.0), 0.5 * (v.1 + w.1)),
+                        None => v,
+                    })
+                }
+                _ => None,
+            };
+            self.looked = Some((f.view, f.taken));
+            let moving = by_mouse || was_going.is_some() && self.going.is_some();
+            self.told_view = Some(match self.told_view.filter(|t| moving && (t.0.by / f.view.by - 1.0).abs() < 1e-6) {
+                Some((had, when)) => {
+                    let mut there = on(had, self.drag.way(when, moment));
+                    if let Some(v) = was_going {
+                        let dt = moment.saturating_duration_since(when).as_secs_f64().min(GOES_ON);
+                        there.at = (there.at.0 + v.0 * dt, there.at.1 + v.1 * dt);
+                    }
+                    let apart = ((f.view.at.0 - there.at.0) / there.by, (f.view.at.1 - there.at.1) / there.by);
+                    if apart.0.hypot(apart.1) > 100.0 * ui { (f.view, moment) } else { (crate::fullmap::View { by: there.by, at: (there.at.0 + 0.5 * apart.0 * there.by, there.at.1 + 0.5 * apart.1 * there.by) }, moment) }
+                }
+                None => (f.view, moment),
+            });
         }
-        // the map dragged on since the picture the view was read from: the pins with it (not under an open menu)
-        let lead = if self.popup.is_some() { (0.0, 0.0) } else { self.drag.lead(f.taken, at) };
-        let view = crate::fullmap::View { by: f.view.by, at: (f.view.at.0 - f.view.by * lead.0, f.view.at.1 - f.view.by * lead.1) };
+        // the map dragged on since: the pins with it
+        let view = match self.told_view {
+            Some((told, when)) => {
+                let mut v = on(told, self.drag.way(when, self.drag.now(at)));
+                if let Some(speed) = self.going {
+                    let dt = at.saturating_duration_since(when).as_secs_f64().min(GOES_ON);
+                    v.at = (v.at.0 + speed.0 * dt, v.at.1 + speed.1 * dt);
+                }
+                v
+            }
+            None => f.view,
+        };
         if self.win.is_none() {
             self.win = Layered::new();
             if let Some(w) = &self.win {
@@ -1352,54 +1437,54 @@ fn button(key: i32) -> bool {
 mod tests {
     use super::*;
 
-    /// The pins go with the mouse once two views have shown that the map does; a button held on something else moves
-    /// nothing; only the mouse's way with the button down, since the view's picture, counts; and the pictures' lag
-    /// behind the hand is told from the views.
+    /// The pins go with the mouse from the moment a button goes down on the map: only its way with the button down, not
+    /// one that went down on the game's own buttons, and not once two views have shown the map standing under it; and
+    /// the pictures' lag behind the hand is told from the views.
     #[test]
     fn pins_over_a_dragged_map_go_with_the_mouse() {
         use crate::fullmap::View;
         let t = Instant::now() + Duration::from_secs(5);
         let ms = |n: u64| t + Duration::from_millis(n);
         let near = |a: (f64, f64), b: (f64, f64)| (a.0 - b.0).abs() < 0.01 && (a.1 - b.1).abs() < 0.01;
+        // the mouse goes right, 1 px a ms, the button down on the map from 100 ms to 300 ms
         let mut d = Drag::default();
-        // the mouse goes right, 1 px a ms, the button down from 100 ms on; the map goes with it (its views say so)
         for n in (0..=400).step_by(10) {
-            d.seen(ms(n), Some((1000 + n as i32, 500)), n >= 100);
+            d.seen(ms(n), Some((1000 + n as i32, 500)), (100..=300).contains(&n), false);
         }
-        let view = |shift: f64| View { by: 0.5, at: (900.0 - 0.5 * shift, 700.0) };
-        d.view(view(0.0), ms(100));
-        assert!(near(d.lead(ms(100), ms(200)), (0.0, 0.0)), "not known yet to go with the hand");
-        d.view(view(100.0), ms(200));
-        assert_eq!((d.gain, d.lag()), (1.0, Duration::ZERO));
-        assert!(near(d.lead(ms(200), ms(330)), (130.0, 0.0)), "the mouse's way since the picture");
-        assert!(near(d.lead(ms(50), ms(150)), (50.0, 0.0)), "only with the button down");
-        // the button held, the mouse going on, the map standing: nothing moves
-        d.view(view(100.0), ms(300));
-        assert_eq!(d.gain, 0.0);
-        assert!(near(d.lead(ms(300), ms(400)), (0.0, 0.0)));
-        // let go: the way up to then
-        let mut d = Drag { gain: 1.0, ..Drag::default() };
+        assert!(near(d.way(ms(0), ms(400)), (200.0, 0.0)), "only with the button down: {:?}", d.way(ms(0), ms(400)));
+        assert!(near(d.way(ms(150), ms(230)), (80.0, 0.0)));
+        // down on the game's own buttons: its way is not the map's
+        let mut d = Drag::default();
+        for n in (0..=400).step_by(10) {
+            d.seen(ms(n), Some((1000 + n as i32, 500)), n >= 100, n == 100);
+        }
+        assert!(near(d.way(ms(0), ms(400)), (0.0, 0.0)));
+        // down on the map, the hand going a long way, the views saying the map stands: no more of it until let go
+        let mut d = Drag::default();
         for n in (0..=300).step_by(10) {
-            d.seen(ms(n), Some((1000 + n as i32, 500)), n <= 200);
+            d.seen(ms(n), Some((1000 + n as i32, 500)), n >= 50, false);
         }
-        assert!(near(d.lead(ms(100), ms(300)), (100.0, 0.0)));
-        // a zoom between two views says nothing of the hand
-        d.view(View { by: 0.5, at: (0.0, 0.0) }, ms(100));
-        d.view(View { by: 0.4, at: (50.0, 0.0) }, ms(200));
-        assert_eq!(d.gain, 1.0);
-        // pictures that show the map where the hand was 45 ms before their time: told from the views of a hand that
-        // speeds up and slows down, and the pins led by the way since then
+        let stands = View { by: 0.5, at: (900.0, 700.0) };
+        d.view(stands, ms(100));
+        d.view(stands, ms(300));
+        assert!(!d.dragging() && near(d.way(ms(0), ms(300)), (0.0, 0.0)));
+        d.seen(ms(310), Some((1310, 500)), false, false);
+        d.seen(ms(320), Some((1310, 500)), true, false);
+        assert!(d.dragging(), "a new press is the map's again");
+        // pictures that show the map where the hand was 40 ms before their time: told from the views of a hand that
+        // speeds up and slows down
         let mut d = Drag::default();
         let hand = |n: f64| 1000.0 + 300.0 * (n / 150.0).sin() + n * 0.5;
         for n in (0..=2000).step_by(8) {
-            d.seen(ms(n), Some((hand(n as f64).round() as i32, 500)), true);
+            d.seen(ms(n), Some((hand(n as f64).round() as i32, 500)), true, false);
         }
+        assert_eq!(d.lag(), LAG_AT_FIRST, "until the views have said");
         for n in (200..=1900).step_by(100) {
-            d.view(View { by: 0.5, at: (900.0 - 0.5 * (hand(n as f64 - 45.0) - 1000.0), 700.0) }, ms(n));
+            d.view(View { by: 0.5, at: (900.0 - 0.5 * (hand(n as f64 - 40.0) - 1000.0), 700.0) }, ms(n));
         }
-        assert_eq!(d.lag(), Duration::from_millis(45));
-        assert!((d.gain - 1.0).abs() < 0.1, "{}", d.gain);
-        assert!((d.lead(ms(1900), ms(2000)).0 - (hand(2000.0) - hand(1855.0))).abs() < 3.0);
+        assert_eq!(d.lag(), Duration::from_millis(40));
+        assert!(d.dragging());
+        assert_eq!(d.now(ms(2000)), ms(2000 - 40 + 15));
     }
 
     /// What is over the full map is told to the watch as it changes, what was there kept until it is too old to be in
