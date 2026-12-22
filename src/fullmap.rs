@@ -1620,7 +1620,11 @@ impl Watch {
             (Some(had), Some(h)) if (h.by / had.by - 1.0).abs() > 1e-6 || (h.at.0 - had.at.0).hypot(h.at.1 - had.at.1) / had.by > 8.0 * ui => Some(h),
             (had, _) => had,
         };
-        let (settled, full, world, icons, free_had) = (self.settled.0 && near == own, full.clone(), world.clone(), self.icons.clone(), self.free.clone());
+        // (the zoom is known to be right as long as it is the one the last looks had, wherever the map has gone at
+        // it: taken as not known whenever the pins had the map elsewhere, every look at a dragged map set the zoom
+        // anew, a few parts in ten thousand off the last each time, 26 times in half a minute of strokes)
+        let zoom_had = near.zip(own).is_some_and(|(n, o)| (n.by / o.by - 1.0).abs() < 1e-6);
+        let (settled, full, world, icons, free_had) = (self.settled.0 && zoom_had, full.clone(), world.clone(), self.icons.clone(), self.free.clone());
         let (by_world, mut icons_beside, mut free_beside, menus_had) = (self.by_world, self.icons_beside.clone(), self.free_beside.clone(), self.menus.clone());
         icons_beside.resize(beside.len(), Icons::default());
         free_beside.resize(beside.len(), Arc::default());

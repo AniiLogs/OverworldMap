@@ -609,7 +609,10 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
                 hide(&sh);
                 note(&sh, |r| r.state = "no_picture");
             }
-            *sh.full.lock().unwrap() = None;
+            // (The full map's view is not taken away here: the minimap's picture is not there in time about one turn
+            // in ten, and each time the pins over the game's map went off for a tenth of a second and came back, 17
+            // times in the first 70 s of a map that stood, 22 Dec 2026. The watch reads the map through a reader of
+            // its own, and the drawing lets a view go that is not renewed for two seconds.)
             wait(&sh, 5);
             continue;
         };

@@ -969,10 +969,20 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
             // The pins over the game's full map go with it frame by frame: while they are shown, a turn as often as the
             // map itself is drawn. (It was every 60 ms and what the turn took, as for a map that shows nothing: ten
             // times a second by the pins' own trace, 22 Dec 2026, which is what a dragged map's pins looked like.)
+            // One turn for each frame the screen itself draws (120 a second on the owner's), begun as that frame is
+            // shown: put 60 times a second on a screen that draws 120, the pins went in steps twice the map's, 20 px
+            // back and forth against it at a stroke's speed (the map dragged by a program with the pins' trace
+            // beside it, 22 Dec 2026).
             if over.shown() {
                 did = "drawing: pins over the full map";
-                let each = Duration::from_secs_f64(1.0 / f64::from(s.fps.max(1)));
-                std::thread::sleep(each.saturating_sub(now.elapsed()));
+                let waited = Instant::now();
+                if !screen_drawn() {
+                    let each = Duration::from_secs_f64(1.0 / f64::from(s.fps.max(1)));
+                    std::thread::sleep(each.saturating_sub(now.elapsed()));
+                } else if waited.elapsed() < Duration::from_millis(1) {
+                    // (it came back at once: not a turn after the other without a breath)
+                    std::thread::sleep(Duration::from_millis(2));
+                }
             } else {
                 std::thread::sleep(Duration::from_millis(60));
             }
@@ -1123,6 +1133,9 @@ struct Over {
     /// For measuring by hand: while a file `trace-full-map` lies beside the program, where the pins are put, frame by
     /// frame, into `full-map-trace.csv` there (looked for once a second).
     trace: (Option<Instant>, Option<std::fs::File>),
+    /// With the trace: each view taken in, into `full-map-views.csv` (when, a look's 1 or a glance's 0, how old its
+    /// picture was, the zoom, the place).
+    views: Option<std::fs::File>,
     parked: bool,
     /// A drawing being made on another thread (`Drawing`), for the view and of the things it is made for.
     job: Option<Job>,
@@ -1135,6 +1148,9 @@ struct Over {
     redrawn: u8,
     heard: usize,
     glances: usize,
+    /// Since when the map has stood (for a new drawing), and when the last drawing was asked for.
+    rested: Option<Instant>,
+    asked_at: Option<Instant>,
     /// The menu open: it, and where on the screen the game's picture's corner was.
     popup: Option<Popup>,
     right: bool,
@@ -1144,15 +1160,13 @@ struct Over {
 
 /// What a drawing is made for: the zoom, the route's and marks' versions, the settings, the game's place on the
 /// screen, the menu open or not, and which lists of pins the game leaves us.
-type Key = (f64, u64, u64, Settings, (i32, i32, i32, i32), bool, usize);
+type Key = (f64, u64, u64, Settings, (i32, i32, i32, i32), Option<Instant>, usize);
 
-/// A drawing of the pins being made on another thread: for which view, of what, and where its pins are in it.
+/// A drawing of the pins asked of the pane not seen (keyed.rs): for which view, of what, and where its pins are in it.
 struct Job {
-    made: JoinHandle<crate::keyed::Bits>,
     view: crate::fullmap::View,
     key: Key,
     places: Vec<(f32, f32)>,
-    client: (i32, i32, i32, i32),
 }
 
 /// All a drawing of the pins over the full map is made from, to be made on any thread: each world on the game's map
@@ -1161,8 +1175,8 @@ struct Job {
 ///
 /// Made in the drawing loop, a drawing held the pins where they were for as long as it took: 40 to 146 ms at 4K, at
 /// nearly every look while the map was dragged (each tells of more pins the game leaves us), so the pins stood and
-/// leapt several times a stroke (the pins' trace, 22 Dec 2026). Made here, on the side, the loop goes on moving the
-/// drawing it has with the map, and puts the new one on the screen when it is ready, where its pins are by then.
+/// leapt several times a stroke (the pins' trace, 22 Dec 2026). It is made by the thread of the pane it is painted in
+/// (keyed.rs) while the loop goes on moving the pane that is seen with the map.
 struct Drawing {
     worlds: Vec<(Arc<World>, crate::fullmap::View, Look, HashSet<usize>, Arc<HashSet<usize>>, Arc<Vec<i8>>)>,
     popup: Option<Popup>,
@@ -1292,9 +1306,10 @@ impl Over {
             let beside = std::env::current_exe().ok().and_then(|e| e.parent().map(std::path::Path::to_path_buf));
             let wanted = beside.as_ref().is_some_and(|d| d.join("trace-full-map").is_file());
             if wanted && self.trace.1.is_none() {
-                self.trace.1 = beside.and_then(|d| std::fs::OpenOptions::new().create(true).append(true).open(d.join("full-map-trace.csv")).ok());
+                let open = |name: &str| beside.as_ref().and_then(|d| std::fs::OpenOptions::new().create(true).append(true).open(d.join(name)).ok());
+                (self.trace.1, self.views) = (open("full-map-trace.csv"), open("full-map-views.csv"));
             } else if !wanted {
-                self.trace.1 = None;
+                (self.trace.1, self.views) = (None, None);
             }
         }
         self.trace.1.is_some()
@@ -1353,19 +1368,28 @@ impl Over {
         // watch seeing the picture change, and of the glances taken meanwhile.
         let ui_now = ui_scale(client.2.max(1) as usize, client.3.max(1) as usize);
         self.track.of((client.2.max(1) as usize, client.3.max(1) as usize), ui_now, f.world.region.map_ends());
+        let traced = self.trace();
+        let wrote = |file: &mut Option<std::fs::File>, exact: bool, v: crate::fullmap::View, taken: Instant| {
+            use std::io::Write;
+            if let Some(file) = file {
+                let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
+                let _ = writeln!(file, "{ms},{},{},{:.6},{:.2},{:.2}", u8::from(exact), taken.elapsed().as_millis(), v.by, v.at.0, v.at.1);
+            }
+        };
         if self.seen != Some(f.taken) {
             self.seen = Some(f.taken);
             self.track.view(f.view, f.taken, at, true);
+            wrote(&mut self.views, true, f.view, f.taken);
         }
         if sh.stir.swap(false, Ordering::Relaxed) {
             self.track.stir(at);
         }
         for (view, taken) in self.glancer.as_ref().map(crate::fullmap::Glancer::take).unwrap_or_default() {
             self.track.view(view, taken, at, false);
+            wrote(&mut self.views, false, view, taken);
             (self.glanced, self.glances) = (Some(at), self.glances + 1);
         }
         // the map dragged on since: the pins with it
-        let traced = self.trace();
         let view = self.track.at(at).unwrap_or(f.view);
         *sh.near.lock().unwrap() = Some((view, at));
         // Glances while the map moves or may be about to, when no pin of ours is in a copy of the screen (a glance
@@ -1382,9 +1406,10 @@ impl Over {
             let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
             if let Some(file) = &mut self.trace.1 {
                 let (px, py) = pointer.unwrap_or((-1, -1));
-                let _ = writeln!(file, "{ms},{:.6},{:.2},{:.2},{:.6},{:.2},{:.2},{},{},{},{},{},{px},{py},{},{},{},{},{},{}", view.by, view.at.0, view.at.1, f.view.by, f.view.at.0, f.view.at.1,
-                    f.taken.elapsed().as_millis(), u8::from(self.track.dragging()), u8::from(held), u8::from(self.track.going()), self.track.lag().as_millis(),
-                    self.wheel, self.redrawn, u8::from(self.job.is_some()), self.heard, self.glances, u8::from(stirring));
+                let lags = self.track.lags();
+                let _ = writeln!(file, "{ms},{:.6},{:.2},{:.2},{:.6},{:.2},{:.2},{},{},{},{},{},{px},{py},{},{},{},{},{},{},{}", view.by, view.at.0, view.at.1, f.view.by, f.view.at.0, f.view.at.1,
+                    f.taken.elapsed().as_millis(), u8::from(self.track.dragging()), u8::from(held), u8::from(self.track.going()), lags.0.as_millis(),
+                    self.wheel, self.redrawn, u8::from(self.job.is_some()), self.heard, self.glances, u8::from(stirring), lags.1.as_millis());
                 (self.wheel, self.redrawn, self.heard, self.glances) = (0, 0, 0, 0);
             }
         }
@@ -1469,35 +1494,42 @@ impl Over {
             win.click_through(through);
             self.through = Some(through);
         }
-        // The same zoom as was drawn: the window is put where the view now has its pins, every frame. When other pins
-        // are wanted (the game leaves us more or fewer, the route or the settings changed, or so much new ground has
-        // come into the picture) they are drawn on the side (`Drawing`) while this goes on, and put on the screen when
-        // they are ready. Only when nothing of this zoom is on the screen is a drawing made here, at once.
+        // The pane seen is put where the view now has its drawing's pins, every turn. When other pins are wanted (the
+        // game leaves us more or fewer, the route, the settings or the zoom changed, or so much new ground has come
+        // into the picture) a new drawing is asked of the pane not seen, which makes and paints it on a thread of its
+        // own (keyed.rs) while this goes on, and the two change places once it is painted.
         // (which lists of pins the game leaves us: this world's and those of the worlds beside it)
+        let _ = changed;
         let lists = f.also.iter().fold(Arc::as_ptr(&f.free) as usize, |all, a| all.wrapping_mul(31).wrapping_add(Arc::as_ptr(&a.2) as usize)).wrapping_mul(31).wrapping_add(Arc::as_ptr(&f.menus) as usize);
-        let now: Key = (view.by, look.route, look.marks, s.clone(), client, self.popup.is_some(), lists);
+        let now: Key = (view.by, look.route, look.marks, s.clone(), client, self.popup.as_ref().map(|m| m.since), lists);
         let reach = (look.pin * 0.6) as f32;
-        let gone = |from: crate::fullmap::View| (((from.at.0 - view.at.0) / view.by).round() as i32, ((from.at.1 - view.at.1) / view.by).round() as i32);
-        if let Some(job) = self.job.take_if(|j| j.made.is_finished())
-            && let Ok(bits) = job.made.join()
-            && !changed
-            && (job.view.by / view.by - 1.0).abs() < 1e-6
-            && job.client == client
-        {
-            // where its pins are now: the map may have gone on while it was made
+        // How far a drawing made for the view `from` lies from the game's picture's corner now: so that the ground in
+        // the picture's middle is the same in both. (At the same zoom that is all of it; at another, until the
+        // drawing at this zoom is there, the middle is right and the edges are off by how much the zoom changed.)
+        let middle = (f64::from(client.2) / 2.0, f64::from(client.3) / 2.0);
+        let gone = |from: crate::fullmap::View| {
+            let there = from.to_screen(view.to_art(middle));
+            ((middle.0 - there.0).round() as i32, (middle.1 - there.1).round() as i32)
+        };
+        // The map stands (for the drawing: neither dragged, nor going, nor its zoom changing), and since when.
+        let moving = self.track.dragging() || self.track.going() || !self.track.zoom_stands(at);
+        self.rested = if moving { None } else { self.rested.or(Some(at)) };
+        // the drawing asked for is painted: put where it belongs now, and seen from the turn after; not while the
+        // map moves (it comes to be seen at a cost to the whole screen, see below), unless there is none yet
+        let none_yet = self.parked;
+        if let Some(job) = self.job.take_if(|j| (!moving || none_yet) && { let m = gone(j.view); win.turn(client.0 + m.0, client.1 + m.1) }) {
             let moved = gone(job.view);
-            win.show_ready(bits, client.0 + moved.0, client.1 + moved.1);
             (self.put, self.drawn_at, self.moved, self.told, self.places) = ((client.0, client.1), Some(job.view), moved, moved, job.places);
             (self.parked, self.drawn, self.redrawn) = (false, Some(job.key), 1);
             Over::tell(sh, if self.unseen { vec![] } else { self.places.iter().map(|p| (p.0 + moved.0 as f32, p.1 + moved.1 as f32)).collect() }, reach);
         }
-        let with_map = !changed && !self.parked && self.drawn.as_ref().is_some_and(|d| d.0 == now.0 && d.4 == client);
-        if with_map
+        // the pane seen goes with the map
+        if !self.parked
             && let Some(was) = self.drawn_at
         {
             let moved = gone(was);
             if moved != self.moved {
-                win.move_to(self.put.0 + moved.0, self.put.1 + moved.1);
+                win.move_to(client.0 + moved.0, client.1 + moved.1);
                 self.moved = moved;
                 // told to the watch every few pixels: the pins are in its next picture where they are now
                 if !self.unseen && (moved.0 - self.told.0).abs().max((moved.1 - self.told.1).abs()) >= 4 {
@@ -1505,11 +1537,29 @@ impl Over {
                     self.told = moved;
                 }
             }
-            let far = f64::from(moved.0.abs().max(moved.1.abs())) > 320.0 * ui;
-            if self.drawn.as_ref() == Some(&now) && !far || self.job.is_some() {
-                return;
-            }
         }
+        // A new drawing only while the map stands, or when there is none, or when the one there has gone half out of
+        // the picture: a window as large as the screen that comes to show a new picture costs the whole screen a
+        // frame or four (keyed.rs), which is not seen on a map that stands and is a jolt of the game's own picture on
+        // one that moves. So while the map is dragged or goes the pane seen is only moved, and the pins of the new
+        // ground come when the hand lets go; and while the zoom changes the pane, which is of another zoom, is taken
+        // off, and the pins come back at the zoom the map stops at.
+        let zoom_of = self.drawn.as_ref().filter(|_| !self.parked).map(|d| d.0);
+        if let Some(of) = zoom_of {
+            win.show((of / view.by - 1.0).abs() < 1e-6);
+        }
+        let gone_far = f64::from(self.moved.0.abs()) > 0.5 * f64::from(client.2) || f64::from(self.moved.1.abs()) > 0.5 * f64::from(client.3);
+        let wanted = self.parked || self.drawn.as_ref() != Some(&now) || self.moved.0.abs().max(self.moved.1.abs()) > (8.0 * ui) as i32;
+        // (one at once when the map comes to stand, for the ground that came into the picture; another only when it
+        // has stood a third of a second: between two strokes a quarter of a second apart the second drawing came to
+        // be seen as the next stroke began)
+        let first_of_rest = self.rested.is_some_and(|r| self.asked_at.is_none_or(|a| a < r));
+        let long_rest = self.rested.is_some_and(|r| at.duration_since(r) >= Duration::from_millis(350)) && self.asked_at.is_none_or(|a| at.duration_since(a) >= Duration::from_millis(350));
+        let may = self.parked || first_of_rest || long_rest || gone_far && self.track.zoom_stands(at);
+        if self.job.is_some() || !wanted || !may {
+            return;
+        }
+        self.asked_at = Some(at);
         if client.2 <= 0 || client.3 <= 0 {
             self.park(sh);
             return;
@@ -1530,21 +1580,20 @@ impl Over {
             size: (client.2, client.3),
             ui: ui as f32,
         };
-        if with_map {
-            self.job = Some(Job { made: std::thread::spawn(move || {
-                below_normal();
-                drawing.bits()
-            }), view, key: now, places, client });
-            return;
-        }
-        self.job = None;
-        self.places = places;
-        // (in no copy of the screen: nothing of ours is in the watch's pictures)
-        Over::tell(sh, if self.unseen { vec![] } else { self.places.clone() }, reach);
-        win.show_ready(drawing.bits(), client.0, client.1);
-        (self.put, self.drawn_at, self.moved, self.told) = ((client.0, client.1), Some(view), (0, 0), (0, 0));
-        (self.parked, self.drawn, self.redrawn) = (false, Some(now), 2);
+        win.draw(move || drawing.bits(), client.0, client.1);
+        self.job = Some(Job { view, key: now, places });
     }
+}
+
+/// Waits until the screen has drawn its next frame (Windows' own drawing of all its windows together). Whether it
+/// did: not where Windows does not draw its windows together.
+fn screen_drawn() -> bool {
+    #[cfg(windows)]
+    unsafe {
+        return windows_sys::Win32::Graphics::Dwm::DwmFlush() >= 0;
+    }
+    #[cfg(not(windows))]
+    false
 }
 
 /// A mouse button held down now (Windows' virtual key: 1 left, 2 right).

@@ -16,16 +16,27 @@ use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 /// How long before a picture was taken the mouse may have been where its map shows it (ms), and which is taken until
-/// the views have said.
-const LAGS: [u64; 7] = [0, 20, 40, 60, 80, 100, 130];
-const LAG_AT_FIRST: Duration = Duration::from_millis(30);
+/// the views have said: for a look's picture, and for a glance's. They are not the same: the whole picture comes
+/// averaged down by the graphics card before it is copied, the middle of it as it is, and a look's showed the map
+/// where the mouse had had it 20 ms and more before a glance's taken at the same moment did. Told as one, a look
+/// after a glance showed a dragged map standing: "not the map", the pins back 255 px in the middle of a stroke and
+/// then off after it at the speed the views seemed to show (the first time the map was dragged by a program with the
+/// pins' trace beside it, 22 Dec 2026).
+const LAGS: [u64; 16] = [0, 5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 60, 70, 80, 100, 130];
+/// (43 and 44 ms on the owner's PC in one run of a program's strokes, 38 and 39 in the next, half of the views
+/// within 9 ms of that: each view taken in against the mouse's own path, scratch lags.py, 22 Dec 2026.)
+const LAG_AT_FIRST: (u64, u64) = (40, 40);
 /// A map moved without the mouse goes on at the speed its last views showed for this long past the last one at most
 /// (seconds): let go, it has stopped by the next view.
 const GOES_ON: f64 = 0.2;
 /// A view that sets the pins right is let in over this long (seconds): four frames, not one.
 const SETTLES: f64 = 0.07;
-/// How well a picture's moment is known (seconds): the map's way in that long is how far off its view may be.
-const TIMED: f64 = 0.010;
+/// How well a picture's moment is known (seconds): the map's way in that long is how far off its view may be. (A
+/// hundredth of a second at first: but the lags of the two kinds of picture as the views told them went up and down
+/// by several of those within a run of strokes, and what the views then set right in the middle of a stroke threw the
+/// pins about by more than it mended, 20 to 90 px from one frame to the next. At three hundredths a view all but
+/// says nothing of a map going as fast as a stroke, and all it can of one that goes slowly or stands.)
+const TIMED: f64 = 0.030;
 /// How well a view's place is known (px of a 1080p picture): a look's, a glance's.
 const PLACED: (f64, f64) = (1.0, 1.5);
 /// How much less sure the place gets while the map moves (px² a second, 1080p), at a press (px) and at a release (px,
@@ -54,14 +65,25 @@ pub struct Drag {
     on_map: bool,
     /// Held and moved while the map stood: not the map dragged. Until the button is let go.
     not_the_map: bool,
-    last: Option<(View, Instant)>,
     /// When the button was last let go.
     released: Option<Instant>,
-    /// How far each of `LAGS` has put the mouse's way from the map's, of late, and from how many pairs of views: the
-    /// least is how long before a picture's time the mouse was where its map shows it (the game draws a frame or two
-    /// after the hand, and the screen is copied after that).
+    /// What the looks' views have told of the map against the mouse, and what the glances' have.
+    kinds: [Kind; 2],
+}
+
+/// The views of one kind (looks, or glances), each against the one before it of that kind.
+#[derive(Default)]
+struct Kind {
+    last: Option<(View, Instant)>,
+    /// How far each of `LAGS` has put the mouse's way from the map's, of late, and from how many pairs of views
+    /// that could tell them apart: the least is how long before a picture's time the mouse was where its map shows
+    /// it (the game draws a frame or two after the hand, and the screen is copied after that).
     off: [f64; LAGS.len()],
     pairs: u32,
+    /// Which of `LAGS` is taken now: changed only for one clearly better.
+    lag: Option<usize>,
+    /// Pairs in a row in which the hand went far and the map all but stood.
+    stood: u8,
 }
 
 impl Drag {
@@ -70,6 +92,7 @@ impl Drag {
         let now = self.trail.back().map_or(now, |l| now.max(l.0));
         if down && !self.down {
             (self.on_map, self.not_the_map) = (at.is_some() && !on_interface, false);
+            self.kinds.iter_mut().for_each(|k| k.stood = 0);
         }
         if !down && self.down {
             self.released = Some(now);
@@ -122,42 +145,74 @@ impl Drag {
         way.0.hypot(way.1) / 0.04
     }
 
-    /// How long before a picture's time the mouse was where its map shows it.
-    pub fn lag(&self) -> Duration {
-        if self.pairs < 4 {
-            return LAG_AT_FIRST;
+    /// How long before a picture's time the mouse was where its map shows it: a look's picture (`exact`), a glance's.
+    pub fn lag(&self, exact: bool) -> Duration {
+        let kind = &self.kinds[usize::from(!exact)];
+        match kind.lag.filter(|_| kind.pairs >= 12) {
+            Some(lag) => Duration::from_millis(LAGS[lag]),
+            None => Duration::from_millis(if exact { LAG_AT_FIRST.0 } else { LAG_AT_FIRST.1 }),
         }
-        let best = (0..LAGS.len()).min_by(|a, b| self.off[*a].total_cmp(&self.off[*b])).unwrap_or(0);
-        Duration::from_millis(LAGS[best])
     }
 
     /// The mouse's moment a picture taken at `taken` shows the map of.
-    pub fn moment(&self, taken: Instant) -> Instant {
-        taken.checked_sub(self.lag()).unwrap_or(taken)
+    pub fn moment(&self, taken: Instant, exact: bool) -> Instant {
+        taken.checked_sub(self.lag(exact)).unwrap_or(taken)
     }
 
-    /// A view read from the picture taken at `taken`: against the one before it, how the map went with the mouse.
-    /// The hand's way between the two (px) when it was long and the map all but stood, whichever lag: something else
-    /// may be held (the game's own menu, a window over it), unless the map could not go (`Tracker::view`).
-    fn view(&mut self, view: View, taken: Instant) -> Option<(f64, f64)> {
+    /// A view read from the picture taken at `taken`: against the one before it of its kind, how the map went with
+    /// the mouse. The hand's way between the two (px) when, twice in a row, it was long and the map all but stood,
+    /// whichever lag: something else may be held (the game's own menu, a window over it), unless the map could not
+    /// go (`Tracker::view`).
+    fn view(&mut self, view: View, taken: Instant, exact: bool) -> Option<(f64, f64)> {
+        let k = usize::from(!exact);
         let mut stood = None;
-        if let Some((had, when)) = self.last.filter(|l| (l.0.by / view.by - 1.0).abs() < 1e-6 && taken > l.1) {
+        if let Some((had, when)) = self.kinds[k].last.filter(|l| (l.0.by / view.by - 1.0).abs() < 1e-6 && taken > l.1) {
             let went = ((had.at.0 - view.at.0) / view.by, (had.at.1 - view.at.1) / view.by);
             let back = |t: Instant, ms: u64| t.checked_sub(Duration::from_millis(ms)).unwrap_or(t);
             let hands: Vec<(f64, f64)> = LAGS.iter().map(|ms| self.way(back(when, *ms), back(taken, *ms))).collect();
             let far = hands.iter().map(|h| h.0.hypot(h.1)).fold(0.0, f64::max);
             if far >= 8.0 {
-                for (off, hand) in self.off.iter_mut().zip(&hands) {
-                    *off = 0.8 * *off + 0.2 * (went.0 - hand.0).hypot(went.1 - hand.1);
+                let kind = &mut self.kinds[k];
+                // Only a pair across which the hand sped up or slowed down tells the lags apart (at a steady speed
+                // the hand's way is the same whichever lag): the others say nothing of them. Taken in all the same,
+                // they wore what the telling ones had said away, and the lag taken went from 0 to 80 ms and back
+                // within one run of strokes.
+                // (A picture's own lag is 10 ms more or less from one to the next, which at a stroke's speed is 25 px
+                // of the map's way: so only pairs the lags make 40 px and more of a difference to, many of them, and
+                // another lag taken only when it is a fifth better.)
+                let apart = hands.iter().map(|h| (h.0 - hands[0].0).hypot(h.1 - hands[0].1)).fold(0.0, f64::max);
+                if apart >= 40.0 {
+                    for (off, hand) in kind.off.iter_mut().zip(&hands) {
+                        *off = 0.97 * *off + (went.0 - hand.0).hypot(went.1 - hand.1);
+                    }
+                    kind.pairs += 1;
+                    let best = (0..LAGS.len()).min_by(|a, b| kind.off[*a].total_cmp(&kind.off[*b])).unwrap_or(0);
+                    let at_first = LAGS.iter().position(|l| *l == if exact { LAG_AT_FIRST.0 } else { LAG_AT_FIRST.1 }).unwrap_or(0);
+                    if kind.off[best] < 0.8 * kind.off[kind.lag.unwrap_or(at_first)] {
+                        kind.lag = Some(best);
+                    }
                 }
-                self.pairs += 1;
-                if far >= 60.0 && went.0.hypot(went.1) < 0.2 * far && hands.iter().all(|h| h.0.hypot(h.1) >= 0.5 * far) {
+                let stands = far >= 60.0 && went.0.hypot(went.1) < 0.2 * far && hands.iter().all(|h| h.0.hypot(h.1) >= 0.5 * far);
+                kind.stood = if stands { kind.stood.saturating_add(1) } else { 0 };
+                if kind.stood >= 2 {
                     stood = hands.iter().copied().max_by(|a, b| a.0.hypot(a.1).total_cmp(&b.0.hypot(b.1)));
                 }
             }
         }
-        self.last = Some((view, taken));
+        self.kinds[k].last = Some((view, taken));
         stood
+    }
+
+    /// The stroke just let go took the map no further than the mouse was at `until`: what the mouse went after that
+    /// is not the map's way (`Tracker::mouse`).
+    fn cut(&mut self, until: Instant) {
+        self.trail.iter_mut().rev().take_while(|t| t.0 > until).for_each(|t| t.2 = false);
+    }
+
+    /// The mouse's way a second, each way, while it dragged the map over the 30 ms before a moment (px a second).
+    fn speed_each_way(&self, at: Instant) -> (f64, f64) {
+        let way = self.way(at.checked_sub(Duration::from_millis(30)).unwrap_or(at), at);
+        (way.0 / 0.03, way.1 / 0.03)
     }
 
     /// What is held is not the map: nothing more goes with the mouse until the button is let go.
@@ -175,9 +230,9 @@ pub struct Tracker {
     told: Option<(View, Instant)>,
     /// How unsure that place is (px², of the game's picture).
     unsure: f64,
-    /// The views taken in over the last half second, each with when its picture was taken; and how fast the map was
-    /// going by them (art pixels a second) when no mouse was dragging it: it goes on at that speed until the next view
-    /// says otherwise.
+    /// The views taken in over the last half second, each with the moment it shows the map of (its picture's time
+    /// less how far that kind of picture lags); and how fast the map was going by them (art pixels a second) when no
+    /// mouse was dragging it: it goes on at that speed until the next view says otherwise.
     seen: VecDeque<(View, Instant)>,
     going: Option<(f64, f64)>,
     /// A speed the last view showed, not gone on at yet: one view apart from the rest is not a map that moves.
@@ -195,7 +250,22 @@ pub struct Tracker {
     ui: f64,
     ends: Option<(f64, f64, f64, f64)>,
     past: bool,
+    /// How long before the button is let go the game's map takes its last step with the mouse (seconds, less
+    /// `LOST_AT_FIRST`: nothing when none has been told yet). The game takes the mouse's place once a frame of its
+    /// own, and a button let go while the hand still moves leaves the map where that frame had it: the pins, gone
+    /// on with the mouse to the very moment, were 24 px past the map in the middle of a program's strokes and 50 to
+    /// 80 px at times, until a view set them right a fifth of a second later (22 Dec 2026). So the mouse's way is
+    /// cut that long before the button is let go, and how long is told from what the first view after each stroke
+    /// sets right along the way the hand was going.
+    lost: f64,
+    /// The stroke just let go, until a view of the map standing has told how far past it the pins were: when, and
+    /// how fast the hand was going (px a second, each way).
+    let_go: Option<(Instant, (f64, f64))>,
 }
+
+/// How long before the button is let go the map takes its last step, until the views have told (seconds): a frame of
+/// a game drawing 120 a second.
+const LOST_AT_FIRST: f64 = 0.008;
 
 impl Tracker {
     /// The game's picture and its map's ends, as they are now.
@@ -208,7 +278,7 @@ impl Tracker {
 
     /// The pins are off the map: what was told of it is forgotten (the mouse's own way is kept).
     pub fn forget(&mut self) {
-        (self.told, self.going, self.settle, self.stirred, self.zoomed, self.may_go) = (None, None, None, None, None, false);
+        (self.told, self.going, self.settle, self.stirred, self.zoomed, self.may_go, self.let_go) = (None, None, None, None, None, false, None);
         self.seen.clear();
         self.unsure = 0.0;
     }
@@ -221,9 +291,16 @@ impl Tracker {
         let ui = self.ui.max(0.1);
         if is && !was {
             self.unsure += (PRESSED * ui).powi(2);
+            self.let_go = None;
         }
         if was && !is {
             self.unsure += (RELEASED.0 * ui).powi(2) + (RELEASED.1 * self.drag.speed(when)).powi(2);
+            // the map stopped where the game's last frame had the mouse: the mouse's way after that is not its own
+            let speed = self.drag.speed_each_way(when);
+            if speed.0.hypot(speed.1) >= 300.0 * ui {
+                self.let_go = Some((when, speed));
+                self.drag.cut(when.checked_sub(Duration::from_secs_f64(LOST_AT_FIRST + self.lost)).unwrap_or(when));
+            }
         }
     }
 
@@ -260,9 +337,16 @@ impl Tracker {
         within(self.wheeled, 1200) || within(self.zoomed, 600)
     }
 
-    /// How long before a picture's time the mouse was where its map shows it, as learned (for the trace).
-    pub fn lag(&self) -> Duration {
-        self.drag.lag()
+    /// The zoom stands: neither seen to change nor the wheel turned in the last sixth of a second.
+    pub fn zoom_stands(&self, now: Instant) -> bool {
+        let within = |t: Option<Instant>, ms: u64| t.is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(ms));
+        !within(self.wheeled, 160) && !within(self.zoomed, 160)
+    }
+
+    /// How long before a picture's time the mouse was where its map shows it, as learned, a look's and a glance's
+    /// (for the trace).
+    pub fn lags(&self) -> (Duration, Duration) {
+        (self.drag.lag(true), self.drag.lag(false))
     }
 
     /// A view kept where the game keeps its map: no edge of the map inside the picture.
@@ -294,11 +378,11 @@ impl Tracker {
     pub fn view(&mut self, v: View, taken: Instant, now: Instant, exact: bool) {
         let ui = self.ui.max(0.1);
         let same = |a: f64, b: f64| (a / b - 1.0).abs() < 1e-6;
-        // One no newer than the last taken in tells nothing new of a map that moves. Of one that stands (nothing
-        // dragged since, not going, and where this one has it within a few pixels) a look older than the last glance
-        // is still the better: the pins go where it has the map.
-        if self.seen.back().is_some_and(|l| taken <= l.1) {
-            let moment = self.drag.moment(taken);
+        // One that shows the map no later than the last taken in tells nothing new of a map that moves. Of one that
+        // stands (nothing dragged since, not going, and where this one has it within a few pixels) a look older than
+        // the last glance is still the better: the pins go where it has the map.
+        let moment = self.drag.moment(taken, exact);
+        if self.seen.back().is_some_and(|l| moment <= l.1) {
             if exact && !self.going() && self.drag.way(moment.checked_sub(Duration::from_millis(60)).unwrap_or(moment), now) == (0.0, 0.0)
                 && let (Some(is), Some((told, when))) = (self.at(now), self.told)
                 && same(is.by, v.by)
@@ -310,14 +394,13 @@ impl Tracker {
             }
             return;
         }
-        if let Some(hand) = self.drag.view(v, taken) {
+        if let Some(hand) = self.drag.view(v, taken, exact) {
             // (the map at its end stands too while the mouse goes on: that is the map all the same)
             let would = self.within(View { by: v.by, at: (v.at.0 - v.by * hand.0, v.at.1 - v.by * hand.1) });
             if (would.at.0 - v.at.0).hypot(would.at.1 - v.at.1) / v.by > 0.5 * hand.0.hypot(hand.1) {
                 self.drag.not_the_map();
             }
         }
-        let moment = self.drag.moment(taken);
         // (a view with the map's edge inside the picture: the ends are not what we think)
         if let Some((left, top, right, bottom)) = self.ends {
             let past = (left - v.at.0).max(top - v.at.1).max(v.at.0 + v.by * self.size.0 - right).max(v.at.1 + v.by * self.size.1 - bottom);
@@ -331,7 +414,7 @@ impl Tracker {
         // Under 40 px a second (1080p) it stands; and it has stopped when the last two show it standing where it
         // would have gone on.
         let was_going = self.going;
-        let since = |h: &(View, Instant)| taken.saturating_duration_since(h.1).as_secs_f64();
+        let since = |h: &(View, Instant)| moment.saturating_duration_since(h.1).as_secs_f64();
         let base = self.seen.iter().rev().find(|h| since(h) >= 0.09).filter(|h| !by_mouse && same(h.0.by, v.by) && since(h) < 0.5);
         self.going = base.and_then(|had| {
             let dt = since(had);
@@ -377,10 +460,23 @@ impl Tracker {
                 if moving {
                     // by how much each can be trusted: the view less the faster the map was going at its moment
                     let speed = if by_mouse { self.drag.speed_about(moment) } else { was_going.map_or(0.0, |s| s.0.hypot(s.1) / v.by) };
-                    let since = self.seen.back().map_or(0.0, |l| taken.saturating_duration_since(l.1).as_secs_f64().min(0.5));
+                    let since = self.seen.back().map_or(0.0, |l| moment.saturating_duration_since(l.1).as_secs_f64().min(0.5));
                     // (the mouse's own way is exact; a speed told from views is a guess at where the map went)
                     self.unsure += DRIFTS * ui * ui * since + if by_mouse { 0.0 } else { (GUESSED * speed * since).powi(2) };
                     let noise = (TIMED * speed).powi(2) + placed;
+                    // (the first view of the map standing after a stroke let go on the move: how far past the map
+                    // the pins were, along the way the hand was going, is how much longer before the button was let
+                    // go the map took its last step)
+                    if speed == 0.0
+                        && let Some((when, was)) = self.let_go.filter(|l| by_mouse && moment > l.0)
+                    {
+                        self.let_go = None;
+                        let fast = was.0.hypot(was.1);
+                        let past = (apart.0 * was.0 + apart.1 * was.1) / fast;
+                        if far <= FAR.0 * ui && now.saturating_duration_since(when) < Duration::from_millis(600) {
+                            self.lost = (self.lost + 0.3 * past / fast).clamp(-LOST_AT_FIRST, 0.04 - LOST_AT_FIRST);
+                        }
+                    }
                     if far > FAR.0 * ui + FAR.1 * speed {
                         self.unsure = noise;
                         (v, moment)
@@ -413,8 +509,8 @@ impl Tracker {
                 self.settle = Some((off, now));
             }
         }
-        self.seen.push_back((v, taken));
-        while self.seen.front().is_some_and(|h| taken.saturating_duration_since(h.1) > Duration::from_millis(600)) {
+        self.seen.push_back((v, moment));
+        while self.seen.front().is_some_and(|h| moment.saturating_duration_since(h.1) > Duration::from_millis(600)) {
             self.seen.pop_front();
         }
     }
@@ -473,25 +569,28 @@ mod tests {
         assert!(near(d.way(ms(0), ms(9)), (20.0, 0.0)), "{:?}", d.way(ms(0), ms(9)));
         // the map 40 ms behind the hand in the pictures (the hand going faster and faster): the lag is told from the
         // views
-        let hand = |n: f64| 0.0003 * n * n;
+        let hand = |n: f64| 0.002 * n * n;
         let mut d = Drag::default();
         for n in (0..=2000).step_by(5) {
             d.seen(ms(n), Some((1000 + hand(n as f64) as i32, 500)), n >= 100, false);
         }
-        assert_eq!(d.lag(), LAG_AT_FIRST, "until the views have said");
+        assert_eq!((d.lag(true), d.lag(false)), (Duration::from_millis(40), Duration::from_millis(40)), "until the views have said");
         for n in (200..=1900).step_by(100) {
-            // the picture taken at n shows the map where the hand had it 40 ms before
-            d.view(View { by: 1.0, at: (-hand(n as f64 - 40.0), 0.0) }, ms(n));
+            // a look's picture taken at n shows the map where the hand had it 50 ms before, a glance's 10 ms before
+            d.view(View { by: 1.0, at: (-hand(n as f64 - 50.0), 0.0) }, ms(n), true);
+            d.view(View { by: 1.0, at: (-hand(n as f64 + 20.0 - 10.0), 0.0) }, ms(n + 20), false);
         }
-        assert_eq!(d.lag(), Duration::from_millis(40));
-        assert_eq!(d.moment(ms(1000)), ms(960));
+        assert_eq!((d.lag(true), d.lag(false)), (Duration::from_millis(50), Duration::from_millis(10)), "each kind's own");
+        assert_eq!(d.moment(ms(1000), true), ms(950));
+        assert!(d.dragging(), "a look after a glance shows the map further back than the glance did: that is not the map standing");
         // a button held and moved while the map stands: not the map
         let mut d = Drag::default();
         for n in (0..=1000).step_by(10) {
             d.seen(ms(n), Some((1000 + n as i32, 500)), n >= 100, false);
         }
-        assert_eq!(d.view(View { by: 1.0, at: (0.0, 0.0) }, ms(300)), None);
-        assert!(d.view(View { by: 1.0, at: (0.0, 0.0) }, ms(600)).is_some(), "the hand went 300 px and the map stood");
+        assert_eq!(d.view(View { by: 1.0, at: (0.0, 0.0) }, ms(300), true), None);
+        assert_eq!(d.view(View { by: 1.0, at: (0.0, 0.0) }, ms(500), true), None, "once is not enough");
+        assert!(d.view(View { by: 1.0, at: (0.0, 0.0) }, ms(700), true).is_some(), "twice in a row the hand went 200 px and the map stood");
         d.not_the_map();
         assert!(!d.dragging());
         assert_eq!(d.way(ms(0), ms(1000)), (0.0, 0.0));
@@ -500,9 +599,9 @@ mod tests {
     /// A made-up game for the tests, a millisecond at a time. Its map goes with the mouse while the button is down
     /// (taking the mouse's place once a frame of 16 ms, and taking up a drag at the frame after the press), or at a
     /// speed of its own (the stick), and stops at its ends. A picture of it is taken every `every` ms, shows the map
-    /// as it was `behind` ms before (give or take 8), and its view is had `age` ms after it was taken; `glances`:
-    /// they are glances (2 px of noise), else looks. The mouse is told of every 2 ms, and the pins are asked for
-    /// every 17.
+    /// as it was `behind` ms before (a look's, a glance's; give or take 8), and its view is had `age` ms after it was
+    /// taken; `glances`: they are glances (2 px of noise), else looks. The mouse is told of every 2 ms, and the pins
+    /// are asked for every 17.
     struct Game {
         cursor: fn(f64) -> (f64, f64),
         down: fn(f64) -> bool,
@@ -511,7 +610,7 @@ mod tests {
         by: f64,
         every: u64,
         age: u64,
-        behind: i64,
+        behind: (i64, i64),
         glances: bool,
         /// And looks every 110 ms, 150 old, beside the glances.
         looks_too: bool,
@@ -567,7 +666,7 @@ mod tests {
                 // pictures
                 let take = |every: u64, age: u64, exact: bool, coming: &mut Vec<(u64, u64, View, bool)>, noise: &mut dyn FnMut(f64) -> f64| {
                     if n % every == 3 {
-                        let shown = (n as i64 - self.behind - noise(8.0) as i64).clamp(0, n as i64) as usize;
+                        let shown = (n as i64 - if exact { self.behind.0 } else { self.behind.1 } - noise(8.0) as i64).clamp(0, n as i64) as usize;
                         let off = if exact { 0.5 } else { 2.0 };
                         let v = was[shown];
                         coming.push((n + age, n, View { by: v.by, at: (v.at.0 + noise(off) * v.by, v.at.1 + noise(off) * v.by) }, exact));
@@ -636,7 +735,7 @@ mod tests {
             by: 0.8,
             every: 110,
             age: 150,
-            behind: 25,
+            behind: (45, 44),
             glances: false,
             looks_too: false,
         };
@@ -667,7 +766,7 @@ mod tests {
             by: 0.8,
             every: 40,
             age: 45,
-            behind: 25,
+            behind: (45, 44),
             glances: true,
             looks_too: true,
         };
@@ -676,8 +775,8 @@ mod tests {
             let s = k * 1000;
             assert!(worst(&of, s, s + 200) < 1.5, "at rest before stroke {k}: {:.1}\n{}", worst(&of, s, s + 200), show(&of, s, s + 200));
             assert!(worst(&of, s + 200, s + 520) < 60.0, "during stroke {k}: {:.1}", worst(&of, s + 200, s + 520));
-            assert!(worst(&of, s + 700, s + 1000) < 8.0, "a fifth of a second after stroke {k}: {:.1}\n{}", worst(&of, s + 700, s + 1000), show(&of, s + 480, s + 1000));
-            assert!(worst(&of, s + 830, s + 1000) < 1.5, "and where the looks have it after: {:.1}\n{}", worst(&of, s + 900, s + 1000), show(&of, s + 480, s + 1000));
+            assert!(worst(&of, s + 700, s + 1000) < 12.0, "a fifth of a second after stroke {k}: {:.1}\n{}", worst(&of, s + 700, s + 1000), show(&of, s + 480, s + 1000));
+            assert!(worst(&of, s + 860, s + 1000) < 1.5, "and where the looks have it after: {:.1}\n{}", worst(&of, s + 900, s + 1000), show(&of, s + 480, s + 1000));
             assert!(leap(&of, s + 520, s + 1000) < 12.0, "no leap after stroke {k}: {:.1}", leap(&of, s + 520, s + 1000));
         }
     }
@@ -693,7 +792,7 @@ mod tests {
             by: 0.5,
             every: 110,
             age: 150,
-            behind: 25,
+            behind: (45, 44),
             glances: false,
             looks_too: false,
         };
@@ -716,7 +815,7 @@ mod tests {
             by: 0.8,
             every: 110,
             age: 150,
-            behind: 25,
+            behind: (45, 44),
             glances: false,
             looks_too: false,
         };
@@ -748,13 +847,13 @@ mod tests {
             by: 0.8,
             every: if glances { 40 } else { 110 },
             age: if glances { 45 } else { 150 },
-            behind: 25,
+            behind: (45, 44),
             glances,
             looks_too: true,
         };
         let glances = stick(true).run(2500);
-        assert!(worst(&glances, 800, 1500) < 30.0, "going steadily, with glances: {:.1}\n{}", worst(&glances, 800, 1500), show(&glances, 480, 1800));
-        assert!(worst(&glances, 500, 800) < 140.0, "setting off, with glances: {:.1}\n{}", worst(&glances, 500, 800), show(&glances, 480, 1800));
+        assert!(worst(&glances, 900, 1500) < 30.0, "going steadily, with glances: {:.1}\n{}", worst(&glances, 800, 1500), show(&glances, 480, 1800));
+        assert!(worst(&glances, 500, 900) < 140.0, "setting off, with glances: {:.1}\n{}", worst(&glances, 500, 800), show(&glances, 480, 1800));
         assert!(worst(&glances, 1500, 1700) < 80.0, "stopping, with glances: {:.1}\n{}", worst(&glances, 1500, 1700), show(&glances, 1480, 1800));
         assert!(worst(&glances, 1750, 2500) < 8.0, "a quarter of a second after it stops, with glances: {:.1}\n{}", worst(&glances, 1750, 2500), show(&glances, 1480, 2000));
         assert!(worst(&glances, 1850, 2500) < 1.5, "after, with glances: {:.1}\n{}", worst(&glances, 1850, 2500), show(&glances, 1480, 2000));

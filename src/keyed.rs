@@ -11,12 +11,61 @@
 //! is behind it: tried the same day). So this one is such a window: every pixel is either a pin's colour or the
 //! see-through one. Soft edges and half-seen pins are drawn as a fine pattern of the two.
 
-/// The window: two of them, one on the screen and one waiting off it. What is to be shown next is drawn in the one
-/// waiting, which is then put on the screen as the other is taken off: a window given another size and place shows what
-/// it had, there, until it is drawn anew, and that was a flash at every new drawing.
+/// The window: two of them (`Pane`), one seen and one not. What is to be shown next is drawn in the one not seen,
+/// where it belongs, and then the two change places: a window given another place shows what it had, there, until it is
+/// drawn anew, and that was a flash at every new drawing.
+///
+/// Each has a thread of its own, which makes the drawing and paints it. Painting all of a 4K window takes Windows 40 to
+/// 58 ms while the game has the graphics card (the map dragged by a program with the pins' trace beside it, 22 Dec
+/// 2026), and painted from the drawing loop that was as long as the pins stood still under a map that moved, at every
+/// new drawing: six times in the half second after one stroke. The loop itself only moves the pane that is seen and
+/// changes the two over, neither of which waits for anything.
+///
+/// What no way of painting gets round: when a window as large as the screen comes to show a new picture, Windows
+/// draws no frame of the whole screen for some 30 ms, the game's picture with it. A small square of it painted costs
+/// nothing; 300 small squares all over it, or the two panes changed over after one was painted, cost those 30 ms
+/// each time, in copies of the screen or out of them (scratch stall.py, the screen's own frames timed meanwhile, 22
+/// Dec 2026). Moving a pane, or taking it off and putting it back, costs nothing. So a new drawing is asked for only
+/// while the game's map stands, where a frame not drawn is not seen (draw.rs).
 pub struct Keyed {
-    windows: [usize; 2],
+    panes: [Pane; 2],
+    /// Which pane is seen (when one is: `shown`).
     front: std::cell::Cell<usize>,
+    shown: std::cell::Cell<bool>,
+    /// The drawing asked of the pane not seen, by its number; whether that pane has since been put where its drawing
+    /// belongs (one turn before it is seen); and the number of the last drawing asked.
+    asked: std::cell::Cell<Option<u64>>,
+    placed: std::cell::Cell<bool>,
+    count: std::cell::Cell<u64>,
+}
+
+struct Pane {
+    hwnd: usize,
+    thread: u32,
+    jobs: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<Job>>>,
+    /// The number of the last drawing this pane has painted.
+    painted: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    run: Option<std::thread::JoinHandle<()>>,
+}
+
+/// What a pane's thread is asked to do.
+enum Job {
+    /// Make the drawing, paint it at (x, y) of the screen unseen, and say so by its number.
+    Draw(Box<dyn FnOnce() -> Bits + Send>, i32, i32, u64),
+    /// Clicks go to whatever is under the window (on), or the window takes them.
+    Through(bool),
+    /// Out of (or back in) copies of the screen; answered with whether it is so.
+    Unseen(bool, std::sync::mpsc::Sender<bool>),
+    /// Let the pixels go.
+    Forget,
+    Quit,
+}
+
+impl Pane {
+    fn ask(&self, job: Job) {
+        self.jobs.lock().unwrap().push_back(job);
+        imp::wake(self.thread);
+    }
 }
 
 /// How see-through a pixel may be and still be drawn, by where it is in a 4 x 4 square: more of them the more solid it
@@ -121,68 +170,89 @@ pub fn ready(rgba: &[u8], w: usize) -> Vec<u8> {
 
 impl Keyed {
     pub fn new() -> Option<Keyed> {
-        Some(Keyed { windows: [imp::create()?, imp::create()?], front: std::cell::Cell::new(0) })
+        let pane = || -> Option<Pane> {
+            let jobs = std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
+            let painted = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let (tx, rx) = std::sync::mpsc::channel();
+            let (j, p) = (jobs.clone(), painted.clone());
+            let run = std::thread::spawn(move || imp::pane(&j, &p, &tx));
+            let (hwnd, thread) = rx.recv_timeout(std::time::Duration::from_secs(2)).ok()??;
+            Some(Pane { hwnd, thread, jobs, painted, run: Some(run) })
+        };
+        Some(Keyed { panes: [pane()?, pane()?], front: Default::default(), shown: Default::default(), asked: Default::default(), placed: Default::default(), count: Default::default() })
     }
 
-    /// Show premultiplied RGBA pixels (`w` x `h`) as the whole window, at screen (x, y).
+    /// Have the pane not seen make a drawing (`make`, on its own thread) and paint it at screen (x, y), unseen. It is
+    /// seen once `turn` says so. One drawing at a time: `drawing` says whether one is still being made.
+    pub fn draw(&self, make: impl FnOnce() -> Bits + Send + 'static, x: i32, y: i32) {
+        let n = self.count.get() + 1;
+        self.count.set(n);
+        let back = &self.panes[if self.shown.get() { 1 - self.front.get() } else { self.front.get() }];
+        back.ask(Job::Draw(Box::new(make), x, y, n));
+        (self.asked.set(Some(n)), self.placed.set(false));
+    }
+
+    /// A drawing has been asked for and is not seen yet.
     #[cfg(test)]
-    pub fn show_premultiplied(&self, rgba: &[u8], w: i32, h: i32, x: i32, y: i32) -> bool {
-        if w <= 0 || h <= 0 || rgba.len() < (w * h * 4) as usize {
-            return false;
-        }
-        self.show_ready(Bits { data: ready(&rgba[..(w * h * 4) as usize], w as usize), w: w as usize, h: h as usize, lit: vec![[0, 0, w as usize, h as usize]] }, x, y)
+    pub fn drawing(&self) -> bool {
+        self.asked.get().is_some()
     }
 
-    /// Show pixels made ready (`ready_in`) as the whole window, at screen (x, y). Making them ready is most of the
-    /// work and can be done on any thread; this is 1 to 3 ms while the window keeps its size, and some 19 the first
-    /// time it has a size (the_cost_by_hand, 22 Dec 2026).
-    pub fn show_ready(&self, bits: Bits, x: i32, y: i32) -> bool {
-        let (w, h) = (bits.w as i32, bits.h as i32);
-        if w <= 0 || h <= 0 || bits.data.len() < bits.w * bits.h * 4 {
+    /// Each turn of the drawing loop while a drawing is asked for, with where on the screen that drawing belongs now.
+    /// Once it is painted its pane is put there, and at the turn after that it is seen and the other is not: true
+    /// then, and from then on `move_to` moves it.
+    pub fn turn(&self, x: i32, y: i32) -> bool {
+        let Some(n) = self.asked.get() else { return false };
+        let back = if self.shown.get() { 1 - self.front.get() } else { self.front.get() };
+        if self.panes[back].painted.load(std::sync::atomic::Ordering::SeqCst) != n {
             return false;
         }
-        let (next, last) = (self.windows[1 - self.front.get()], self.windows[self.front.get()]);
-        {
-            // (kept for the window to draw itself from whenever Windows asks it to; what it had is spare now)
-            let mut all = imp::SHOWN.lock().unwrap();
-            if !all.iter().any(|a| a.0 == next) {
-                all.push((next, None));
-            }
-            let shown = all.iter_mut().find(|a| a.0 == next).unwrap();
-            if let Some(old) = shown.1.replace(bits) {
-                let mut spare = SPARE.lock().unwrap();
-                if spare.len() < 2 {
-                    spare.push(old);
-                }
-            }
+        imp::move_to(self.panes[back].hwnd, x, y);
+        if !self.placed.replace(true) {
+            return false;
         }
-        let ok = imp::show(next, w, h, x, y);
-        imp::park(last);
-        self.front.set(1 - self.front.get());
-        ok
+        imp::seen(self.panes[back].hwnd, true);
+        if self.shown.get() {
+            imp::seen(self.panes[1 - back].hwnd, false);
+        }
+        (self.front.set(back), self.shown.set(true), self.asked.set(None));
+        true
     }
 
-    /// The one on the screen put somewhere else, as it is.
+    /// The pane that is seen put somewhere else, as it is.
     pub fn move_to(&self, x: i32, y: i32) {
-        imp::move_to(self.windows[self.front.get()], x, y);
+        if self.shown.get() {
+            imp::move_to(self.panes[self.front.get()].hwnd, x, y);
+        }
     }
 
-    /// Off the screen, kept for the next time; their pixels let go (66 MB for two 4K windows, and as much spare).
-    pub fn park(&self) -> bool {
-        let parked = self.windows.iter().fold(true, |ok, w| imp::park(*w) && ok);
-        imp::SHOWN.lock().unwrap().iter_mut().for_each(|a| a.1 = None);
-        SPARE.lock().unwrap().clear();
-        parked
+    /// The pane that is seen taken off for a while (as it is, where it is), or put back: `turn` puts the next one on
+    /// whatever was said here.
+    pub fn show(&self, on: bool) {
+        if self.shown.get() {
+            imp::seen(self.panes[self.front.get()].hwnd, on);
+        }
+    }
+
+    /// Neither seen, kept for the next time; their pixels let go (66 MB for two 4K windows, and as much spare), and
+    /// a drawing still being made never seen.
+    pub fn park(&self) {
+        for p in &self.panes {
+            imp::seen(p.hwnd, false);
+            p.ask(Job::Forget);
+        }
+        (self.shown.set(false), self.asked.set(None));
     }
 
     /// Clicks go to whatever is under the window (on), or the window takes them (off: its menu).
     pub fn click_through(&self, on: bool) {
-        self.windows.iter().for_each(|w| imp::click_through(*w, on));
+        self.panes.iter().for_each(|p| p.ask(Job::Through(on)));
     }
 
     /// Out of (or back in) copies of the screen. Whether it is so now.
     pub fn hide_from_capture(&self, on: bool) -> bool {
-        self.windows.iter().fold(true, |ok, w| imp::hide_from_capture(*w, on) && ok)
+        let asked: Vec<_> = self.panes.iter().map(|p| { let (tx, rx) = std::sync::mpsc::channel(); p.ask(Job::Unseen(on, tx)); rx }).collect();
+        asked.into_iter().fold(true, |all, rx| rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap_or(false) && all)
     }
 
     /// Clicked since this was last asked.
@@ -193,23 +263,102 @@ impl Keyed {
 
 impl Drop for Keyed {
     fn drop(&mut self) {
-        self.windows.iter().for_each(|w| imp::destroy(*w));
+        for p in &mut self.panes {
+            p.ask(Job::Quit);
+            if let Some(run) = p.run.take() {
+                let _ = run.join();
+            }
+        }
     }
 }
 
 #[cfg(windows)]
 mod imp {
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use super::{Bits, Job, SPARE};
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::*;
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
     pub static CLICKED: AtomicBool = AtomicBool::new(false);
-    /// Each window's pixels, while it has any.
-    pub static SHOWN: std::sync::Mutex<Vec<(usize, Option<super::Bits>)>> = std::sync::Mutex::new(Vec::new());
+    /// Each window's own picture in memory, while it has one: the window, the picture's drawing surface, across, down.
+    /// (For when Windows asks a window to paint itself; what a pane paints on its own it paints from the same.)
+    static SHOWN: Mutex<Vec<(usize, usize, i32, i32)>> = Mutex::new(Vec::new());
+
+    /// A pane's picture in memory, as large as its window: what is in the window now. Only what changes from one
+    /// drawing to the next is copied from it to the window. All of a 4K window painted anew held up the drawing of
+    /// the whole screen, the game's picture with it, for 30 to 65 ms each time (the_cost_by_hand, 22 Dec 2026: the
+    /// screen's own frames, 8.3 ms apart, timed meanwhile).
+    struct Picture {
+        dc: HDC,
+        bitmap: HBITMAP,
+        old: HGDIOBJ,
+        bits: *mut u8,
+        size: (usize, usize),
+        /// The boxes of it that are not see-through.
+        lit: Vec<[usize; 4]>,
+    }
+
+    impl Picture {
+        unsafe fn new(w: usize, h: usize) -> Option<Picture> {
+            unsafe {
+                let dc = CreateCompatibleDC(std::ptr::null_mut());
+                let mut bmi: BITMAPINFO = std::mem::zeroed();
+                bmi.bmiHeader = BITMAPINFOHEADER { biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32, biWidth: w as i32, biHeight: -(h as i32), biPlanes: 1, biBitCount: 32,
+                    biCompression: 0, biSizeImage: 0, biXPelsPerMeter: 0, biYPelsPerMeter: 0, biClrUsed: 0, biClrImportant: 0 };
+                let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+                let bitmap = CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
+                if dc.is_null() || bitmap.is_null() || bits.is_null() {
+                    return None;
+                }
+                let old = SelectObject(dc, bitmap);
+                // see-through all over
+                let all = std::slice::from_raw_parts_mut(bits.cast::<u8>(), w * h * 4);
+                all.chunks_exact_mut(4).for_each(|p| p.copy_from_slice(&[super::KEY[0], super::KEY[1], super::KEY[2], 0]));
+                Some(Picture { dc, bitmap, old, bits: bits.cast(), size: (w, h), lit: vec![] })
+            }
+        }
+
+        /// The new drawing taken in: what was lit and is not any more made see-through, what is lit now copied. The
+        /// boxes that changed (left, top, right, bottom).
+        unsafe fn take(&mut self, bits: &Bits) -> Vec<[usize; 4]> {
+            unsafe {
+                let (w, h) = self.size;
+                let all = std::slice::from_raw_parts_mut(self.bits, w * h * 4);
+                let mut changed = std::mem::take(&mut self.lit);
+                for &[x0, y0, x1, y1] in &changed {
+                    for y in y0..y1.min(h) {
+                        all[(y * w + x0) * 4..(y * w + x1.min(w)) * 4].chunks_exact_mut(4).for_each(|p| p.copy_from_slice(&[super::KEY[0], super::KEY[1], super::KEY[2], 0]));
+                    }
+                }
+                for &[x0, y0, x1, y1] in &bits.lit {
+                    let (x1, y1) = (x1.min(w).min(bits.w), y1.min(h).min(bits.h));
+                    for y in y0..y1 {
+                        all[(y * w + x0) * 4..(y * w + x1) * 4].copy_from_slice(&bits.data[(y * bits.w + x0) * 4..(y * bits.w + x1) * 4]);
+                    }
+                    self.lit.push([x0, y0, x1, y1]);
+                }
+                changed.extend(&self.lit);
+                changed
+            }
+        }
+
+        unsafe fn free(self) {
+            unsafe {
+                SelectObject(self.dc, self.old);
+                DeleteObject(self.bitmap);
+                DeleteDC(self.dc);
+            }
+        }
+    }
     /// WDA_EXCLUDEFROMCAPTURE: shown on the screen, in no copy of it.
     const OUT_OF_COPIES: u32 = 0x11;
+    /// The see-through colour as Windows takes it.
+    const KEY: u32 = super::KEY[2] as u32 | (super::KEY[1] as u32) << 8 | (super::KEY[0] as u32) << 16;
 
     unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
         match m {
@@ -220,17 +369,15 @@ mod imp {
             WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
             // (all of it is drawn at once: nothing is rubbed out first)
             WM_ERASEBKGND => 1,
-            // drawn when Windows asks: what is drawn straight after the window is given another size is lost
+            // drawn when Windows asks (the window made, or given a size), from its picture in memory: what Windows
+            // asks for of it
             WM_PAINT => unsafe {
                 let mut ps: PAINTSTRUCT = std::mem::zeroed();
                 let dc = BeginPaint(h, &mut ps);
                 let all = SHOWN.lock().unwrap();
-                if let Some(bits) = all.iter().find(|a| a.0 == h as usize).and_then(|a| a.1.as_ref()).filter(|b| !dc.is_null() && b.data.len() >= b.w * b.h * 4) {
-                    let (w, h) = (bits.w as i32, bits.h as i32);
-                    let mut bmi: BITMAPINFO = std::mem::zeroed();
-                    bmi.bmiHeader = BITMAPINFOHEADER { biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32,
-                        biCompression: 0, biSizeImage: 0, biXPelsPerMeter: 0, biYPelsPerMeter: 0, biClrUsed: 0, biClrImportant: 0 };
-                    SetDIBitsToDevice(dc, 0, 0, w as u32, h as u32, 0, 0, 0, h as u32, bits.data.as_ptr().cast(), &bmi, DIB_RGB_COLORS);
+                if let Some(&(_, from, _, _)) = all.iter().find(|a| a.0 == h as usize).filter(|_| !dc.is_null()) {
+                    let r = ps.rcPaint;
+                    BitBlt(dc, r.left, r.top, r.right - r.left, r.bottom - r.top, from as HDC, r.left, r.top, SRCCOPY);
                 }
                 EndPaint(h, &ps);
                 0
@@ -239,7 +386,9 @@ mod imp {
         }
     }
 
-    pub fn create() -> Option<usize> {
+    /// A pane's thread: its window, made here and not seen, then whatever it is asked (`Job`) and what Windows asks
+    /// of the window, until it is told to quit.
+    pub fn pane(jobs: &Arc<Mutex<VecDeque<Job>>>, painted: &Arc<AtomicU64>, started: &std::sync::mpsc::Sender<Option<(usize, u32)>>) {
         unsafe {
             let module = GetModuleHandleW(std::ptr::null());
             let class: Vec<u16> = "IdyllHelperOverMap".encode_utf16().chain([0]).collect();
@@ -247,119 +396,192 @@ mod imp {
                 hCursor: LoadCursorW(std::ptr::null_mut(), IDC_ARROW), hbrBackground: std::ptr::null_mut(), lpszMenuName: std::ptr::null(), lpszClassName: class.as_ptr() };
             RegisterClassW(&wc); // (already registered: fine)
             let title: Vec<u16> = "Idyll Helper".encode_utf16().chain([0]).collect();
-            let h = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT, class.as_ptr(), title.as_ptr(), WS_POPUP,
+            let hwnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT, class.as_ptr(), title.as_ptr(), WS_POPUP,
                 -32000, -32000, 1, 1, std::ptr::null_mut(), std::ptr::null_mut(), module, std::ptr::null());
-            if h.is_null() {
-                return None;
+            if hwnd.is_null() || SetLayeredWindowAttributes(hwnd, KEY, 0, LWA_COLORKEY | LWA_ALPHA) == 0 {
+                if !hwnd.is_null() {
+                    DestroyWindow(hwnd);
+                }
+                let _ = started.send(None);
+                return;
             }
-            let key = u32::from(super::KEY[2]) | u32::from(super::KEY[1]) << 8 | u32::from(super::KEY[0]) << 16;
-            if SetLayeredWindowAttributes(h, key, 0, LWA_COLORKEY) == 0 {
-                DestroyWindow(h);
-                return None;
+            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            let _ = started.send(Some((hwnd as usize, GetCurrentThreadId())));
+            let mut picture: Option<Picture> = None;
+            let forget = |picture: &mut Option<Picture>| {
+                SHOWN.lock().unwrap().retain(|a| a.0 != hwnd as usize);
+                if let Some(p) = picture.take() {
+                    p.free();
+                }
+            };
+            let mut msg: MSG = std::mem::zeroed();
+            while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+                if !msg.hwnd.is_null() || msg.message != WM_APP {
+                    DispatchMessageW(&msg);
+                    continue;
+                }
+                loop {
+                    let job = jobs.lock().unwrap().pop_front();
+                    match job {
+                        None => break,
+                        Some(Job::Draw(make, x, y, n)) => {
+                            let bits = make();
+                            let (w, h) = (bits.w, bits.h);
+                            // not seen while it is painted: where it belongs, so that all of it is on the screen and
+                            // painted (a window off the screen paints nothing)
+                            SetLayeredWindowAttributes(hwnd, KEY, 0, LWA_COLORKEY | LWA_ALPHA);
+                            if picture.as_ref().is_some_and(|p| p.size != (w, h)) {
+                                forget(&mut picture);
+                            }
+                            let fresh = picture.is_none();
+                            if fresh {
+                                picture = Picture::new(w, h);
+                                if let Some(p) = &picture {
+                                    SHOWN.lock().unwrap().push((hwnd as usize, p.dc as usize, w as i32, h as i32));
+                                }
+                            }
+                            if let Some(p) = &mut picture {
+                                let changed = p.take(&bits);
+                                SetWindowPos(hwnd, HWND_TOPMOST, x, y, w as i32, h as i32, SWP_NOACTIVATE);
+                                if fresh {
+                                    // (all of it, once: Windows asks for it)
+                                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                                    UpdateWindow(hwnd);
+                                } else {
+                                    let dc = GetDC(hwnd);
+                                    for [x0, y0, x1, y1] in changed {
+                                        BitBlt(dc, x0 as i32, y0 as i32, (x1 - x0) as i32, (y1 - y0) as i32, p.dc, x0 as i32, y0 as i32, SRCCOPY);
+                                    }
+                                    ReleaseDC(hwnd, dc);
+                                    // (nothing of it is still to be painted)
+                                    ValidateRect(hwnd, std::ptr::null());
+                                }
+                            }
+                            // (its pixels are in the pane's own picture now: spare for the next drawing)
+                            {
+                                let mut spare = SPARE.lock().unwrap();
+                                if spare.len() < 2 {
+                                    spare.push(bits);
+                                }
+                            }
+                            painted.store(n, Ordering::SeqCst);
+                        }
+                        Some(Job::Through(on)) => {
+                            let style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+                            let style = if on { style | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE } else { style & !WS_EX_TRANSPARENT };
+                            SetWindowLongW(hwnd, GWL_EXSTYLE, style as i32);
+                        }
+                        Some(Job::Unseen(on, said)) => {
+                            SetWindowDisplayAffinity(hwnd, if on { OUT_OF_COPIES } else { 0 });
+                            let mut now = u32::MAX;
+                            let _ = said.send(GetWindowDisplayAffinity(hwnd, &mut now) != 0 && now == OUT_OF_COPIES);
+                        }
+                        Some(Job::Forget) => {
+                            forget(&mut picture);
+                            SPARE.lock().unwrap().clear();
+                        }
+                        Some(Job::Quit) => {
+                            forget(&mut picture);
+                            DestroyWindow(hwnd);
+                            return;
+                        }
+                    }
+                }
             }
-            ShowWindow(h, SW_SHOWNOACTIVATE);
-            Some(h as usize)
         }
     }
 
-    pub fn show(hwnd: usize, w: i32, h: i32, x: i32, y: i32) -> bool {
-        unsafe {
-            let hwnd = hwnd as HWND;
-            // its size off the screen, drawn there (proc_'s WM_PAINT, now), then where it is wanted
-            SetWindowPos(hwnd, HWND_TOPMOST, -32000, -32000, w, h, SWP_NOACTIVATE);
-            InvalidateRect(hwnd, std::ptr::null(), 0);
-            UpdateWindow(hwnd);
-            SetWindowPos(hwnd, HWND_TOPMOST, x, y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE) != 0
-        }
+    /// The pane's thread woken to do what it was asked.
+    pub fn wake(thread: u32) {
+        unsafe { PostThreadMessageW(thread, WM_APP, 0, 0) };
     }
 
+    /// A pane put somewhere else, as it is: asked of its own thread, not waited for.
     pub fn move_to(hwnd: usize, x: i32, y: i32) {
-        unsafe { SetWindowPos(hwnd as HWND, std::ptr::null_mut(), x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE) };
+        unsafe { SetWindowPos(hwnd as HWND, std::ptr::null_mut(), x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS) };
     }
 
-    pub fn park(hwnd: usize) -> bool {
-        unsafe { SetWindowPos(hwnd as HWND, std::ptr::null_mut(), -32000, -32000, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE) != 0 }
-    }
-
-    pub fn click_through(hwnd: usize, on: bool) {
-        unsafe {
-            let style = GetWindowLongW(hwnd as HWND, GWL_EXSTYLE) as u32;
-            let style = if on { style | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE } else { style & !WS_EX_TRANSPARENT };
-            SetWindowLongW(hwnd as HWND, GWL_EXSTYLE, style as i32);
-        }
-    }
-
-    pub fn hide_from_capture(hwnd: usize, on: bool) -> bool {
-        unsafe {
-            let want = if on { OUT_OF_COPIES } else { 0 };
-            SetWindowDisplayAffinity(hwnd as HWND, want);
-            let mut now = u32::MAX;
-            GetWindowDisplayAffinity(hwnd as HWND, &mut now) != 0 && now == OUT_OF_COPIES
-        }
-    }
-
-    pub fn destroy(hwnd: usize) {
-        unsafe { DestroyWindow(hwnd as HWND) };
+    /// A pane seen, or not (as it is, where it is).
+    pub fn seen(hwnd: usize, on: bool) {
+        unsafe { SetLayeredWindowAttributes(hwnd as HWND, KEY, if on { 255 } else { 0 }, LWA_COLORKEY | LWA_ALPHA) };
     }
 }
 
 #[cfg(not(windows))]
 mod imp {
-    use std::sync::atomic::AtomicBool;
+    use super::Job;
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicBool, AtomicU64};
+    use std::sync::{Arc, Mutex};
     pub static CLICKED: AtomicBool = AtomicBool::new(false);
-    pub fn create() -> Option<usize> {
-        None
+    pub fn pane(_: &Arc<Mutex<VecDeque<Job>>>, _: &Arc<AtomicU64>, started: &std::sync::mpsc::Sender<Option<(usize, u32)>>) {
+        let _ = started.send(None);
     }
-    pub static SHOWN: std::sync::Mutex<Vec<(usize, Option<super::Bits>)>> = std::sync::Mutex::new(Vec::new());
-    pub fn show(_: usize, _: i32, _: i32, _: i32, _: i32) -> bool {
-        false
-    }
+    pub fn wake(_: u32) {}
     pub fn move_to(_: usize, _: i32, _: i32) {}
-    pub fn park(_: usize) -> bool {
-        false
-    }
-    pub fn click_through(_: usize, _: bool) {}
-    pub fn hide_from_capture(_: usize, _: bool) -> bool {
-        false
-    }
-    pub fn destroy(_: usize) {}
+    pub fn seen(_: usize, _: bool) {}
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// Premultiplied RGBA (`w` x `h`) as a window's pixels, all of it looked at.
+    fn bits_of(rgba: &[u8], w: usize, h: usize) -> Bits {
+        Bits { data: ready(rgba, w), w, h, lit: vec![[0, 0, w, h]] }
+    }
+
+    /// A square of four colours with a see-through middle and a half-seen right half.
+    fn square(w: usize, h: usize) -> Vec<u8> {
+        let mut rgba = vec![0u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let middle = (w * 3 / 8..w * 5 / 8).contains(&x) && (h * 3 / 8..h * 5 / 8).contains(&y);
+                let a: u32 = if middle { 0 } else if x >= w * 3 / 4 { 128 } else { 255 };
+                let (r, g, b): (u32, u32, u32) = if y < h / 2 { (250, 220, 40) } else { (40, 120, 250) };
+                rgba[(y * w + x) * 4..(y * w + x) * 4 + 4].copy_from_slice(&[(r * a / 255) as u8, (g * a / 255) as u8, (b * a / 255) as u8, a as u8]);
+            }
+        }
+        rgba
+    }
+
     /// By hand: the window for a second and a half at (4, 300) of the screen, a square of four colours with a
-    /// see-through middle and a half-seen right half; kept out of copies of the screen with `OW_HIDE` set. A copy of
+    /// see-through middle and a half-seen right half; kept out of copies of the screen with `OW_HIDE` set. Then a
+    /// second drawing (the colours the other way up) takes its place 200 px to the right for a second. A copy of
     /// the screen taken meanwhile shows whether it is drawn, and whether it is in the copy.
     #[test]
     #[ignore]
     fn the_window_by_hand() {
         let (w, h) = (64usize, 64usize);
-        let mut rgba = vec![0u8; w * h * 4];
-        for y in 0..h {
-            for x in 0..w {
-                let middle = (24..40).contains(&x) && (24..40).contains(&y);
-                let a: u32 = if middle { 0 } else if x >= 48 { 128 } else { 255 };
-                let (r, g, b): (u32, u32, u32) = if y < 32 { (250, 220, 40) } else { (40, 120, 250) };
-                rgba[(y * w + x) * 4..(y * w + x) * 4 + 4].copy_from_slice(&[(r * a / 255) as u8, (g * a / 255) as u8, (b * a / 255) as u8, a as u8]);
-            }
-        }
         crate::true_pixels();
         let win = Keyed::new().expect("the window");
         let unseen = win.hide_from_capture(std::env::var("OW_HIDE").is_ok());
-        assert!(win.show_premultiplied(&rgba, w as i32, h as i32, 4, 300));
+        let wait = |ms: u64, x: i32, y: i32| -> bool {
+            let until = std::time::Instant::now() + std::time::Duration::from_millis(ms);
+            let mut changed = false;
+            while std::time::Instant::now() < until {
+                changed |= win.turn(x, y);
+                win.move_to(x, y);
+                alogs_capture::layered::pump();
+                std::thread::sleep(std::time::Duration::from_millis(8));
+            }
+            changed
+        };
+        let first = square(w, h);
+        win.draw(move || bits_of(&first, w, h), 4, 300);
+        assert!(win.drawing());
+        assert!(wait(1500, 4, 300), "the first drawing was seen");
         println!("shown; out of copies of the screen: {unseen}");
-        let until = std::time::Instant::now() + std::time::Duration::from_millis(1500);
-        while std::time::Instant::now() < until {
-            alogs_capture::layered::pump();
-            std::thread::sleep(std::time::Duration::from_millis(15));
-        }
+        let mut second = square(w, h);
+        second.chunks_exact_mut(w * 4).rev().zip(square(w, h).chunks_exact(w * 4)).for_each(|(a, b)| a.copy_from_slice(b));
+        win.draw(move || bits_of(&second, w, h), 204, 300);
+        assert!(wait(1000, 204, 300), "the second took its place");
         win.park();
+        wait(100, 0, 0);
     }
 
-    /// By hand: how long a whole 4K window takes to be made ready and to be put on the screen (nearly all of it
-    /// see-through, a few dots; on the screen for a third of a second).
+    /// By hand: how long a whole 4K window takes from being asked for to being seen, with the loop that asks turning
+    /// every 8 ms meanwhile, and how long the longest of those turns was (nearly all of it see-through, a few dots).
     #[test]
     #[ignore]
     fn the_cost_by_hand() {
@@ -371,21 +593,54 @@ mod tests {
         crate::true_pixels();
         let win = Keyed::new().expect("the window");
         win.hide_from_capture(true);
+        // meanwhile, on a thread of its own: how long the screen takes from one frame it draws to the next
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let frames = {
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                let mut took = vec![];
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let t = std::time::Instant::now();
+                    #[cfg(windows)]
+                    unsafe {
+                        windows_sys::Win32::Graphics::Dwm::DwmFlush();
+                    }
+                    took.push(t.elapsed().as_secs_f64() * 1e3);
+                }
+                took
+            })
+        };
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        // `OW_ALL`: every drawing is new all over; else in 300 boxes 64 px a side, as pins are
+        let all_over = std::env::var("OW_ALL").is_ok();
         for round in 0..6 {
-            let t = std::time::Instant::now();
-            let mut out = vec![];
-            keyed(&rgba, w, &mut out);
-            let made = t.elapsed();
-            let t = std::time::Instant::now();
-            assert!(win.show_premultiplied(&rgba, w as i32, h as i32, 0, 0));
-            let all = t.elapsed();
-            println!("round {round}: pixels made ready {:.1} ms; made ready and shown {:.1} ms (shown alone {:.1})", made.as_secs_f64() * 1e3, all.as_secs_f64() * 1e3, (all.saturating_sub(made)).as_secs_f64() * 1e3);
-            let until = std::time::Instant::now() + std::time::Duration::from_millis(50);
-            while std::time::Instant::now() < until {
+            let from = rgba.clone();
+            let asked = std::time::Instant::now();
+            win.draw(move || if all_over { bits_of(&from, w, h) } else {
+                let mut bits = bits_of(&from, w, h);
+                bits.lit = (0..300).map(|i| { let (x, y) = ((i * 617 + round * 31) % (w - 64), (i * 389 + round * 17) % (h - 64)); [x, y, x + 64, y + 64] }).collect();
+                bits
+            }, 0, 0);
+            let mut longest = std::time::Duration::ZERO;
+            loop {
+                let t = std::time::Instant::now();
+                let seen = win.turn(0, 0);
+                win.move_to(0, 0);
                 alogs_capture::layered::pump();
-                std::thread::sleep(std::time::Duration::from_millis(5));
+                longest = longest.max(t.elapsed());
+                if seen || asked.elapsed() > std::time::Duration::from_secs(3) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(8));
             }
+            println!("round {round}: seen {:.1} ms after it was asked for; the longest turn of the loop meanwhile {:.2} ms", asked.elapsed().as_secs_f64() * 1e3, longest.as_secs_f64() * 1e3);
+            std::thread::sleep(std::time::Duration::from_millis(150));
         }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let mut took = frames.join().unwrap();
+        let n = took.len();
+        took.sort_by(f64::total_cmp);
+        println!("the screen's own frames meanwhile: {n}, one every {:.1} ms in the middle; the five longest waits for the next {:?} ms", took[n / 2], took[n.saturating_sub(5)..].iter().map(|t| (t * 10.0).round() / 10.0).collect::<Vec<_>>());
         win.park();
     }
 
