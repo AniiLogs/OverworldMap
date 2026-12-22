@@ -12,6 +12,7 @@ first; group under **New**, **Improved** and **Fixed**. The build fails when plu
 - **Your arrow and view cone turn evenly on the small map.**
 
 ### Fixed
+- **What you pick up is marked as collected by itself again,** with the game in English: Coral Branch and other gatherables, chests, eggs, Lumin Ambers, dig spots and Journal finds. The route no longer sends you back to one you just took, and what grows back returns to the map when it's due.
 - **The game no longer hitches for a moment when pins on the full map are redrawn,** for example after a drag or a zoom.
 - **The small map no longer stutters now and then while you move:** its frames now follow your screen's.
 

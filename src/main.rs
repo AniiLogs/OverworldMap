@@ -31,6 +31,7 @@ mod sync;
 mod ticks;
 mod track;
 mod tracker;
+mod words;
 mod world;
 
 use serde_json::{Value, json};
@@ -153,13 +154,18 @@ fn main() {
                     _ => {}
                 }
             }
-            // picked up in the game (prompt.rs): the nearest of that kind not collected yet, within reach, and only it
-            for (map, kind, at) in std::mem::take(&mut *shared.picked.lock().unwrap()) {
-                let reach = prompt::REACH * world.region.metre;
-                let far = |i: usize| (f64::from(world.pins[i].x) - at.0).hypot(f64::from(world.pins[i].y) - at.1);
-                if let Some(i) = (0..world.pins.len()).filter(|&i| map == world.region.id && world.pins[i].kind == kind && far(i) <= reach && !route.is_marked(world, i)).min_by(|a, b| far(*a).total_cmp(&far(*b))) {
+            // picked up in the game (prompt.rs)
+            for (map, p) in std::mem::take(&mut *shared.picked.lock().unwrap()) {
+                let taken = if map == world.region.id { prompt::picked(world, &p.names, p.at, p.went, |i| route.is_marked(world, i)) } else { vec![] };
+                // (what the prompt said is in the log only when it is a pin's name: it may be a player's else)
+                if taken.is_empty() {
+                    crate::proof::line(&format!("F on a prompt, gone since ({:.0} m on): no pin beside the player to mark", p.went));
+                }
+                for i in taken {
                     route.mark(world, i, true);
-                    crate::proof::line(&format!("marked on the map: {} picked up", world.kinds[kind].name));
+                    let pin = &world.pins[i];
+                    crate::proof::line(&format!("marked on the map: {} picked up ({}), {:.0} m on by the time its prompt was seen gone", world.kinds[pin.kind].name,
+                        pin.respawn.filter(|s| *s < world::NEVER).map_or("found once".into(), |s| format!("back in {} min", s / 60)), p.went));
                 }
             }
             // marked or unmarked on the map (its right-click menu)

@@ -75,8 +75,8 @@ pub struct Shared {
     pub world: Mutex<Option<Arc<World>>>,
     /// Pins the player marked on the map (its right-click menu): the map's id, the pin's key, collected or not.
     pub marking: Mutex<Vec<(&'static str, String, bool)>>,
-    /// Picked up by the game's prompt (prompt.rs): the map's id, the kind, where the player stood.
-    pub picked: Mutex<Vec<(&'static str, usize, P2)>>,
+    /// Picked up by the game's prompt (prompt.rs): the map's id, and what.
+    pub picked: Mutex<Vec<(&'static str, crate::prompt::Picked)>>,
     /// Pins the game's minimap shows as on another level (ticks.rs): the map's id and the pin's key.
     pub other: Mutex<std::collections::HashSet<(&'static str, String)>>,
     /// The game's ticks on its minimap mark what was collected (the settings' switch).
@@ -495,7 +495,7 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
     // what the player picks up (prompt.rs): its prompts read on a thread of their own, one picture at a time
     let mut pickups = crate::prompt::Pickups::default();
     let (to_read, prompts) = prompt_reader();
-    let (mut prompt_asked, mut prompt_busy) = (Instant::now(), false);
+    let (mut prompt_asked, mut prompts_unread) = (Instant::now(), 0usize);
     // the prompts' latest picture not read yet, and when it was taken
     let mut prompt_pic: Option<(Mat, Instant)> = None;
     // the parts read seldom, each through a reader of its own: the minimap's stays the minimap alone (part.rs)
@@ -816,12 +816,19 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
         }
         // a pickup: F on a prompt, the prompt gone: the nearest pin of its name
         if sh.ticks.load(Ordering::Relaxed) {
-            if let Ok((names, taken)) = prompts.try_recv() {
-                prompt_busy = false;
-                pickups.read(names, taken);
+            let (here, metre) = (track.at.filter(|_| shown), world.region.metre);
+            let mut picked = vec![];
+            while let Ok((names, taken)) = prompts.try_recv() {
+                prompts_unread = prompts_unread.saturating_sub(1);
+                picked.extend(pickups.read(&names, taken, here, metre));
             }
-            // the prompts' picture four times a second, kept unread
-            if arrow && prompt_asked.elapsed() >= Duration::from_millis(250) {
+            let f_pressed = pickups.step(crate::prompt::f_down(), here, metre, t1);
+            // (F pressed: the picture from just before it is read, and one taken now)
+            if f_pressed && let Some(before) = prompt_pic.take() {
+                prompts_unread += usize::from(to_read.send(asks(before, &world, here, ui)).is_ok());
+            }
+            // the prompts' picture four times a second, kept unread; and more often while something is being picked up
+            if arrow && (f_pressed || prompt_asked.elapsed() >= Duration::from_millis(if pickups.open() { 120 } else { 250 })) {
                 prompt_asked = t1;
                 let (_, _, w, h) = game.client;
                 match prompts_part.read(game.handle, (w, h), crate::prompt::part((w, h), ui)) {
@@ -832,20 +839,16 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
                     None => crate::cost::count("prompts' pictures not there"),
                 }
             }
-            let picked = pickups.step(crate::prompt::f_down(), track.at.filter(|_| shown), world.region.metre, t1);
-            // read only around a press of F (prompt.rs): the one from just before it, then each new one
-            if !prompt_busy
+            // read only around a press of F (prompt.rs): those up to it, then each new one
+            if (f_pressed || prompts_unread == 0)
                 && let Some((m, taken)) = prompt_pic.take_if(|p| pickups.wants(p.1))
             {
                 crate::cost::count("prompts read");
-                prompt_busy = to_read.send((m, taken)).is_ok();
+                prompts_unread += usize::from(to_read.send(asks((m, taken), &world, pickups.about().or(here), ui)).is_ok());
             }
-            if let Some(p) = picked
-                && let Some(kind) = crate::prompt::kind_of(&world, &p.name)
-            {
-                // which of that kind (the nearest not collected yet) is for the main loop, which knows
-                Trace::write(format!("picked up: {}", p.name));
-                sh.picked.lock().unwrap().push((world.region.id, kind, p.at));
+            for p in picked {
+                // (which pin it was, the nearest not collected yet, is for the main loop, which knows)
+                sh.picked.lock().unwrap().push((world.region.id, p));
             }
         }
         let why = if !arrow { "the player's arrow is not seen" } else if !track.going(t1) { "lost: the whole map is searched" } else { track.why };
@@ -1157,7 +1160,7 @@ mod live {
         std::fs::create_dir_all(&home).unwrap();
         art.save(home.join("art.png")).unwrap();
         let art = world::art_of(&home, 3000, (part.width(), part.height())).unwrap();
-        let world = World { region: &world::REGIONS[0], small: place::Small::new(&art), art, pins: vec![], icons: vec![], kinds: vec![], links: Default::default(), floors: vec![], outline: vec![], within: None, beside: vec![] };
+        let world = World { region: &world::REGIONS[0], small: place::Small::new(&art), art, pins: vec![], icons: vec![], kinds: vec![], links: Default::default(), floors: vec![], outline: vec![], within: None, beside: vec![], said: Default::default() };
         let mut game = GameWindow::default();
         game.refresh("Aniimo");
         for k in 0..6 {
@@ -1516,6 +1519,26 @@ mod record_by_hand {
         println!("{} pictures, the arrow in {seen}: looked for with nothing known {:.2} ms (1 in 10: {:.2}), with its last way {:.2} ms ({:.2}), the cone {:.2} ms ({:.2}); the prompts read {:.1} ms ({:.1}), words in {named}", cold.len(), c.0, c.1, w.0, w.1, k.0, k.1, r.0, r.1);
     }
 
+    /// By hand: what is read of the prompts in pictures of play (`OW_PICS`: a folder of whole pictures of the game,
+    /// 16:9, of any size), line by line and as the names F acts on.
+    #[test]
+    #[ignore]
+    fn prompts_in_pictures() {
+        let ocr = alogs_sanctum::ocr::OcrService::new(Some("en-US"));
+        for p in std::fs::read_dir(std::env::var("OW_PICS").unwrap()).unwrap().flatten().map(|e| e.path()) {
+            let Ok(pic) = image::open(&p) else { continue };
+            // (at 4K and at 1080p, as the game is played)
+            for w in [3840u32, 1920] {
+                let pic = image::imageops::resize(&pic.to_rgb8(), w, w * 9 / 16, image::imageops::FilterType::Triangle);
+                let (w, h) = (pic.width() as i32, pic.height() as i32);
+                let (x, y, pw, ph) = crate::prompt::part((w, h), vision::ui_scale(w as usize, h as usize));
+                let m = Mat { w: pw as usize, h: ph as usize, c: 3, data: (0..ph).flat_map(|r| (0..pw).map(move |c| (r, c))).flat_map(|(r, c)| { let q = pic.get_pixel((x + c) as u32, (y + r) as u32).0; [q[2], q[1], q[0]] }).collect() };
+                let text = ocr.read(&m);
+                println!("{} at {w}: {text:?} -> {:?}", p.file_name().unwrap().to_string_lossy(), crate::prompt::names(&text));
+            }
+        }
+    }
+
     /// By hand, with the game open: what one look for the player's arrow costs with nothing known (as when the minimap
     /// is covered or gone), on the picture as it is now.
     #[test]
@@ -1598,17 +1621,35 @@ fn words_reader() -> (std::sync::mpsc::Sender<(Mat, f64)>, std::sync::mpsc::Rece
     (ask, told)
 }
 
-/// Reads the prompts' pictures (prompt.rs) on a thread of its own, one Windows OCR for all of them.
+/// A picture of the prompts to be read: when it was taken, the interface's scale, and the names that may be on it.
+struct Prompts {
+    picture: Mat,
+    taken: Instant,
+    ui: f64,
+    names: Vec<String>,
+}
+
+fn asks((picture, taken): (Mat, Instant), world: &World, at: Option<P2>, ui: f64) -> Prompts {
+    Prompts { picture, taken, ui, names: at.map(|at| crate::prompt::around(world, at)).unwrap_or_default() }
+}
+
+/// Reads the prompts' pictures (prompt.rs) on a thread of its own: which of the names that may be there are, drawn with
+/// the game's own font (words.rs); by Windows' OCR where that font can't be had.
 #[allow(clippy::type_complexity)]
-fn prompt_reader() -> (std::sync::mpsc::Sender<(Mat, Instant)>, std::sync::mpsc::Receiver<(Vec<String>, Instant)>) {
-    let (ask, asks) = std::sync::mpsc::channel::<(Mat, Instant)>();
+fn prompt_reader() -> (std::sync::mpsc::Sender<Prompts>, std::sync::mpsc::Receiver<(Vec<String>, Instant)>) {
+    let (ask, asks) = std::sync::mpsc::channel::<Prompts>();
     let (tell, told) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         below_normal();
-        let ocr = alogs_sanctum::ocr::OcrService::new(Some("en-US"));
+        let font = alogs_gamedata::gamedata::find_game_data(Some(&player_log())).and_then(|pm| crate::scenes::Bundles::game_data(&pm)).and_then(|d| crate::words::Font::load(&d));
+        crate::proof::line(if font.is_some() { "prompts are told by the game's own font" } else { "the game's font could not be read: prompts are read by Windows" });
+        let mut ocr = None;
         // each picture's names go back with when it was taken
-        while let Ok((m, taken)) = asks.recv() {
-            if tell.send((crate::cost::spent("prompts", || crate::prompt::names(&ocr.read(&m))), taken)).is_err() {
+        while let Ok(p) = asks.recv() {
+            let names = crate::cost::spent("prompts", || font.as_ref().and_then(|f| crate::prompt::shown(f, &p.picture, p.ui, &p.names)).unwrap_or_else(|| {
+                crate::prompt::names(&ocr.get_or_insert_with(|| alogs_sanctum::ocr::OcrService::new(Some("en-US"))).read(&p.picture))
+            }));
+            if tell.send((names, p.taken)).is_err() {
                 break;
             }
         }

@@ -183,6 +183,9 @@ pub struct World {
     /// the page, and the pins there. Such a page is a small mark on the first of them that shows, not a pin over it
     /// (draw.rs).
     pub beside: Vec<(usize, Vec<usize>)>,
+    /// The game's own name of what lies at a pin, where it is another than the pin's kind (`name_things`): what its
+    /// prompt says there (prompt.rs).
+    pub said: HashMap<usize, String>,
 }
 
 impl World {
@@ -210,7 +213,7 @@ impl World {
 impl World {
     pub fn of(region: &'static Region, pins: Vec<Pin>, kinds: Vec<Kind>) -> World {
         let art = Arc::new(Mat::filled(64, 64, 3, 90));
-        let mut world = World { region, small: crate::place::Small::new(&art), art, pins, icons: vec![], kinds, links: HashMap::new(), floors: vec![], outline: vec![], within: None, beside: vec![] };
+        let mut world = World { region, small: crate::place::Small::new(&art), art, pins, icons: vec![], kinds, links: HashMap::new(), floors: vec![], outline: vec![], within: None, beside: vec![], said: HashMap::new() };
         pair_pages(&mut world);
         world
     }
@@ -256,6 +259,43 @@ fn picture(bytes: &[u8]) -> Result<image::RgbaImage, String> {
     Ok(reader.decode().map_err(|e| e.to_string())?.to_rgba8())
 }
 
+/// Notes the game's own name of the chest or plant at each pin where the pin's kind is called otherwise (World::said):
+/// the nearest within 1.2 m that has a name, and lies as high (the same place on two floors). A Journal's page has the
+/// name of the very chest that gives it, and none where a quest does. An activity's pin (a boss's reward, a puzzle) has
+/// none either: what grows beside it is not it. Its Amber is, and the abnormal plant an activity is about.
+fn name_things(world: &mut World, game: &Value, scene: i64) {
+    let cell = |x: f64, z: f64| ((x / 2.0).floor() as i64, (z / 2.0).floor() as i64);
+    let mut things: HashMap<(i64, i64), Vec<(f64, f64, f64, &str)>> = HashMap::new();
+    for t in game["scenes"][scene.to_string()]["things"].as_array().into_iter().flatten().filter(|t| t[0] == "Chest" || t[0] == "CollectItem") {
+        if let (Some(x), Some(z), Some(h), Some(name)) = (t[3].as_f64(), t[4].as_f64(), t[5].as_f64(), t[6].as_str().filter(|n| !n.is_empty())) {
+            things.entry(cell(x, z)).or_default().push((x, z, h, name));
+        }
+    }
+    let id_of = |key: &str| key.rsplit_once('_').and_then(|(_, id)| id.parse::<i64>().ok());
+    let pages: HashMap<i64, &str> = {
+        let given: HashSet<i64> = game["journal"].as_array().into_iter().flatten().filter(|r| r[1] == "chest" && r[2].as_i64() == Some(scene)).filter_map(|r| r[3].as_i64()).collect();
+        game["scenes"][scene.to_string()]["things"].as_array().into_iter().flatten().filter(|t| t[0] == "Chest")
+            .filter_map(|t| Some((t[1].as_i64().filter(|id| given.contains(id))?, t[6].as_str().filter(|n| !n.is_empty())?))).collect()
+    };
+    let said = world.pins.iter().enumerate().filter(|(_, p)| p.layer != "aniimo" && p.layer != "teleports").filter_map(|(i, p)| {
+        if p.page() {
+            return Some((i, pages.get(&id_of(&p.key)?)?.to_string()));
+        }
+        let (x, z) = world.region.to_game((f64::from(p.x), f64::from(p.y)));
+        let (cx, cz) = cell(x, z);
+        let (_, name) = (-1..=1).flat_map(|a| (-1..=1).map(move |b| (cx + a, cz + b))).filter_map(|c| things.get(&c)).flatten()
+            .filter(|t| p.height.is_none_or(|h| (f64::from(h) - t.2).abs() <= 3.0))
+            .map(|t| ((t.0 - x).hypot(t.1 - z), t.3)).filter(|t| t.0 <= 1.2).min_by(|a, b| a.0.total_cmp(&b.0))?;
+        let its = match p.layer.as_str() {
+            "items" | "eggs" => true,
+            "ambers" => name == "Lumin Amber",
+            _ => name.starts_with("Abnormal "),
+        };
+        (its && name != world.kinds[p.kind].name).then(|| (i, name.to_string()))
+    }).collect();
+    world.said = said;
+}
+
 /// The region's map from the site, or the copy kept when the site can't be reached. `said` tells the page what goes on.
 pub fn load(data: &Path, region: &'static Region, said: &dyn Fn(String)) -> Result<World, String> {
     let home = data.join("maps").join(region.id);
@@ -286,6 +326,7 @@ pub fn load(data: &Path, region: &'static Region, said: &dyn Fn(String)) -> Resu
     crate::pictures::ensure(data, &game_spots);
     journal_pins(&mut world, &game_spots, region.scene, &crate::pictures::home(data));
     pair_pages(&mut world);
+    name_things(&mut world, &game_spots, region.scene);
     // its caves, interiors and floors: as the site lists them now, else as it did last time
     let list = match &index {
         Ok(i) => {
@@ -324,6 +365,7 @@ pub fn load(data: &Path, region: &'static Region, said: &dyn Fn(String)) -> Resu
             spots(&mut w, &game_spots, region.scene, &|_, _, _| false);
             take_in(&world, &mut w);
             pair_pages(&mut w);
+            name_things(&mut w, &game_spots, region.scene);
             world.floors.push(Arc::new(w));
         }
     }
@@ -691,7 +733,7 @@ fn open(home: &Path, region: &'static Region) -> Result<World, String> {
     let icons = kept["icons"].as_array().into_iter().flatten().map(|i| pixmap(&home.join("icons").join(format!("{}.png", i.as_str()?)))).collect();
     let art = art_of(home, region.scene, (w, h))?;
     let small = crate::place::Small::new(&art);
-    Ok(World { region, art, small, pins, icons, kinds, links, floors: vec![], outline: vec![], within: None, beside: vec![] })
+    Ok(World { region, art, small, pins, icons, kinds, links, floors: vec![], outline: vec![], within: None, beside: vec![], said: HashMap::new() })
 }
 
 /// The `art.png` kept in `home`, `size` big, as place.rs reads art. Decoding the PNG takes seconds (Whisperwake's about
