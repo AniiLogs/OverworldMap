@@ -205,8 +205,11 @@ pub struct Picture {
     half: Mat,
     /// `half` in colour (BGR).
     colours: Mat,
-    /// The pixels of `half` a look leaves out: under the game's interface, and under our own pins (`without`).
+    /// The pixels of `half` a look leaves out: under the game's interface, under our own pins (`without`), and under
+    /// a menu the game has over its map (`under`).
     out: Vec<bool>,
+    /// `out` as it was before a menu's squares were left out too (empty when none were): what `menus` asks by.
+    plain: Vec<bool>,
     keys: std::sync::OnceLock<(Vec<(f64, f64)>, Vec<Desc>)>,
 }
 
@@ -230,7 +233,7 @@ impl Picture {
         let half = cv::resize(&gray, LOOK_W / 2, h / 2, 0.0, 0.0, Interp::Area);
         let per = size.0 as f64 / half.w as f64;
         let out = (0..half.w * half.h).map(|i| covered((((i % half.w) as f64 + 0.5) * per, ((i / half.w) as f64 + 0.5) * per), size)).collect();
-        Picture { size, f, gray, half, colours, out, keys: std::sync::OnceLock::new() }
+        Picture { size, f, gray, half, colours, out, plain: vec![], keys: std::sync::OnceLock::new() }
     }
 
     /// With our own pins left out: squares `reach` game pixels each way around these places of the game's picture.
@@ -248,6 +251,24 @@ impl Picture {
                     self.out[(py * w + px) as usize] = true;
                 }
             }
+        }
+        self
+    }
+
+    /// With the squares under the game's own menus (`menus`) left out: a look is of the map around them. (With the
+    /// custom marker's panel up a quarter of the picture was not the map, the art was no longer like it, and no view
+    /// was found for as long as the panel stayed.) Not when most of the picture is told to be under one: that is not
+    /// the map with a menu over it.
+    pub fn under(mut self, menus: &(usize, Vec<bool>)) -> Picture {
+        if !menus.1.iter().any(|u| *u) || menus.1.iter().filter(|u| **u).count() * 2 > menus.1.len() {
+            return self;
+        }
+        let (w, per) = (self.half.w, self.per());
+        if self.plain.is_empty() {
+            self.plain = self.out.clone();
+        }
+        for (i, out) in self.out.iter_mut().enumerate() {
+            *out |= under_menu(menus, (((i % w) as f64 + 0.5) * per, ((i / w) as f64 + 0.5) * per), self.size);
         }
         self
     }
@@ -834,6 +855,9 @@ impl Sums {
 /// What was told of a pin before (the last value given with it) holds until the picture says otherwise by a tenth more
 /// or less than that: a pin at the very edge of the rule was drawn in one look and not in the next.
 pub fn shown_by_game(pic: &Picture, keys: &Keys, view: View, pins: &[(usize, (f64, f64), bool, Option<bool>)]) -> Vec<(usize, Option<bool>)> {
+    if pins.is_empty() {
+        return vec![];
+    }
     let (w, h, per) = (pic.half.w, pic.half.h, pic.per());
     // the art at the view, in colour; not a number off it. From the smaller art where a pixel here is more than one
     // and a half of the other's (the farthest zooms): between four pixels of an art much finer than the picture, its
@@ -916,6 +940,8 @@ pub fn menus(pic: &Picture, arts: &[(&Keys, View)]) -> (usize, Vec<bool>) {
     let (w, h, per) = (pic.half.w, pic.half.h, pic.per());
     let side = ((MENU_CELL * pic.size.1 as f64 / 1080.0 / per).round() as usize).max(4);
     let (across, down) = (w.div_ceil(side), h.div_ceil(side));
+    // (asked of the picture as it is, the menus told before not left out of it)
+    let left_out = if pic.plain.is_empty() { &pic.out } else { &pic.plain };
     let mut under = vec![false; across * down];
     for cy in 0..down {
         for cx in 0..across {
@@ -928,7 +954,7 @@ pub fn menus(pic: &Picture, arts: &[(&Keys, View)]) -> (usize, Vec<bool>) {
                 for y in (cy * side..((cy + 1) * side).min(h)).step_by(2) {
                     for x in (cx * side..((cx + 1) * side).min(w)).step_by(2) {
                         whole += 1;
-                        if pic.out[y * w + x] {
+                        if left_out[y * w + x] {
                             continue;
                         }
                         let (ax, ay) = view.to_art(((x as f64 + 0.5) * per, (y as f64 + 0.5) * per));
@@ -1389,7 +1415,7 @@ impl Watch {
             crate::follow::below_normal();
             let mut m = m;
             crate::part::to_bgr(&mut m);
-            let pic = ours.iter().fold(Picture::sized(&m, size), |p, (places, reach)| p.without(places, *reach));
+            let mut pic = ours.iter().fold(Picture::sized(&m, size), |p, (places, reach)| p.without(places, *reach)).under(&menus_had);
             // The arts the picture may be of: this world's, and those of the worlds beside it on the game's map, each
             // where it lies on this one's. The one it was lined up by last comes first, and is followed on from; the
             // others are only looked for when that finds nothing.
@@ -1414,6 +1440,19 @@ impl Watch {
                     if let Ok(s) = find(&pic, art, near.map(|v| on(v, *lies))) {
                         got = Ok((i, s));
                         break;
+                    }
+                }
+            }
+            // Nothing found, with a view had: a menu may have come up over a map that stands. Where the picture is not
+            // the art at that view is told, left out, and the view asked again of the rest.
+            if got.is_err()
+                && let Some(v) = had
+            {
+                let came = menus(&pic, &arts.iter().map(|(art, lies)| (*art, on(v, (lies.0 - arts[first].1.0, lies.1 - arts[first].1.1)))).collect::<Vec<_>>());
+                if came.1.iter().any(|u| *u) {
+                    pic = pic.under(&came);
+                    if let Some(s) = follow(&pic, art, v, settled) {
+                        got = Ok((first, s));
                     }
                 }
             }
@@ -1655,6 +1694,32 @@ mod tests {
         assert!(!under_menu(&told, (600.0, 400.0), (1920, 1080)) && !under_menu(&told, (900.0, 700.0), (1920, 1080)) && !under_menu(&told, (300.0, 600.0), (1920, 1080)), "the open map, and an icon on it");
         let open = menus(&Picture::of(&picture(view, (1920, 1080))), &[(&k, view)]);
         assert!(open.1.iter().all(|u| !u), "no menu: {} squares told", open.1.iter().filter(|u| **u).count());
+    }
+
+    /// A menu over a third of a map that stands: with its squares left out the view holds and the art is as alike as
+    /// before; and the menu is still told from the picture as it is, its squares left out of the looks or not.
+    #[test]
+    fn a_menu_over_the_map_does_not_lose_the_view() {
+        let k = keys(4000, 3000);
+        let view = View { by: 1.2, at: (900.0, 700.0) };
+        let mut m = picture(view, (1920, 1080));
+        for y in 60..1040 {
+            for x in 1280..1900 {
+                m.data[y * 1920 + x] = 232;
+            }
+        }
+        let bare = Picture::of(&m);
+        let told = menus(&bare, &[(&k, view)]);
+        assert!(under_menu(&told, (1600.0, 500.0), (1920, 1080)));
+        let spoiled = check(&bare, &k, view).0;
+        let pic = Picture::of(&m).under(&told);
+        let (alike, parts) = check(&pic, &k, view);
+        assert!(alike > 0.9 && alike > spoiled + 0.15 && parts >= 10, "{alike} of {parts}, {spoiled} with the menu in it");
+        assert!(follow(&pic, &k, view, true).is_some_and(|s| (s.view.at.0 - view.at.0).hypot(s.view.at.1 - view.at.1) <= 1.5));
+        assert_eq!(menus(&pic, &[(&k, view)]), told, "told the same with its squares left out of the looks");
+        // most of the picture "under a menu" is not a menu: nothing is left out
+        let all = (told.0, vec![true; told.1.len()]);
+        assert!(Picture::of(&m).under(&all).plain.is_empty());
     }
 
     /// What was told holds while we draw over it and cannot see; another zoom forgets it all (the game shows other
