@@ -233,10 +233,79 @@ fn page_mark(x: f64, y: f64, r: f64) -> (P2, f64) {
     ((x - r * 0.62, y - r * 0.62), r * 1.1)
 }
 
+/// A pin's picture at the size it is drawn (`across` its longer side), faint or not, made once and kept: drawn from
+/// the picture as it is, made smaller each time, a pin took 38 millionths of a second, 44 ms for the 1159 of a 4K map
+/// zoomed all the way out (full_map_drawing_cost, 22 Dec 2026).
+fn sprite(world: &World, icon: usize, across: f64, faint: bool) -> Option<Arc<Pixmap>> {
+    static KEPT: Mutex<Option<std::collections::HashMap<(usize, usize, u32, bool), Arc<Pixmap>>>> = Mutex::new(None);
+    let from = world.icons.get(icon).and_then(Option::as_ref)?;
+    let key = (world.icons.as_ptr() as usize, icon, (across * 8.0).round() as u32, faint);
+    let mut kept = KEPT.lock().unwrap();
+    let kept = kept.get_or_insert_with(Default::default);
+    if let Some(s) = kept.get(&key) {
+        return Some(s.clone());
+    }
+    // (another world's, another size: the old ones go)
+    if kept.len() > 4000 {
+        kept.clear();
+    }
+    let k = (across / f64::from(from.width().max(from.height()))) as f32;
+    let mut made = Pixmap::new(((f64::from(from.width()) * f64::from(k)).ceil() as u32).max(1), ((f64::from(from.height()) * f64::from(k)).ceil() as u32).max(1))?;
+    let paint = PixmapPaint { quality: FilterQuality::Bilinear, opacity: if faint { 0.4 } else { 1.0 }, ..PixmapPaint::default() };
+    made.draw_pixmap(0, 0, from.as_ref(), &paint, Transform::from_scale(k, k), None);
+    let made = Arc::new(made);
+    kept.insert(key, made.clone());
+    Some(made)
+}
+
+/// A picture (`sprite`) put on the drawing with its corner at (x, y), whole pixels: over what is there.
+fn stamp(to: &mut PixmapMut, s: &Pixmap, x: i32, y: i32) {
+    let (w, h, sw, sh) = (to.width() as i32, to.height() as i32, s.width() as i32, s.height() as i32);
+    let (x0, y0, x1, y1) = (x.max(0), y.max(0), (x + sw).min(w), (y + sh).min(h));
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+    let (src, dst) = (s.data(), to.data_mut());
+    let n = (x1 - x0) as usize * 4;
+    for py in y0..y1 {
+        let (si, di) = (((py - y) * sw + (x0 - x)) as usize * 4, (py * w + x0) as usize * 4);
+        for (d, s) in dst[di..di + n].chunks_exact_mut(4).zip(src[si..si + n].chunks_exact(4)) {
+            match s[3] {
+                0 => {}
+                255 => d.copy_from_slice(s),
+                a => {
+                    let under = 255 - u32::from(a);
+                    for c in 0..4 {
+                        d[c] = (u32::from(s[c]) + (u32::from(d[c]) * under + 127) / 255).min(255) as u8;
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn pins(to: &mut PixmapMut, world: &World, look: &Look, hidden: &HashSet<usize>, done: &HashSet<usize>, marks: &[i8], place: impl Fn(f64, f64) -> P2) {
+    pins_as(to, world, look, hidden, done, marks, place, false);
+}
+
+/// `pins`; `stamped`: each pin's picture from `sprite`, at whole pixels (the pins over the full map, which are many,
+/// lie in a window put at whole pixels anyway, and are drawn again as the map moves).
+#[allow(clippy::too_many_arguments)]
+fn pins_as(to: &mut PixmapMut, world: &World, look: &Look, hidden: &HashSet<usize>, done: &HashSet<usize>, marks: &[i8], place: impl Fn(f64, f64) -> P2, stamped: bool) {
     let (w, h, r) = (f64::from(to.width()), f64::from(to.height()), look.pin / 2.0);
     let paint = PixmapPaint { quality: FilterQuality::Bilinear, ..PixmapPaint::default() };
     let faint = PixmapPaint { opacity: 0.4, ..paint };
+    // (a picture `across` its longer side with its corner at (left, top): stamped, or drawn made smaller)
+    let put = |to: &mut PixmapMut, icon: usize, across: f64, left: f64, top: f64, pale: bool| {
+        if stamped {
+            if let Some(s) = sprite(world, icon, across, pale) {
+                stamp(to, &s, left.round() as i32, top.round() as i32);
+            }
+        } else if let Some(from) = world.icons.get(icon).and_then(Option::as_ref) {
+            let k = (across / f64::from(from.width().max(from.height()))) as f32;
+            to.draw_pixmap(0, 0, from.as_ref(), if pale { &faint } else { &paint }, Transform::from_translate(left as f32, top as f32).pre_scale(k, k), None);
+        }
+    };
     // what is being collected shows whatever its layer's switch says; collected ones don't
     let chosen: Vec<bool> = world.kinds.iter().map(|k| look.settings.kinds().contains(&k.id)).collect();
     let shows = |i: usize| !hidden.contains(&i) && (look.settings.shows(&world.pins[i]) || chosen[world.pins[i].kind]);
@@ -254,16 +323,14 @@ fn pins(to: &mut PixmapMut, world: &World, look: &Look, hidden: &HashSet<usize>,
                 continue;
             }
             let Some(icon) = world.icons.get(p.icon).and_then(Option::as_ref) else { continue };
-            let k = (look.pin / f64::from(icon.width().max(icon.height()))) as f32;
-            let at = Transform::from_translate((x - f64::from(icon.width()) * f64::from(k) / 2.0) as f32, (y - f64::from(icon.height()) * f64::from(k) / 2.0) as f32).pre_scale(k, k);
+            let k = look.pin / f64::from(icon.width().max(icon.height()));
             // where the player can't walk to (a cave below, a ledge above; height.rs): faint, with which way
             let other = marks.get(i).copied().filter(|m| *m != 0);
-            to.draw_pixmap(0, 0, icon.as_ref(), if other.is_some() { &faint } else { &paint }, at, None);
+            put(to, p.icon, look.pin, x - f64::from(icon.width()) * k / 2.0, y - f64::from(icon.height()) * k / 2.0, other.is_some());
             // an Alpha's or an Omega's badge, at its lower left as on the game's map
-            if let Some(b) = p.badge.and_then(|b| world.icons.get(b)).and_then(Option::as_ref) {
-                let kb = (look.pin * 0.55 / f64::from(b.width().max(b.height()))) as f32;
-                let at = Transform::from_translate((x - r * 1.05) as f32, (y + r * 0.45 - f64::from(b.height()) * f64::from(kb) / 2.0) as f32).pre_scale(kb, kb);
-                to.draw_pixmap(0, 0, b.as_ref(), if other.is_some() { &faint } else { &paint }, at, None);
+            if let Some((badge, b)) = p.badge.and_then(|b| Some((b, world.icons.get(b)?.as_ref()?))) {
+                let kb = look.pin * 0.55 / f64::from(b.width().max(b.height()));
+                put(to, badge, look.pin * 0.55, x - r * 1.05, y + r * 0.45 - f64::from(b.height()) * kb / 2.0, other.is_some());
             }
             if let Some(d) = other {
                 updown(to, x + r * 0.62, y - r * 0.62, r * 0.42, d > 0);
@@ -280,10 +347,9 @@ fn pins(to: &mut PixmapMut, world: &World, look: &Look, hidden: &HashSet<usize>,
         let (x, y) = place(f64::from(q.x), f64::from(q.y));
         let Some(icon) = world.icons.get(p.icon).and_then(Option::as_ref).filter(|_| on_sheet(x, y)) else { continue };
         let ((mx, my), wide) = page_mark(x, y, r);
-        let k = (wide / f64::from(icon.width().max(icon.height()))) as f32;
-        let at = Transform::from_translate((mx - f64::from(icon.width()) * f64::from(k) / 2.0) as f32, (my - f64::from(icon.height()) * f64::from(k) / 2.0) as f32).pre_scale(k, k);
+        let k = wide / f64::from(icon.width().max(icon.height()));
         let pale = done.contains(&page) || marks.get(pin).is_some_and(|m| *m != 0);
-        to.draw_pixmap(0, 0, icon.as_ref(), if pale { &faint } else { &paint }, at, None);
+        put(to, p.icon, wide, mx - f64::from(icon.width()) * k / 2.0, my - f64::from(icon.height()) * k / 2.0, pale);
     }
 }
 
@@ -900,7 +966,26 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
                 making = None;
             }
             sheet = None;
-            std::thread::sleep(Duration::from_millis(60));
+            // The pins over the game's full map go with it frame by frame: while they are shown, a turn as often as the
+            // map itself is drawn. (It was every 60 ms and what the turn took, as for a map that shows nothing: ten
+            // times a second by the pins' own trace, 22 Dec 2026, which is what a dragged map's pins looked like.)
+            // One turn for each frame the screen itself draws (120 a second on the owner's), begun as that frame is
+            // shown: put 60 times a second on a screen that draws 120, the pins went in steps twice the map's, 20 px
+            // back and forth against it at a stroke's speed (the map dragged by a program with the pins' trace
+            // beside it, 22 Dec 2026).
+            if over.shown() {
+                did = "drawing: pins over the full map";
+                let waited = Instant::now();
+                if !screen_drawn() {
+                    let each = Duration::from_secs_f64(1.0 / f64::from(s.fps.max(1)));
+                    std::thread::sleep(each.saturating_sub(now.elapsed()));
+                } else if waited.elapsed() < Duration::from_millis(1) {
+                    // (it came back at once: not a turn after the other without a breath)
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            } else {
+                std::thread::sleep(Duration::from_millis(60));
+            }
             next = Instant::now();
             continue;
         };
@@ -1023,12 +1108,59 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
 /// are in (redrawn only when the view or the pins change), and their right-click menu.
 #[derive(Default)]
 struct Over {
-    win: Option<Layered>,
+    win: Option<crate::keyed::Keyed>,
     excluded: Option<bool>,
-    /// What is drawn now: the view, the route's and marks' versions, the settings, where the window is.
-    drawn: Option<(crate::fullmap::View, u64, u64, Settings, (i32, i32, i32, i32), bool)>,
+    /// The window is kept out of copies of the screen now (asked for, and Windows did it): the pictures the full map
+    /// is read from have no pin of ours in them, and nothing need be left out of them.
+    unseen: bool,
+    /// What is drawn now: the view it was read at, the route's and marks' versions, the settings, the game's place on
+    /// the screen, the menu open or not, and which list of pins the game leaves us.
+    drawn: Option<Key>,
+    /// The view the pins were drawn at, where the window was put then, the pins' places in it, and how far it has been
+    /// moved on since with the map (a later view of the same zoom, and the mouse dragging it: `Drag`).
+    drawn_at: Option<crate::fullmap::View>,
+    put: (i32, i32),
+    places: Vec<(f32, f32)>,
+    moved: (i32, i32),
+    told: (i32, i32),
+    /// Where the map is now: by the views read off its pictures and by the mouse (tracker.rs).
+    track: crate::tracker::Tracker,
+    /// The last look taken in (when its picture was taken).
+    seen: Option<Instant>,
+    /// Glances at the map's middle while it moves (fullmap.rs), and when one last gave a view.
+    glancer: Option<crate::fullmap::Glancer>,
+    glanced: Option<Instant>,
+    /// For measuring by hand: while a file `trace-full-map` lies beside the program, where the pins are put, frame by
+    /// frame, into `full-map-trace.csv` there (looked for once a second).
+    trace: (Option<Instant>, Option<std::fs::File>),
+    /// For measuring by hand: while a file `mark-full-map` lies there too, the pins are left in copies of the
+    /// screen and a green square is drawn in the middle of each drawing, so that a copy of the screen shows where
+    /// the pane really is on it beside where the game's map is (not what a player has: no glance is taken so).
+    marked: bool,
+    /// With the trace: each view taken in, into `full-map-views.csv` (when, a look's 1 or a glance's 0, how old its
+    /// picture was, the zoom, the place).
+    views: Option<std::fs::File>,
     parked: bool,
-    out: Vec<u8>,
+    /// The view at which no pin of ours was in the picture (`rest`): nothing is asked for again until it moves.
+    empty: Option<crate::fullmap::View>,
+    /// A drawing being made on another thread (`Drawing`), for the view and of the things it is made for.
+    job: Option<Job>,
+    /// The mouse, event by event (mouse.rs), while the pins are shown; and whether listening was tried.
+    hand: Option<crate::mouse::Hand>,
+    hand_tried: bool,
+    /// For the trace: the wheel's turn since its last line, whether a new drawing was put on the screen (1 made on
+    /// the side, 2 at once), and how many things the mouse was heard to do.
+    wheel: i32,
+    redrawn: u8,
+    heard: usize,
+    glances: usize,
+    /// Since when the map has stood (for a new drawing), and when the last drawing was asked for.
+    rested: Option<Instant>,
+    asked_at: Option<Instant>,
+    /// The pane with the drawing is on the screen (not taken off while the zoom changes): for the trace.
+    seen_now: bool,
+    /// For the trace: why the drawings since its last line were asked for (`step`).
+    why: u32,
     /// The menu open: it, and where on the screen the game's picture's corner was.
     popup: Option<Popup>,
     right: bool,
@@ -1036,54 +1168,333 @@ struct Over {
     through: Option<bool>,
 }
 
+/// What a drawing is made for: the zoom, the route's and marks' versions, the settings, the game's place on the
+/// screen, the menu open or not, and which lists of pins the game leaves us.
+type Key = (f64, u64, u64, Settings, (i32, i32, i32, i32), Option<Instant>, usize);
+
+/// A drawing of the pins asked of the pane not seen (keyed.rs): for which view, of what, and where its pins are in it.
+struct Job {
+    view: crate::fullmap::View,
+    key: Key,
+    places: Vec<(f32, f32)>,
+}
+
+/// All a drawing of the pins over the full map is made from, to be made on any thread: each world on the game's map
+/// with its view, how it is drawn, which of its pins, and the route's done ones and marks; the menu; the size of the
+/// game's picture.
+///
+/// Made in the drawing loop, a drawing held the pins where they were for as long as it took: 40 to 146 ms at 4K, at
+/// nearly every look while the map was dragged (each tells of more pins the game leaves us), so the pins stood and
+/// leapt several times a stroke (the pins' trace, 22 Dec 2026). It is made by the thread of the pane it is painted in
+/// (keyed.rs) while the loop goes on moving the pane that is seen with the map.
+struct Drawing {
+    worlds: Vec<(Arc<World>, crate::fullmap::View, Look, HashSet<usize>, Arc<HashSet<usize>>, Arc<Vec<i8>>)>,
+    popup: Option<Popup>,
+    size: (i32, i32),
+    ui: f32,
+    /// A green square in its middle (`Over::marked`).
+    mark: bool,
+}
+
+impl Drawing {
+    /// The window's pixels (keyed.rs), all of the game's picture. Each pin's picture is stamped at its size
+    /// (`sprite`), and only the boxes around the pins and the menu are made the window's: all 8 million pixels of a 4K
+    /// picture took 17 ms whatever was on them, and the pins 38 millionths of a second each on top
+    /// (full_map_drawing_cost, 22 Dec 2026).
+    fn bits(self) -> crate::keyed::Bits {
+        let (w, h) = (self.size.0.max(1) as usize, self.size.1.max(1) as usize);
+        let (mut canvas, boxes) = self.canvas(true);
+        let bits = crate::keyed::ready_in(&canvas, w, h, &boxes);
+        // the drawing's own pixels are kept for the next, nothing in them again
+        for [x0, y0, x1, y1] in boxes {
+            for y in y0..y1 {
+                canvas[(y * w + x0) * 4..(y * w + x1) * 4].fill(0);
+            }
+        }
+        *CANVAS.lock().unwrap() = Some((canvas, w, h));
+        bits
+    }
+
+    /// The drawing (premultiplied RGBA, `size`), and the boxes (left, top, right, bottom) outside which it is nothing.
+    fn canvas(&self, stamped: bool) -> (Vec<u8>, Vec<[usize; 4]>) {
+        let (w, h) = (self.size.0.max(1) as usize, self.size.1.max(1) as usize);
+        let mut out = CANVAS.lock().unwrap().take().filter(|c| (c.1, c.2) == (w, h)).map_or_else(|| vec![0u8; w * h * 4], |c| c.0);
+        // (told in squares 16 pixels a side, each once: the boxes around pins that crowd a map zoomed far out lie
+        // over one another many times)
+        const SQUARE: usize = 16;
+        let across = w.div_ceil(SQUARE);
+        let mut squares = vec![false; across * h.div_ceil(SQUARE)];
+        let mut touched = |x0: f64, y0: f64, x1: f64, y1: f64| {
+            if x1 > 0.0 && y1 > 0.0 && x0 < w as f64 && y0 < h as f64 {
+                let (sx0, sy0) = (x0.max(0.0) as usize / SQUARE, y0.max(0.0) as usize / SQUARE);
+                let (sx1, sy1) = ((x1.ceil() as usize).min(w - 1) / SQUARE, (y1.ceil() as usize).min(h - 1) / SQUARE);
+                for sy in sy0..=sy1 {
+                    squares[sy * across + sx0..=sy * across + sx1].fill(true);
+                }
+            }
+        };
+        if let Some(mut to) = PixmapMut::from_bytes(&mut out, w as u32, h as u32) {
+            for (world, view, look, keep, done, marks) in &self.worlds {
+                let not_drawn: HashSet<usize> = (0..world.pins.len()).filter(|i| !keep.contains(i)).collect();
+                pins_as(&mut to, world, look, &not_drawn, done, marks, |x, y| view.to_screen((x, y)), stamped);
+                // (a pin's picture, its badge, tick and marks lie within three fifths of its size each way of its place)
+                let reach = look.pin * 0.6 + 3.0;
+                for &i in keep {
+                    let (x, y) = view.to_screen((f64::from(world.pins[i].x), f64::from(world.pins[i].y)));
+                    touched(x - reach, y - reach, x + reach, y + reach);
+                }
+            }
+            if let Some(m) = &self.popup {
+                m.draw(&mut to, self.ui);
+                touched(f64::from(m.rect.0) - 8.0, f64::from(m.rect.1) - 8.0, f64::from(m.rect.0 + m.rect.2) + 8.0, f64::from(m.rect.1 + m.rect.3) + 8.0);
+            }
+        }
+        if self.mark {
+            let (cx, cy) = (w / 2, h / 2);
+            for y in cy.saturating_sub(12)..(cy + 12).min(h) {
+                out[(y * w + cx.saturating_sub(12)) * 4..(y * w + (cx + 12).min(w)) * 4].chunks_exact_mut(4).for_each(|p| p.copy_from_slice(&[0, 255, 0, 255]));
+            }
+            touched(cx as f64 - 12.0, cy as f64 - 12.0, cx as f64 + 12.0, cy as f64 + 12.0);
+        }
+        // each run of squares in a row is one box
+        let mut boxes = vec![];
+        for (sy, row) in squares.chunks(across).enumerate() {
+            let mut sx = 0;
+            while sx < across {
+                if !row[sx] {
+                    sx += 1;
+                    continue;
+                }
+                let from = sx;
+                while sx < across && row[sx] {
+                    sx += 1;
+                }
+                boxes.push([from * SQUARE, sy * SQUARE, (sx * SQUARE).min(w), ((sy + 1) * SQUARE).min(h)]);
+            }
+        }
+        (out, boxes)
+    }
+}
+
+/// The last drawing's own pixels (and their size), nothing in them, for the next: 33 MB at 4K, which fresh from
+/// Windows cost as long to touch as the pins to draw. Let go with the pins off the map (`Over::park`).
+static CANVAS: Mutex<Option<(Vec<u8>, usize, usize)>> = Mutex::new(None);
+
+/// Our pins over the full map this many times the size of the minimap's: the game's own icons there are about so
+/// large (a chest's 60 px across at 4K, where a pin of the size the plug-in starts with is 32).
+const FULL_MAP_PINS: f64 = 1.75;
+
 /// The pins drawn over the full map: where on the game's picture (px), those of its world shown with these settings,
 /// none under the game's interface.
-fn over_pins(world: &World, look: &Look, hidden: &HashSet<usize>, view: crate::fullmap::View, size: (usize, usize)) -> Vec<(usize, f64, f64)> {
+fn over_pins(world: &World, look: &Look, hidden: &HashSet<usize>, free: &HashSet<usize>, menus: &(usize, Vec<bool>), view: crate::fullmap::View, size: (usize, usize)) -> Vec<(usize, f64, f64)> {
     let chosen: Vec<bool> = world.kinds.iter().map(|k| look.settings.kinds().contains(&k.id)).collect();
     let r = look.pin / 2.0;
-    world.pins.iter().enumerate().filter(|(i, p)| !hidden.contains(i) && (look.settings.layer(&p.layer) || chosen[p.kind])).filter_map(|(i, p)| {
+    // only where the game's own map shows nothing of its own (`free`)
+    world.pins.iter().enumerate().filter(|(i, p)| free.contains(i) && !hidden.contains(i) && (look.settings.layer(&p.layer) || chosen[p.kind])).filter_map(|(i, p)| {
         let (x, y) = view.to_screen((f64::from(p.x), f64::from(p.y)));
         let inside = x >= r && y >= r && x <= size.0 as f64 - r && y <= size.1 as f64 - r;
-        (inside && !crate::fullmap::covered((x, y), size)).then_some((i, x, y))
+        // (not under the game's own buttons, nor under a menu it has open over its map)
+        (inside && !crate::fullmap::covered((x, y), size) && !crate::fullmap::under_menu(menus, (x, y), size)).then_some((i, x, y))
     }).collect()
 }
 
 impl Over {
-    fn park(&mut self) {
+    fn park(&mut self, sh: &Shared) {
         if !self.parked
             && let Some(w) = &self.win
         {
             w.park();
         }
-        (self.parked, self.drawn, self.popup) = (true, None, None);
+        (self.parked, self.drawn, self.drawn_at, self.popup, self.seen, self.glanced, self.empty) = (true, None, None, None, None, None, None);
+        (self.job, self.hand, self.hand_tried, self.glancer) = (None, None, false, None);
+        self.track.forget();
+        *sh.near.lock().unwrap() = None;
+        CANVAS.lock().unwrap().take();
+        Over::tell(sh, vec![], 0.0);
+    }
+
+    /// No pin of ours is in the picture (open water, the dark beyond the map): the pane is put away, and all that
+    /// is known of where the map is stays. (This was `park`: the mouse's listener stopped and the place forgotten,
+    /// every twelfth of a second for as long as the map showed no pin, and begun again from the last look's view
+    /// each time: the place kept by the mouse was 244 px off when land came back. The map dragged against its ends
+    /// by a program, 22 Dec 2026.)
+    fn rest(&mut self, sh: &Shared, view: crate::fullmap::View) {
+        if !self.parked
+            && let Some(w) = &self.win
+        {
+            w.park();
+        }
+        (self.parked, self.drawn, self.drawn_at, self.job, self.seen_now, self.empty) = (true, None, None, None, false, Some(view));
+        CANVAS.lock().unwrap().take();
+        Over::tell(sh, vec![], 0.0);
+    }
+
+    /// Pins are over the full map now.
+    fn shown(&self) -> bool {
+        self.drawn.is_some()
+    }
+
+    /// Whether the pins' places are being written down (see `trace`).
+    fn trace(&mut self) -> bool {
+        if self.trace.0.is_none_or(|t| t.elapsed() > Duration::from_secs(1)) {
+            self.trace.0 = Some(Instant::now());
+            let beside = std::env::current_exe().ok().and_then(|e| e.parent().map(std::path::Path::to_path_buf));
+            let wanted = beside.as_ref().is_some_and(|d| d.join("trace-full-map").is_file());
+            self.marked = beside.as_ref().is_some_and(|d| d.join("mark-full-map").is_file());
+            if wanted && self.trace.1.is_none() {
+                let open = |name: &str| beside.as_ref().and_then(|d| std::fs::OpenOptions::new().create(true).append(true).open(d.join(name)).ok());
+                (self.trace.1, self.views) = (open("full-map-trace.csv"), open("full-map-views.csv"));
+            } else if !wanted {
+                (self.trace.1, self.views) = (None, None);
+            }
+        }
+        self.trace.1.is_some()
+    }
+
+    /// What is over the full map from now on, for the watch (fullmap.rs): a copy of the screen it reads may have our
+    /// pins in it. What was there until now is kept a little longer: a picture read now may be that old.
+    fn tell(sh: &Shared, places: Vec<(f32, f32)>, reach: f32) {
+        let mut told = sh.over.lock().unwrap();
+        if places.is_empty() && told.last().is_none_or(|l| l.1.is_empty()) {
+            return;
+        }
+        told.push((Instant::now(), Arc::new(places), reach));
+        // one is over when the next began
+        while told.len() > 1 && told[1].0.elapsed() > crate::fullmap::LINGER {
+            told.remove(0);
+        }
     }
 
     fn step(&mut self, sh: &Shared, s: &Settings, way: &Shown, window: Option<(i32, i32, i32, i32)>, hide: bool, events: &[(usize, Mouse, i32, i32)]) {
         let full = sh.full.lock().unwrap().clone();
-        // shown while the follower keeps finding the view: a picture at most this old
-        let (Some(f), Some(client), true) = (full.filter(|f| f.taken.elapsed() < Duration::from_millis(700)), window, s.show && s.full_map) else {
-            self.park();
+        let on_interface = |pointer: Option<(i32, i32)>| window.is_some_and(|c| pointer.is_none_or(|(x, y)| x < c.0 || y < c.1 || x >= c.0 + c.2 || y >= c.1 + c.3
+            || crate::fullmap::covered((f64::from(x - c.0), f64::from(y - c.1)), (c.2.max(1) as usize, c.3.max(1) as usize))));
+        // what the mouse did since the last frame, each at its own moment (mouse.rs); then where it is now
+        let did = self.hand.as_ref().map(crate::mouse::Hand::take).unwrap_or_default();
+        self.heard += did.len();
+        for (when, p, down, wheel) in did {
+            self.track.mouse(when, Some(p), down != 0 && self.popup.is_none(), on_interface(Some(p)));
+            if wheel != 0 {
+                // (over the map itself, with where on the game's picture the pointer is: the map zooms about it)
+                let on_map = window.filter(|_| !on_interface(Some(p))).map(|c| (f64::from(p.0 - c.0), f64::from(p.1 - c.1)));
+                self.track.wheel(when, f64::from(wheel) / 120.0, on_map);
+            }
+            self.wheel += wheel;
+        }
+        let at = Instant::now();
+        // (whichever button the game drags its map with)
+        let held = button(0x01) || button(0x02) || button(0x04);
+        let pointer = cursor();
+        self.track.mouse(at, pointer, held && self.popup.is_none(), on_interface(pointer));
+        // the map going with the hand, at a speed of its own, or followed by glances: the watch keeps the view it has
+        // through a look that finds none (the pins know where the map is)
+        let dragging = self.track.dragging() || self.track.going() || self.glanced.is_some_and(|t| t.elapsed() < Duration::from_millis(300));
+        sh.dragging.store(dragging, Ordering::Relaxed);
+        // Shown while the follower has a view: it takes it away itself when the map is gone or cannot be lined up, so
+        // this is only for a follower that has stopped. (700 ms took the pins off a map that stood whenever one look
+        // ran long.)
+        let fresh = Duration::from_millis(2000);
+        let (Some(f), Some(client), true) = (full.filter(|f| f.alive.elapsed() < fresh), window, s.show && s.full_map) else {
+            self.park(sh);
             return;
         };
+        if !self.hand_tried {
+            (self.hand, self.hand_tried) = (crate::mouse::Hand::start(), true);
+            crate::proof::line(if self.hand.is_some() { "the pins over the full map go with the mouse as it moves, event by event" } else { "the mouse's events could not be listened to: the pins over the full map go by where it is each frame" });
+        }
+        // Where the map is now (tracker.rs): told of the game's picture and its map's ends, of each new look, of the
+        // watch seeing the picture change, and of the glances taken meanwhile.
+        let ui_now = ui_scale(client.2.max(1) as usize, client.3.max(1) as usize);
+        self.track.of((client.2.max(1) as usize, client.3.max(1) as usize), ui_now, f.world.region.map_ends());
+        let traced = self.trace();
+        let wrote = |file: &mut Option<std::fs::File>, exact: bool, v: crate::fullmap::View, taken: Instant| {
+            use std::io::Write;
+            if let Some(file) = file {
+                let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
+                let _ = writeln!(file, "{ms},{},{},{:.6},{:.2},{:.2}", u8::from(exact), taken.elapsed().as_millis(), v.by, v.at.0, v.at.1);
+            }
+        };
+        if self.seen != Some(f.taken) {
+            self.seen = Some(f.taken);
+            self.track.view(f.view, f.taken, at, true);
+            wrote(&mut self.views, true, f.view, f.taken);
+        }
+        if sh.stir.swap(false, Ordering::Relaxed) {
+            self.track.stir(at);
+        }
+        for (view, taken) in self.glancer.as_ref().map(crate::fullmap::Glancer::take).unwrap_or_default() {
+            self.track.view(view, taken, at, false);
+            wrote(&mut self.views, false, view, taken);
+            (self.glanced, self.glances) = (Some(at), self.glances + 1);
+        }
+        // the map dragged on since: the pins with it, where the mouse had the map `PANE_AHEAD` ago
+        let view = self.track.at(at.checked_sub(PANE_AHEAD).unwrap_or(at)).unwrap_or(f.view);
+        *sh.near.lock().unwrap() = Some((view, at));
+        // Glances while the map moves or may be about to, when no pin of ours is in a copy of the screen (a glance
+        // leaves nothing out of its picture).
+        let stirring = self.track.stirring(at);
+        if self.unseen && stirring && !f.blind {
+            let ask = crate::fullmap::Ask { game: sh.game.load(Ordering::Relaxed), size: (client.2, client.3), near: view, arts: f.arts.clone(), zooming: self.track.zooming(at), fast: self.track.let_go_lately(at) };
+            self.glancer.get_or_insert_with(crate::fullmap::Glancer::start).ask(Some(ask));
+        } else if let Some(g) = &self.glancer {
+            g.ask(None);
+        }
+        if traced {
+            use std::io::Write;
+            let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
+            if let Some(file) = &mut self.trace.1 {
+                let (px, py) = pointer.unwrap_or((-1, -1));
+                let lags = self.track.lags();
+                let _ = writeln!(file, "{ms},{:.6},{:.2},{:.2},{:.6},{:.2},{:.2},{},{},{},{},{},{px},{py},{},{},{},{},{},{},{},{},{:.6},{},{}", view.by, view.at.0, view.at.1, f.view.by, f.view.at.0, f.view.at.1,
+                    f.taken.elapsed().as_millis(), u8::from(self.track.dragging()), u8::from(held), u8::from(self.track.going()), lags.0.as_millis(),
+                    self.wheel, self.redrawn, u8::from(self.job.is_some()), self.heard, self.glances, u8::from(stirring), lags.1.as_millis(),
+                    u8::from(self.seen_now), self.drawn.as_ref().map_or(0.0, |d| d.0), std::mem::take(&mut self.why), u8::from(f.blind));
+                (self.wheel, self.redrawn, self.heard, self.glances) = (0, 0, 0, 0);
+            }
+        }
         if self.win.is_none() {
-            self.win = Layered::new();
+            self.win = crate::keyed::Keyed::new();
             if let Some(w) = &self.win {
                 w.click_through(true);
             }
         }
         let Some(win) = &self.win else { return };
+        let hide = hide && !self.marked;
+        // Nothing in the picture tells where the map is (fullmap.rs `Shown::blind`): no pins by a place only the
+        // mouse knows. The place is kept, above, for the watch to follow on from.
+        if f.blind {
+            if !self.parked && self.seen_now {
+                win.show(false);
+            }
+            self.seen_now = false;
+            return;
+        }
         if self.excluded != Some(hide) {
-            win.hide_from_capture(hide);
+            self.unseen = win.hide_from_capture(hide);
             self.excluded = Some(hide);
+            crate::proof::line(match (hide, self.unseen) {
+                (false, _) => "the pins over the full map are in screenshots and recordings",
+                (true, true) => "the pins over the full map are out of screenshots and recordings: aLogs' pictures of the map have none of them",
+                (true, false) => "the pins over the full map could not be kept out of copies of the screen: their places are left out of the pictures the map is read from",
+            });
         }
         let world = &f.world;
         // the route's done and hidden pins when they are this world's
         let (none, no_marks) = (Arc::new(HashSet::new()), Arc::new(vec![]));
         let ours = way.map == world.region.id;
         let (hidden, done, marks) = if ours { (&way.hidden, &way.done, &way.marks) } else { (&none, &none, &no_marks) };
-        let look = Look::new(s, world, client, if ours { way.version } else { 0 }, if ours { way.marks_version } else { 0 });
+        let mut look = Look::new(s, world, client, if ours { way.version } else { 0 }, if ours { way.marks_version } else { 0 });
+        look.pin *= FULL_MAP_PINS;
         let ui = ui_scale(client.2.max(1) as usize, client.3.max(1) as usize);
-        let drawn = over_pins(world, &look, hidden, f.view, f.size);
+        // the worlds beside this one on the game's map: each with its view (its art lies so far from this one's), and
+        // the route's done and hidden pins when it is the route's world
+        let beside: Vec<_> = f.also.iter().map(|(w, lies, free)| {
+            let theirs = way.map == w.region.id;
+            let mut look = Look::new(s, w, client, if theirs { way.version } else { 0 }, if theirs { way.marks_version } else { 0 });
+            look.pin *= FULL_MAP_PINS;
+            let (hidden, done, marks) = if theirs { (&way.hidden, &way.done, &way.marks) } else { (&none, &none, &no_marks) };
+            (w, crate::fullmap::View { by: view.by, at: (view.at.0 + lies.0, view.at.1 + lies.1) }, look, free, hidden, done, marks)
+        }).collect();
         // the menu: a right-click on a pin opens it (the mouse goes on to the game too), a click on it chooses, a click
         // anywhere else closes it
         let mouse = cursor().map(|(x, y)| (x - client.0, y - client.1));
@@ -1092,11 +1503,13 @@ impl Over {
         if right && !self.right && s.menu
             && let Some((mx, my)) = mouse
         {
-            let at = drawn.iter().filter(|(i, _, _)| world.pins[*i].check.is_some() || world.pins[*i].respawn.is_some())
-                .map(|&(i, x, y)| (i, (x - f64::from(mx)).hypot(y - f64::from(my))))
-                .filter(|(_, d)| *d <= look.pin * 0.7)
-                .min_by(|a, b| a.1.total_cmp(&b.1));
-            self.popup = at.map(|(i, _)| {
+            // (this world's pins, and those of the worlds beside it)
+            let all = std::iter::once((world, view, &look, &*f.free, hidden, done)).chain(beside.iter().map(|b| (b.0, b.1, &b.2, &**b.3, b.4, b.5)));
+            let at = all.flat_map(|(world, view, look, free, hidden, done)| {
+                over_pins(world, look, hidden, free, &f.menus, view, f.size).into_iter().filter(move |(i, _, _)| world.pins[*i].check.is_some() || world.pins[*i].respawn.is_some())
+                    .map(move |(i, x, y)| (world, done, i, (x - f64::from(mx)).hypot(y - f64::from(my))))
+            }).filter(|(_, _, _, d)| *d <= look.pin * 0.7).min_by(|a, b| a.3.total_cmp(&b.3));
+            self.popup = at.map(|(world, done, i, _)| {
                 let p = &world.pins[i];
                 let is_done = done.contains(&i);
                 let what = if p.layer == "teleports" || p.layer == "misc" { "completed" } else { "collected" };
@@ -1107,19 +1520,20 @@ impl Over {
             changed = true;
         }
         let on_popup = |m: &Popup| mouse.is_some_and(|(x, y)| (m.rect.0..m.rect.0 + m.rect.2).contains(&x) && (m.rect.1..m.rect.1 + m.rect.3).contains(&y));
-        for &(hwnd, what, _, _) in events {
-            if hwnd == win.hwnd && what == Mouse::Down
-                && let Some(m) = self.popup.take()
-            {
-                if on_popup(&m) {
-                    sh.marking.lock().unwrap().push((m.map, m.key, m.on));
-                }
-                changed = true;
-                front(sh.game.load(Ordering::Relaxed));
+        let _ = events;
+        if win.clicked()
+            && let Some(m) = self.popup.take()
+        {
+            if on_popup(&m) {
+                sh.marking.lock().unwrap().push((m.map, m.key, m.on));
             }
+            changed = true;
+            front(sh.game.load(Ordering::Relaxed));
         }
         // a click on the game (not on the menu) closes it; so does time
-        if left && !self.left && self.popup.as_ref().is_some_and(|m| !on_popup(m)) || self.popup.as_ref().is_some_and(|m| m.since.elapsed() > Duration::from_secs(8) || m.map != world.region.id) {
+        if left && !self.left && self.popup.as_ref().is_some_and(|m| !on_popup(m))
+            || self.popup.as_ref().is_some_and(|m| m.since.elapsed() > Duration::from_secs(8) || m.map != world.region.id && !beside.iter().any(|b| b.0.region.id == m.map))
+        {
             self.popup = None;
             changed = true;
         }
@@ -1129,51 +1543,142 @@ impl Over {
             win.click_through(through);
             self.through = Some(through);
         }
-        // the part of the game's picture with pins (and the menu) on it
-        let r = look.pin * 0.8;
-        let mut part = drawn.iter().fold(None::<(f64, f64, f64, f64)>, |b, &(_, x, y)| {
-            Some(b.map_or((x - r, y - r, x + r, y + r), |b| (b.0.min(x - r), b.1.min(y - r), b.2.max(x + r), b.3.max(y + r))))
-        });
-        if let Some(m) = &self.popup {
-            let (x0, y0, x1, y1) = (f64::from(m.rect.0) - 4.0, f64::from(m.rect.1) - 4.0, f64::from(m.rect.0 + m.rect.2) + 4.0, f64::from(m.rect.1 + m.rect.3) + 4.0);
-            part = Some(part.map_or((x0, y0, x1, y1), |b| (b.0.min(x0), b.1.min(y0), b.2.max(x1), b.3.max(y1))));
-        }
-        let Some((x0, y0, x1, y1)) = part else {
-            self.park();
-            return;
+        // The pane seen is put where the view now has its drawing's pins, every turn. When other pins are wanted (the
+        // game leaves us more or fewer, the route, the settings or the zoom changed, or so much new ground has come
+        // into the picture) a new drawing is asked of the pane not seen, which makes and paints it on a thread of its
+        // own (keyed.rs) while this goes on, and the two change places once it is painted.
+        // (which lists of pins the game leaves us: this world's and those of the worlds beside it)
+        let _ = changed;
+        let lists = f.also.iter().fold(Arc::as_ptr(&f.free) as usize, |all, a| all.wrapping_mul(31).wrapping_add(Arc::as_ptr(&a.2) as usize)).wrapping_mul(31).wrapping_add(Arc::as_ptr(&f.menus) as usize);
+        let now: Key = (view.by, look.route, look.marks, s.clone(), client, self.popup.as_ref().map(|m| m.since), lists);
+        let reach = (look.pin * 0.6) as f32;
+        // How far a drawing made for the view `from` lies from the game's picture's corner now: so that the ground in
+        // the picture's middle is the same in both. (At the same zoom that is all of it; at another, until the
+        // drawing at this zoom is there, the middle is right and the edges are off by how much the zoom changed.)
+        let middle = (f64::from(client.2) / 2.0, f64::from(client.3) / 2.0);
+        let gone = |from: crate::fullmap::View| {
+            let there = from.to_screen(view.to_art(middle));
+            ((middle.0 - there.0).round() as i32, (middle.1 - there.1).round() as i32)
         };
-        let (x0, y0) = (x0.floor().max(0.0) as i32, y0.floor().max(0.0) as i32);
-        let (w, h) = ((x1.ceil() as i32).min(client.2) - x0, (y1.ceil() as i32).min(client.3) - y0);
-        if w <= 0 || h <= 0 {
-            self.park();
-            return;
+        // The map stands (for the drawing: neither dragged, nor going, nor its zoom changing), and since when.
+        let moving = self.track.dragging() || self.track.going() || !self.track.zoom_stands(at);
+        self.rested = if moving { None } else { self.rested.or(Some(at)) };
+        // the drawing asked for is painted: put where it belongs now, and seen from the turn after; not while the
+        // map moves (it comes to be seen at a cost to the whole screen, see below), unless there is none yet
+        let none_yet = self.parked;
+        if let Some(job) = self.job.take_if(|j| (!moving || none_yet) && { let m = gone(j.view); win.turn(client.0 + m.0, client.1 + m.1) }) {
+            let moved = gone(job.view);
+            (self.put, self.drawn_at, self.moved, self.told, self.places) = ((client.0, client.1), Some(job.view), moved, moved, job.places);
+            (self.parked, self.drawn, self.redrawn) = (false, Some(job.key), 1);
+            Over::tell(sh, if self.unseen { vec![] } else { self.places.iter().map(|p| (p.0 + moved.0 as f32, p.1 + moved.1 as f32)).collect() }, reach);
         }
-        let now = (f.view, look.route, look.marks, s.clone(), (x0, y0, w, h), self.popup.is_some());
-        if !changed && !self.parked && self.drawn.as_ref() == Some(&now) {
-            return;
-        }
-        self.out.clear();
-        self.out.resize(w as usize * h as usize * 4, 0);
-        if let Some(mut to) = PixmapMut::from_bytes(&mut self.out, w as u32, h as u32) {
-            let keep: HashSet<usize> = drawn.iter().map(|d| d.0).collect();
-            let not_drawn: HashSet<usize> = (0..world.pins.len()).filter(|i| !keep.contains(i)).collect();
-            let view = f.view;
-            pins(&mut to, world, &look, &not_drawn, done, marks, |x, y| {
-                let (sx, sy) = view.to_screen((x, y));
-                (sx - f64::from(x0), sy - f64::from(y0))
-            });
-            if let Some(m) = &self.popup {
-                let moved = Popup { rect: (m.rect.0 - x0, m.rect.1 - y0, m.rect.2, m.rect.3), map: m.map, key: m.key.clone(), on: m.on, words: m.words.clone(), since: m.since };
-                moved.draw(&mut to, ui as f32);
+        // the pane seen goes with the map
+        if !self.parked
+            && let Some(was) = self.drawn_at
+        {
+            let moved = gone(was);
+            if moved != self.moved {
+                win.move_to(client.0 + moved.0, client.1 + moved.1);
+                self.moved = moved;
+                // told to the watch every few pixels: the pins are in its next picture where they are now
+                if !self.unseen && (moved.0 - self.told.0).abs().max((moved.1 - self.told.1).abs()) >= 4 {
+                    Over::tell(sh, self.places.iter().map(|p| (p.0 + moved.0 as f32, p.1 + moved.1 as f32)).collect(), reach);
+                    self.told = moved;
+                }
             }
         }
-        win.show_premultiplied(&self.out, w, h, client.0 + x0, client.1 + y0);
-        if self.parked {
-            win.set_alpha(255);
+        // A new drawing only while the map stands, or when there is none, or when the one there has gone half out of
+        // the picture: a window as large as the screen that comes to show a new picture costs the whole screen a
+        // frame or four (keyed.rs), which is not seen on a map that stands and is a jolt of the game's own picture on
+        // one that moves. So while the map is dragged or goes the pane seen is only moved, and the pins of the new
+        // ground come when the hand lets go; and while the zoom changes the pane, which is of another zoom, is taken
+        // off, and the pins come back at the zoom the map stops at.
+        // (Off from the moment the wheel turns: the map zooms at its next frame. And on at a zoom within six parts in
+        // a thousand of the drawing's, 13 px at a 4K picture's corner: a glance tells the zoom the map stops at that
+        // nearly, and the look that then tells it exactly has the drawing made anew where it is, on a map that
+        // stands, without the pins going off again.)
+        let zoom_of = self.drawn.as_ref().filter(|_| !self.parked).map(|d| d.0);
+        self.seen_now = zoom_of.is_some_and(|of| (of / view.by - 1.0).abs() < 0.006) && self.track.zoom_stands(at);
+        if zoom_of.is_some() {
+            win.show(self.seen_now);
         }
-        self.parked = false;
-        self.drawn = Some(now);
+        let gone_far = f64::from(self.moved.0.abs()) > 0.5 * f64::from(client.2) || f64::from(self.moved.1.abs()) > 0.5 * f64::from(client.3);
+        let wanted = self.parked || self.drawn.as_ref() != Some(&now) || self.moved.0.abs().max(self.moved.1.abs()) > (8.0 * ui) as i32;
+        // (one at once when the map comes to stand, for the ground that came into the picture; another only when it
+        // has stood a third of a second: between two strokes a quarter of a second apart the second drawing came to
+        // be seen as the next stroke began)
+        let first_of_rest = self.rested.is_some_and(|r| self.asked_at.is_none_or(|a| a < r));
+        let long_rest = self.rested.is_some_and(|r| at.duration_since(r) >= Duration::from_millis(350)) && self.asked_at.is_none_or(|a| at.duration_since(a) >= Duration::from_millis(350));
+        // For another zoom at once, while the map is still on its way there (the wheel says where it is going,
+        // tracker.rs): the drawing is ready when it arrives, and is seen when it stands. One still being made for a
+        // zoom the map is no longer going to gives way to the one for where it is.
+        let hand_off = !self.track.dragging() && !self.track.going();
+        let zoom_new = hand_off && self.drawn.as_ref().is_some_and(|d| (d.0 / now.0 - 1.0).abs() > 1e-9);
+        let overtaken = zoom_new && self.job.as_ref().is_some_and(|j| (j.key.0 / now.0 - 1.0).abs() > 1e-9);
+        let may = self.parked || first_of_rest || long_rest || gone_far && self.track.zoom_stands(at) || zoom_new;
+        if self.job.is_some() && !overtaken || !wanted || !may {
+            return;
+        }
+        // (no pin was in the picture at this view, give or take a few pixels: none is asked for again until it moves)
+        if self.parked && self.empty.is_some_and(|e| (e.by / view.by - 1.0).abs() < 1e-9 && (e.at.0 - view.at.0).hypot(e.at.1 - view.at.1) / view.by < 8.0 * ui) {
+            return;
+        }
+        // (for the trace: why this drawing is asked for, a bit for each reason)
+        if let Some(d) = self.drawn.as_ref().filter(|_| !self.parked) {
+            self.why |= u32::from((d.0 / now.0 - 1.0).abs() > 1e-9) | u32::from(d.1 != now.1 || d.2 != now.2) << 1 | u32::from(d.3 != now.3) << 2 | u32::from(d.4 != now.4) << 3
+                | u32::from(d.5 != now.5) << 4 | u32::from(d.6 != now.6) << 5 | u32::from(self.moved.0.abs().max(self.moved.1.abs()) > (8.0 * ui) as i32) << 6;
+        } else {
+            self.why |= 1 << 7;
+        }
+        self.why |= u32::from(first_of_rest) << 8 | u32::from(long_rest) << 9 | u32::from(gone_far) << 10 | u32::from(zoom_new) << 11 | u32::from(overtaken) << 12;
+        self.asked_at = Some(at);
+        if client.2 <= 0 || client.3 <= 0 {
+            self.park(sh);
+            return;
+        }
+        let drawn = over_pins(world, &look, hidden, &f.free, &f.menus, view, f.size);
+        let drawn_beside: Vec<Vec<(usize, f64, f64)>> = beside.iter().map(|b| over_pins(b.0, &b.2, b.4, b.3, &f.menus, b.1, f.size)).collect();
+        if drawn.is_empty() && drawn_beside.iter().all(Vec::is_empty) && self.popup.is_none() {
+            self.rest(sh, view);
+            return;
+        }
+        self.empty = None;
+        // (a pin's picture and its marks lie within three fifths of its size each way)
+        let mut places: Vec<(f32, f32)> = drawn.iter().chain(drawn_beside.iter().flatten()).map(|&(_, x, y)| (x as f32, y as f32)).collect();
+        if self.marked {
+            places.push((client.2 as f32 / 2.0, client.3 as f32 / 2.0));
+        }
+        let keep = |d: &[(usize, f64, f64)]| d.iter().map(|d| d.0).collect::<HashSet<usize>>();
+        let drawing = Drawing {
+            worlds: std::iter::once((world.clone(), view, look.clone(), keep(&drawn), done.clone(), marks.clone()))
+                .chain(beside.iter().zip(&drawn_beside).map(|(b, d)| (b.0.clone(), b.1, b.2.clone(), keep(d), b.5.clone(), b.6.clone()))).collect(),
+            popup: self.popup.clone(),
+            size: (client.2, client.3),
+            ui: ui as f32,
+            mark: self.marked,
+        };
+        win.draw(move || drawing.bits(), client.0, client.1);
+        self.job = Some(Job { view, key: now, places });
     }
+}
+
+/// The pane is put where the mouse had the map this long ago. A pane moved now is on the screen at its next frame;
+/// the game's map takes a frame of the game's to take the mouse's place, another to draw it, and then the screen's:
+/// put by the mouse at once, the pane was ahead of the map on the screen by 8 to 15 ms in 14 strokes as a hand makes
+/// them, 12 in the middle, which is 21 px in the middle of such a stroke and 30 at one copy in ten (a green mark in
+/// the pane's middle left in copies of the screen, beside the map's own way in them, 22 Dec 2026). What is left is
+/// the game's frames against the screen's, some 4 ms either way from one frame to the next.
+const PANE_AHEAD: Duration = Duration::from_millis(12);
+
+/// Waits until the screen has drawn its next frame (Windows' own drawing of all its windows together). Whether it
+/// did: not where Windows does not draw its windows together.
+fn screen_drawn() -> bool {
+    #[cfg(windows)]
+    unsafe {
+        return windows_sys::Win32::Graphics::Dwm::DwmFlush() >= 0;
+    }
+    #[cfg(not(windows))]
+    false
 }
 
 /// A mouse button held down now (Windows' virtual key: 1 left, 2 right).
@@ -1192,6 +1697,93 @@ fn button(key: i32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What is over the full map is told to the watch as it changes, what was there kept until it is too old to be in
+    /// a picture; nothing there is told once.
+    #[test]
+    fn the_pins_over_the_full_map_are_told_as_they_were_and_are() {
+        let sh = Shared::default();
+        Over::tell(&sh, vec![], 0.0);
+        assert!(sh.over.lock().unwrap().is_empty(), "nothing over it yet");
+        Over::tell(&sh, vec![(10.0, 20.0)], 25.0);
+        Over::tell(&sh, vec![(12.0, 20.0)], 25.0);
+        Over::tell(&sh, vec![], 0.0);
+        Over::tell(&sh, vec![], 0.0);
+        assert_eq!(sh.over.lock().unwrap().iter().map(|t| t.1.len()).collect::<Vec<_>>(), [1, 1, 0], "as they were, as they are, then gone (once)");
+        // made old: only the last is still so
+        let long_ago = Instant::now() - crate::fullmap::LINGER * 2;
+        sh.over.lock().unwrap().iter_mut().for_each(|t| t.0 = long_ago);
+        Over::tell(&sh, vec![(1.0, 1.0)], 25.0);
+        assert_eq!(sh.over.lock().unwrap().iter().map(|t| t.1.len()).collect::<Vec<_>>(), [0, 1]);
+    }
+
+    /// By hand, with the game's full map open on the screen (`OW_DATA`, `OW_WORLD`; `OW_SECONDS`, 8 if not given): the
+    /// watch and the pins over the map run as the plug-in runs them, against the game's own picture. The pins are on
+    /// the owner's screen meanwhile (in copies of it too unless `OW_HIDE` is set, so that one can be taken to look at
+    /// them); `OW_STIR`: the map is said to stir twice a second, so that glances are taken though it stands. Says
+    /// once a second what the watch and the pins have, and at the end what was counted. Presses and moves nothing.
+    #[test]
+    #[ignore]
+    fn over_the_live_map() {
+        use alogs_sanctum::capture::GameWindow;
+        crate::true_pixels();
+        let var = |k: &str| std::env::var(k).ok();
+        let data = std::path::PathBuf::from(var("OW_DATA").unwrap());
+        let region = crate::world::REGIONS.iter().find(|r| r.id == var("OW_WORLD").unwrap()).unwrap();
+        let mut s: Settings = std::fs::read_to_string(data.join("settings.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        (s.show, s.full_map) = (true, true);
+        let world = Arc::new(crate::world::load(&data, region, &|_| {}).unwrap());
+        let sh = Shared::default();
+        sh.full_map.store(true, Ordering::Relaxed);
+        let (mut game, mut watch, mut over, way) = (GameWindow::default(), crate::fullmap::Watch::default(), Over::default(), Shown::default());
+        let (hide, stir) = (var("OW_HIDE").is_some(), var("OW_STIR").is_some());
+        let secs = var("OW_SECONDS").and_then(|v| v.parse().ok()).unwrap_or(8u64);
+        let t0 = Instant::now();
+        let (mut said, mut stirred, mut frames, mut worst) = (Instant::now(), Instant::now(), 0u32, Duration::ZERO);
+        // how often the pins went off or came on, how often they were put somewhere else, and the furthest they were
+        // from where they first were (px)
+        let (mut was_shown, mut flips, mut first, mut last_at, mut moves, mut furthest) = (false, 0u32, None::<crate::fullmap::View>, None::<crate::fullmap::View>, 0u32, 0.0f64);
+        while t0.elapsed() < Duration::from_secs(secs) {
+            let began = Instant::now();
+            game.refresh("Aniimo");
+            sh.game.store(game.handle, Ordering::Relaxed);
+            watch.step(&sh.full, &sh.over, (&sh.near, &sh.stir), sh.dragging.load(Ordering::Relaxed), &data, &world, &game, true, true, true);
+            if stir && stirred.elapsed() > Duration::from_millis(500) {
+                sh.stir.store(true, Ordering::Relaxed);
+                stirred = Instant::now();
+            }
+            let turn = Instant::now();
+            over.step(&sh, &s, &way, Some(game.client), hide, &[]);
+            worst = worst.max(turn.elapsed());
+            layered::pump();
+            frames += 1;
+            if over.shown() != was_shown {
+                (was_shown, flips) = (over.shown(), flips + 1);
+                println!("  {:.2} s: the pins {}", t0.elapsed().as_secs_f64(), if was_shown { "came on" } else { "went off" });
+            }
+            if let Some(v) = over.track.at(Instant::now()).filter(|_| over.shown()) {
+                let from = *first.get_or_insert(v);
+                if last_at.is_some_and(|l| (l.by / v.by - 1.0).abs() > 1e-9 || (l.at.0 - v.at.0).hypot(l.at.1 - v.at.1) / v.by > 0.25) {
+                    moves += 1;
+                }
+                furthest = furthest.max(if (from.by / v.by - 1.0).abs() > 1e-9 { f64::INFINITY } else { (from.at.0 - v.at.0).hypot(from.at.1 - v.at.1) / v.by });
+                last_at = Some(v);
+            }
+            if said.elapsed() > Duration::from_secs(1) {
+                said = Instant::now();
+                let full = sh.full.lock().unwrap().clone();
+                println!("{:.1} s: the watch has {}; the pins are {} at {}; {} pins drawn; the slowest turn of the pins so far {:.1} ms", t0.elapsed().as_secs_f64(),
+                    full.as_ref().map_or("no view".to_string(), |f| format!("x{:.3} at ({:.1}, {:.1}), {} pins left to us", 1.0 / f.view.by, f.view.at.0, f.view.at.1, f.free.len() + f.also.iter().map(|a| a.2.len()).sum::<usize>())),
+                    if over.shown() { "shown" } else { "not shown" }, over.track.at(Instant::now()).map_or("no view".to_string(), |v| format!("x{:.3} ({:.1}, {:.1})", 1.0 / v.by, v.at.0, v.at.1)),
+                    over.places.len(), worst.as_secs_f64() * 1000.0);
+            }
+            std::thread::sleep(Duration::from_millis(16).saturating_sub(began.elapsed()));
+        }
+        println!("the pins came on or went off {flips} times, were put somewhere else {moves} times, and were at most {furthest:.2} px from where they first were");
+        println!("{frames} turns in {secs} s; {} glances taken in; counted: {}; spent: {:?}", over.glances, crate::cost::take_counted(),
+            crate::cost::take().iter().map(|(what, (cycles, times))| format!("{what}: {times} times, {:.1} million cycles each", *cycles as f64 / (*times).max(1) as f64 / 1e6)).collect::<Vec<_>>());
+        over.park(&sh);
+    }
 
     #[test]
     fn the_spring_arrives_without_overshooting_at_any_frame_rate() {
@@ -1484,6 +2076,75 @@ mod tests {
         }
     }
 
+    /// By hand: what a drawing of the pins over the full map costs at 4K, at four zooms on the middle of Whisperwake
+    /// Isles with Breezy Plains beside it, every pin left to us (`OW_DATA`; its settings.json when it reads).
+    #[test]
+    #[ignore]
+    fn full_map_drawing_cost() {
+        use crate::fullmap::View;
+        let data = std::path::PathBuf::from(std::env::var("OW_DATA").unwrap());
+        let s: Settings = std::fs::read_to_string(data.join("settings.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        let ours = Arc::new(crate::world::load(&data, &crate::world::REGIONS[1], &|_| {}).unwrap());
+        let beside = Arc::new(crate::world::load(&data, &crate::world::REGIONS[0], &|_| {}).unwrap());
+        let lies = ours.region.beside(beside.region).unwrap();
+        let client = (0, 0, 3840, 2160);
+        let size = (3840usize, 2160usize);
+        let (none, no_marks, no_menus) = (Arc::new(HashSet::new()), Arc::new(vec![]), (0usize, vec![]));
+        for zoom in [0.888, 1.272, 1.913, 3.2] {
+            let by = 1.0 / zoom;
+            let view = View { by, at: (ours.art.w as f64 / 2.0 - by * 1920.0, ours.art.h as f64 / 2.0 - by * 1080.0) };
+            let t = Instant::now();
+            let worlds: Vec<_> = [(&ours, view), (&beside, View { by, at: (view.at.0 + lies.0, view.at.1 + lies.1) })].into_iter().map(|(w, v)| {
+                let mut look = Look::new(&s, w, client, 0, 0);
+                look.pin *= FULL_MAP_PINS;
+                let all: HashSet<usize> = (0..w.pins.len()).collect();
+                let keep: HashSet<usize> = over_pins(w, &look, &none, &all, &no_menus, v, size).into_iter().map(|d| d.0).collect();
+                (w.clone(), v, look, keep, none.clone(), no_marks.clone())
+            }).collect();
+            let chosen = t.elapsed();
+            let pins_drawn: usize = worlds.iter().map(|w| w.3.len()).sum();
+            let drawing = Drawing { worlds, popup: None, size: (3840, 2160), ui: 2.0, mark: false };
+            let lit = |b: &[u8]| b.chunks_exact(4).filter(|p| p[..3] != [255, 0, 255]).count();
+            // as before: each pin's picture made smaller as it is drawn, every pixel of the drawing looked at
+            let t = Instant::now();
+            let (slow, _) = drawing.canvas(false);
+            let slow = crate::keyed::ready(&slow, 3840);
+            let before = t.elapsed();
+            // as now, and all of that drawing looked at: nothing of a pin may lie outside its box
+            let (canvas, boxes) = drawing.canvas(true);
+            let whole = crate::keyed::ready(&canvas, 3840);
+            let boxed = crate::keyed::ready_in(&canvas, 3840, 2160, &boxes);
+            let outside = lit(&whole) - lit(&boxed.data_for_test());
+            // OW_OUT: a part of each, side by side on gray, to look at (never to commit: the game's own pictures)
+            if let Ok(out) = std::env::var("OW_OUT") {
+                let (pw, ph, x0, y0) = (700usize, 500usize, 1500usize, 800usize);
+                let mut img = image::RgbImage::new((pw * 2 + 10) as u32, ph as u32);
+                for (n, from) in [&slow, &whole].into_iter().enumerate() {
+                    for y in 0..ph {
+                        for x in 0..pw {
+                            let i = ((y0 + y) * 3840 + x0 + x) * 4;
+                            let p = if from[i..i + 3] == [255, 0, 255] { [90, 100, 110] } else { [from[i + 2], from[i + 1], from[i]] };
+                            img.put_pixel((n * (pw + 10) + x) as u32, y as u32, image::Rgb(p));
+                        }
+                    }
+                }
+                img.save(std::path::Path::new(&out).join(format!("drawing-x{zoom}.png"))).unwrap();
+            }
+            let unlike = whole.chunks_exact(4).zip(slow.chunks_exact(4)).filter(|(a, b)| (a[..3] == [255, 0, 255]) != (b[..3] == [255, 0, 255])).count();
+            let mut times = vec![];
+            for _ in 0..4 {
+                let again = Drawing { worlds: drawing.worlds.iter().map(|w| (w.0.clone(), w.1, w.2.clone(), w.3.clone(), w.4.clone(), w.5.clone())).collect(), popup: None, size: (3840, 2160), ui: 2.0, mark: false };
+                let t = Instant::now();
+                let bits = again.bits();
+                times.push(t.elapsed().as_secs_f64() * 1e3);
+                // (as a window gives back what it showed when it is given the next)
+                crate::keyed::spare_for_test(bits);
+            }
+            println!("x{zoom}: {pins_drawn} pins; chosen {:.1} ms; drawing {:.1} ms at first, then {:.1}, {:.1}, {:.1} (as before {:.1}); {} pixels of pins (as before {}), {unlike} lit in only one of the two, {outside} outside the boxes",
+                chosen.as_secs_f64() * 1e3, times[0], times[1], times[2], times[3], before.as_secs_f64() * 1e3, lit(&whole), lit(&slow));
+        }
+    }
+
     #[test]
     fn distances_are_said_as_people_say_them() {
         assert_eq!([2.0, 47.4, 143.0, 1240.0].map(distance), ["here", "47 m", "145 m", "1.2 km"]);
@@ -1502,6 +2163,7 @@ fn front(hwnd: usize) {
 
 /// The pin menu, drawn on the map itself: a window of a plug-in can't keep a menu of Windows open while the game is
 /// in front. One line: what a click on it does.
+#[derive(Clone)]
 struct Popup {
     map: &'static str,
     key: String,

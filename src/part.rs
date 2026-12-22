@@ -44,6 +44,11 @@ impl Part {
         (im.width > 0 && im.height > 0 && im.data.len() == im.width * im.height * 3).then(|| Mat { w: im.width, h: im.height, c: 3, data: im.data })
     }
 
+    /// Which picture the last read was: when the app copied it (two reads of one picture give the same).
+    pub fn stamp(&self) -> f64 {
+        self.reader.picture_time
+    }
+
     /// How old the picture last read is: since the app copied it.
     pub fn age(&self) -> Duration {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());

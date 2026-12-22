@@ -86,6 +86,16 @@ pub struct Shared {
     /// Our pins over the game's own full map (the settings' switch), and what it shows (fullmap.rs).
     pub full_map: AtomicBool,
     pub full: Arc<Mutex<Option<crate::fullmap::Shown>>>,
+    /// The pins drawn over the full map of late (draw.rs `Over`): since when, where on the game's picture, and how
+    /// far around each is drawn. The watch leaves those places out of its pictures (fullmap.rs `Picture::without`).
+    pub over: Mutex<Vec<(Instant, Arc<Vec<(f32, f32)>>, f32)>>,
+    /// The game's map is being dragged with the mouse, and goes with it (tracker.rs), or is followed by glances.
+    pub dragging: AtomicBool,
+    /// Where the pins have the map now (tracker.rs), and when: a look follows on from there when it is not where the
+    /// last look had it (after a stroke the map is half a picture on).
+    pub near: Mutex<Option<(crate::fullmap::View, Instant)>>,
+    /// The watch saw the map's picture change, before any look at it: it may be moving (glances begin).
+    pub stir: AtomicBool,
 }
 
 pub fn player_log() -> PathBuf {
@@ -199,9 +209,7 @@ pub(crate) fn said_at(world: &World, (x, z): P2) -> Option<P2> {
     (at.0 >= 0.0 && at.1 >= 0.0 && at.0 < world.art.w as f64 && at.1 < world.art.h as f64).then_some(at)
 }
 
-/// Breezy Plains and Whisperwake Isles are on one map in the game: the second one's places are written moved by this much
-/// (scene_data wholemapOffset, MapHelper.GetSceneOffset).
-const SHARED: P2 = (2048.0, -2048.0);
+const SHARED: P2 = crate::world::SHARED;
 
 /// A place of a world's art in the game's own metres, as its map writes them.
 fn metres(world: &World, p: P2) -> (i32, i32) {
@@ -471,6 +479,10 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
     let mut inside: Option<Arc<World>> = None;
     // what the game's own map said last (mapcoord.rs), being read, and when it was last looked at
     let mut said: Option<(P2, Instant)> = None;
+    // the last place shown and on which map; and how many looks have asked whether the player is still there since
+    // the minimap came back
+    let mut last_shown: Option<(P2, Instant, Arc<World>)> = None;
+    let mut still_there = 0u32;
     // the words' reader (one Windows OCR for all of them), whether it is reading, and the last picture read with what it said
     let (words_ask, words_read) = words_reader();
     let mut words_busy = false;
@@ -573,7 +585,9 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
                 search = None;
             }
             hide(&sh);
-            *sh.full.lock().unwrap() = None;
+            if sh.full.lock().unwrap().take().is_some() {
+                Trace::write(format!("full map: its view is let go: {}", if !game.is_valid() { "no game" } else if !front { "the game is not in front" } else { "no map of this world ready" }));
+            }
             let state = match &map {
                 _ if !game.is_valid() => "no_game",
                 _ if !front => "behind",
@@ -597,7 +611,10 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
                 hide(&sh);
                 note(&sh, |r| r.state = "no_picture");
             }
-            *sh.full.lock().unwrap() = None;
+            // (The full map's view is not taken away here: the minimap's picture is not there in time about one turn
+            // in ten, and each time the pins over the game's map went off for a tenth of a second and came back, 17
+            // times in the first 70 s of a map that stood, 22 Dec 2026. The watch reads the map through a reader of
+            // its own, and the drawing lets a view go that is not renewed for two seconds.)
             wait(&sh, 5);
             continue;
         };
@@ -607,7 +624,7 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
         let arrow = facing.arrow();
         // the game's full map open: what part of the world it shows (its own map's, a cave's or a floor's or not)
         let map_said = said.is_some_and(|s| s.1.elapsed() < Duration::from_secs(3));
-        watch.step(&sh.full, &data, &top, &game, sh.full_map.load(Ordering::Relaxed), !arrow, map_said);
+        watch.step(&sh.full, &sh.over, (&sh.near, &sh.stir), sh.dragging.load(Ordering::Relaxed), &data, &top, &game, sh.full_map.load(Ordering::Relaxed), !arrow, map_said);
         load_in.minimap(arrow, facing.missed, Instant::now());
         // the game's map open: its coordinates, about once a second, read on a thread of their own
         let mut heard = None;
@@ -667,6 +684,26 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
             } else if when.elapsed() > Duration::from_secs(8) {
                 Trace::map_checked(&world, at_said, "not what the minimap shows (a spot selected on the map, or the place followed is right)", None);
                 said = None;
+            }
+        }
+        // Back from a menu or the game's own map: the player is most often where they were, and the minimap there says
+        // so in one look, as it does of a place the game's map wrote (`checked`: only where the ground pins it down).
+        // A search of the whole map had to say it before: 0.2 to 0.3 s where it found the place, and 1.25 and 1.3 s
+        // on Whisperwake Isles, where the first after the minimap's return gave nothing sure both times (0.6 and 0.8 s
+        // of looking, 0.4 s of waiting, then the second: 22 Dec 2026, the player not having moved). Asked for the
+        // first second and a half; a player who was taken elsewhere is found by the search as before.
+        if !arrow {
+            still_there = 0;
+        } else if !track.going(t1) && still_there < 45
+            && let Some((p, _, _)) = last_shown.as_ref().filter(|l| Arc::ptr_eq(&l.2, &world) && l.1.elapsed() < Duration::from_secs(900))
+        {
+            still_there += 1;
+            if let Some((fit, zoom)) = track.checked(&mm, ui, cone, &world, *p) {
+                Trace::write(format!("place still {}: the minimap is back and shows the place had ({} looks after it)", world.region.scene, still_there));
+                track.set(fit.at, at, t1, zoom);
+                load_in.step(t1, "the place had fits");
+                (misses, found_in, search, found_here) = (0, Some(top.region), None, true);
+                spaces.found(space.as_deref(), top.region.scene);
             }
         }
         let mut place = None;
@@ -773,6 +810,9 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
         trace.shown(&world, track.at.filter(|_| shown), &track, t1);
         if shown {
             load_in.shown(&world, t1);
+            if let Some(p) = track.at {
+                last_shown = Some((p, t1, world.clone()));
+            }
         }
         // a pickup: F on a prompt, the prompt gone: the nearest pin of its name
         if sh.ticks.load(Ordering::Relaxed) {
