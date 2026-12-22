@@ -56,10 +56,16 @@ jobs:
           if (Test-Path $dir) { Remove-Item -Recurse -Force $dir }
           New-Item -ItemType Directory -Force $dir | Out-Null
           Copy-Item plugin.json $dir
+          Copy-Item CHANGELOG.md $dir
           Copy-Item -Recurse page "$dir/page"
           Copy-Item -Recurse assets "$dir/assets"
           if ($manifest.exe) { Copy-Item "target/release/$($manifest.exe)" $dir }
           if ($manifest.icon) { Copy-Item $manifest.icon "$dir/$($manifest.icon)" }
+          # this version's patch notes: its section of CHANGELOG.md, wrapped lines joined; they go on the release
+          $log = (Get-Content CHANGELOG.md -Raw) -replace "`r`n", "`n"
+          $part = [regex]::Match($log, "(?ms)^## " + [regex]::Escape($version) + "[ \t]*\n(.*?)(?=^## |\z)").Groups[1].Value.Trim()
+          if (-not $part) { throw "CHANGELOG.md has no patch notes for $version. Add a '## $version' section that says what changed for players." }
+          $part -replace "\n[ \t]+(?=\S)", " " | Set-Content -Encoding utf8 target/notes.md
           $zip = "target/$id-$version.zip"
           ./target/tools/bin/plugin-pack.exe $dir $zip
           if ($LASTEXITCODE -ne 0) { throw "plugin-pack failed" }
@@ -94,7 +100,7 @@ jobs:
             "Release $tag exists already: nothing published." >> $env:GITHUB_STEP_SUMMARY
             exit 0
           }
-          $notes = "$env:NAME $env:VERSION, an aLogs plug-in.`n`nAsset: ``$env:ID-$env:VERSION.zip``, sha256 ``$env:SHA``."
+          $notes = (Get-Content target/notes.md -Raw).Trim() + "`n`nAsset: ``$env:ID-$env:VERSION.zip``, sha256 ``$env:SHA``."
           gh release create $tag "target/$env:ID-$env:VERSION.zip" --title "$env:NAME $env:VERSION" --notes $notes --target $env:GITHUB_SHA
           if ($LASTEXITCODE -ne 0) { throw "gh release create failed" }
           "Published release $tag." >> $env:GITHUB_STEP_SUMMARY
