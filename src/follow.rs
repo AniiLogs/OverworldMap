@@ -77,6 +77,8 @@ pub struct Shared {
     pub marking: Mutex<Vec<(&'static str, String, bool)>>,
     /// Picked up by the game's prompt (prompt.rs): the map's id, and what.
     pub picked: Mutex<Vec<(&'static str, crate::prompt::Picked)>>,
+    /// How high the player was by a prompt (prompt.rs height): the map's id, where, how high, and when.
+    pub stood: Mutex<Option<(&'static str, P2, f32, Instant)>>,
     /// Pins the game's minimap shows as on another level (ticks.rs): the map's id and the pin's key.
     pub other: Mutex<std::collections::HashSet<(&'static str, String)>>,
     /// The game's ticks on its minimap mark what was collected (the settings' switch).
@@ -495,7 +497,7 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
     // what the player picks up (prompt.rs): its prompts read on a thread of their own, one picture at a time
     let mut pickups = crate::prompt::Pickups::default();
     let (to_read, prompts) = prompt_reader();
-    let (mut prompt_asked, mut prompts_unread) = (Instant::now(), 0usize);
+    let (mut prompt_asked, mut prompt_looked, mut prompts_unread) = (Instant::now(), Instant::now(), 0usize);
     // the prompts' latest picture not read yet, and when it was taken
     let mut prompt_pic: Option<(Mat, Instant)> = None;
     // the parts read seldom, each through a reader of its own: the minimap's stays the minimap alone (part.rs)
@@ -820,6 +822,11 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
             let mut picked = vec![];
             while let Ok((names, taken)) = prompts.try_recv() {
                 prompts_unread = prompts_unread.saturating_sub(1);
+                if let Some(at) = here.filter(|_| taken.elapsed() < Duration::from_secs(1))
+                    && let Some(h) = crate::prompt::height(&world, &names, at)
+                {
+                    *sh.stood.lock().unwrap() = Some((world.region.id, at, h, taken));
+                }
                 picked.extend(pickups.read(&names, taken, here, metre));
             }
             let f_pressed = pickups.step(crate::prompt::f_down(), here, metre, t1);
@@ -845,6 +852,17 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
             {
                 crate::cost::count("prompts read");
                 prompts_unread += usize::from(to_read.send(asks((m, taken), &world, pickups.about().or(here), ui)).is_ok());
+            }
+            // and once a second beside something the game may offer: it says how high the player is
+            else if prompts_unread == 0
+                && prompt_looked.elapsed() >= Duration::from_secs(1)
+                && let (Some(at), Some(pic)) = (here, &prompt_pic)
+            {
+                prompt_looked = t1;
+                if !crate::prompt::around(&world, at).is_empty() {
+                    crate::cost::count("prompts read for the height");
+                    prompts_unread += usize::from(to_read.send(asks(pic.clone(), &world, here, ui)).is_ok());
+                }
             }
             for p in picked {
                 // (which pin it was, the nearest not collected yet, is for the main loop, which knows)

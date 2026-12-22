@@ -199,6 +199,23 @@ pub fn says(world: &crate::world::World, i: usize) -> Option<&str> {
     world.said.get(&i).map(String::as_str).or_else(|| ["items", "eggs", "ambers"].contains(&p.layer.as_str()).then_some(if kind == crate::world::DIG { "Dig" } else { kind }))
 }
 
+/// How high the player is by what the prompts name (the owner's idea, 22 Dec 2026): the game offers only what is beside
+/// them, so they are as high as it. None where things of that name within reach lie at different heights, or two names
+/// say different ones. ("Pick up" says as much as any, where one thing alone within reach says it.)
+pub fn height(world: &crate::world::World, names: &[String], at: P2) -> Option<f32> {
+    let near: Vec<(&str, f32)> = world.pins.iter().enumerate().filter(|(_, p)| (f64::from(p.x) - at.0).hypot(f64::from(p.y) - at.1) <= (REACH + 3.0) * world.region.metre)
+        .filter_map(|(i, p)| Some((says(world, i)?, p.height?))).collect();
+    let (mut low, mut high) = (f32::MAX, f32::MIN);
+    for name in names {
+        let of = near.iter().filter(|n| alike(name, n.0) > 0.0).map(|n| n.1);
+        let (l, h) = of.fold((f32::MAX, f32::MIN), |(l, h), v| (l.min(v), h.max(v)));
+        if l <= h && h - l <= 3.0 {
+            (low, high) = (low.min(l), high.max(h));
+        }
+    }
+    (low <= high && high - low <= 4.0).then(|| (low + high) / 2.0)
+}
+
 /// The names the game's prompts may show a player at `at`: of what lies within reach, and a little further (the place
 /// is told to a metre or two, and a runner is on their way), each once.
 pub fn around(world: &crate::world::World, at: P2) -> Vec<String> {
@@ -306,6 +323,16 @@ mod tests {
         assert_eq!(take(&["Helmut’s Gift of Thanks"], 1.0, &[]), [5, 6], "and the page that chest gives");
         assert!(take(&["Helmut’s Gift of Thanks"], 12.0, &[]).is_empty(), "found once: not by one who ran on");
         assert_eq!(around(&w, (2.0, 0.0)), ["Coral Branch", "Shell", "Elite Egg", "Helmut’s Gift of Thanks"]);
+        // and how high the player is by it: two corals at one height say, at two they don't
+        for (i, h) in [(0, 113.0), (1, 98.0), (2, 98.5)] {
+            w.pins[i].height = Some(h);
+        }
+        assert_eq!(height(&w, &said(&["Coral Branch"]), (2.0, 0.0)), Some(98.25));
+        assert_eq!(height(&w, &said(&["Shell"]), (2.0, 0.0)), Some(113.0));
+        assert_eq!(height(&w, &said(&["Shell", "Coral Branch"]), (2.0, 0.0)), None);
+        w.pins[2].height = Some(110.0);
+        assert_eq!(height(&w, &said(&["Coral Branch"]), (2.0, 0.0)), None);
+        assert_eq!(height(&w, &[], (2.0, 0.0)), None);
     }
 
     const M: f64 = 1.5;

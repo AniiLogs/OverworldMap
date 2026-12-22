@@ -12,6 +12,7 @@ use alogs_sanctum::vision::P2;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
+use std::time::{Duration, Instant};
 
 /// A step further than this (metres) is a jump: what was followed says nothing any more.
 const FAR: f64 = 30.0;
@@ -55,6 +56,13 @@ pub fn choose(levels: &[f32], within: Option<(f32, f32)>, before: Option<f32>, h
     }
 }
 
+/// Out of doors: every height the player may be at among their spot's `levels` (highest first). The ground's top always
+/// (one can fly up there), and what is within a climb of where they may have been `before`: who walks in under an arch
+/// may be under it or on it, who walks over a cave is not in it. Nothing known before: any of them.
+fn may_be(levels: &[f32], before: Option<&[f32]>) -> Vec<f32> {
+    levels.iter().enumerate().filter(|(i, l)| *i == 0 || before.is_none_or(|b| b.iter().any(|m| (m - **l).abs() <= CLIMB))).map(|(_, l)| *l).collect()
+}
+
 /// The ground walked to from `from` at height `me`: for each cell near by, the levels reached.
 fn walk(at: &mut dyn FnMut(Cell) -> Vec<f32>, from: Cell, me: f32) -> HashMap<Cell, Vec<f32>> {
     let mut cells: HashMap<Cell, Vec<f32>> = HashMap::from([(from, vec![me])]);
@@ -83,12 +91,14 @@ fn walk(at: &mut dyn FnMut(Cell) -> Vec<f32>, from: Cell, me: f32) -> HashMap<Ce
 
 /// Where a pin `h` metres high lies for the player at `me`: 0 where they can walk to it (or it can't be told), 1 above,
 /// -1 below. `reached`: the levels walked to at the pin's cell; `all`: every level one can stand at there; `near`: that
-/// cell is within the ground followed; `top`: the ground's top at the pin, out of doors.
+/// cell is within the ground followed; `top`: the ground's top at the pin, out of doors, where `me` is the lowest the
+/// player may be (may_be): only what lies far under that too is below them, not a plant under the arch they stand under.
 pub fn mark(me: f32, h: f32, reached: Option<&[f32]>, all: &[f32], near: bool, outdoors: bool, top: Option<f32>) -> i8 {
     let sign = |d: f32| if d > 0.0 { 1 } else { -1 };
     if outdoors {
-        // flying, gliding: anything over the ground can be had; far under it is a cave
-        return match top { Some(t) if t - h > UNDER => -1, _ => 0 };
+        // flying, gliding: anything over the ground can be had; far under it, and under the player, is a cave: where the
+        // ground has a level for it to lie on (it has not every grotto: then it can't be told where one gets in)
+        return match top { Some(t) if t - h > UNDER && me - h > UNDER && all.iter().any(|l| (l - h).abs() <= ON) => -1, _ => 0 };
     }
     // the floor a pin is over: a boss stands a few metres over the floor of its arena, an Amber floats
     let floor = all.iter().copied().filter(|l| *l <= h + 1.0).max_by(f32::total_cmp);
@@ -102,14 +112,25 @@ pub fn mark(me: f32, h: f32, reached: Option<&[f32]>, all: &[f32], near: bool, o
     if near && d.abs() > ON { sign(d) } else { 0 }
 }
 
-/// One ask: the map followed, the place on it, a height known from something there (a teleport the player came by).
-type Ask = (Arc<World>, P2, Option<f32>);
+/// The player's height by a prompt of the game's (prompt.rs): the map's id, where, how high, and when.
+pub type Stood = (&'static str, P2, f32, Instant);
+
+/// A prompt's word stands alone this long and this near (metres) to where it was seen; and as one of the heights the
+/// player may be at as far as FAR: the game's ground hasn't every grotto in it (Whisperwake's corals at 96 m under
+/// rock at 155 m, with nothing between).
+const SAID: (Duration, f64) = (Duration::from_secs(4), 8.0);
+
+/// One ask: the map followed, the place on it, a height known from something there (a teleport the player came by), and
+/// one by a prompt.
+type Ask = (Arc<World>, P2, Option<f32>, Option<Stood>);
 
 /// What came of one: the height, and for each pin of that map where it lies (mark).
 #[derive(Clone, Default)]
 pub struct Levels {
     pub map: &'static str,
     pub me: Option<f32>,
+    /// That is the only height they may be at (out of doors under an arch it isn't: may_be).
+    pub sure: bool,
     pub marks: Arc<Vec<i8>>,
     /// Goes up whenever the marks change.
     pub version: u64,
@@ -135,7 +156,9 @@ impl Heights {
             let mut level: Option<(&'static str, Option<Level>)> = None;
             let mut last: Option<(&'static str, (f64, f64), f32)> = None;
             // what was walked last: from where, at what height, on which map
-            let mut walked: Option<(&'static str, Cell, i32)> = None;
+            let mut walked: Option<(&'static str, Cell, i32, i32)> = None;
+            // out of doors: the heights they may have been at last, and where
+            let mut maybe: Option<(&'static str, (f64, f64), Vec<f32>)> = None;
             let mut out = Levels::default();
             let mut turns = crate::cost::Turns::default();
             turns.turn("heights");
@@ -145,7 +168,7 @@ impl Heights {
                 while let Ok(n) = asks.try_recv() {
                     a = n;
                 }
-                let (world, at, hint) = a;
+                let (world, at, hint, stood) = a;
                 let region: &'static Region = world.region;
                 let (within, outdoors) = (world.within, world.within.is_none());
                 if level.as_ref().is_none_or(|l| l.0 != region.ground) {
@@ -159,10 +182,28 @@ impl Heights {
                 let from = ground::cell_of(region, at);
                 let before = last.filter(|l| l.0 == region.id && (l.1.0 - game.0).hypot(l.1.1 - game.1) <= FAR).map(|l| l.2);
                 let levels: Vec<f32> = ground.at(from).map(|g| g.levels().collect()).unwrap_or_default();
-                let me = choose(&levels, within, before, hint, outdoors);
+                // by a prompt just seen here: that high, on the level there if the ground has one
+                let by = stood.filter(|s| s.0 == region.id).map(|s| ((s.1.0 - at.0).hypot(s.1.1 - at.1) / region.metre, s.2, s.3)).filter(|s| s.0 <= FAR);
+                let told = by.filter(|s| s.2.elapsed() <= SAID.0 && s.0 <= SAID.1).map(|s| levels.iter().copied().filter(|l| (l - s.1).abs() <= ON).min_by(|a, b| (a - s.1).abs().total_cmp(&(b - s.1).abs())).unwrap_or(s.1));
+                let me = told.or_else(|| choose(&levels, within, before, hint, outdoors));
                 last = me.map(|h| (region.id, game, h)).or(last.filter(|l| l.0 == region.id));
                 let me = me.or(before);
-                let key = me.map(|h| (region.id, from, (h * 2.0).round() as i32));
+                let mays = if let Some(h) = told {
+                    maybe = Some((region.id, game, vec![h]));
+                    vec![h]
+                } else if outdoors {
+                    let mut m = may_be(&levels, maybe.as_ref().filter(|m| m.0 == region.id && (m.1.0 - game.0).hypot(m.1.1 - game.1) <= FAR).map(|m| m.2.as_slice()));
+                    m.extend(by.map(|s| s.1));
+                    if !m.is_empty() {
+                        maybe = Some((region.id, game, m.clone()));
+                    }
+                    m
+                } else {
+                    vec![]
+                };
+                let low = mays.iter().copied().reduce(f32::min).or(me);
+                let sure = me.zip(low).is_some_and(|(m, l)| m - l <= ON);
+                let key = me.zip(low).map(|(h, l)| (region.id, from, (h * 2.0).round() as i32, (l * 2.0).round() as i32));
                 if key != walked || out.map != region.id {
                     walked = key;
                     let mut marks = vec![0i8; world.pins.len()];
@@ -173,12 +214,13 @@ impl Heights {
                             let c = ground::cell_of(region, pat);
                             let near = (c.0 - from.0).abs() <= RADIUS && (c.1 - from.1).abs() <= RADIUS;
                             let top = if outdoors && (pat.0 - at.0).hypot(pat.1 - at.1) <= MARKED * region.metre { ground.at(c).and_then(|g| g.levels().next()) } else { None };
-                            let all = if outdoors { vec![] } else { ground.at(c).map(|g| standable(&g.levels().collect::<Vec<_>>(), within, false)).unwrap_or_default() };
-                            marks[i] = mark(me, h, cells.get(&c).map(Vec::as_slice), &all, near, outdoors, top);
+                            // (out of doors only near by: a far pin's ground isn't read)
+                            let all = if outdoors { top.and_then(|_| ground.at(c)).map(|g| g.levels().collect()).unwrap_or_default() } else { ground.at(c).map(|g| standable(&g.levels().collect::<Vec<_>>(), within, false)).unwrap_or_default() };
+                            marks[i] = mark(if outdoors { low.unwrap_or(me) } else { me }, h, cells.get(&c).map(Vec::as_slice), &all, near, outdoors, top);
                         }
                     }
-                    if *marks != *out.marks || out.me != me || out.map != region.id {
-                        out = Levels { map: region.id, me, marks: Arc::new(marks), version: out.version + 1 };
+                    if *marks != *out.marks || out.me != me || out.sure != sure || out.map != region.id {
+                        out = Levels { map: region.id, me, sure, marks: Arc::new(marks), version: out.version + 1 };
                     }
                 }
                 if tell.send(out.clone()).is_err() {
@@ -190,7 +232,7 @@ impl Heights {
     }
 
     /// The newest, and the player's place asked about next.
-    pub fn step(&mut self, world: &Arc<World>, at: Option<P2>, hint: Option<f32>) -> &Levels {
+    pub fn step(&mut self, world: &Arc<World>, at: Option<P2>, hint: Option<f32>, stood: Option<Stood>) -> &Levels {
         match self.got.try_recv() {
             Ok(l) => (self.now, self.busy) = (l, false),
             Err(TryRecvError::Disconnected) => self.busy = false,
@@ -199,7 +241,7 @@ impl Heights {
         if let Some(at) = at
             && !self.busy
         {
-            self.busy = self.ask.send((world.clone(), at, hint)).is_ok();
+            self.busy = self.ask.send((world.clone(), at, hint, stood)).is_ok();
         }
         &self.now
     }
@@ -254,14 +296,90 @@ mod tests {
         assert_eq!(m((-10, 0), -96.0), -1, "the tunnel");
         assert_eq!(m((30, 0), -61.5), 1, "the ledge");
         // out of doors: only what is in the ground
-        assert_eq!(mark(70.0, 40.0, None, &[], true, true, Some(72.0)), -1);
+        assert_eq!(mark(70.0, 40.0, None, &[72.0, 40.0], true, true, Some(72.0)), -1);
         assert_eq!(mark(70.0, 95.0, None, &[], true, true, Some(72.0)), 0);
+    }
+
+    /// Out of doors under a rock (the owner's coral, 22 Dec 2026: "the plug-in thinks I'm 15 m above").
+    #[test]
+    fn under_an_arch_nothing_beside_the_player_is_below() {
+        // in from open ground: on the rock or under it, and what lies under it is not said to be below
+        let open = may_be(&[98.0], None);
+        let under = may_be(&[113.0, 98.5], Some(&open));
+        assert_eq!(under, [113.0, 98.5]);
+        assert_eq!(mark(98.5, 98.0, None, &[113.0, 98.5], true, true, Some(113.0)), 0);
+        // a grotto the ground hasn't: not told
+        assert_eq!(mark(155.0, 96.0, None, &[155.0], true, true, Some(155.0)), 0);
+        // over a cave from open ground: not in it, and what is in it is below
+        assert_eq!(may_be(&[70.0, 10.0], Some(&[69.0])), [70.0]);
+        assert_eq!(mark(70.0, 10.0, None, &[70.0, 10.0], true, true, Some(70.0)), -1);
+        // nothing known: any
+        assert_eq!(may_be(&[70.0, 10.0], None), [70.0, 10.0]);
     }
 }
 
 #[cfg(test)]
 mod by_hand {
     use super::*;
+
+    /// By hand (`OW_DATA`): each gatherable of the two worlds that lies under something, come to on foot from the nearest
+    /// open ground: is it said to be below a player standing at it? As before (the ground's top counted as theirs), now,
+    /// and for a player who flies over the rock instead.
+    #[test]
+    #[ignore]
+    fn what_lies_under_a_rock() {
+        for region in &crate::world::REGIONS[..2] {
+            let w = crate::world::load(std::path::Path::new(&std::env::var("OW_DATA").unwrap()), region, &|_| {}).unwrap();
+            let mut ground = Level::new(ground::folder(region.ground).unwrap());
+            let mut by: std::collections::BTreeMap<&str, [usize; 6]> = Default::default();
+            for p in w.pins.iter().filter(|p| p.layer == "items") {
+                let Some(h) = p.height else { continue };
+                let c = ground::cell_of(region, (f64::from(p.x), f64::from(p.y)));
+                let levels: Vec<f32> = ground.at(c).map(|g| g.levels().collect()).unwrap_or_default();
+                let e = by.entry(w.kinds[p.kind].name.as_str()).or_default();
+                e[0] += 1;
+                let Some(&top) = levels.first().filter(|t| **t - h > UNDER) else { continue };
+                e[1] += 1;
+                // (and one who does stand on top of it all)
+                e[5] += usize::from(mark(top, h, None, &levels, true, true, Some(top)) != 0);
+                // back from the pin over what can be walked, to a cell with one level only
+                let start = levels.iter().copied().min_by(|a, b| (a - h).abs().total_cmp(&(b - h).abs())).unwrap();
+                let mut from: HashMap<(Cell, i32), Option<(Cell, f32)>> = HashMap::from([((c, start as i32), None)]);
+                let mut todo = VecDeque::from([(c, start)]);
+                let mut open = None;
+                while let Some((q, l)) = todo.pop_front() {
+                    let at: Vec<f32> = ground.at(q).map(|g| g.levels().collect()).unwrap_or_default();
+                    if at.len() == 1 { open = Some((q, l)); break; }
+                    for d in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                        let n = (q.0 + d.0, q.1 + d.1);
+                        if (n.0 - c.0).abs() > RADIUS || (n.1 - c.1).abs() > RADIUS { continue; }
+                        for m in ground.at(n).map(|g| g.levels().collect::<Vec<_>>()).unwrap_or_default().into_iter().filter(|m| (m - l).abs() <= STEP) {
+                            from.entry((n, m as i32)).or_insert_with(|| { todo.push_back((n, m)); Some((q, l)) });
+                        }
+                    }
+                }
+                let Some(open) = open else { continue };
+                e[2] += 1;
+                let (mut maybe, mut at) = (None::<Vec<f32>>, Some(open));
+                while let Some((q, l)) = at {
+                    let ls: Vec<f32> = ground.at(q).map(|g| g.levels().collect()).unwrap_or_default();
+                    maybe = Some(may_be(&ls, maybe.as_deref()));
+                    at = from.get(&(q, l as i32)).copied().flatten();
+                }
+                let low = maybe.unwrap().into_iter().reduce(f32::min).unwrap();
+                // (before: always, whoever stood there)
+                e[3] += 1;
+                e[4] += usize::from(mark(low, h, None, &levels, true, true, Some(top)) != 0);
+                if mark(low, h, None, &levels, true, true, Some(top)) != 0 && std::env::var("OW_KIND").is_ok_and(|k| k == w.kinds[p.kind].name) {
+                    let round: Vec<Vec<f32>> = [(1, 0), (-1, 0), (0, 1), (0, -1)].iter().map(|d| ground.at((c.0 + d.0, c.1 + d.1)).map(|g| g.levels().collect()).unwrap_or_default()).collect();
+                    println!("  {} at {h}: levels {levels:?} water {:?}, beside it {round:?}, lowest they may be {low}", p.key, ground.at(c).map(|g| (g.water, g.height)));
+                }
+            }
+            println!("== {}: kind: pins, under something, come to on foot from open ground; of those called below by 0.5.9, now; said to one on top", region.name);
+            for (k, e) in by.iter().filter(|e| e.1[1] > 0) { println!("{k}: {e:?}"); }
+            println!("all: {:?}", by.values().fold([0; 6], |a, e| std::array::from_fn::<usize, 6, _>(|i| a[i] + e[i])));
+        }
+    }
 
     /// By hand: the pins near a place in a floor of Breezy Plains (`OW_DATA`, `OW_FLOOR`: part of its id, `OW_AT`: the
     /// game's x,z), and where each lies for a player standing there.

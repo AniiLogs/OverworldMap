@@ -198,7 +198,7 @@ fn main() {
                     hs.get(hs.len() / 2).copied()
                 }));
             // what the player can walk to, worked out for this very map (a newer one is on its way otherwise)
-            let lv = heights.step(world, found, hint).clone();
+            let lv = heights.step(world, found, hint, *shared.stood.lock().unwrap()).clone();
             let (me, mut marks, mut version) = if lv.map == world.region.id { (lv.me, lv.marks, lv.version) } else { (None, Arc::default(), 0) };
             // what the game's own minimap shows as on another level is (ticks.rs): up or down by its height
             let other = shared.other.lock().unwrap().clone();
@@ -216,10 +216,10 @@ fn main() {
             if me.map(f32::round) != level_said.map(f32::round) {
                 level_said = me;
                 let (up, down) = (marks.iter().filter(|m| **m > 0).count(), marks.iter().filter(|m| **m < 0).count());
-                crate::proof::line(&format!("height on {}: {}; pins above {up}, below {down}", world.region.name, me.map_or("not known".into(), |h| format!("{h:.1} m"))));
+                crate::proof::line(&format!("height on {}: {}; pins above {up}, below {down}", world.region.name, me.map_or("not known".into(), |h| format!("{h:.1} m{}", if lv.sure { "" } else { " or under what is there" }))));
             }
             let mut now = route.step(world, found, file.now.kinds(), &marks);
-            (now.me, now.marks_version) = (me, version);
+            (now.me, now.marks_version) = (me.filter(|_| lv.sure), version);
             // done ones stay, ticked, where the settings keep them; the others go
             now.hidden = Arc::new(now.done.iter().copied().filter(|i| world.pins.get(*i).is_none_or(|p| !file.now.keeps(p))).collect());
             if file.now.walk {
