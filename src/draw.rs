@@ -1103,8 +1103,6 @@ const LAG_AT_FIRST: Duration = Duration::from_millis(30);
 /// A map moved without the mouse goes on at the speed its last two pictures showed for this long past the last one at
 /// most (seconds): a look comes every tenth of a second or so while it moves; let go, it has stopped by the next.
 const GOES_ON: f64 = 0.25;
-/// Our window moved is on the screen about this long after (a frame of the desktop's).
-const SHOWN_AFTER: Duration = Duration::from_millis(15);
 
 impl Drag {
     fn seen(&mut self, now: Instant, at: Option<(i32, i32)>, down: bool, on_interface: bool) {
@@ -1153,10 +1151,12 @@ impl Drag {
         taken.checked_sub(self.lag()).unwrap_or(taken)
     }
 
-    /// The mouse's moment the pins are to be put for now: the game's map is as far behind the hand as its pictures
-    /// say, less what our own window takes to show.
+    /// The mouse's moment the pins are to be put for now: now. The game's own map is some 10 ms behind the hand (the
+    /// recordings: its pictures against the mouse's path), which is what our window takes to show. (The pins were
+    /// held back by how far the pictures' times are behind the hand, 30 to 60 ms: that is the way the pictures come,
+    /// not the map, and it left the pins 20 to 60 px behind a map moving as fast as the owner drags it.)
     fn now(&self, now: Instant) -> Instant {
-        now.checked_sub(self.lag().saturating_sub(SHOWN_AFTER)).unwrap_or(now)
+        now
     }
 
     /// A view read from the picture taken at `taken`: against the one before it, how the map went with the mouse.
@@ -1545,7 +1545,7 @@ mod tests {
         }
         assert_eq!(d.lag(), Duration::from_millis(40));
         assert!(d.dragging());
-        assert_eq!(d.now(ms(2000)), ms(2000 - 40 + 15));
+        assert_eq!(d.now(ms(2000)), ms(2000));
     }
 
     /// What is over the full map is told to the watch as it changes, what was there kept until it is too old to be in
