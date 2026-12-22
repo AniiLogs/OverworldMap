@@ -25,23 +25,93 @@ const PATTERN: [u8; 16] = [8, 136, 40, 168, 200, 72, 232, 104, 56, 184, 24, 152,
 /// The see-through colour (blue, green, red): a pin's own pixel of exactly this is drawn a shade off it.
 const KEY: [u8; 3] = [255, 0, 255];
 
-/// Premultiplied RGBA (as tiny-skia draws) into the window's pixels (blue, green, red, nothing).
+/// One premultiplied RGBA pixel (as tiny-skia draws), at (x, y) of its picture, as the window's (blue, green, red).
+fn one(p: &[u8], x: usize, y: usize) -> [u8; 3] {
+    let a = p[3];
+    if a == 0 || a < PATTERN[(x % 4) + (y % 4) * 4] {
+        return KEY;
+    }
+    let plain = |c: u8| if a == 255 { c } else { ((u32::from(c) * 255 + u32::from(a) / 2) / u32::from(a)).min(255) as u8 };
+    let (r, g, b) = (plain(p[0]), plain(p[1]), plain(p[2]));
+    [if [b, g, r] == KEY { 254 } else { b }, g, r]
+}
+
+/// Premultiplied RGBA into the window's pixels (blue, green, red, nothing).
 fn keyed(rgba: &[u8], w: usize, out: &mut Vec<u8>) {
     out.clear();
     out.resize(rgba.len(), 0);
     for (i, (p, o)) in rgba.chunks_exact(4).zip(out.chunks_exact_mut(4)).enumerate() {
-        let a = p[3];
-        if a == 0 || a < PATTERN[(i % w % 4) + (i / w % 4) * 4] {
-            o[..3].copy_from_slice(&KEY);
-            continue;
-        }
-        let plain = |c: u8| if a == 255 { c } else { ((u32::from(c) * 255 + u32::from(a) / 2) / u32::from(a)).min(255) as u8 };
-        let (r, g, b) = (plain(p[0]), plain(p[1]), plain(p[2]));
-        o[..3].copy_from_slice(&[if [b, g, r] == KEY { 254 } else { b }, g, r]);
+        o[..3].copy_from_slice(&one(p, i % w, i / w));
     }
 }
 
-/// The window's pixels from premultiplied RGBA (`w` across), for `show_ready`.
+/// A window's pixels (blue, green, red, nothing; `w` x `h`), and the boxes of them (left, top, right, bottom) outside
+/// which all are see-through.
+pub struct Bits {
+    data: Vec<u8>,
+    w: usize,
+    h: usize,
+    lit: Vec<[usize; 4]>,
+}
+
+impl Bits {
+    #[cfg(test)]
+    pub fn data_for_test(&self) -> Vec<u8> {
+        self.data.clone()
+    }
+}
+
+/// Pixels no window shows any more, to be used again: 33 MB for a 4K window, which fresh from Windows cost 5 to 8 ms
+/// to touch for the first time, whatever was drawn (full_map_drawing_cost, 22 Dec 2026). Forgotten with the windows
+/// off the screen (`Keyed::park`).
+static SPARE: std::sync::Mutex<Vec<Bits>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+pub fn spare_for_test(bits: Bits) {
+    SPARE.lock().unwrap().push(bits);
+}
+
+/// A window's pixels from premultiplied RGBA (`w` x `h`) that is nothing outside these boxes (left, top, right,
+/// bottom): only they are looked at.
+pub fn ready_in(rgba: &[u8], w: usize, h: usize, boxes: &[[usize; 4]]) -> Bits {
+    let (w, h) = (w.max(1), h.max(1));
+    let spare = { let mut all = SPARE.lock().unwrap(); all.iter().position(|b| (b.w, b.h) == (w, h)).map(|i| all.swap_remove(i)) };
+    let see_through = [KEY[0], KEY[1], KEY[2], 0];
+    let mut bits = match spare {
+        // what was lit in it, see-through again
+        Some(mut b) => {
+            for [x0, y0, x1, y1] in std::mem::take(&mut b.lit) {
+                for y in y0..y1 {
+                    b.data[(y * w + x0) * 4..(y * w + x1) * 4].chunks_exact_mut(4).for_each(|p| p.copy_from_slice(&see_through));
+                }
+            }
+            b
+        }
+        None => {
+            let row: Vec<u8> = see_through.iter().copied().cycle().take(w * 4).collect();
+            let mut data = vec![0u8; w * h * 4];
+            data.chunks_exact_mut(w * 4).for_each(|r| r.copy_from_slice(&row));
+            Bits { data, w, h, lit: vec![] }
+        }
+    };
+    for b in boxes {
+        let [x0, y0, x1, y1] = [b[0].min(w), b[1].min(h), b[2].min(w), b[3].min(h)];
+        if x1 <= x0 || y1 <= y0 {
+            continue;
+        }
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let i = (y * w + x) * 4;
+                bits.data[i..i + 3].copy_from_slice(&one(&rgba[i..i + 4], x, y));
+            }
+        }
+        bits.lit.push([x0, y0, x1, y1]);
+    }
+    bits
+}
+
+/// The window's pixels from premultiplied RGBA (`w` across), all of them looked at.
+#[cfg(test)]
 pub fn ready(rgba: &[u8], w: usize) -> Vec<u8> {
     let mut out = vec![];
     keyed(rgba, w.max(1), &mut out);
@@ -59,25 +129,31 @@ impl Keyed {
         if w <= 0 || h <= 0 || rgba.len() < (w * h * 4) as usize {
             return false;
         }
-        self.show_ready(ready(&rgba[..(w * h * 4) as usize], w as usize), w, h, x, y)
+        self.show_ready(Bits { data: ready(&rgba[..(w * h * 4) as usize], w as usize), w: w as usize, h: h as usize, lit: vec![[0, 0, w as usize, h as usize]] }, x, y)
     }
 
-    /// Show pixels made `ready` (`w` x `h`) as the whole window, at screen (x, y). Making them ready is most of the
-    /// work (11 to 28 ms for a 4K window, the_cost_by_hand, 22 Dec 2026) and can be done on any thread; this is 1 to
-    /// 3 ms while the window keeps its size, and some 19 the first time it has a size.
-    pub fn show_ready(&self, bits: Vec<u8>, w: i32, h: i32, x: i32, y: i32) -> bool {
-        if w <= 0 || h <= 0 || bits.len() < (w * h * 4) as usize {
+    /// Show pixels made ready (`ready_in`) as the whole window, at screen (x, y). Making them ready is most of the
+    /// work and can be done on any thread; this is 1 to 3 ms while the window keeps its size, and some 19 the first
+    /// time it has a size (the_cost_by_hand, 22 Dec 2026).
+    pub fn show_ready(&self, bits: Bits, x: i32, y: i32) -> bool {
+        let (w, h) = (bits.w as i32, bits.h as i32);
+        if w <= 0 || h <= 0 || bits.data.len() < bits.w * bits.h * 4 {
             return false;
         }
         let (next, last) = (self.windows[1 - self.front.get()], self.windows[self.front.get()]);
         {
-            // (kept for the window to draw itself from whenever Windows asks it to)
+            // (kept for the window to draw itself from whenever Windows asks it to; what it had is spare now)
             let mut all = imp::SHOWN.lock().unwrap();
             if !all.iter().any(|a| a.0 == next) {
-                all.push((next, vec![], 0, 0));
+                all.push((next, None));
             }
             let shown = all.iter_mut().find(|a| a.0 == next).unwrap();
-            (shown.1, shown.2, shown.3) = (bits, w, h);
+            if let Some(old) = shown.1.replace(bits) {
+                let mut spare = SPARE.lock().unwrap();
+                if spare.len() < 2 {
+                    spare.push(old);
+                }
+            }
         }
         let ok = imp::show(next, w, h, x, y);
         imp::park(last);
@@ -90,9 +166,12 @@ impl Keyed {
         imp::move_to(self.windows[self.front.get()], x, y);
     }
 
-    /// Off the screen, kept for the next time.
+    /// Off the screen, kept for the next time; their pixels let go (66 MB for two 4K windows, and as much spare).
     pub fn park(&self) -> bool {
-        self.windows.iter().fold(true, |ok, w| imp::park(*w) && ok)
+        let parked = self.windows.iter().fold(true, |ok, w| imp::park(*w) && ok);
+        imp::SHOWN.lock().unwrap().iter_mut().for_each(|a| a.1 = None);
+        SPARE.lock().unwrap().clear();
+        parked
     }
 
     /// Clicks go to whatever is under the window (on), or the window takes them (off: its menu).
@@ -126,8 +205,8 @@ mod imp {
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
     pub static CLICKED: AtomicBool = AtomicBool::new(false);
-    /// Each window's pixels (blue, green, red, nothing), and how many across and down.
-    pub static SHOWN: std::sync::Mutex<Vec<(usize, Vec<u8>, i32, i32)>> = std::sync::Mutex::new(Vec::new());
+    /// Each window's pixels, while it has any.
+    pub static SHOWN: std::sync::Mutex<Vec<(usize, Option<super::Bits>)>> = std::sync::Mutex::new(Vec::new());
     /// WDA_EXCLUDEFROMCAPTURE: shown on the screen, in no copy of it.
     const OUT_OF_COPIES: u32 = 0x11;
 
@@ -145,11 +224,12 @@ mod imp {
                 let mut ps: PAINTSTRUCT = std::mem::zeroed();
                 let dc = BeginPaint(h, &mut ps);
                 let all = SHOWN.lock().unwrap();
-                if let Some((_, bits, w, h)) = all.iter().find(|a| a.0 == h as usize).filter(|a| !dc.is_null() && a.2 > 0 && a.3 > 0 && a.1.len() >= (a.2 * a.3 * 4) as usize) {
+                if let Some(bits) = all.iter().find(|a| a.0 == h as usize).and_then(|a| a.1.as_ref()).filter(|b| !dc.is_null() && b.data.len() >= b.w * b.h * 4) {
+                    let (w, h) = (bits.w as i32, bits.h as i32);
                     let mut bmi: BITMAPINFO = std::mem::zeroed();
-                    bmi.bmiHeader = BITMAPINFOHEADER { biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32, biWidth: *w, biHeight: -*h, biPlanes: 1, biBitCount: 32,
+                    bmi.bmiHeader = BITMAPINFOHEADER { biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32,
                         biCompression: 0, biSizeImage: 0, biXPelsPerMeter: 0, biYPelsPerMeter: 0, biClrUsed: 0, biClrImportant: 0 };
-                    SetDIBitsToDevice(dc, 0, 0, *w as u32, *h as u32, 0, 0, 0, *h as u32, bits.as_ptr().cast(), &bmi, DIB_RGB_COLORS);
+                    SetDIBitsToDevice(dc, 0, 0, w as u32, h as u32, 0, 0, 0, h as u32, bits.data.as_ptr().cast(), &bmi, DIB_RGB_COLORS);
                 }
                 EndPaint(h, &ps);
                 0
@@ -229,7 +309,7 @@ mod imp {
     pub fn create() -> Option<usize> {
         None
     }
-    pub static SHOWN: std::sync::Mutex<Vec<(usize, Vec<u8>, i32, i32)>> = std::sync::Mutex::new(Vec::new());
+    pub static SHOWN: std::sync::Mutex<Vec<(usize, Option<super::Bits>)>> = std::sync::Mutex::new(Vec::new());
     pub fn show(_: usize, _: i32, _: i32, _: i32, _: i32) -> bool {
         false
     }
@@ -306,6 +386,32 @@ mod tests {
             }
         }
         win.park();
+    }
+
+    /// Made ready only in the boxes told: the same there as all of it made ready, see-through outside them; and pixels
+    /// used again are see-through wherever the last drawing was lit and this one is not.
+    #[test]
+    fn only_the_boxes_told_are_made_ready() {
+        let (w, h) = (150usize, 130usize);
+        let rgba: Vec<u8> = (0..w * h).flat_map(|i| { let a = (i * 7 % 256) as u32; [(200 * a / 255) as u8, (90 * a / 255) as u8, (30 * a / 255) as u8, a as u8] }).collect();
+        let all = ready(&rgba, w);
+        let whole = ready_in(&rgba, w, h, &[[0, 0, w, h]]);
+        assert_eq!(whole.data.iter().zip(&all).enumerate().filter(|(i, (a, b))| i % 4 != 3 && a != b).count(), 0, "one box over all of it: all of it");
+        let boxes = [[10, 5, 40, 30], [100, 90, 400, 400]];
+        let inside = |x: usize, y: usize| (10..40).contains(&x) && (5..30).contains(&y) || x >= 100 && y >= 90;
+        let check = |bits: &Bits| {
+            for y in 0..h {
+                for x in 0..w {
+                    let i = (y * w + x) * 4;
+                    assert_eq!(bits.data[i..i + 3], if inside(x, y) { [all[i], all[i + 1], all[i + 2]] } else { KEY }, "at {x}, {y}");
+                }
+            }
+        };
+        check(&ready_in(&rgba, w, h, &boxes));
+        // the whole one given back, and used again for the two boxes
+        SPARE.lock().unwrap().push(whole);
+        let again = ready_in(&rgba, w, h, &boxes);
+        check(&again);
     }
 
     /// Solid pixels keep their colour, see-through ones are the see-through colour, half-seen ones are one or the
