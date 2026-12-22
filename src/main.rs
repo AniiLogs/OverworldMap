@@ -16,6 +16,7 @@ mod fullmap;
 mod mapcoord;
 #[cfg(test)]
 mod measure;
+mod mouse;
 mod part;
 mod pictures;
 mod place;

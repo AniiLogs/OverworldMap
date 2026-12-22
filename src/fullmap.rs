@@ -1156,6 +1156,16 @@ const AFTER: Duration = Duration::from_millis(25);
 /// one in the plug-in's own count, 22 Dec 2026).
 const SOON: Duration = Duration::from_millis(150);
 const SELDOM: Duration = Duration::from_secs(5);
+/// Looks in a row that may find nothing on a picture little changed from the one the view was had from, with the view
+/// and the pins kept: on a map that stood, one look in some tens found nothing (the game's own icons move, a tip comes
+/// up under the mouse), the pins were taken off at once and were back 140 to 200 ms later (the pins' trace of a map
+/// standing nine minutes, 22 Dec 2026: 45 times). After so many the map is not there.
+const KEPT: usize = 3;
+/// Whether a picture changed in these squares is little changed: in fewer than a quarter of them (a menu over the map
+/// covers more; a map dragged by one pixel changes most).
+fn little(touched: &[bool]) -> bool {
+    !touched.is_empty() && touched.iter().filter(|t| **t).count() * 4 < touched.len()
+}
 /// How long the next look waits after this many in a row found no view.
 fn wait_after(misses: usize) -> Duration {
     (SOON * 2u32.saturating_pow(misses.saturating_sub(1).min(16) as u32)).min(SELDOM)
@@ -1301,13 +1311,21 @@ impl Watch {
                 }
                 Ok(Err(why)) => {
                     let looked_at = self.sent.take();
-                    self.steady = None;
                     // (while the map is dragged with the mouse the view had is kept, to follow on from, and the pins
                     // stay with the mouse until a view is too old: one look that found nothing took them off before,
                     // again and again as the map moved)
-                    if !dragging {
-                        self.had = None;
-                        *full.lock().unwrap() = None;
+                    if !dragging && self.had.is_some() && self.misses < KEPT && looked_at.as_ref().is_some_and(|l| little(&l.2)) {
+                        // the picture is all but the one the view was had from: the view and the pins stay
+                        crate::cost::count("full map looks: nothing found, the view kept");
+                        if let Some(f) = full.lock().unwrap().as_mut() {
+                            f.taken = Instant::now();
+                        }
+                    } else {
+                        self.steady = None;
+                        if !dragging {
+                            self.had = None;
+                            *full.lock().unwrap() = None;
+                        }
                     }
                     self.misses += 1;
                     // on the game's map, soon again, then less and less often; elsewhere (another menu) seldom: a look
@@ -1385,12 +1403,18 @@ impl Watch {
             return;
         }
         self.read = Some(Instant::now());
+        let taken = Instant::now() - reader.age();
         if waiting && self.missed.as_ref().is_some_and(|l| { let c = changed(l, &m); c.iter().filter(|c| **c).count() * 4 < c.len() }) {
             crate::cost::count("full map pictures: no view, waiting");
+            // (a view kept through a look that found nothing: still of this picture)
+            if !dragging
+                && let Some(f) = full.lock().unwrap().as_mut()
+            {
+                f.taken = taken;
+            }
             return;
         }
         crate::cost::count("full map pictures");
-        let taken = Instant::now() - reader.age();
         // a picture changed nowhere but where the map's icons move shows the view it showed: no look (Steady)
         let touched = match self.steady.as_ref().map(|st| (st.view, st.asks(kid, &m, Instant::now()))) {
             Some((view, None)) => {
@@ -1405,6 +1429,7 @@ impl Watch {
         };
         crate::cost::count("full map looks");
         self.stood = None;
+        let few = little(&touched);
         self.sent = Some((kid, m.clone(), touched));
         let (near, settled, full, world, icons, free_had) = (self.had, self.settled.0, full.clone(), world.clone(), self.icons.clone(), self.free.clone());
         let (by_world, mut icons_beside, mut free_beside, menus_had) = (self.by_world, self.icons_beside.clone(), self.free_beside.clone(), self.menus.clone());
@@ -1433,8 +1458,9 @@ impl Watch {
                 // where it was: the view is kept as it was
                 Some(s) => Ok((first, Seen { view: had.filter(|n| settled && stands(*n, s.view, size)).unwrap_or(s.view), ..s })),
                 None => {
-                    // not where it was: nothing is drawn while it is looked for (but a map going with the mouse)
-                    if near.is_some() && !dragging {
+                    // not where it was: nothing is drawn while it is looked for (but a map going with the mouse, and
+                    // a picture all but the one the view was had from: see `KEPT`)
+                    if near.is_some() && !dragging && !few {
                         *full.lock().unwrap() = None;
                     }
                     find(&pic, art, had).map(|s| (first, s))
@@ -1758,6 +1784,15 @@ mod tests {
         let (icons, _) = icons.after("a", &world, &pic(), &k, zoomed, &free, false);
         let (_, free) = icons.after("a", &world, &pic(), &k, zoomed, &free, false);
         assert_eq!(*free, HashSet::from([0, 1, 2]), "drawn after three pictures that could not tell");
+    }
+
+    /// A picture changed in a few squares is little changed; one changed in a quarter of them or more, or not told
+    /// from another at all, is not.
+    #[test]
+    fn a_picture_is_little_changed_in_fewer_than_a_quarter_of_its_squares() {
+        let squares = |n: usize| (0..144).map(|i| i < n).collect::<Vec<bool>>();
+        assert!(little(&squares(0)) && little(&squares(10)) && little(&squares(35)));
+        assert!(!little(&squares(36)) && !little(&squares(144)) && !little(&[]));
     }
 
     #[test]

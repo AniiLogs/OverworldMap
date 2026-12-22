@@ -41,14 +41,32 @@ fn keyed(rgba: &[u8], w: usize, out: &mut Vec<u8>) {
     }
 }
 
+/// The window's pixels from premultiplied RGBA (`w` across), for `show_ready`.
+pub fn ready(rgba: &[u8], w: usize) -> Vec<u8> {
+    let mut out = vec![];
+    keyed(rgba, w.max(1), &mut out);
+    out
+}
+
 impl Keyed {
     pub fn new() -> Option<Keyed> {
         Some(Keyed { windows: [imp::create()?, imp::create()?], front: std::cell::Cell::new(0) })
     }
 
     /// Show premultiplied RGBA pixels (`w` x `h`) as the whole window, at screen (x, y).
+    #[cfg(test)]
     pub fn show_premultiplied(&self, rgba: &[u8], w: i32, h: i32, x: i32, y: i32) -> bool {
         if w <= 0 || h <= 0 || rgba.len() < (w * h * 4) as usize {
+            return false;
+        }
+        self.show_ready(ready(&rgba[..(w * h * 4) as usize], w as usize), w, h, x, y)
+    }
+
+    /// Show pixels made `ready` (`w` x `h`) as the whole window, at screen (x, y). Making them ready is most of the
+    /// work (11 to 28 ms for a 4K window, the_cost_by_hand, 22 Dec 2026) and can be done on any thread; this is 1 to
+    /// 3 ms while the window keeps its size, and some 19 the first time it has a size.
+    pub fn show_ready(&self, bits: Vec<u8>, w: i32, h: i32, x: i32, y: i32) -> bool {
+        if w <= 0 || h <= 0 || bits.len() < (w * h * 4) as usize {
             return false;
         }
         let (next, last) = (self.windows[1 - self.front.get()], self.windows[self.front.get()]);
@@ -59,8 +77,7 @@ impl Keyed {
                 all.push((next, vec![], 0, 0));
             }
             let shown = all.iter_mut().find(|a| a.0 == next).unwrap();
-            keyed(&rgba[..(w * h * 4) as usize], w as usize, &mut shown.1);
-            (shown.2, shown.3) = (w, h);
+            (shown.1, shown.2, shown.3) = (bits, w, h);
         }
         let ok = imp::show(next, w, h, x, y);
         imp::park(last);
@@ -256,6 +273,37 @@ mod tests {
         while std::time::Instant::now() < until {
             alogs_capture::layered::pump();
             std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        win.park();
+    }
+
+    /// By hand: how long a whole 4K window takes to be made ready and to be put on the screen (nearly all of it
+    /// see-through, a few dots; on the screen for a third of a second).
+    #[test]
+    #[ignore]
+    fn the_cost_by_hand() {
+        let (w, h) = (3840usize, 2160usize);
+        let mut rgba = vec![0u8; w * h * 4];
+        for i in (0..w * h).step_by(40_007) {
+            rgba[i * 4..i * 4 + 4].copy_from_slice(&[250, 220, 40, 255]);
+        }
+        crate::true_pixels();
+        let win = Keyed::new().expect("the window");
+        win.hide_from_capture(true);
+        for round in 0..6 {
+            let t = std::time::Instant::now();
+            let mut out = vec![];
+            keyed(&rgba, w, &mut out);
+            let made = t.elapsed();
+            let t = std::time::Instant::now();
+            assert!(win.show_premultiplied(&rgba, w as i32, h as i32, 0, 0));
+            let all = t.elapsed();
+            println!("round {round}: pixels made ready {:.1} ms; made ready and shown {:.1} ms (shown alone {:.1})", made.as_secs_f64() * 1e3, all.as_secs_f64() * 1e3, (all.saturating_sub(made)).as_secs_f64() * 1e3);
+            let until = std::time::Instant::now() + std::time::Duration::from_millis(50);
+            while std::time::Instant::now() < until {
+                alogs_capture::layered::pump();
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
         }
         win.park();
     }
