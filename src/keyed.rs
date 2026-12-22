@@ -37,6 +37,7 @@ fn one(p: &[u8], x: usize, y: usize) -> [u8; 3] {
 }
 
 /// Premultiplied RGBA into the window's pixels (blue, green, red, nothing).
+#[cfg(test)]
 fn keyed(rgba: &[u8], w: usize, out: &mut Vec<u8>) {
     out.clear();
     out.resize(rgba.len(), 0);
