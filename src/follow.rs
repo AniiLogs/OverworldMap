@@ -496,6 +496,7 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
     let mut ticks = crate::ticks::Ticks::default();
     // what the player picks up (prompt.rs): its prompts read on a thread of their own, one picture at a time
     let mut pickups = crate::prompt::Pickups::default();
+    let mut pick_up = crate::prompt::Button::default();
     let (to_read, prompts) = prompt_reader();
     let (mut prompt_asked, mut prompt_looked, mut prompts_unread) = (Instant::now(), Instant::now(), 0usize);
     // the prompts' latest picture not read yet, and when it was taken
@@ -816,7 +817,7 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
                 last_shown = Some((p, t1, world.clone()));
             }
         }
-        // a pickup: F on a prompt, the prompt gone: the nearest pin of its name
+        // a pickup: F (Y on a controller) on a prompt, the prompt gone: the nearest pin of its name
         if sh.ticks.load(Ordering::Relaxed) {
             let (here, metre) = (track.at.filter(|_| shown), world.region.metre);
             let mut picked = vec![];
@@ -829,7 +830,10 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
                 }
                 picked.extend(pickups.read(&names, taken, here, metre));
             }
-            let f_pressed = pickups.step(crate::prompt::f_down(), here, metre, t1);
+            let f_pressed = pickups.step(pick_up.down(t1), here, metre, t1);
+            if f_pressed {
+                crate::cost::count("presses of the pick-up button");
+            }
             // (F pressed: the picture from just before it is read, and one taken now)
             if f_pressed && let Some(before) = prompt_pic.take() {
                 prompts_unread += usize::from(to_read.send(asks(before, &world, here, ui)).is_ok());

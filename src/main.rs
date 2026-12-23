@@ -159,7 +159,7 @@ fn main() {
                 let taken = if map == world.region.id { prompt::picked(world, &p.names, p.at, p.went, |i| route.is_marked(world, i)) } else { vec![] };
                 // (what the prompt said is in the log only when it is a pin's name: it may be a player's else)
                 if taken.is_empty() {
-                    crate::proof::line(&format!("F on a prompt, gone since ({:.0} m on): no pin beside the player to mark", p.went));
+                    crate::proof::line(&format!("F or Y on a prompt, gone since ({:.0} m on): no pin beside the player to mark", p.went));
                 }
                 for i in taken {
                     route.mark(world, i, true);

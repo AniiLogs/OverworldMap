@@ -1,5 +1,5 @@
 //! What the player picks up: the game's prompt right of the player ("[F] Threadstar Plant", "[F] Dig") names what they
-//! stand at. F pressed on it, and the prompt gone within a few seconds, is the pickup: the one pin of that name nearest
+//! stand at. F (Y on a controller) pressed on it, and the prompt gone within a few seconds, is the pickup: the one pin of that name nearest
 //! to where they pressed it is marked, and nothing else. Seen on 20 Dec 2026 at 4K: the prompt's box from
 //! x 1178 to 1480 and y 543 to 588 (1080p pixels), the key's glyph left of it; more prompts stack above and below.
 
@@ -181,8 +181,58 @@ impl Pickups {
     }
 }
 
+/// The game's pick-up button, held down now: F, or Y on a controller (one the game sees as an Xbox pad). In the game's
+/// own files both are fixed to "Interact" (the test `the_pick_up_button`).
+pub struct Button {
+    /// Which of the four pads are there, and the next one asked after: asking for one that isn't takes Windows long.
+    pads: [bool; 4],
+    next: usize,
+    asked: Option<Instant>,
+}
+
+impl Default for Button {
+    fn default() -> Button {
+        Button { pads: [false; 4], next: 0, asked: None }
+    }
+}
+
+impl Button {
+    pub fn down(&mut self, now: Instant) -> bool {
+        // (one missing pad a second: a controller plugged in is found within four)
+        let new = self.asked.is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(1)).then(|| {
+            self.asked = Some(now);
+            self.next = (self.next + 1) % 4;
+            self.next
+        });
+        let mut y = false;
+        for (i, there) in self.pads.iter_mut().enumerate() {
+            if *there || new == Some(i) {
+                let pad = pad(i as u32);
+                *there = pad.is_some();
+                y |= pad.is_some_and(|buttons| buttons & 0x8000 != 0);
+            }
+        }
+        y || f_down()
+    }
+}
+
+/// The buttons held on a controller (XInput's bits), None where there is none.
+fn pad(i: u32) -> Option<u16> {
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::UI::Input::XboxController::{XINPUT_STATE, XInputGetState};
+        let mut s: XINPUT_STATE = std::mem::zeroed();
+        return (XInputGetState(i, &mut s) == 0).then_some(s.Gamepad.wButtons);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = i;
+        None
+    }
+}
+
 /// F is held down now (the game's own key for picking up).
-pub fn f_down() -> bool {
+fn f_down() -> bool {
     #[cfg(windows)]
     unsafe {
         return windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(0x46) < 0;
@@ -339,6 +389,47 @@ mod tests {
 
     fn said(names: &[&str]) -> Vec<String> {
         names.iter().map(|n| n.to_string()).collect()
+    }
+
+    /// By hand: what the installed game's own input settings bind to picking up, and what else is on that button.
+    #[test]
+    #[ignore]
+    fn the_pick_up_button() {
+        let pm = alogs_gamedata::gamedata::find_game_data(Some(&crate::follow::player_log())).unwrap();
+        let dir = crate::scenes::Bundles::game_data(&pm).unwrap().join(r"StreamingAssets\cvs\res\uab\win\DefaultPackage");
+        let files: Vec<_> = std::fs::read_dir(dir).unwrap().flatten().map(|e| e.path()).filter(|p| p.to_string_lossy().contains("mres_prefab_input_exinputactions")).collect();
+        let env = alogs_unity::Env::load(&files).unwrap();
+        for o in env.objects().filter(|&o| env.class_id(o) == alogs_unity::CLASS_MONOBEHAVIOUR) {
+            let Ok(v) = env.read(o) else { continue };
+            for map in v.get("m_ActionMaps").as_list() {
+                for b in map.get("m_Bindings").as_list() {
+                    let (path, action) = (b.get("m_Path").as_str().unwrap_or(""), b.get("m_Action").as_str().unwrap_or(""));
+                    if action.contains("Interact") || path.ends_with("buttonNorth") {
+                        println!("{:?} / {:?}: {action} = {path} ({})", env.peek_name(o), map.get("m_Name").as_str(), b.get("m_Interactions").as_str().unwrap_or(""));
+                    }
+                }
+            }
+        }
+    }
+
+    /// By hand: the controllers there are, their buttons now, and what a look at them takes.
+    #[test]
+    #[ignore]
+    fn the_controllers() {
+        println!("{:?}", (0..4).map(pad).collect::<Vec<_>>());
+        let (mut b, t0) = (Button::default(), Instant::now());
+        for s in 0..4 {
+            b.down(t0 + Duration::from_secs(s));
+        }
+        println!("found {:?}", b.pads);
+        let t = Instant::now();
+        for _ in 0..1000 {
+            b.down(t0 + Duration::from_secs(3));
+        }
+        println!("a look {:.4} ms", t.elapsed().as_secs_f64());
+        let t = Instant::now();
+        b.down(t0 + Duration::from_secs(9));
+        println!("a look that asks for a missing one {:.3} ms", t.elapsed().as_secs_f64() * 1e3);
     }
 
     /// F on a Threadstar Plant, the prompt gone: picked up. F, and the prompt still there after five seconds: not.
