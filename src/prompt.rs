@@ -16,6 +16,8 @@ const STAYED: f64 = 20.0;
 /// What is found once (a chest: it stays collected, and goes to the checklist) counts only for a player who stayed
 /// this near (metres); a plant comes back by itself.
 pub const STOOD: f64 = 3.0;
+/// Two presses this near to each other (metres) with one prompt gone since are one pickup, pressed twice.
+const SAME: f64 = 1.0;
 /// The pin picked up lies within this many metres of the player.
 pub const REACH: f64 = 6.0;
 
@@ -92,6 +94,8 @@ struct Pressed {
     names: Vec<String>,
     at: P2,
     when: Instant,
+    /// When the picture was taken that its names were read in.
+    seen: Instant,
 }
 
 /// Something picked up: the prompts gone since F was pressed (the likeliest first), where the player stood then, and
@@ -113,6 +117,8 @@ pub struct Pickups {
     asked: Vec<Pressed>,
     /// Pickups under way: several at once, for a player who takes one plant after another.
     pressed: Vec<Pressed>,
+    /// The last pickup: what and where, and when the picture was taken that its prompt was gone from.
+    last: Option<(Picked, Instant)>,
     down: bool,
 }
 
@@ -124,7 +130,7 @@ impl Pickups {
     pub fn read(&mut self, names: &[String], taken: Instant, at: Option<P2>, metre: f64) -> Vec<Picked> {
         // for a press: the newest picture that shows any prompt, up to the press itself
         for a in self.asked.iter_mut().filter(|a| taken <= a.when && a.when.duration_since(taken) < FRESH && !names.is_empty()) {
-            a.names = names.to_vec();
+            (a.names, a.seen) = (names.to_vec(), taken);
         }
         // the one taken at the press is the last of them
         for a in self.asked.extract_if(.., |a| taken >= a.when) {
@@ -132,7 +138,8 @@ impl Pickups {
                 self.pressed.push(a);
             }
         }
-        let mut picked = vec![];
+        let mut picked: Vec<Picked> = vec![];
+        let last = self.last.clone();
         self.pressed.retain(|p| {
             if taken <= p.when {
                 return true;
@@ -143,9 +150,20 @@ impl Pickups {
             if gone.is_empty() {
                 return true;
             }
+            // (pressed again while its prompt still stood: no more pickups there than prompts gone, or one
+            // coral would mark its neighbour too)
+            let lost = many(&p.names, &gone[0]) - many(names, &gone[0]);
+            let same = |q: &Picked| (q.at.0 - p.at.0).hypot(q.at.1 - p.at.1) <= SAME * metre && many(&q.names, &gone[0]) > 0;
+            // (or pressed again just after it went, its names from a picture of before)
+            if picked.iter().filter(|q| same(q)).count() >= lost || last.as_ref().is_some_and(|(q, went)| p.seen < *went && same(q)) {
+                return false;
+            }
             picked.push(Picked { names: gone, at: p.at, went: at.map_or(0.0, |a| (a.0 - p.at.0).hypot(a.1 - p.at.1) / metre) });
             false
         });
+        if let Some(p) = picked.last() {
+            self.last = Some((p.clone(), taken));
+        }
         picked
     }
 
@@ -176,7 +194,7 @@ impl Pickups {
         // (pressed again at once, impatiently: the same pickup)
         let again = self.asked.iter().chain(&self.pressed).any(|p| now.saturating_duration_since(p.when) < Duration::from_millis(350));
         let Some(at) = at.filter(|_| pressed && !again) else { return false };
-        self.asked.push(Pressed { names: vec![], at, when: now });
+        self.asked.push(Pressed { names: vec![], at, when: now, seen: now });
         true
     }
 }
@@ -484,6 +502,39 @@ mod tests {
         p.read(&said(&["Greenleaf Algae"]), ms(5000), Some((0.0, 0.0)), M);
         p.step(false, Some((40.0, 0.0)), M, ms(8000));
         assert!(p.read(&[], ms(8000), Some((40.0, 0.0)), M).is_empty());
+    }
+
+    /// Pressed twice before the prompt goes: one thing picked up. Two prompts gone by two presses: two.
+    #[test]
+    fn a_button_pressed_twice_is_one_pickup() {
+        let t0 = Instant::now() + Duration::from_secs(1);
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        let here = Some((0.0, 0.0));
+        for (there, picks) in [(vec!["Coral Branch"], 1), (vec!["Coral Branch", "Coral Branch"], 2)] {
+            let mut p = Pickups::default();
+            for (n, at) in [(0, here), (500, Some((0.4, 0.0)))] {
+                assert!(p.step(true, at, M, ms(n)));
+                assert!(p.read(&said(&there), ms(n), at, M).is_empty());
+                p.step(false, at, M, ms(n + 80));
+            }
+            assert_eq!(p.read(&[], ms(700), here, M).len(), picks);
+            assert!(!p.open(), "both presses are settled");
+        }
+        // and pressed again just after it went, a picture of before still fresh; then another coral there
+        let mut p = Pickups::default();
+        p.step(true, here, M, t0);
+        p.read(&said(&["Coral Branch"]), t0, here, M);
+        p.step(false, here, M, ms(80));
+        assert!(p.read(&said(&["Coral Branch"]), ms(300), here, M).is_empty());
+        assert!(p.step(true, here, M, ms(450)));
+        assert_eq!(p.read(&[], ms(420), here, M).len(), 1);
+        p.asked[0].names = said(&["Coral Branch"]);
+        p.asked[0].seen = ms(300);
+        assert!(p.read(&[], ms(450), here, M).is_empty() && p.read(&[], ms(570), here, M).is_empty());
+        p.step(false, here, M, ms(600));
+        assert!(!p.open() && p.step(true, here, M, ms(2000)));
+        p.read(&said(&["Coral Branch"]), ms(2000), here, M);
+        assert_eq!(p.read(&[], ms(2300), here, M).len(), 1, "another is another");
     }
 
     /// Two corals side by side, taken one after the other, the second before the first is seen gone; and one of the two
