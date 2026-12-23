@@ -6,173 +6,204 @@
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
-  <div class="tabs" role="tablist">
+  <header class="top">
+    <div class="tabs" role="tablist">
     <button type="button" role="tab" data-tab="map" aria-selected="true">Map</button>
+    <button type="button" role="tab" data-tab="pins" aria-selected="false">Pins</button>
     <button type="button" role="tab" data-tab="collecting" aria-selected="false">Collection</button>
-    <button type="button" role="tab" data-tab="settings" aria-selected="false">Settings</button>
-  </div>
-  <section data-panel="map">
-  <div class="card">
-    <p class="state"><span class="dot" id="dot"></span><span id="state">Waiting for aLogs…</span></p>
-    <p class="note" id="more"></p>
-    <label class="check"><input type="checkbox" id="show"> Show the map over the game</label>
-  </div>
-  <div class="card">
-    <h2>Status</h2>
-    <dl>
-      <dt>World</dt><dd id="region">–</dd>
-      <dt>Your coordinates</dt><dd id="at">–</dd>
-      <dt>Map frame rate</dt><dd id="fps">–</dd>
-      <dt>Position updates</dt><dd id="places">–</dd>
-      <dt>Position match</dt><dd id="score">–</dd>
-    </dl>
-  </div>
-  <div class="card" id="news" hidden>
-    <h2>New in the game</h2>
-    <div id="updates"></div>
-    <p class="note">Found by comparing the game's files on this PC before and after an update. What the game's servers add by themselves doesn't show up here.</p>
-  </div>
-  <div class="card">
-    <h2>About</h2>
-    <p>Idyll Helper shows a live map over the game that follows you around Breezy Plains, Whisperwake Isles and Astra. It has the same pins as the interactive map on aniilogs.app.</p>
-    <p class="note">Pins show where something can appear. They can't tell you whether it's there right now.</p>
-    <h3>How it works</h3>
-    <p class="note">Idyll Helper finds your position from the game's minimap and full map, using the picture aLogs already takes of the game. It reads the game's log to know which world you're in, and the game's installed files to plan routes. It never reads the game's memory or presses keys for you.</p>
-    <h3>Your data</h3>
-    <p class="note">Maps and pins are downloaded from aniilogs.app the first time you use Idyll Helper, then kept on this PC. If checklist sync is on, aLogs sends the pins you mark as collected to your own AniiLogs account. Nothing else about you is sent.</p>
-  </div>
-  </section>
-  <section data-panel="collecting" hidden>
-  <div class="card">
-    <h2>Your route</h2>
-    <p>Want every chest, or a certain plant? Add it to your route, and a line on the map leads you to the nearest one, then on to the next as you collect them.</p>
-    <p class="note">This is optional. The map, its pins and marking things as collected all work without it.</p>
-    <h3>1. Add to your route</h3>
-    <p class="note">Check something to have the route lead you to every one of them. Its pins show on the map too, even if you've turned them off in Settings. Checking it doesn't mark it as collected. The number is how many there are in the world you're in, and how many you have left.</p>
-    <input type="text" id="find" placeholder="Search: chest, amber, egg…" aria-label="Search what to add to your route">
-    <div id="kinds"></div>
-    <h3>2. Follow it</h3>
-    <label class="check"><input type="checkbox" id="collecting"> Guide me along my route <span class="note">(turns on when you add something)</span></label>
-    <label class="check"><input type="checkbox" data-key="way"> Draw the route on the map</label>
-    <label class="check"><input type="checkbox" data-key="walk"> Route around cliffs and water <span class="note">(when off, the route is a straight line)</span></label>
-    <p id="route" class="state"></p>
-    <p class="note" id="keys"></p>
-    <p class="buttons">
-      <button type="button" class="primary" data-do="collected">Mark as collected</button>
-      <button type="button" data-do="skip">Skip for now</button>
-      <button type="button" data-do="undo">Undo</button>
-      <button type="button" id="over">Start over</button>
-    </p>
-    <p class="note">Start over brings back everything on your route that respawns, such as plants, without waiting for it. Things you can only collect once stay collected.</p>
-    <p class="note">Plants and other items that respawn return to your route when they're due back. Routes prefer easy walking, and only swim or climb when that's much shorter. They don't account for caves, doors or paths under bridges.</p>
-  </div>
-  <div class="card">
-    <h2>Marking things as collected</h2>
-    <p class="note" id="marking"></p>
-    <label class="check"><input type="checkbox" data-key="ticks"> Automatically mark what you've already collected <span class="note">(uses the green check marks on the game's minimap)</span></label>
-    <label class="check"><input type="checkbox" data-key="menu"> Right-click a pin to mark it as collected or completed <span class="note">(with a mouse: hold Alt to show the cursor)</span></label>
-    <label class="check"><input type="checkbox" id="sync"> Sync with my checklist on aniilogs.app</label>
-    <p class="note" id="synced"></p>
-    <h3>Reset your checklist</h3>
-    <p class="note">Marks everything as not collected and not completed, in every world.</p>
-    <p class="buttons"><button type="button" id="wipe">Reset checklist…</button></p>
-    <div id="wiping" hidden>
-      <p><strong>This clears your whole checklist.</strong> <span id="wipes"></span></p>
-      <label>Type RESET to confirm <input type="text" id="typed" autocomplete="off" spellcheck="false"></label>
-      <p class="buttons"><button type="button" class="danger" id="wipe-now" disabled>RESET</button><button type="button" id="wipe-no">Cancel</button></p>
+    <button type="button" role="tab" data-tab="shortcuts" aria-selected="false">Shortcuts</button>
+    <button type="button" role="tab" data-tab="more" aria-selected="false">More</button>
     </div>
-    <p class="note" id="wiped" role="status"></p>
-  </div>
-  </section>
-  <section data-panel="settings" hidden>
+    <p class="now"><span class="dot" id="dot"></span><span id="state">Waiting for aLogs…</span></p>
+    <span class="note" id="said" role="status"></span>
+  </header>
+  <p class="note" id="more"></p>
+
+  <section data-panel="map" class="cols">
   <div class="card">
-    <h2>Map</h2>
+    <h2>The small map</h2>
+    <label class="check"><input type="checkbox" id="show"> <strong>Show the map over the game</strong></label>
     <div class="row"><span>Shape</span><span class="pick" id="shape"><button type="button" data-shape="square">Square</button><button type="button" data-shape="circle">Round</button></span></div>
     <label class="row">Size <input type="range" id="size" min="120" max="640" step="10"><output></output></label>
     <label class="row">Zoom <input type="range" id="zoom" min="0.3" max="4" step="0.05"><output></output></label>
     <label class="row">Opacity <input type="range" data-key="opacity" min="0.2" max="1" step="0.05" data-percent><output></output></label>
     <hr>
-    <label class="check"><input type="checkbox" data-key="turn"> Rotate the map with the camera <span class="note">(when off, north is always up)</span></label>
-    <label class="check"><input type="checkbox" data-key="cone"> Show which way the camera is facing</label>
-    <label class="check"><input type="checkbox" data-key="locked"> Lock the map <span class="note">(prevents moving, zooming or resizing it in the game)</span></label>
-    <hr>
-    <p class="buttons"><button type="button" class="primary" id="move">Move the map</button></p>
-    <p class="note" id="moving">Click the button, then drag the map where you want it. Scroll over it to zoom, or hold Shift and scroll to resize it. You can also do this in the game whenever the cursor is showing (hold Alt).</p>
+    <label class="check"><input type="checkbox" data-key="turn"> Turn the map with the camera <span class="note">(off: north is up)</span></label>
+    <label class="check"><input type="checkbox" data-key="cone"> Show where the camera is facing</label>
+    <label class="check"><input type="checkbox" data-key="locked"> Lock it in place <span class="note">(no moving or zooming by accident)</span></label>
   </div>
   <div class="card">
-    <h2>Pins</h2>
-    <h3>Pins on the map</h3>
-    <p class="note">Choose which types of pins to show.</p>
-    <div class="grid">
-      <label class="check"><input type="checkbox" data-key="travel"> Travel</label>
-      <label class="check"><input type="checkbox" data-key="lumin"> Lumin</label>
-      <label class="check"><input type="checkbox" data-key="eggs"> Eggs</label>
-      <label class="check"><input type="checkbox" data-key="explore"> Explore</label>
-      <label class="check"><input type="checkbox" data-key="items"> Items</label>
-      <label class="check"><input type="checkbox" data-key="aniimo"> Aniimo</label>
-      <label class="check"><input type="checkbox" data-key="alphas"> Alpha and Omega</label>
-    </div>
-    <h3>Keep showing collected pins</h3>
-    <p class="note">Choose what happens to a pin after you collect or complete it. On: it stays on the map with a check mark. Off: it disappears from the map.</p>
-    <div class="grid">
-      <label class="check"><input type="checkbox" data-key="keep_travel"> Travel</label>
-      <label class="check"><input type="checkbox" data-key="keep_lumin"> Lumin</label>
-      <label class="check"><input type="checkbox" data-key="keep_alphas"> Alpha and Omega</label>
-      <label class="check"><input type="checkbox" data-key="keep_eggs"> Eggs</label>
-      <label class="check"><input type="checkbox" data-key="keep_explore"> Explore</label>
-      <label class="check"><input type="checkbox" data-key="keep_items"> Items</label>
-    </div>
-    <h3>Pin size</h3>
+    <h2>Move it</h2>
+    <p class="buttons"><button type="button" class="primary" id="move">Move the map</button></p>
+    <dl class="how">
+      <dt>Drag</dt><dd>Move it</dd>
+      <dt>Scroll</dt><dd>Zoom</dd>
+      <dt>Shift + scroll</dt><dd>Resize it</dd>
+    </dl>
+    <p class="note" id="moving">In the game, hold Alt to show the cursor and do the same.</p>
+    <h2 class="next">The game's full map</h2>
+    <label class="check"><input type="checkbox" data-key="full_map"> Show pins on it too <span class="note">(M)</span></label>
+  </div>
+  <div class="card">
+    <h2>Right now</h2>
+    <dl>
+      <dt>World</dt><dd id="region">–</dd>
+      <dt>You are at</dt><dd id="at">–</dd>
+      <dt>Position match</dt><dd id="score">–</dd>
+      <dt>Position updates</dt><dd id="places">–</dd>
+      <dt>Map frame rate</dt><dd id="fps">–</dd>
+    </dl>
+  </div>
+  <div class="card" id="news" hidden>
+    <h2>New in the game</h2>
+    <div id="updates"></div>
+    <p class="note">Found by comparing the game's files on this PC before and after an update.</p>
+  </div>
+  </section>
+
+  <section data-panel="pins" class="cols" hidden>
+  <div class="card">
+    <h2>Which pins to show</h2>
+    <table class="kinds">
+      <thead><tr><th></th><th scope="col">Show</th><th scope="col">Keep when collected</th></tr></thead>
+      <tbody>
+        <tr><th scope="row">Travel<span class="note">Teleporters, shops</span></th>
+          <td><input type="checkbox" data-key="travel" aria-label="Show Travel"></td>
+          <td><input type="checkbox" data-key="keep_travel" aria-label="Keep collected Travel"></td></tr>
+        <tr><th scope="row">Lumin<span class="note">Ambers, markings</span></th>
+          <td><input type="checkbox" data-key="lumin" aria-label="Show Lumin"></td>
+          <td><input type="checkbox" data-key="keep_lumin" aria-label="Keep collected Lumin"></td></tr>
+        <tr><th scope="row">Eggs<span class="note">Egg spots</span></th>
+          <td><input type="checkbox" data-key="eggs" aria-label="Show Eggs"></td>
+          <td><input type="checkbox" data-key="keep_eggs" aria-label="Keep collected Eggs"></td></tr>
+        <tr><th scope="row">Alpha and Omega<span class="note">Strong Aniimo</span></th>
+          <td><input type="checkbox" data-key="alphas" aria-label="Show Alpha and Omega"></td>
+          <td><input type="checkbox" data-key="keep_alphas" aria-label="Keep collected Alpha and Omega"></td></tr>
+        <tr><th scope="row">Explore<span class="note">Activities, journal</span></th>
+          <td><input type="checkbox" data-key="explore" aria-label="Show Explore"></td>
+          <td><input type="checkbox" data-key="keep_explore" aria-label="Keep collected Explore"></td></tr>
+        <tr><th scope="row">Items<span class="note">Chests, plants, ore</span></th>
+          <td><input type="checkbox" data-key="items" aria-label="Show Items"></td>
+          <td><input type="checkbox" data-key="keep_items" aria-label="Keep collected Items"></td></tr>
+        <tr><th scope="row">Aniimo<span class="note">Where they live</span></th>
+          <td><input type="checkbox" data-key="aniimo" aria-label="Show Aniimo"></td>
+          <td><span class="note">–</span></td></tr>
+      </tbody>
+    </table>
+    <p class="note">Kept pins get a check mark. The others disappear once collected. A pin shows where something can be, not whether it's there right now.</p>
+  </div>
+  <div class="card">
+    <h2>Pin size</h2>
     <label class="row">Size <input type="range" data-key="pin_size" min="10" max="48" step="1"><output></output></label>
     <div id="sizes" hidden>
       <figure><canvas id="ingame"></canvas><figcaption class="note">The game's minimap</figcaption></figure>
       <figure><canvas id="preview"></canvas><figcaption class="note">Your pins</figcaption></figure>
     </div>
     <p class="note" id="previewed"></p>
-    <h3>On the full map</h3>
-    <label class="check"><input type="checkbox" data-key="full_map"> Show pins on the game's full map too <span class="note">(M)</span></label>
+  </div>
+  </section>
+
+  <section data-panel="collecting" class="cols" hidden>
+  <div class="card">
+    <h2>1. Pick what you want</h2>
+    <p class="note">A line on the map leads you to the nearest one, then to the next. Optional: the map works without it.</p>
+    <div class="find">
+      <input type="text" id="find" placeholder="Search: chest, amber, egg…" aria-label="Search what to add to your route">
+      <button type="button" id="none" hidden>Clear all</button>
+    </div>
+    <div id="kinds"></div>
   </div>
   <div class="card">
-    <h2>Shortcuts</h2>
-    <p class="note">Set each one for the keyboard, a controller or both. They work in the game while the map is following you.</p>
-    <h3>Mark as collected or completed</h3>
-    <p class="note">Marks what you're at. If nothing is close by, it marks the item your route is leading to.</p>
+    <h2>2. Follow the route</h2>
+    <p id="route" class="state"></p>
+    <p class="note" id="keys"></p>
+    <p class="buttons">
+      <button type="button" class="primary" data-do="collected">Mark as collected</button>
+      <button type="button" data-do="skip">Skip for now</button>
+      <button type="button" data-do="undo">Undo</button>
+    </p>
+    <hr>
+    <label class="check"><input type="checkbox" id="collecting"> Guide me along my route</label>
+    <label class="check"><input type="checkbox" data-key="way"> Draw the route on the map</label>
+    <label class="check"><input type="checkbox" data-key="walk"> Go around cliffs and water <span class="note">(off: straight line)</span></label>
+    <p class="note">Plants and other things that grow back return to your route when they're due.</p>
+    <p class="buttons"><button type="button" id="over">Start over</button> <span class="note">Brings those back now, without the wait.</span></p>
+  </div>
+  <div class="card">
+    <h2>Your progress<span id="where"></span></h2>
+    <div id="progress"></div>
+    <h2 class="next">Marking as collected</h2>
+    <p class="note" id="marking"></p>
+    <label class="check"><input type="checkbox" data-key="ticks"> Read the game's green check marks <span class="note">(marks what you already have)</span></label>
+    <label class="check"><input type="checkbox" data-key="menu"> Right-click a pin to mark it <span class="note">(hold Alt for the cursor)</span></label>
+    <label class="check"><input type="checkbox" id="sync"> Sync with my checklist on aniilogs.app</label>
+    <p class="note" id="synced"></p>
+    <p class="buttons"><button type="button" id="wipe">Reset checklist…</button></p>
+    <div id="wiping" hidden>
+      <p><strong>This clears your whole checklist, in every world.</strong> <span id="wipes"></span></p>
+      <label>Type RESET to confirm <input type="text" id="typed" autocomplete="off" spellcheck="false"></label>
+      <p class="buttons"><button type="button" class="danger" id="wipe-now" disabled>RESET</button><button type="button" id="wipe-no">Cancel</button></p>
+    </div>
+    <p class="note" id="wiped" role="status"></p>
+  </div>
+  </section>
+
+  <section data-panel="shortcuts" class="cols" hidden>
+  <div class="card">
+    <h2>Mark as collected</h2>
+    <p class="note">Marks what you're standing at, or else where your route leads.</p>
     <div class="hotkey">
       <span></span><span class="note">Hold</span><span></span><span class="note">Press</span>
       <span>Keyboard</span><select data-key="key_hold" data-number data-with="key_done" aria-label="Mark, keyboard: key to hold"><option value="0">Nothing</option><option value="16">Shift</option><option value="17">Ctrl</option><option value="18">Alt</option></select><span>+</span><button type="button" class="key" data-key="key_done" aria-label="Mark, keyboard: key to press"></button>
       <span>Controller</span><select data-key="pad_hold" data-number data-pad="pad_press" aria-label="Mark, controller: button to hold"><option value="0">Nothing</option><option value="256">LB</option><option value="512">RB</option><option value="65536">LT</option><option value="131072">RT</option><option value="64">LS (press)</option><option value="128">RS (press)</option><option value="1024">Xbox</option><option value="32">View</option><option value="16">Menu</option><option value="4096">A</option><option value="8192">B</option><option value="16384">X</option><option value="32768">Y</option><option value="1">D-pad up</option><option value="2">D-pad down</option><option value="4">D-pad left</option><option value="8">D-pad right</option></select><span>+</span><select data-key="pad_press" data-number data-pad="pad_hold" aria-label="Mark, controller: button to press"><option value="0">Off</option><option value="256">LB</option><option value="512">RB</option><option value="65536">LT</option><option value="131072">RT</option><option value="64">LS (press)</option><option value="128">RS (press)</option><option value="1024">Xbox</option><option value="32">View</option><option value="16">Menu</option><option value="4096">A</option><option value="8192">B</option><option value="16384">X</option><option value="32768">Y</option><option value="1">D-pad up</option><option value="2">D-pad down</option><option value="4">D-pad left</option><option value="8">D-pad right</option></select>
     </div>
     <p class="note clash" data-clash="key_done pad_press" role="status"></p>
-    <label class="check"><input type="checkbox" data-key="hint"> Show this shortcut under the map when you're at something you can mark</label>
-    <h3>Skip for now</h3>
-    <p class="note">When you follow a route, guides you to the next item instead. The skipped one returns to your route within 10 minutes.</p>
+    <label class="check"><input type="checkbox" data-key="hint"> Show this shortcut under the map when it can be used</label>
+  </div>
+  <div class="card">
+    <h2>Skip for now</h2>
+    <p class="note">Leads you to the next thing on your route. The skipped one comes back within 10 minutes.</p>
     <div class="hotkey">
       <span></span><span class="note">Hold</span><span></span><span class="note">Press</span>
       <span>Keyboard</span><select data-key="key_skip_hold" data-number data-with="key_skip" aria-label="Skip, keyboard: key to hold"><option value="0">Nothing</option><option value="16">Shift</option><option value="17">Ctrl</option><option value="18">Alt</option></select><span>+</span><button type="button" class="key" data-key="key_skip" aria-label="Skip, keyboard: key to press"></button>
       <span>Controller</span><select data-key="pad_skip_hold" data-number data-pad="pad_skip" aria-label="Skip, controller: button to hold"><option value="0">Nothing</option><option value="256">LB</option><option value="512">RB</option><option value="65536">LT</option><option value="131072">RT</option><option value="64">LS (press)</option><option value="128">RS (press)</option><option value="1024">Xbox</option><option value="32">View</option><option value="16">Menu</option><option value="4096">A</option><option value="8192">B</option><option value="16384">X</option><option value="32768">Y</option><option value="1">D-pad up</option><option value="2">D-pad down</option><option value="4">D-pad left</option><option value="8">D-pad right</option></select><span>+</span><select data-key="pad_skip" data-number data-pad="pad_skip_hold" aria-label="Skip, controller: button to press"><option value="0">Off</option><option value="256">LB</option><option value="512">RB</option><option value="65536">LT</option><option value="131072">RT</option><option value="64">LS (press)</option><option value="128">RS (press)</option><option value="1024">Xbox</option><option value="32">View</option><option value="16">Menu</option><option value="4096">A</option><option value="8192">B</option><option value="16384">X</option><option value="32768">Y</option><option value="1">D-pad up</option><option value="2">D-pad down</option><option value="4">D-pad left</option><option value="8">D-pad right</option></select>
     </div>
     <p class="note clash" data-clash="key_skip pad_skip" role="status"></p>
-    <h3>Button icons</h3>
-    <label class="row">Controller <select data-key="pad_icons"><option value="auto">Automatic</option><option value="xbox">Xbox</option><option value="ps5">PlayStation 5</option><option value="ps4">PlayStation 4</option><option value="switch">Nintendo Switch</option></select></label>
-    <p class="note" id="padfound"></p>
-    <hr>
-    <p class="note">To change a key, click it and press a new one. Press Esc to remove it.</p>
-    <p class="note">Keys and buttons the game already uses can't be chosen. If you've changed the game's controls, check that they don't use your shortcut. <span data-button="256">LB</span> + <span data-button="1024">Xbox</span> can't be used: it opens Steam's menu.</p>
   </div>
   <div class="card">
-    <h2>Download and prepare maps</h2>
-    <p class="note">Gets every area's map and caves ready now, so nothing has to load the first time you go there. It's optional: Idyll Helper also does this by itself, one area at a time. Use it after a game update, or if a map looks wrong.</p>
+    <h2>Good to know</h2>
+    <ul class="note">
+      <li>Click a key, then press the new one. Esc removes it.</li>
+      <li>What the game already uses can't be chosen. If you changed the game's controls, check for clashes yourself.</li>
+      <li><span data-button="256">LB</span> + <span data-button="1024">Xbox</span> opens Steam's menu, so it can't be used.</li>
+    </ul>
+    <label class="row">Button icons <select data-key="pad_icons"><option value="auto">Automatic</option><option value="xbox">Xbox</option><option value="ps5">PlayStation 5</option><option value="ps4">PlayStation 4</option><option value="switch">Nintendo Switch</option></select></label>
+    <p class="note" id="padfound"></p>
+  </div>
+  </section>
+
+  <section data-panel="more" class="cols" hidden>
+  <div class="card">
+    <h2>Get every map ready</h2>
+    <p>Prepares all maps and caves now, so none has to load on your first visit.</p>
     <p class="buttons"><button type="button" id="build">Build Maps</button></p>
     <p class="note" id="built" role="status"></p>
-    <p class="note">This uses most of your PC's power until it's done, so the game may stutter for a moment. Your settings and checklist aren't changed.</p>
+    <p class="note">Optional: it also happens by itself, one area at a time. The game may stutter while this runs. Your settings and checklist stay as they are.</p>
   </div>
   <div class="card">
     <h2>Performance and recording</h2>
-    <label class="row">Frame rate <select data-key="fps" data-number><option value="60">60 FPS (smoother)</option><option value="30">30 FPS (uses less power)</option></select></label>
+    <label class="row">Frame rate <select data-key="fps" data-number><option value="60">60 FPS (smoother)</option><option value="30">30 FPS (less power)</option></select></label>
     <label class="check"><input type="checkbox" data-key="recordable"> Show the map in screenshots and recordings</label>
-    <p class="note">On some PCs, mostly with Windows 10, the map won't appear in them even when this is on.</p>
+    <p class="note">On some PCs, mostly with Windows 10, it stays out of them either way.</p>
+    <hr>
+    <p class="buttons"><button type="button" id="reset">Restore default settings</button></p>
   </div>
-  <p class="foot"><button type="button" id="reset">Restore default settings</button> <span class="note" id="said"></span></p>
+  <div class="card">
+    <h2>About</h2>
+    <p>The same pins as the interactive map on aniilogs.app, live over your game in Breezy Plains, Whisperwake Isles and Astra.</p>
+    <details><summary>How it works</summary><p class="note">It finds you from the game's minimap and full map, in the picture aLogs already takes. It reads the game's log to know which world you're in, and the game's installed files to plan routes. It never reads the game's memory or presses keys for you.</p></details>
+    <details><summary>Your data</summary><p class="note">Maps and pins are downloaded from aniilogs.app once, then kept on this PC. If checklist sync is on, aLogs sends the pins you mark to your own AniiLogs account. Nothing else about you is sent.</p></details>
+  </div>
   </section>
   <script src="alogs.js"></script>
   <script src="buttons.js"></script>
@@ -196,6 +227,7 @@
     let chosen = new Set(), kinds = [], saving = 0, drawnAs = "";
     function list() {
       const find = $("find").value.trim().toLowerCase();
+      $("none").hidden = !chosen.size;
       const all = [...kinds];
       // chosen ones this world doesn't have stay listed, so they can be taken off
       for (const id of chosen) if (!all.some((k) => k[0] === id)) all.push([id, id.split("|")[1] || id, id.split("|")[0], 0, 0]);
@@ -220,6 +252,28 @@
       }
       box.scrollTop = at;
     }
+    // how far the player is with what can be collected only once, per layer of this world
+    let progressAs = "";
+    function progress(world) {
+      const rows = Object.entries(LAYERS).map(([layer, title]) => {
+        const of = kinds.filter((k) => k[2] === layer && k[5]);
+        const all = of.reduce((n, k) => n + k[3], 0);
+        return [title, all - of.reduce((n, k) => n + k[4], 0), all];
+      }).filter((r) => r[2]);
+      const as = JSON.stringify([world, rows]);
+      if (as === progressAs) return;
+      progressAs = as;
+      $("where").textContent = rows.length ? ` in ${world}` : "";
+      if (!rows.length) { const p = document.createElement("p"); p.className = "note"; p.textContent = "Shown while you're in the game."; $("progress").replaceChildren(p); return; }
+      const sum = (i) => rows.reduce((n, r) => n + r[i], 0);
+      $("progress").replaceChildren(...[...(rows.length > 1 ? [["Everything", sum(1), sum(2)]] : []), ...rows].map(([title, done, all]) => {
+        const l = document.createElement("label"), name = document.createElement("span"), bar = document.createElement("progress"), said = document.createElement("span");
+        l.className = "far"; name.textContent = title; bar.max = all; bar.value = done;
+        said.className = "note"; said.textContent = `${done} of ${all} · ${Math.floor(done * 100 / all)}%`;
+        l.append(name, bar, said);
+        return l;
+      }));
+    }
     async function keep(changes) {
       saving = Date.now();
       try { await alogs.save(changes); } catch (e) { $("more").textContent = String(e.message || e); }
@@ -233,6 +287,7 @@
       list();
     });
     $("find").addEventListener("input", list);
+    $("none").addEventListener("click", () => { chosen.clear(); keep({ collect: [] }); list(); });
     $("collecting").addEventListener("change", () => { const collecting = $("collecting").checked; keep({ collecting }); });
     for (const b of document.querySelectorAll("[data-do]")) b.addEventListener("click", () => alogs.command(b.dataset.do).catch((e) => { $("more").textContent = String(e.message || e); }));
     $("sync").addEventListener("change", () => { const sync = $("sync").checked; keep({ sync }); });
@@ -289,20 +344,21 @@
       synced = s.status?.sync === "ok" || s.status?.sync === "offline";
       $("wipe").disabled = !s.status;
       $("wipes").textContent = (synced ? "It's also cleared on aniilogs.app, for the character you're playing." : "Your checklist on aniilogs.app isn't changed, because it isn't syncing right now.")
-        + (s.settings?.ticks !== false ? " What the game's minimap shows as collected is marked again when you pass it, unless you turn that off above first." : "");
+        + (s.settings?.ticks !== false ? " What the game's minimap shows as collected is marked again when you pass it, unless you turn off reading its check marks first." : "");
       if (Date.now() - saving > 2500) $("sync").checked = s.settings?.sync !== false;
       $("synced").textContent = s.settings?.sync === false ? SYNC.off : s.status ? SYNC[s.status.sync] || "" : "";
       const r = s.status?.route, on = s.settings?.collecting === true;
       if (Date.now() - saving > 2500) { $("collecting").checked = on; chosen = new Set(Array.isArray(s.settings?.collect) ? s.settings.collect : []); }
       kinds = s.status?.kinds || [];
-      $("route").textContent = !on ? "" : !chosen.size ? "Add something above to get a route." : !r ? "Your route starts when you're in the game." : r.target ? `Next: ${r.target} · ${r.left} of ${r.all} left in ${s.status.world}`
+      $("route").textContent = !on ? "" : !chosen.size ? "Pick something first." : !r ? "Your route starts when you're in the game." : r.target ? `Next: ${r.target} · ${r.left} of ${r.all} left in ${s.status.world}`
         : !r.all ? `There are none of these in ${s.status.world}` : !r.left ? `All ${r.all} collected in ${s.status.world}` : "Finding your position";
       for (const b of document.querySelectorAll("[data-do]")) b.disabled = b.dataset.do === "undo" ? !r?.undo : !r?.target;
       $("over").disabled = !r?.away;
       const [mark, skip] = shortcuts(s.settings || {});
       $("keys").replaceChildren(...(r?.error ? [r.error] : skip.length ? ["In the game, skip to the next one with ", ...skip, "."] : []));
-      $("marking").replaceChildren("What you pick up in the game is marked by itself.", ...(mark.length ? [" To mark something yourself, stand next to it and use ", ...mark, "."] : []), " You can change the shortcuts under Settings › Shortcuts.");
+      $("marking").replaceChildren("What you pick up in the game is marked by itself.", ...(mark.length ? [" To mark something yourself, stand next to it and use ", ...mark, "."] : []), " Change it under Shortcuts.");
       list();
+      progress(s.status?.world || "");
       build_of(s);
     }
     // what updates of the game brought (news.rs)
@@ -337,7 +393,7 @@
       $("show").checked = on;
       $("dot").className = "dot" + (now && now.state === "following" ? " on" : "");
       $("state").textContent = !now ? "Starts when you open the game" : STATES[now.state] || "Starting";
-      $("more").textContent = now?.error ? `${now.error}. Trying again in a minute.` : now?.loading || (!on ? "The map is turned off below." : "");
+      $("more").textContent = now?.error ? `${now.error}. Trying again in a minute.` : now?.loading || (!on ? "The small map is turned off (Map › Show the map over the game)." : "");
       $("region").textContent = now?.region || "–";
       $("at").textContent = now?.at ? now.at.join(", ") : "–";
       look_of(s);
