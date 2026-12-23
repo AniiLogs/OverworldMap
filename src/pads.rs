@@ -8,7 +8,7 @@ pub const LB: u32 = 0x100;
 pub const RB: u32 = 0x200;
 pub const XBOX: u32 = 0x400;
 pub const Y: u32 = 0x8000;
-const LT: u32 = 0x1_0000;
+pub const LT: u32 = 0x1_0000;
 pub const RT: u32 = 0x2_0000;
 
 /// The buttons by the names the game shows them under.

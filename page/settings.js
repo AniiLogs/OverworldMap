@@ -6,6 +6,11 @@ const DEFAULTS = { "show": true, "shape": "square", "size": 320, "x": 3, "y": 67
 const fields = [...document.querySelectorAll("[data-key]:not(.key)")];
 const keys = [...document.querySelectorAll(".key")];
 let picking = null, touched = 0;
+// what the game itself uses (src/controls.rs): its keys, its buttons alone, and its pairs of buttons
+let game = { keys: [], alone: [], pairs: [] };
+const paired = (a, b) => game.pairs.some(([x, y]) => x === Math.min(a, b) && y === Math.max(a, b));
+const gameHas = (hold, press) => press !== 0 && (hold ? paired(hold, press) : game.alone.includes(press));
+const clash = (key) => document.querySelector(`[data-clash~="${key}"]`);
 const said = document.getElementById("said");
 for (const k of keys) {
   k.addEventListener("click", () => { picking = k; k.textContent = "Press a key…"; });
@@ -16,6 +21,7 @@ addEventListener("keydown", (e) => {
   e.preventDefault();
   const k = picking, code = e.keyCode === 27 ? 0 : e.keyCode;
   if ([16, 17, 18, 91].includes(code)) return;      // Shift, Ctrl, Alt and Windows are the game's and Windows' own
+  if (game.keys.includes(code)) { clash(k.dataset.key).textContent = `The game already uses ${keyName(code)}. Press another key, or Esc for none.`; return; }
   picking = null;
   const other = keys.find((o) => o !== k);
   const changes = { [k.dataset.key]: code };
@@ -48,10 +54,18 @@ function pairs() {
     const [a, b] = (skip ? ["pad_hold", "pad_press"] : ["pad_skip_hold", "pad_skip"]).map((k) => Number(of(k).value));
     for (const o of f.options) {
       const v = Number(o.value), both = v | partner;
-      o.disabled = v !== 0 && (v === partner || both === (256 | 1024) || (b !== 0 && both === (a | b)));
+      // (why, for the picker to say: buttons.js)
+      o.dataset.why = v === 0 ? "" : v === partner ? "held" : both === (256 | 1024) ? "steam" : b !== 0 && both === (a | b) ? (skip ? "mark" : "skip") : gameHas(partner, v) ? "game" : "";
+      o.disabled = o.dataset.why !== "";
     }
   }
   pickersShown();
+  // one that was set before and is the game's too: it stays, and says so
+  if (!picking) for (const at of document.querySelectorAll("[data-clash]")) {
+    const [key, pad] = at.dataset.clash.split(" "), code = Number(document.querySelector(`[data-key="${key}"]`).value), press = Number(of(pad).value), hold = Number(of(of(pad).dataset.pad).value);
+    const two = [...(game.keys.includes(code) ? [keyName(code)] : []), ...(gameHas(hold, press) ? [[...(hold ? [button(hold), " + "] : []), button(press)]] : [])];
+    at.replaceChildren(...(two.length ? ["The game also uses ", ...two.flatMap((t, i) => [...(i ? [" and "] : []), ...[t].flat()]), ", so both happen when you press it."] : []));
+  }
 }
 // anything can be held: what is pressed with it goes when the two can't be together, and another is chosen then
 function held(f) {
@@ -67,7 +81,10 @@ const NAMES = { 0: "None", 8: "Backspace", 9: "Tab", 13: "Enter", 19: "Pause", 2
 function keyShown(k, code) {
   code = Number(code) || 0;
   k.value = String(code);
-  k.textContent = NAMES[code] || (code >= 96 && code <= 105 ? `Num ${code - 96}` : code >= 112 && code <= 135 ? `F${code - 111}` : code >= 48 && code <= 90 ? String.fromCharCode(code) : `Key ${code}`);
+  k.textContent = keyName(code);
+}
+function keyName(code) {
+  return NAMES[code] || (code >= 96 && code <= 105 ? `Num ${code - 96}` : code >= 112 && code <= 135 ? `F${code - 111}` : code >= 48 && code <= 90 ? String.fromCharCode(code) : `Key ${code}`);
 }
 const value = (f) => f.type === "checkbox" ? f.checked : f.type === "range" || "number" in f.dataset ? Number(f.value) : f.value;
 let waiting = {}, timer = 0;
@@ -85,5 +102,6 @@ for (const f of fields) f.addEventListener("input", () => { shown(f); pairs(); s
 document.getElementById("reset").addEventListener("click", () => { const { collect, collecting, ...look } = DEFAULTS; fill({}); save(look); });      // what is being collected stays
 fill({});
 // with each look of the page, unless something was changed here a moment ago
+window.controls_of = (s) => { const c = s.status?.controls; if (c?.keys) game = c; };
 window.settings_of = (s) => { if (Date.now() - touched > 2500) fill(s); };
 })();

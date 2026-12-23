@@ -142,6 +142,7 @@
       <span>Keyboard</span><select data-key="key_hold" data-number data-with="key_done" aria-label="Mark, keyboard: key to hold"><option value="0">Nothing</option><option value="16">Shift</option><option value="17">Ctrl</option><option value="18">Alt</option></select><span>+</span><button type="button" class="key" data-key="key_done" aria-label="Mark, keyboard: key to press"></button>
       <span>Controller</span><select data-key="pad_hold" data-number data-pad="pad_press" aria-label="Mark, controller: button to hold"><option value="0">Nothing</option><option value="256">LB</option><option value="512">RB</option><option value="65536">LT</option><option value="131072">RT</option><option value="64">LS (press)</option><option value="128">RS (press)</option><option value="1024">Xbox</option><option value="32">View</option><option value="16">Menu</option><option value="4096">A</option><option value="8192">B</option><option value="16384">X</option><option value="32768">Y</option><option value="1">D-pad up</option><option value="2">D-pad down</option><option value="4">D-pad left</option><option value="8">D-pad right</option></select><span>+</span><select data-key="pad_press" data-number data-pad="pad_hold" aria-label="Mark, controller: button to press"><option value="0">Off</option><option value="256">LB</option><option value="512">RB</option><option value="65536">LT</option><option value="131072">RT</option><option value="64">LS (press)</option><option value="128">RS (press)</option><option value="1024">Xbox</option><option value="32">View</option><option value="16">Menu</option><option value="4096">A</option><option value="8192">B</option><option value="16384">X</option><option value="32768">Y</option><option value="1">D-pad up</option><option value="2">D-pad down</option><option value="4">D-pad left</option><option value="8">D-pad right</option></select>
     </div>
+    <p class="note clash" data-clash="key_done pad_press" role="status"></p>
     <label class="check"><input type="checkbox" data-key="hint"> Show this shortcut under the map when you're at something you can mark</label>
     <h3>Skip for now</h3>
     <p class="note">When you follow a route, guides you to the next item instead. The skipped one returns to your route within 10 minutes.</p>
@@ -150,12 +151,13 @@
       <span>Keyboard</span><select data-key="key_skip_hold" data-number data-with="key_skip" aria-label="Skip, keyboard: key to hold"><option value="0">Nothing</option><option value="16">Shift</option><option value="17">Ctrl</option><option value="18">Alt</option></select><span>+</span><button type="button" class="key" data-key="key_skip" aria-label="Skip, keyboard: key to press"></button>
       <span>Controller</span><select data-key="pad_skip_hold" data-number data-pad="pad_skip" aria-label="Skip, controller: button to hold"><option value="0">Nothing</option><option value="256">LB</option><option value="512">RB</option><option value="65536">LT</option><option value="131072">RT</option><option value="64">LS (press)</option><option value="128">RS (press)</option><option value="1024">Xbox</option><option value="32">View</option><option value="16">Menu</option><option value="4096">A</option><option value="8192">B</option><option value="16384">X</option><option value="32768">Y</option><option value="1">D-pad up</option><option value="2">D-pad down</option><option value="4">D-pad left</option><option value="8">D-pad right</option></select><span>+</span><select data-key="pad_skip" data-number data-pad="pad_skip_hold" aria-label="Skip, controller: button to press"><option value="0">Off</option><option value="256">LB</option><option value="512">RB</option><option value="65536">LT</option><option value="131072">RT</option><option value="64">LS (press)</option><option value="128">RS (press)</option><option value="1024">Xbox</option><option value="32">View</option><option value="16">Menu</option><option value="4096">A</option><option value="8192">B</option><option value="16384">X</option><option value="32768">Y</option><option value="1">D-pad up</option><option value="2">D-pad down</option><option value="4">D-pad left</option><option value="8">D-pad right</option></select>
     </div>
+    <p class="note clash" data-clash="key_skip pad_skip" role="status"></p>
     <h3>Button icons</h3>
     <label class="row">Controller <select data-key="pad_icons"><option value="auto">Automatic</option><option value="xbox">Xbox</option><option value="ps5">PlayStation 5</option><option value="ps4">PlayStation 4</option><option value="switch">Nintendo Switch</option></select></label>
     <p class="note" id="padfound"></p>
     <hr>
     <p class="note">To change a key, click it and press a new one. Press Esc to remove it.</p>
-    <p class="note">The game still gets controller buttons, so choose ones that don't do anything there. <span data-button="256">LB</span> + <span data-button="1024">Xbox</span> can't be used: it opens Steam's menu.</p>
+    <p class="note">Keys and buttons the game already uses can't be chosen. If you've changed the game's controls, check that they don't use your shortcut. <span data-button="256">LB</span> + <span data-button="1024">Xbox</span> can't be used: it opens Steam's menu.</p>
   </div>
   <div class="card">
     <h2>Performance and recording</h2>
@@ -305,6 +307,7 @@
     function fill(s) {
       news_of(s.status?.news);
       route(s);
+      controls_of(s);
       settings_of(s.settings);
       preview_of(s);
       buttons_of(s);

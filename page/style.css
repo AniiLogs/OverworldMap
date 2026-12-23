@@ -55,6 +55,8 @@ h3 + .note { margin: 2px 0 6px; }
 /* a controller button's icon: a mask in the text's colour */
 .pad { display: inline-block; width: 22px; height: 22px; margin: -6px 1px; vertical-align: middle; background: currentColor; mask: center / contain no-repeat; }
 .note .pad { color: var(--text); }
+.clash { color: var(--gold-text); }
+.clash:empty { display: none; }
 .picker { position: relative; }
 .picker > button { display: flex; align-items: center; justify-content: space-between; width: 100%; height: 38px; padding: 0 10px 0 14px; border-radius: 9px; }
 .picker > button::after { content: ""; width: 7px; height: 7px; margin: -4px 2px 0 0; border: solid currentColor; border-width: 0 1.5px 1.5px 0; transform: rotate(45deg); }
@@ -63,7 +65,11 @@ h3 + .note { margin: 2px 0 6px; }
 .choices button { display: grid; place-items: center; height: 40px; padding: 0; border-radius: 9px; }
 .choices button.words { grid-column: 1 / -1; height: 34px; }
 .choices button[aria-selected="true"] { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 22%, transparent); }
-.choices button:disabled { opacity: 0.25; }
+.choices button[aria-disabled="true"] { cursor: not-allowed; }
+.choices button[aria-disabled="true"] > * { opacity: 0.25; }
+.choices button[aria-disabled="true"]:hover { border-color: var(--line); }
+.choices .why { grid-column: 1 / -1; min-height: 3em; margin: 2px 2px 0; }
+.choices .why .pad { width: 20px; height: 20px; margin: -5px 0; }
 .hotkey > select, .hotkey .key { width: 100%; height: 38px; min-width: 0; padding: 0 10px; border-radius: 9px; }
 .hotkey .key { text-align: left; padding-left: 14px; }
 @media (max-width: 460px) { .hotkey { grid-template-columns: 76px 1fr 10px 1fr; } }

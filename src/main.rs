@@ -20,6 +20,7 @@ mod mapcoord;
 mod measure;
 mod mouse;
 mod news;
+mod controls;
 mod pads;
 mod preview;
 mod part;
@@ -75,6 +76,20 @@ fn main() {
     let settings = Arc::new(Mutex::new(file.now.clone()));
     let shared = Arc::new(follow::Shared::default());
     let mut preview = preview::Preview::default();
+    // what the game itself uses, read once on a thread of its own, for the page
+    let controls = Arc::new(std::sync::OnceLock::<Value>::new());
+    {
+        let controls = controls.clone();
+        std::thread::spawn(move || {
+            follow::below_normal();
+            match controls::of_the_game() {
+                Some(c) => {
+                    let _ = controls.set(c.told());
+                }
+                None => proof::line("the game's own controls couldn't be read: shortcuts aren't checked against them"),
+            }
+        });
+    }
     // the make of the controller there is, and when the page asked for the icons, with the ones it has
     let (mut make, mut make_at, mut icons_for): (icons::Make, Option<Instant>, Option<(Instant, String)>) = (icons::Make::Xbox, None, None);
     shared.behind.store(try_for.is_some(), Ordering::Relaxed);
@@ -286,6 +301,7 @@ fn main() {
                 status["sync"] = if !file.now.sync { "off" } else if sync.state.is_empty() { "none" } else { sync.state.as_str() }.into();
             }
             status["pad"] = json!({"set": shown_as.word(), "found": make.word()});
+            status["controls"] = controls.get().cloned().unwrap_or_default();
             if icons_for.as_ref().is_some_and(|(at, have)| at.elapsed() < Duration::from_secs(8) && have != shown_as.word()) {
                 status["pad"]["icons"] = icons::for_page();
             }

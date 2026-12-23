@@ -16,6 +16,14 @@ function button(bit) {
   return at;
 }
 
+// why a button can't be the one to press (settings.js pairs()), with what is held
+const WHY = {
+  held: (hold, press) => [button(press), " is already the button you hold."],
+  steam: (hold, press) => [button(hold), " + ", button(press), " opens Steam's menu."],
+  game: (hold, press) => ["The game already uses ", ...(hold ? [button(hold), " + "] : []), button(press), "."],
+  mark: (hold, press) => [...(hold ? [button(hold), " + "] : []), button(press), " is already used for Mark as collected or completed."],
+  skip: (hold, press) => [...(hold ? [button(hold), " + "] : []), button(press), " is already used for Skip for now."],
+};
 const pickers = [];
 let opened = null;
 for (const select of document.querySelectorAll("select[data-pad]")) {
@@ -28,29 +36,37 @@ for (const select of document.querySelectorAll("select[data-pad]")) {
   list.setAttribute("aria-label", select.getAttribute("aria-label"));
   select.before(box);
   box.append(face, list, select);
+  const why = document.createElement("p");
+  why.className = "why note";
+  why.setAttribute("role", "status");
   select.hidden = true;
   const open = (on) => {
     if (on && opened && opened !== open) opened(false);
     opened = on ? open : opened === open ? null : opened;
     list.hidden = !on;
     face.setAttribute("aria-expanded", String(on));
-    if (on) { fill(); (list.querySelector('[aria-selected="true"]:not(:disabled)') || list.querySelector("button:not(:disabled)"))?.focus(); }
+    if (on) { why.replaceChildren(); fill(); (list.querySelector('[aria-selected="true"]') || list.querySelector("button"))?.focus(); }
   };
   const fill = () => list.replaceChildren(...[...select.options].map((o) => {
     const one = document.createElement("button"), bit = Number(o.value);
     one.type = "button";
     one.setAttribute("role", "option");
     one.setAttribute("aria-selected", String(o.selected));
-    one.disabled = o.disabled;
+    // (not `disabled`: it can still be pointed at, and says why it can't be chosen)
+    if (o.disabled) one.setAttribute("aria-disabled", "true");
+    const say = () => why.replaceChildren(...(o.disabled ? WHY[o.dataset.why](Number(document.querySelector(`[data-key="${select.dataset.pad}"]`).value), bit) : []));
+    one.addEventListener("pointerenter", say);
+    one.addEventListener("focus", say);
+    one.addEventListener("pointerleave", () => why.replaceChildren());
     if (bit) one.append(button(bit)); else { one.className = "words"; one.textContent = o.textContent; }
-    one.addEventListener("click", () => { select.value = o.value; open(false); face.focus(); select.dispatchEvent(new Event("input")); });
+    one.addEventListener("click", () => { if (o.disabled) { say(); return; } select.value = o.value; open(false); face.focus(); select.dispatchEvent(new Event("input")); });
     return one;
-  }));
+  }), why);
   face.addEventListener("click", () => open(list.hidden));
   box.addEventListener("keydown", (e) => {
     if (list.hidden) return;
     if (e.key === "Escape") { open(false); face.focus(); return; }
-    const all = [...list.querySelectorAll("button:not(:disabled)")], by = { ArrowRight: 1, ArrowLeft: -1, ArrowDown: 4, ArrowUp: -4 }[e.key];
+    const all = [...list.querySelectorAll("button")], by = { ArrowRight: 1, ArrowLeft: -1, ArrowDown: 4, ArrowUp: -4 }[e.key];
     if (!by) return;
     e.preventDefault();
     all[Math.min(all.length - 1, Math.max(0, all.indexOf(document.activeElement) + by))]?.focus();
