@@ -414,7 +414,7 @@ impl Track {
         let (v, best) = *fits.first()?;
         let next = fits.iter().find(|f| (f.1.at.0 - best.at.0).hypot(f.1.at.1 - best.at.1) > 24.0).map_or(99.0, |f| f.1.off);
         let found = Found { at: best.at, off: best.off, next, held: best.held, shift: best.shift };
-        if aimed.is_some_and(|a| (a.0 - best.at.0).hypot(a.1 - best.at.1) < f64::from(REACH)) && best.off <= AIMED.0 && best.held >= AIMED.1 && next >= best.off * AIMED.2 {
+        if aimed.is_some_and(|a| (a.0 - best.at.0).hypot(a.1 - best.at.1) < f64::from(REACH) * 1.5) && best.off <= AIMED.0 && best.held >= AIMED.1 && next >= best.off * AIMED.2 {
             return Some((best, views[v].0));
         }
         (found.sure() && best.off <= CLEAR.0 && best.held >= CLEAR.1 && views[v].1.alone(&best)).then_some((best, views[v].0))

@@ -1802,7 +1802,8 @@ impl Over {
         if let Some((mx, my)) = tap.map(|(x, y)| (x - client.0, y - client.1)).or(mouse.filter(|_| left && !self.left)) {
             let near = std::iter::once((world, view)).chain(beside.iter().map(|b| (b.0, b.1)))
                 .flat_map(|(w, view)| crate::arrive::teleports(w).map(move |p| { let q = view.to_screen(p); (w.region.id, p, (q.0 - f64::from(mx)).hypot(q.1 - f64::from(my))) }))
-                .filter(|n| n.2 < 30.0 * ui).min_by(|a, b| a.2.total_cmp(&b.2));
+                // (Astra's Horizon Square has its icon 50 px of 2160 above its place)
+                .filter(|n| n.2 < 45.0 * ui).min_by(|a, b| a.2.total_cmp(&b.2));
             if let Some((id, p, _)) = near {
                 *sh.aimed.lock().unwrap() = Some((id, p, Instant::now()));
             }
