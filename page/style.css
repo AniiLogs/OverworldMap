@@ -73,7 +73,18 @@ h3 + .note { margin: 2px 0 6px; }
 .choices .why .pad { width: 20px; height: 20px; margin: -5px 0; }
 .hotkey > select, .hotkey .key { width: 100%; height: 38px; min-width: 0; padding: 0 10px; border-radius: 9px; }
 .hotkey .key { text-align: left; padding-left: 14px; }
-@media (max-width: 460px) { .hotkey { grid-template-columns: 1fr 10px 1fr; } .hotkey > :nth-child(5n + 1), .hotkey > :nth-child(5n) { grid-column: 1 / -1; } .hotkey > .note, .hotkey > :nth-child(-n + 5) { display: none; } }
+/* by the card's own width, not the window's: three cards side by side in a wide window are each a narrow one */
+.card:has(.hotkey) { container-type: inline-size; }
+@container (max-width: 480px) {
+  .hotkey { grid-template-columns: minmax(0, 1fr) 8px minmax(0, 0.9fr) minmax(0, 1.4fr); }
+  .hotkey > :nth-child(5n + 1) { grid-column: 1 / -1; }
+  .hotkey > :first-child { display: none; }
+}
+@container (max-width: 350px) {
+  .hotkey { grid-template-columns: minmax(0, 1fr) 8px minmax(0, 1fr); }
+  .hotkey > :nth-child(5n) { grid-column: 1 / -1; }
+  .hotkey > :nth-child(-n + 5) { display: none; }
+}
 .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); }
 @media (max-width: 420px) { .row { grid-template-columns: 1fr 52px; } .row input, .row select { grid-column: 1; } }
 #kinds { max-height: max(300px, calc(100vh - 260px)); overflow: auto; margin-top: 8px; padding-right: 6px; }
@@ -116,3 +127,5 @@ summary { cursor: pointer; font-weight: 600; }
 .pick button[aria-pressed="true"], .tabs button[aria-selected="true"] { background: color-mix(in srgb, var(--accent) 16%, transparent); color: var(--accent-text); font-weight: 650; }
 /* two short cards beside a tall one */
 .stack { display: grid; gap: inherit; align-content: start; }
+/* narrow: the two shapes go under their name, not past the edge */
+@media (max-width: 460px) { .row:has(> .pick) { grid-template-columns: 1fr; } .pick { flex-wrap: wrap; } }
