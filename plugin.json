@@ -15,5 +15,13 @@
   "runs": "game",
   "default": true,
   "opt_in": false,
-  "about": "A live map of the open world over the game: where you are, which way you face, what's around you, and a route to what you want to collect."
+  "about": "A live map of the open world over the game: where you are, which way you face, what's around you, and a route to what you want to collect.",
+  "features": [
+    "Shows where you are and which way you face, with the pins around you",
+    "Puts the same pins on the game's full map",
+    "Leads you from one thing you collect to the next, around cliffs and water",
+    "Keeps what you've collected off the map, and brings back what respawns when its time has passed",
+    "Marks one-time finds on your checklist on aniilogs.app, and the other way round",
+    "Pins the Journey Journal's Writings, Landscapes and Curio"
+  ]
 }
