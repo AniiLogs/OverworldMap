@@ -6,12 +6,13 @@
 use alogs_sanctum::cv::{self, Interp, Mat, MatF};
 use alogs_sanctum::cv2;
 use crate::follow::Trace;
-use crate::world::World;
+use crate::world::{Pin, World};
 use alogs_sanctum::capture::GameWindow;
 use alogs_sanctum::features::{self, Desc};
 use crate::part::Part;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -377,21 +378,30 @@ pub fn look(pic: &Picture, keys: &Keys, near: Option<View>) -> Result<Seen, Miss
 /// The view when none is had to follow from: looked for all over the art (`sweep`), which is the cheaper and holds
 /// where the game's own icons crowd its map; else by key points (`by_points`), near `near` first.
 pub fn find(pic: &Picture, keys: &Keys, near: Option<View>) -> Result<Seen, Miss> {
+    by_sweep(pic, keys, &AtomicBool::new(false)).map_or_else(|| by_points(pic, keys, near), Ok)
+}
+
+/// The first half of `find`, the quicker: None when it finds nothing, or once `stop` is set (another art's found it).
+fn by_sweep(pic: &Picture, keys: &Keys, stop: &AtomicBool) -> Option<Seen> {
     let (w, h) = (pic.half.w, pic.half.h);
     let window = cv2::hanning(w, h);
     let seen = pic.seen(&pic.half, &window);
-    for v in sweep(pic, keys) {
+    for v in sweep(pic, keys, stop) {
+        if stop.load(Ordering::Relaxed) {
+            return None;
+        }
         // lined up on the whole picture (the tiny one tells the place to a pixel of its own), then the zoom set right
         let v = line_up(keys, v, &seen, pic.per(), &window).1;
         if let Some(view) = trim(pic, keys, v).or_else(|| zoomed(pic, keys, v, &seen, &window)) {
             let (alike, parts) = check(pic, keys, view);
             let s = Seen { view, followed: false, agree: 0, matched: 0, alike, parts, parted: true, clear: 0.0 };
             if sure(&s) {
-                return Ok(s);
+                stop.store(true, Ordering::Relaxed);
+                return Some(s);
             }
         }
     }
-    by_points(pic, keys, near)
+    None
 }
 
 /// The picture's width when it is looked for all over the art (px), and the widest and narrowest piece of the art it
@@ -407,7 +417,7 @@ const NARROWEST: f64 = 0.2;
 /// only shown that close) are most of what stands out (no view found by them in any of 126 pictures at the two
 /// closest zooms, 22 Dec 2026). Rough views only, a pixel of the tiny picture and half a rung of the zoom off: for
 /// lining up and `trim`, which a view that is not there does not pass.
-fn sweep(pic: &Picture, keys: &Keys) -> Vec<View> {
+fn sweep(pic: &Picture, keys: &Keys, stop: &AtomicBool) -> Vec<View> {
     let (w, h) = (pic.half.w, pic.half.h);
     let (tw, th) = (TINY, (h * TINY).div_ceil(w).max(8));
     let tiny = cv::resize(&pic.half, tw, th, 0.0, 0.0, Interp::Area);
@@ -422,27 +432,45 @@ fn sweep(pic: &Picture, keys: &Keys) -> Vec<View> {
     let mean = (art.data.iter().map(|v| u64::from(*v)).sum::<u64>() / art.data.len().max(1) as u64) as u8;
     let (pad_x, pad_y) = (tw / 3, th / 3);
     // the best place at each zoom: how alike, the view
-    let mut best: Vec<(f32, View)> = vec![];
-    let mut across = keys.size.0 as f64 * WIDEST;
-    while across >= keys.size.0 as f64 * NARROWEST {
+    let at_zoom = |across: f64| -> Option<(f32, View)> {
         // the art at `across` of its pixels a picture's width: so many to a pixel of the tiny picture
         let per = across / tw as f64;
         let (aw, ah) = ((keys.size.0 as f64 / per).round() as usize, (keys.size.1 as f64 / per).round() as usize);
-        if aw >= 8 && ah >= 8 && aw + 2 * pad_x >= tw && ah + 2 * pad_y >= th {
-            let shrunk = cv::resize(art, aw, ah, 0.0, 0.0, Interp::Area);
-            // with its own mean around it: a picture of the art's edge shows what lies beyond it too
-            let mut wide = Mat { w: aw + 2 * pad_x, h: ah + 2 * pad_y, c: 1, data: vec![mean; (aw + 2 * pad_x) * (ah + 2 * pad_y)] };
-            for y in 0..ah {
-                wide.data[(y + pad_y) * wide.w + pad_x..(y + pad_y) * wide.w + pad_x + aw].copy_from_slice(&shrunk.data[y * aw..(y + 1) * aw]);
-            }
-            let scores = cv2::match_template_masked(&wide, &tiny, &mask);
-            if let Some((i, v)) = scores.data.iter().enumerate().filter(|(_, v)| v.is_finite()).max_by(|a, b| a.1.total_cmp(b.1)) {
-                let (x, y) = (i % scores.w, i / scores.w);
-                best.push((*v, View { by: across / pic.size.0 as f64, at: ((x as f64 - pad_x as f64) * per, (y as f64 - pad_y as f64) * per) }));
-            }
+        if !(aw >= 8 && ah >= 8 && aw + 2 * pad_x >= tw && ah + 2 * pad_y >= th) {
+            return None;
         }
+        let shrunk = cv::resize(art, aw, ah, 0.0, 0.0, Interp::Area);
+        // with its own mean around it: a picture of the art's edge shows what lies beyond it too
+        let mut wide = Mat { w: aw + 2 * pad_x, h: ah + 2 * pad_y, c: 1, data: vec![mean; (aw + 2 * pad_x) * (ah + 2 * pad_y)] };
+        for y in 0..ah {
+            wide.data[(y + pad_y) * wide.w + pad_x..(y + pad_y) * wide.w + pad_x + aw].copy_from_slice(&shrunk.data[y * aw..(y + 1) * aw]);
+        }
+        let scores = cv2::match_template_masked(&wide, &tiny, &mask);
+        let (i, v) = scores.data.iter().enumerate().filter(|(_, v)| v.is_finite()).max_by(|a, b| a.1.total_cmp(b.1))?;
+        let (x, y) = (i % scores.w, i / scores.w);
+        Some((*v, View { by: across / pic.size.0 as f64, at: ((x as f64 - pad_x as f64) * per, (y as f64 - pad_y as f64) * per) }))
+    };
+    let mut rungs = vec![];
+    let mut across = keys.size.0 as f64 * WIDEST;
+    while across >= keys.size.0 as f64 * NARROWEST {
+        rungs.push(across);
         across /= RUNG;
     }
+    // three zooms at a time, the nearest first (the dearest: the art is largest there)
+    let left = AtomicUsize::new(rungs.len());
+    let mut best: Vec<(f32, View)> = std::thread::scope(|s| {
+        let runs: Vec<_> = (0..3).map(|_| s.spawn(|| {
+            crate::follow::below_normal();
+            let mut mine = vec![];
+            while !stop.load(Ordering::Relaxed)
+                && let Ok(n) = left.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+            {
+                mine.extend(at_zoom(rungs[n - 1]));
+            }
+            mine
+        })).collect();
+        runs.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
+    });
     best.sort_by(|a, b| b.0.total_cmp(&a.0));
     best.into_iter().take(3).filter(|b| b.0 >= 0.3).map(|b| b.1).collect()
 }
@@ -1343,6 +1371,17 @@ pub fn under_menu(menus: &(usize, Vec<bool>), (x, y): (f64, f64), size: (usize, 
     cx >= 0.0 && cy >= 0.0 && (cx as usize) < menus.0 && menus.1.get(cy as usize * menus.0 + cx as usize).copied().unwrap_or(false)
 }
 
+/// The menus told at a look (`now`), as they count: while the map moves a square is under one, or not any more, once two
+/// looks in a row say so (`had`: as counted before, `last`: as told at the look before). A picture of a map on its way
+/// and the art at a view a pixel or two off differ here and there, and each such look took the pins off a part of the
+/// map and gave them back at the next.
+fn calm(now: &(usize, Vec<bool>), last: &(usize, Vec<bool>), had: &(usize, Vec<bool>), moving: bool) -> (usize, Vec<bool>) {
+    if !moving || (now.0, now.1.len()) != (last.0, last.1.len()) || (now.0, now.1.len()) != (had.0, had.1.len()) {
+        return now.clone();
+    }
+    (now.0, (0..now.1.len()).map(|i| if now.1[i] == last.1[i] { now.1[i] } else { had.1[i] }).collect())
+}
+
 /// Which of the world's pins the game's own map shows itself, as its pictures told (`shown_by_game`), for one zoom of
 /// one world's map: at another the game shows others.
 #[derive(Clone, Default)]
@@ -1400,8 +1439,15 @@ impl Icons {
                 None => {}
             }
         }
+        // (of a kind the game may have marks for: when it showed none of three or more told at this zoom)
+        let mut of_kind: HashMap<usize, (usize, usize)> = HashMap::new();
+        for (i, shown) in &self.shown {
+            let k = of_kind.entry(world.pins[*i].kind).or_default();
+            if *shown { k.1 += 1 } else { k.0 += 1 }
+        }
+        let ours = |p: &Pin| !p.marked() || of_kind.get(&p.kind).is_some_and(|k| k.0 >= 3 && k.1 == 0);
         let free: HashSet<usize> = self.shown.iter().filter(|(_, shown)| !**shown).map(|(i, _)| *i)
-            .chain(world.pins.iter().enumerate().filter(|(i, p)| unseen && !p.marked() && !self.shown.contains_key(i)).map(|(i, _)| i)).collect();
+            .chain(world.pins.iter().enumerate().filter(|(i, p)| unseen && !self.shown.contains_key(i) && ours(p)).map(|(i, _)| i)).collect();
         // the same list as before stays the very same: the drawing tells by that that nothing is to be drawn anew
         let free = if free == **had { had.clone() } else { Arc::new(free) };
         (self, free)
@@ -1457,19 +1503,19 @@ const GLANCED: f64 = 0.474;
 pub struct Glancer {
     ask: Arc<Mutex<Option<Ask>>>,
     got: Arc<Mutex<Vec<(View, Instant)>>>,
-    stop: Arc<std::sync::atomic::AtomicBool>,
+    stop: Arc<AtomicBool>,
     run: Option<JoinHandle<()>>,
 }
 
 impl Glancer {
     pub fn start() -> Glancer {
-        let (ask, got, stop) = (Arc::new(Mutex::new(None::<Ask>)), Arc::new(Mutex::new(vec![])), Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        let (ask, got, stop) = (Arc::new(Mutex::new(None::<Ask>)), Arc::new(Mutex::new(vec![])), Arc::new(AtomicBool::new(false)));
         let (a, g, s) = (ask.clone(), got.clone(), stop.clone());
         let run = std::thread::spawn(move || {
             crate::follow::below_normal();
             let mut reader = Part::new(7);
             let mut last = 0.0f64;
-            while !s.load(std::sync::atomic::Ordering::Relaxed) {
+            while !s.load(Ordering::Relaxed) {
                 let began = Instant::now();
                 let Some(ask) = a.lock().unwrap().clone() else {
                     std::thread::sleep(Duration::from_millis(15));
@@ -1513,7 +1559,7 @@ impl Glancer {
 
 impl Drop for Glancer {
     fn drop(&mut self) {
-        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.stop.store(true, Ordering::Relaxed);
         if let Some(run) = self.run.take() {
             let _ = run.join();
         }
@@ -1521,7 +1567,7 @@ impl Drop for Glancer {
 }
 
 /// What a look told of the game's own icons: this world's, and those of the worlds beside it.
-type Told = (Icons, Arc<HashSet<usize>>, Vec<(Icons, Arc<HashSet<usize>>)>, Arc<(usize, Vec<bool>)>);
+type Told = (Icons, Arc<HashSet<usize>>, Vec<(Icons, Arc<HashSet<usize>>)>, Arc<(usize, Vec<bool>)>, (usize, Vec<bool>));
 
 /// A world with the key points of its art, and where its art lies on another's.
 type Other = (Arc<World>, Arc<Keys>, (f64, f64));
@@ -1547,7 +1593,7 @@ impl Maps {
 
     /// As `Watch::step`, `world` being the one the player is in.
     #[allow(clippy::too_many_arguments)]
-    pub fn step(&mut self, full: &Arc<Mutex<Option<Shown>>>, over: &Mutex<Vec<(Instant, Arc<Vec<(f32, f32)>>, f32)>>, hints: (&Mutex<Option<(View, Instant)>>, &std::sync::atomic::AtomicBool), dragging: bool, data: &Path, world: &Arc<World>, game: &GameWindow, on: bool, open: bool, map_said: bool) {
+    pub fn step(&mut self, full: &Arc<Mutex<Option<Shown>>>, over: &Mutex<Vec<(Instant, Arc<Vec<(f32, f32)>>, f32)>>, hints: (&Mutex<Option<(View, Instant)>>, &AtomicBool), dragging: bool, data: &Path, world: &Arc<World>, game: &GameWindow, on: bool, open: bool, map_said: bool) {
         let id = world.region.id;
         if self.others.as_ref().is_some_and(|o| o.0 != id) {
             (self.others, self.away) = (None, None);
@@ -1634,6 +1680,8 @@ pub struct Watch {
     icons_beside: Vec<Icons>,
     free_beside: Vec<Arc<HashSet<usize>>>,
     menus: Arc<(usize, Vec<bool>)>,
+    /// As the last look told them (`calm`).
+    menus_told: (usize, Vec<bool>),
     /// The world and view of the last look, for following on from it.
     had: Option<View>,
     next: Option<Instant>,
@@ -1816,7 +1864,7 @@ impl Watch {
     fn stop(&mut self) {
         (self.had, self.steady, self.stood, self.missed, self.misses, self.looked) = (None, None, None, None, 0, None);
         (self.icons, self.free) = Default::default();
-        (self.icons_beside, self.free_beside, self.by_world, self.menus) = Default::default();
+        (self.icons_beside, self.free_beside, self.by_world, self.menus, self.menus_told) = Default::default();
         (self.sure, self.next, self.turned) = (false, None, None);
     }
 
@@ -1837,7 +1885,7 @@ impl Watch {
     /// world). `open`: the minimap is gone, so the full map may be open; `map_said`: the game's map wrote the player's
     /// place a moment ago (only it does), so it is open for sure.
     #[allow(clippy::too_many_arguments)]
-    pub fn step(&mut self, full: &Arc<Mutex<Option<Shown>>>, over: &Mutex<Vec<(Instant, Arc<Vec<(f32, f32)>>, f32)>>, (hint, stir): (&Mutex<Option<(View, Instant)>>, &std::sync::atomic::AtomicBool), dragging: bool, data: &Path, world: &Arc<World>, game: &GameWindow, on: bool, open: bool, map_said: bool) {
+    pub fn step(&mut self, full: &Arc<Mutex<Option<Shown>>>, over: &Mutex<Vec<(Instant, Arc<Vec<(f32, f32)>>, f32)>>, (hint, stir): (&Mutex<Option<(View, Instant)>>, &AtomicBool), dragging: bool, data: &Path, world: &Arc<World>, game: &GameWindow, on: bool, open: bool, map_said: bool) {
         let id = world.region.id;
         // where the pins have the map now (tracker.rs: the views, gone on with the mouse)
         let pins = hint.lock().unwrap().filter(|h| h.1.elapsed() < Duration::from_millis(250)).map(|h| h.0);
@@ -1857,8 +1905,8 @@ impl Watch {
         if let Some(h) = self.looking.take_if(|h| h.is_finished()) {
             self.turned = self.found.lock().unwrap().take().filter(|_| on && open);
             let joined = h.join().map(|(got, told, by_world)| {
-                if let Some((icons, free, beside, menus)) = told {
-                    (self.icons, self.free, self.menus) = (icons, free, menus);
+                if let Some((icons, free, beside, menus, menus_now)) = told {
+                    (self.icons, self.free, self.menus, self.menus_told) = (icons, free, menus, menus_now);
                     (self.icons_beside, self.free_beside) = beside.into_iter().unzip();
                     self.by_world = by_world;
                 }
@@ -2063,7 +2111,7 @@ impl Watch {
             Some((_, Some(touched), _)) => {
                 // (changed where nothing changes on its own: the map may be moving, said before any look at it)
                 if self.steady.as_ref().is_some_and(|st| st.world == kid && touched.len() == st.lively.len() && touched.iter().zip(&st.lively).any(|(t, l)| *t && !*l)) {
-                    stir.store(true, std::sync::atomic::Ordering::Relaxed);
+                    stir.store(true, Ordering::Relaxed);
                 }
                 touched
             }
@@ -2087,6 +2135,7 @@ impl Watch {
         let zoom_had = near.zip(own).is_some_and(|(n, o)| (n.by / o.by - 1.0).abs() < 1e-6);
         let (settled, full, world, icons, free_had) = (self.settled.0 && zoom_had, full.clone(), world.clone(), self.icons.clone(), self.free.clone());
         let (by_world, mut icons_beside, mut free_beside, menus_had) = (self.by_world, self.icons_beside.clone(), self.free_beside.clone(), self.menus.clone());
+        let menus_last = self.menus_told.clone();
         icons_beside.resize(beside.len(), Icons::default());
         free_beside.resize(beside.len(), Arc::default());
         // our own pins over the map as they were when the picture was taken, and a little before and after: what was
@@ -2095,6 +2144,8 @@ impl Watch {
             let o = over.lock().unwrap();
             o.iter().enumerate().filter(|(i, p)| p.0 <= taken + AFTER && o.get(i + 1).is_none_or(|n| n.0 + BEFORE >= taken)).map(|(_, p)| (p.1.clone(), p.2)).collect()
         };
+        // (every third in a row all the same: a map dragged all the while is never the same picture twice)
+        let thorough = self.misses % 3 == 2 || self.missed.as_ref().is_some_and(|l| little(&changed(l, &m)));
         let (others, turned) = (if self.anywhere() && !quick { self.others.clone() } else { vec![] }, self.found.clone());
         self.looking = Some(std::thread::spawn(move || {
             crate::follow::below_normal();
@@ -2110,29 +2161,37 @@ impl Watch {
             let (art, lies) = arts[first];
             let had = near.map(|v| on(v, lies));
             // All over the art of each world at once, a thread each: one after the other they took two seconds. This
-            // world's first, then those beside it, then another map's (Astra's from Breezy Plains, and the other way).
+            // world's, those beside it, and another map's (Astra's from Breezy Plains, and the other way); no two are
+            // alike, so the first found ends it (before, the found one waited for the others to have failed, and a map
+            // turned to another world's took three seconds, 23 Dec 2026). By key points, much the slower, only of a
+            // picture that stays (`thorough`): one still fading from map to map is soon another.
             let everywhere = || -> (Result<(usize, Seen), Miss>, Option<(usize, View)>) {
-                std::thread::scope(|s| {
-                    let pic = &pic;
-                    let these: Vec<_> = arts.iter().enumerate().filter(|(i, _)| *i != first).map(|(i, (art, lies))| {
-                        let from = near.map(|v| on(v, *lies));
-                        (i, s.spawn(move || { crate::follow::below_normal(); find(pic, art, from) }))
-                    }).collect();
-                    let far: Vec<_> = others.iter().enumerate().map(|(i, (_, art, lies))| (i, *lies, s.spawn(move || { crate::follow::below_normal(); find(pic, art, None) }))).collect();
-                    let mut got = find(pic, art, had).map(|s| (first, s));
-                    for (i, h) in these {
-                        if let (Ok(Ok(s)), true) = (h.join(), got.is_err()) {
-                            got = Ok((i, s));
-                        }
+                // (its number among `arts`, or after them among `others`)
+                let all: Vec<(&Keys, Option<View>)> = arts.iter().map(|(art, lies)| (*art, near.map(|v| on(v, *lies)))).chain(others.iter().map(|o| (&*o.1, None))).collect();
+                let stop = AtomicBool::new(false);
+                let of_each = |look: &(dyn Fn(&Keys, Option<View>) -> Result<Seen, Miss> + Sync)| -> Vec<Result<Seen, Miss>> {
+                    std::thread::scope(|s| {
+                        let runs: Vec<_> = all.iter().map(|&(art, from)| s.spawn(move || { crate::follow::below_normal(); look(art, from) })).collect();
+                        runs.into_iter().map(|h| h.join().unwrap_or(Err(Miss::Unlike))).collect()
+                    })
+                };
+                let mut got = of_each(&|art, _| by_sweep(&pic, art, &stop).ok_or(Miss::Unlike));
+                if thorough && got.iter().all(Result::is_err) {
+                    got = of_each(&|art, from| by_points(&pic, art, from));
+                }
+                let (mut found, mut why) = (None, Miss::Unlike);
+                for (i, g) in got.into_iter().enumerate() {
+                    match g {
+                        Ok(s) if found.is_none() => found = Some((i, s)),
+                        Err(w) if i == first => why = w,
+                        _ => {}
                     }
-                    let mut there = None;
-                    for (i, lies, h) in far {
-                        if let (Ok(Ok(s)), true) = (h.join(), got.is_err() && there.is_none()) {
-                            there = Some((i, on(s.view, (-lies.0, -lies.1))));
-                        }
-                    }
-                    (got, there)
-                })
+                }
+                match found {
+                    Some((i, s)) if i < arts.len() => (Ok((i, s)), None),
+                    Some((i, s)) => { let (i, lies) = (i - arts.len(), others[i - arts.len()].2); (Err(why), Some((i, on(s.view, (-lies.0, -lies.1))))) }
+                    None => (Err(why), None),
+                }
             };
             let mut there = None;
             let mut got = match had.and_then(|v| follow(&pic, art, v, settled)) {
@@ -2196,10 +2255,11 @@ impl Watch {
                 let also = beside.iter().zip(&others).map(|(b, o)| (b.0.clone(), b.2, o.1.clone())).collect();
                 // the game's own menus over its map; the very same list while nothing in it changes
                 let over: Vec<(&Keys, View)> = std::iter::once((&*keys, s.view)).chain(beside.iter().map(|b| (&*b.1, on(s.view, b.2)))).collect();
-                let menus = Some(menus(&pic, &over)).map(|m| if m == *menus_had { menus_had.clone() } else { Arc::new(m) }).unwrap();
+                let menus_now = menus(&pic, &over);
+                let menus = Some(calm(&menus_now, &menus_last, &menus_had, moving)).map(|m| if m == *menus_had { menus_had.clone() } else { Arc::new(m) }).unwrap();
                 let arts = Arc::new(std::iter::once((keys.clone(), (0.0, 0.0))).chain(beside.iter().map(|b| (b.1.clone(), b.2))).collect::<Vec<_>>());
                 *full.lock().unwrap() = Some(Shown { world, view: s.view, size: pic.size, taken, alive: Instant::now(), free: free.clone(), also, menus: menus.clone(), arts, blind: false });
-                told = Some((icons, free, others, menus));
+                told = Some((icons, free, others, menus, menus_now));
             }
             (got, told, by_world)
         }));
@@ -2244,6 +2304,16 @@ mod tests {
             if covered(q, (w, h)) { 10 } else { ground(v.to_art(q).0, v.to_art(q).1) as u8 }
         }).collect();
         Mat { w, h, c: 1, data }
+    }
+
+    #[test]
+    fn a_menu_told_once_while_the_map_moves_hides_nothing() {
+        let (none, one) = ((2, vec![false, false]), (2, vec![true, false]));
+        assert_eq!(calm(&one, &none, &none, true), none, "told once");
+        assert_eq!(calm(&one, &one, &none, true), one, "told twice");
+        assert_eq!(calm(&none, &one, &one, true), one, "not told once");
+        assert_eq!(calm(&one, &none, &none, false), one, "at once on a map that stands");
+        assert_eq!(calm(&one, &(0, vec![]), &(0, vec![]), true), one);
     }
 
     #[test]
@@ -2902,6 +2972,134 @@ mod measure_by_hand {
     use std::collections::BTreeMap;
     use std::path::PathBuf;
     use std::time::Instant;
+
+    /// By hand, while someone drags the game's full map: the pictures as the watch reads them, each that changed and shows
+    /// one of the worlds' maps (`OW_DATA`; nothing else on the screen is kept), into `OW_OUT` until there are `OW_COUNT` (300) or `OW_SECONDS` (600) are over. Never commit the pictures.
+    #[test]
+    #[ignore]
+    fn record_a_drag() {
+        crate::true_pixels();
+        let var = |k: &str| std::env::var(k).ok();
+        let (out, count, secs) = (PathBuf::from(var("OW_OUT").unwrap()), var("OW_COUNT").map_or(300, |v| v.parse().unwrap()), var("OW_SECONDS").map_or(600, |v| v.parse().unwrap()));
+        let data = PathBuf::from(var("OW_DATA").unwrap());
+        let arts: Vec<Keys> = world::REGIONS.iter().map(|r| other(&data, r).unwrap().1).collect();
+        let (mut game, mut reader, t, mut last, mut n) = (GameWindow::default(), crate::part::Part::new(9), Instant::now(), None::<Mat>, 0);
+        let (mut had, mut tried): (Option<(usize, View)>, Option<Instant>) = (None, None);
+        while n < count && t.elapsed() < Duration::from_secs(secs) {
+            std::thread::sleep(Duration::from_millis(80));
+            game.refresh("Aniimo");
+            if !game.is_foreground() {
+                continue;
+            }
+            let Some(mut m) = reader.whole(game.handle, shrink(game.client.2.max(0) as usize)) else { continue };
+            crate::part::to_bgr(&mut m);
+            if last.as_ref().is_some_and(|l| (l.w, l.h) == (m.w, m.h) && changed(l, &m).iter().filter(|c| **c).count() * 4 < changed(l, &m).len()) {
+                continue;
+            }
+            let pic = Picture::sized(&m, (game.client.2 as usize, game.client.3 as usize));
+            let followed = had.and_then(|(i, v)| Some((i, follow(&pic, &arts[i], v, false)?.view)));
+            had = followed.or_else(|| {
+                if tried.is_some_and(|t| t.elapsed() < Duration::from_secs(2)) {
+                    return None;
+                }
+                tried = Some(Instant::now());
+                arts.iter().enumerate().find_map(|(i, a)| Some((i, find(&pic, a, None).ok()?.view)))
+            });
+            if had.is_none() {
+                continue;
+            }
+            image::RgbImage::from_fn(m.w as u32, m.h as u32, |x, y| { let i = (y as usize * m.w + x as usize) * 3; image::Rgb([m.data[i + 2], m.data[i + 1], m.data[i]]) }).save(out.join(format!("d{n:04}-{:06}.png", t.elapsed().as_millis()))).unwrap();
+            (last, n) = (Some(m), n + 1);
+        }
+        println!("{n} pictures");
+    }
+
+    /// By hand: what looking for the view costs, by step, in pictures of the game's map (`OW_PICS`: pictures, `;`
+    /// between; `OW_DATA`, `OW_GAME` as `replay`), of each world's art.
+    #[test]
+    #[ignore]
+    fn what_a_search_costs() {
+        let var = |k: &str| std::env::var(k).ok();
+        let data = PathBuf::from(var("OW_DATA").unwrap());
+        let size: (usize, usize) = var("OW_GAME").map_or((3840, 2160), |g| { let (a, b) = g.split_once('x').unwrap(); (a.parse().unwrap(), b.parse().unwrap()) });
+        let worlds: Vec<(World, Keys)> = world::REGIONS.iter().map(|r| other(&data, r).unwrap()).collect();
+        for file in var("OW_PICS").unwrap().split(';') {
+            let pic = Picture::sized(&bgr(Path::new(file)), size);
+            for (w, k) in &worlds {
+                let t = Instant::now();
+                let places = sweep(&pic, k, &AtomicBool::new(false)).len();
+                let swept = t.elapsed();
+                let t = Instant::now();
+                let by_points = by_points(&pic, k, None).map(|s| 1.0 / s.view.by);
+                let pointed = t.elapsed();
+                let t = Instant::now();
+                let found = find(&pic, k, None).map(|s| 1.0 / s.view.by);
+                println!("{}: {} sweep {swept:.0?} ({places} places), points {pointed:.0?} {by_points:.2?}, all {:.0?} {found:.2?}", Path::new(file).file_name().unwrap().display(), w.region.name, t.elapsed());
+            }
+        }
+    }
+
+    /// By hand: a recorded drag (`record_a_drag`; `OW_PICS`, `OW_DATA`, `OW_GAME` as `replay`) looked at as the watch
+    /// looks: how often a pin well in the picture came or went from one look to the next, and why.
+    #[test]
+    #[ignore]
+    fn pins_that_come_and_go() {
+        let var = |k: &str| std::env::var(k).ok();
+        let data = PathBuf::from(var("OW_DATA").unwrap());
+        let size: (usize, usize) = var("OW_GAME").map_or((3840, 2160), |g| { let (a, b) = g.split_once('x').unwrap(); (a.parse().unwrap(), b.parse().unwrap()) });
+        let worlds: Vec<(World, Keys)> = world::REGIONS.iter().map(|r| other(&data, r).unwrap()).collect();
+        let mut files: Vec<PathBuf> = std::fs::read_dir(var("OW_PICS").unwrap()).unwrap().flatten().map(|e| e.path()).collect();
+        files.sort();
+        let mut had: Option<(usize, View)> = None;
+        let mut icons: Vec<Icons> = worlds.iter().map(|_| Icons::default()).collect();
+        let mut free: Vec<std::sync::Arc<HashSet<usize>>> = worlds.iter().map(|_| Default::default()).collect();
+        let (mut menus_had, mut menus_last) = ((0usize, vec![]), (0usize, vec![]));
+        let mut was: HashMap<(usize, usize), (bool, bool, bool)> = HashMap::new();
+        let (mut why, mut looks, mut missed, mut seen_pins, mut ms) = (BTreeMap::<String, usize>::new(), 0, 0, 0usize, 0.0);
+        for file in &files {
+            let pic = Picture::sized(&bgr(file), size).under(&menus_had);
+            let on = |v: View, lies: (f64, f64)| View { by: v.by, at: (v.at.0 + lies.0, v.at.1 + lies.1) };
+            let t = Instant::now();
+            let followed = had.and_then(|(w, v)| Some((w, follow(&pic, &worlds[w].1, v, true)?)));
+            let moved_on = followed.is_some();
+            let got = followed.or_else(|| worlds.iter().enumerate().find_map(|(i, w)| Some((i, find(&pic, &w.1, None).ok()?))));
+            let Some((w, s)) = got else { (had, missed) = (None, missed + 1); was.clear(); continue };
+            let moving = had.is_some_and(|(o, v)| o == w && (v.by / s.view.by - 1.0).abs() < 1e-6 && !stands(v, s.view, size));
+            had = Some((w, s.view));
+            let shown: Vec<(usize, View)> = worlds.iter().enumerate().filter_map(|(i, o)| Some((i, on(s.view, if i == w { (0.0, 0.0) } else { worlds[w].0.region.beside(o.0.region)? })))).collect();
+            let menus_now = menus(&pic, &shown.iter().map(|(i, v)| (&worlds[*i].1, *v)).collect::<Vec<_>>());
+            menus_had = calm(&menus_now, &menus_last, &menus_had, moving);
+            menus_last = menus_now;
+            let mut now = HashMap::new();
+            for (i, v) in shown {
+                (icons[i], free[i]) = std::mem::take(&mut icons[i]).after(worlds[i].0.region.id, &worlds[i].0, &pic, &worlds[i].1, v, &free[i], moving, true);
+                for (k, p) in worlds[i].0.pins.iter().enumerate().filter(|(_, p)| p.layer != "aniimo") {
+                    let q = v.to_screen((f64::from(p.x), f64::from(p.y)));
+                    if q.0 < 0.0 || q.1 < 0.0 || q.0 >= size.0 as f64 || q.1 >= size.1 as f64 || covered(q, size) {
+                        continue;
+                    }
+                    let told = icons[i].shown.contains_key(&k);
+                    let state = (free[i].contains(&k), told, under_menu(&menus_had, q, size));
+                    seen_pins += 1;
+                    if let Some(old) = was.get(&(i, k)).filter(|_| moved_on)
+                        && (old.0 && !old.2) != (state.0 && !state.2)
+                    {
+                        let comes = if state.0 && !state.2 { "came" } else { "went" };
+                        let because = if old.2 != state.2 { "a menu was told there or not any more" } else if !old.1 && told { "told for the first time" } else if old.1 && told { "told otherwise than before" } else { "not told any more" };
+                        *why.entry(format!("{comes}: {because} ({}, {})", if p.marked() { "marked" } else { "not marked" }, if moving { "moving" } else { "standing" })).or_default() += 1;
+                    }
+                    now.insert((i, k), state);
+                }
+            }
+            was = now;
+            looks += 1;
+            ms += t.elapsed().as_secs_f64() * 1e3;
+        }
+        println!("{} pictures, {looks} looks with a view, {missed} without; {:.0} pins in one, {:.0} ms a look", files.len(), seen_pins as f64 / looks.max(1) as f64, ms / looks.max(1) as f64);
+        for (what, n) in &why {
+            println!("{n:6}  {what}");
+        }
+    }
 
     pub fn bgr(path: &Path) -> Mat {
         let p = image::open(path).unwrap().to_rgb8();

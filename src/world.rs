@@ -136,9 +136,9 @@ impl Pin {
         if self.layer == "teleports" || self.layer == "misc" { "completed" } else { "collected" }
     }
 
-    /// A shop or another service: always there, so never done.
+    /// A shop or another service, or a Bloom: always there, so never done.
     pub fn stays(&self) -> bool {
-        self.layer == "misc" && self.check.is_none() && self.respawn.is_none()
+        (self.layer == "misc" || self.layer == "teleports") && self.check.is_none() && self.respawn.is_none()
     }
 
     /// What the game's own map has a mark for: its map marks ("current-poi-<mark kind>"), its chests and its field
@@ -549,7 +549,7 @@ fn build_of(list: &str) -> Option<&str> {
 fn make_pins(home: &Path, region: &Region, game: Option<&Value>, online: bool, said: &dyn Fn(String)) -> Result<(), String> {
     let url = std::fs::read_to_string(home.join("site-url.txt")).map_err(|e| e.to_string())?;
     let data_links: Value = std::fs::read(home.join("lumin-data.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-    let made = key(&format!("5 {url} {} {}", game.map_or("site".to_string(), |g| g["build"].to_string()), if data_links.is_null() { String::new() } else { data_links.to_string() }));
+    let made = key(&format!("6 {url} {} {}", game.map_or("site".to_string(), |g| g["build"].to_string()), if data_links.is_null() { String::new() } else { data_links.to_string() }));
     let kept: Option<Value> = std::fs::read(home.join("pins.json")).ok().and_then(|b| serde_json::from_slice(&b).ok());
     if let Some(k) = kept.filter(|k| k["made"] == made.as_str()) {
         // (the folder listed once: looking for each of Breezy Plains' 256 icons by itself took 50 to 90 ms beside the game)
@@ -688,11 +688,12 @@ impl Lumin {
     }
 }
 
-/// Whether it is a shop or another service. The game's map marks for them are of sort 16, "Personnel" (Astra's 15: shops,
+/// Whether it is a shop or another service, or a Bloom (once a Nurture Point: Aniimo gather there, again and again; a
+/// Bloom Branch, 10406, is a place to travel to and another thing). The game's map marks for them are of sort 16, "Personnel" (Astra's 15: shops,
 /// the claw machine, the vendors), but for the one shop in the Carnival Park. (Who is challenged once, a Pathfinder,
 /// has a mark of another sort.)
 fn service(item: &str, name: &str) -> bool {
-    item == "current-poi-16" || item == "current-poi-35" && name.ends_with("Shop")
+    item == "current-poi-16" || item == "current-poi-10410" || item == "current-poi-35" && name.ends_with("Shop")
 }
 
 /// A pin's id on the player's checklist, as the website names it (explorer/app.js, spawnCompletionId): one-time finds
@@ -910,14 +911,15 @@ mod tests {
         }
     }
 
-    /// A shop is always there: not on the checklist, and one marked before isn't done; who is challenged once is.
+    /// A shop is always there, and a Bloom: not on the checklist, and one marked before isn't done; who is challenged
+    /// once is, and a Bloom Branch.
     #[test]
     fn a_shop_is_never_done() {
         let spawn = |item: &str, name: &str, x: f64| serde_json::json!({ "item_id": item, "display_name": name, "marker_type": "misc", "layer_id": "misc", "map_id": "astra", "scene_id": "501",
             "coordinate_key": format!("K{x}"), "icon": "a.png", "normalized": { "x": x, "y": 0.5 } });
-        let data = serde_json::json!({ "items": [], "spawns": [spawn("current-poi-16", "Super Claw", 0.1), spawn("current-poi-35", "Pawprint Shop", 0.2), spawn("current-poi-35", "Take a selfie!", 0.3), spawn("current-poi-10510", "Sarah", 0.4)] });
+        let data = serde_json::json!({ "items": [], "spawns": [spawn("current-poi-16", "Super Claw", 0.1), spawn("current-poi-35", "Pawprint Shop", 0.2), spawn("current-poi-35", "Take a selfie!", 0.3), spawn("current-poi-10510", "Sarah", 0.4), spawn("current-poi-10410", "Bloom", 0.5), spawn("current-poi-10406", "Bloom", 0.6)] });
         let (pins, _, kinds) = take_pins(&data, 100.0, 100.0, &HashSet::new());
-        assert_eq!(pins.iter().map(Pin::stays).collect::<Vec<_>>(), [true, true, false, false]);
+        assert_eq!(pins.iter().map(Pin::stays).collect::<Vec<_>>(), [true, true, false, false, true, false]);
         let w = World::of(&REGIONS[2], pins, kinds);
         let dir = std::env::temp_dir().join(format!("overworld-shop-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
