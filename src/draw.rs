@@ -1445,17 +1445,25 @@ static CANVAS: Mutex<Option<(Vec<u8>, usize, usize)>> = Mutex::new(None);
 /// large (a chest's 60 px across at 4K, where a pin of the size the plug-in starts with is 32).
 const FULL_MAP_PINS: f64 = 1.75;
 
+/// A drawing of the pins over the full map goes on this far past each side of the picture (at 1080p), so that the pins
+/// beyond it come in and go out with the map as it is dragged. (Made as large as the picture, a strip along the edge
+/// had no pins until the next drawing, and they came and went there in lots, 23 Dec 2026.)
+const PAST_THE_EDGE: f64 = 128.0;
+
 /// The pins drawn over the full map: where on the game's picture (px), those of its world shown with these settings,
-/// none under the game's interface.
-fn over_pins(world: &World, look: &Look, hidden: &HashSet<usize>, free: &HashSet<usize>, menus: &(usize, Vec<bool>), view: crate::fullmap::View, size: (usize, usize)) -> Vec<(usize, f64, f64)> {
+/// none under the game's interface, nor for a pin past the picture's edge under what is of it at the edge there.
+/// `past`: those that far outside the picture too (0: only those all of which is in it).
+#[allow(clippy::too_many_arguments)]
+fn over_pins(world: &World, look: &Look, hidden: &HashSet<usize>, free: &HashSet<usize>, menus: &(usize, Vec<bool>), view: crate::fullmap::View, size: (usize, usize), past: f64) -> Vec<(usize, f64, f64)> {
     let chosen: Vec<bool> = world.kinds.iter().map(|k| look.settings.kinds().contains(&k.id)).collect();
-    let r = look.pin / 2.0;
+    let r = if past > 0.0 { -past - look.pin / 2.0 } else { look.pin / 2.0 };
     // only where the game's own map shows nothing of its own (`free`)
     world.pins.iter().enumerate().filter(|(i, p)| free.contains(i) && !hidden.contains(i) && (look.settings.layer(&p.layer) || chosen[p.kind])).filter_map(|(i, p)| {
         let (x, y) = view.to_screen((f64::from(p.x), f64::from(p.y)));
         let inside = x >= r && y >= r && x <= size.0 as f64 - r && y <= size.1 as f64 - r;
         // (not under the game's own buttons, nor under a menu it has open over its map)
-        (inside && !crate::fullmap::covered((x, y), size) && !crate::fullmap::under_menu(menus, (x, y), size)).then_some((i, x, y))
+        let near = (x.clamp(0.0, size.0 as f64 - 1.0), y.clamp(0.0, size.1 as f64 - 1.0));
+        (inside && !crate::fullmap::covered(near, size) && !crate::fullmap::under_menu(menus, near, size)).then_some((i, x, y))
     }).collect()
 }
 
@@ -1672,7 +1680,7 @@ impl Over {
             // (this world's pins, and those of the worlds beside it)
             let all = std::iter::once((world, view, &look, &*f.free, hidden, done)).chain(beside.iter().map(|b| (b.0, b.1, &b.2, &**b.3, b.4, b.5)));
             let at = all.flat_map(|(world, view, look, free, hidden, done)| {
-                over_pins(world, look, hidden, free, &f.menus, view, f.size).into_iter().filter(move |(i, _, _)| world.pins[*i].check.is_some() || world.pins[*i].respawn.is_some())
+                over_pins(world, look, hidden, free, &f.menus, view, f.size, 0.0).into_iter().filter(move |(i, _, _)| world.pins[*i].check.is_some() || world.pins[*i].respawn.is_some())
                     .map(move |(i, x, y)| (world, done, i, (x - f64::from(mx)).hypot(y - f64::from(my))))
             }).filter(|(_, _, _, d)| *d <= look.pin * 0.7).min_by(|a, b| a.3.total_cmp(&b.3));
             self.popup = at.map(|(world, done, i, _)| {
@@ -1729,13 +1737,16 @@ impl Over {
         // The card's window shows a drawing at any zoom: at its own, whole pixels off (each pin as sharp as drawn);
         // at another, as much larger or smaller as the map is now, all of it where it belongs.
         let free = win.free();
+        // (such a drawing goes on past the picture's edges: its own corner lies so far outside the picture's)
+        let past = if free { (PAST_THE_EDGE * ui).round() as i32 } else { 0 };
+        let wide = |v: crate::fullmap::View| crate::fullmap::View { by: v.by, at: (v.at.0 - f64::from(past) * v.by, v.at.1 - f64::from(past) * v.by) };
         let lies = |from: crate::fullmap::View| {
             let by = from.by / view.by;
             if !free || (by - 1.0).abs() < 1e-6 {
                 let m = gone(from);
-                return crate::card::Lies { by: 1.0, at: (f64::from(m.0), f64::from(m.1)) };
+                return crate::card::Lies { by: 1.0, at: (f64::from(m.0 - past), f64::from(m.1 - past)) };
             }
-            crate::card::Lies { by, at: view.to_screen(from.at) }
+            crate::card::Lies { by, at: view.to_screen(wide(from).at) }
         };
         // The map stands (for the drawing: neither dragged, nor going, nor its zoom changing), and since when.
         let moving = self.track.dragging() || self.track.going() || !self.track.zoom_stands(at);
@@ -1783,7 +1794,7 @@ impl Over {
             win.show(self.seen_now);
         }
         let gone_far = f64::from(self.moved.0.abs()) > 0.5 * f64::from(client.2) || f64::from(self.moved.1.abs()) > 0.5 * f64::from(client.3);
-        let wanted = self.parked || self.drawn.as_ref() != Some(&now) || self.moved.0.abs().max(self.moved.1.abs()) > (if moving { 40.0 } else { 8.0 } * ui) as i32;
+        let wanted = self.parked || self.drawn.as_ref() != Some(&now) || self.moved.0.abs().max(self.moved.1.abs()) > (match (moving, free) { (false, _) => 8.0, (true, true) => 24.0, _ => 40.0 } * ui) as i32;
         // (one at once when the map comes to stand, for the ground that came into the picture; another only when it
         // has stood a third of a second: between two strokes a quarter of a second apart the second drawing came to
         // be seen as the next stroke began)
@@ -1817,8 +1828,8 @@ impl Over {
             self.park(sh);
             return;
         }
-        let drawn = over_pins(world, &look, hidden, &f.free, &f.menus, view, f.size);
-        let drawn_beside: Vec<Vec<(usize, f64, f64)>> = beside.iter().map(|b| over_pins(b.0, &b.2, b.4, b.3, &f.menus, b.1, f.size)).collect();
+        let drawn = over_pins(world, &look, hidden, &f.free, &f.menus, view, f.size, f64::from(past));
+        let drawn_beside: Vec<Vec<(usize, f64, f64)>> = beside.iter().map(|b| over_pins(b.0, &b.2, b.4, b.3, &f.menus, b.1, f.size, f64::from(past))).collect();
         if drawn.is_empty() && drawn_beside.iter().all(Vec::is_empty) && self.popup.is_none() {
             self.rest(sh, view);
             return;
@@ -1831,10 +1842,10 @@ impl Over {
         }
         let keep = |d: &[(usize, f64, f64)]| d.iter().map(|d| d.0).collect::<HashSet<usize>>();
         let drawing = Drawing {
-            worlds: std::iter::once((world.clone(), view, look.clone(), keep(&drawn), done.clone(), marks.clone()))
-                .chain(beside.iter().zip(&drawn_beside).map(|(b, d)| (b.0.clone(), b.1, b.2.clone(), keep(d), b.5.clone(), b.6.clone()))).collect(),
-            popup: self.popup.clone(),
-            size: (client.2, client.3),
+            worlds: std::iter::once((world.clone(), wide(view), look.clone(), keep(&drawn), done.clone(), marks.clone()))
+                .chain(beside.iter().zip(&drawn_beside).map(|(b, d)| (b.0.clone(), wide(b.1), b.2.clone(), keep(d), b.5.clone(), b.6.clone()))).collect(),
+            popup: self.popup.clone().map(|m| Popup { rect: (m.rect.0 + past, m.rect.1 + past, m.rect.2, m.rect.3), ..m }),
+            size: (client.2 + 2 * past, client.3 + 2 * past),
             ui: ui as f32,
             mark: self.marked,
         };
@@ -2480,7 +2491,7 @@ mod tests {
                 let mut look = Look::new(&s, w, client, 0, 0);
                 look.pin *= FULL_MAP_PINS;
                 let all: HashSet<usize> = (0..w.pins.len()).collect();
-                let keep: HashSet<usize> = over_pins(w, &look, &none, &all, &no_menus, v, size).into_iter().map(|d| d.0).collect();
+                let keep: HashSet<usize> = over_pins(w, &look, &none, &all, &no_menus, v, size, 0.0).into_iter().map(|d| d.0).collect();
                 (w.clone(), v, look, keep, none.clone(), no_marks.clone())
             }).collect();
             let chosen = t.elapsed();
