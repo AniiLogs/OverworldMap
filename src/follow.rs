@@ -461,7 +461,23 @@ impl LoadIn {
     }
 }
 
+/// The world the player was in last, its map begun with as the plug-in starts: which world it is now is known 0.15 to
+/// 0.2 s later, and is that one nearly always.
+static AHEAD: Mutex<Option<(&'static str, JoinHandle<Option<World>>)>> = Mutex::new(None);
+
+/// The file that says which.
+fn last_world(data: &Path) -> PathBuf {
+    data.join("last-world.txt")
+}
+
+fn load_ahead(data: &Path) {
+    let Some(r) = std::fs::read_to_string(last_world(data)).ok().and_then(|id| world::REGIONS.iter().find(|r| r.id == id.trim())) else { return };
+    let data = data.to_path_buf();
+    *AHEAD.lock().unwrap() = Some((r.id, std::thread::spawn(move || world::kept(&data, r))));
+}
+
 pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
+    load_ahead(&data);
     let mut log = LogWatcher::new(player_log(), Box::new(SystemClock));
     let mut egg = alogs_sanctum::game_log::GameLog::new(Some(player_log()));
     let (mut log_at, mut log_pos, mut space) = (None::<Instant>, None, None::<String>);
@@ -472,7 +488,10 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
     let mut spaces = Spaces::open(&data);
     {
         let data = data.clone();
-        std::thread::spawn(move || crate::cost::spent("maps made ready", || world::warm(&data)));
+        std::thread::spawn(move || {
+            std::thread::sleep(AFTER_FIRST * 2);
+            crate::cost::spent("maps made ready", || world::warm(&data))
+        });
     }
     let mut found_here = false;
     let mut watch = crate::fullmap::Maps::default();
@@ -631,7 +650,14 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
                 _ => "loading",
             };
             note(&sh, |r| r.state = state);
-            wait(&sh, 150);
+            // (A world loads in a tenth of a second: taken up as soon as it is there, with the game's pictures asked for
+            // meanwhile, the first of which takes a while to come. Looked for every 150 ms, that was most of a load.)
+            if front && map.busy() {
+                let _ = minimap(&game);
+                wait(&sh, 10);
+            } else {
+                wait(&sh, 150);
+            }
             continue;
         };
         let top = world.clone();
@@ -943,10 +969,15 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
         did = if shown { "follower: following" } else if blind { "follower: open ground" } else if arrow { "follower: lost" } else { "follower: covered" };
         // the minimap gone (a menu, the full map, a loading screen): a look only when the arrow is looked for again,
         // which is what tells of its return (the same 60 ms; every other picture is not even copied)
-        let pause = if arrow || shown { LOOK } else { Duration::from_millis(60) };
+        // (a world being loaded, or the player looked for with no place to show: taken up as soon as it is there)
+        let pause = if map.busy() || !shown && search.is_some() { LOOK / 3 } else if arrow || shown { LOOK } else { Duration::from_millis(60) };
         std::thread::sleep(pause.saturating_sub(t0.elapsed()).max(Duration::from_millis(1)));
     }
 }
+
+/// What need not be there for the map to show waits this long: begun with it, it took a quarter of a second more from
+/// the start to the map (0.71 s, 23 Dec 2026).
+const AFTER_FIRST: Duration = Duration::from_millis(1000);
 
 /// A world's map loaded on a thread of its own. `why` this world, for the log.
 fn start(sh: &Arc<Shared>, data: &Path, r: &'static Region, why: &str) -> Map {
@@ -957,11 +988,15 @@ fn start(sh: &Arc<Shared>, data: &Path, r: &'static Region, why: &str) -> Map {
         let t = Instant::now();
         // As it was kept, at once; then the site is asked and the game's data read, and what they changed comes after.
         let before = world::state(&data, r);
-        if let Some(w) = crate::cost::spent("map load", || world::kept(&data, r)) {
+        // (begun with already as the plug-in started, or not: the one of another world is let go)
+        let ahead = AHEAD.lock().unwrap().take().filter(|a| a.0 == r.id).and_then(|a| a.1.join().ok().flatten());
+        let _ = std::fs::write(last_world(&data), r.id);
+        if let Some(w) = ahead.or_else(|| crate::cost::spent("map load", || world::kept(&data, r))) {
             crate::proof::line(&format!("map loaded: {} in {} ms, as kept: {}", r.name, t.elapsed().as_millis(), world::summed(&w)));
             let sh = sh.clone();
             std::thread::spawn(move || {
                 below_normal();
+                std::thread::sleep(AFTER_FIRST);
                 let t = Instant::now();
                 let new = crate::cost::spent("map load: anything new", || world::renewed(&data, r) || world::state(&data, r) != before);
                 crate::proof::line(&format!("map looked after: {}, {} ({} ms)", r.name, if new { "something new" } else { "nothing new" }, t.elapsed().as_millis()));
