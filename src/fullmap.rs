@@ -2091,6 +2091,8 @@ pub struct Watch {
     /// When the picture was last another altogether: the map opened, or turned to another world's. For `COMING` after it
     /// the looks that find nothing follow each other closely, the map still being on its way.
     another: Option<Instant>,
+    /// Looks in a row that found nothing while this may be any of the game's screens (`unsure_wait`).
+    early: u32,
     /// When a look last went on to what is only worth it of a picture that stays (`thorough`).
     deeply: Option<Instant>,
     /// The search by key points, on a thread of its own.
@@ -2184,6 +2186,21 @@ fn little(touched: &[bool]) -> bool {
 /// How long the next look waits after this many in a row found no view.
 fn wait_after(misses: usize) -> Duration {
     (SOON * 2u32.saturating_pow(misses.saturating_sub(1).min(16) as u32)).min(SELDOM)
+}
+
+/// The same while it may be another of the game's screens, `early` looks having found nothing: soon while the picture
+/// has only just become another (`coming`), as the game's map fades in over a third of a second, then seldom. The first
+/// look was of the map still fading, and the next came 1.5 s later, the map long there: 0.5 to 1.1 s to the pins (23
+/// Dec 2026).
+fn unsure_wait(early: u32, coming: bool) -> Duration {
+    // (a dozen looks, some three seconds: a picture that never stands is a menu that moves)
+    if coming && early <= 12 { SOON * 2u32.pow(early.saturating_sub(1).min(2)) } else { Duration::from_millis(1500) }
+}
+
+/// How often the picture is read before a look's time on such a screen: another one is looked at at once. Ever seldomer on
+/// a screen that never stands still, told by its looks (`early`).
+fn unsure_rest(early: u32, coming: bool) -> Duration {
+    if coming || early > 1 { unsure_wait(early, true) } else { Duration::from_millis(200) }
 }
 
 /// Squares across the picture for telling what changed in it (nine down at 16:9).
@@ -2300,7 +2317,7 @@ impl Watch {
         (self.had, self.steady, self.stood, self.missed, self.misses, self.looked) = (None, None, None, None, 0, None);
         (self.icons, self.free) = Default::default();
         (self.icons_beside, self.free_beside, self.by_world, self.menus, self.menus_told) = Default::default();
-        (self.sure, self.next, self.turned, self.dragged) = (false, None, None, None);
+        (self.sure, self.next, self.turned, self.dragged, self.early, self.another) = (false, None, None, None, 0, None);
         *self.deep.failed.lock().unwrap() = None;
     }
 
@@ -2378,7 +2395,7 @@ impl Watch {
             });
             match joined {
                 Ok(Ok(seen)) => {
-                    self.sure = open;
+                    (self.sure, self.early) = (open, 0);
                     self.last.lock().unwrap().insert(id, seen.view);
                     self.settled = match (seen.parted, self.had) {
                         (true, _) => (true, 0),
@@ -2438,10 +2455,11 @@ impl Watch {
                     // one off. With the mouse moving the map there was one every 150 ms, each time putting it off
                     // again, and a map turned to another world's was never found, 23 Dec 2026.)
                     self.misses += usize::from(!self.hurried);
+                    self.early += u32::from(!self.hurried);
                     // on the game's map, soon again, then less and less often; elsewhere (another menu) seldom: a look
                     // there costs most of a second
                     // (after many without a view or the map's words it is likely another of the game's screens by now)
-                    let wait = if self.sure && !map_said && self.misses > 12 { SELDOM * 3 } else if self.sure { wait_after(self.misses) } else { Duration::from_millis(1500) };
+                    let wait = if self.sure && !map_said && self.misses > 12 { SELDOM * 3 } else if self.sure { wait_after(self.misses) } else { unsure_wait(self.early, self.another.is_some_and(|t| t.elapsed() < COMING)) };
                     let wait = if self.sure && self.another.is_some_and(|t| t.elapsed() < COMING) { wait.min(SOON) } else { wait };
                     if !self.hurried {
                         self.next = Some(Instant::now() + wait);
@@ -2493,8 +2511,9 @@ impl Watch {
         let due = blind && pins.is_some_and(|h| self.looked.is_none_or(|(v, t, moving)| t.elapsed() >= QUICK && (elsewhere(v, h) || moving && t.elapsed() >= Duration::from_millis(250))));
         // (Not due, the picture is read all the same: another map's in it is looked at at once, below.)
         // (just after the map was found gone, or came: another picture in it is soon there)
-        let rest = if self.misses < 8 { REST / 4 } else { REST };
-        if waiting && (!self.sure || self.read.is_some_and(|t| t.elapsed() < rest)) {
+        let coming = self.another.is_some_and(|t| t.elapsed() < COMING);
+        let rest = if !self.sure { unsure_rest(self.early, coming) } else if self.misses < 8 { REST / 4 } else { REST };
+        if waiting && self.read.is_some_and(|t| t.elapsed() < rest) {
             return;
         }
         let (_, _, w, h) = game.client;
@@ -2517,6 +2536,10 @@ impl Watch {
         }
         if waiting && if due { new == 0 } else { new * 4 < of } {
             crate::cost::count("full map pictures: no view, waiting");
+            // (a screen that stands: the next other one is looked at at once)
+            if !coming {
+                self.early = 0;
+            }
             if due {
                 self.looked = pins.map(|h| (h, Instant::now(), false));
             }
@@ -2812,6 +2835,16 @@ mod tests {
         was.push_back((at(5000.0, 0.9), ms(330)));
         assert_eq!(near_at(&was, ms(200)).map(|v| v.at.0), Some(5000.0));
         assert_eq!(near_at(&Near::new(), t), None);
+    }
+
+    /// The map fading in is looked at again soon; a menu, standing or always moving, seldom.
+    #[test]
+    fn a_map_on_its_way_is_looked_at_again_soon() {
+        let ms = |d: Duration| d.as_millis();
+        assert_eq!([1, 2, 3, 4, 12, 13, 40].map(|n| ms(unsure_wait(n, true))), [60, 120, 240, 240, 240, 1500, 1500]);
+        assert_eq!([1, 40].map(|n| ms(unsure_wait(n, false))), [1500; 2]);
+        assert_eq!([0, 1, 5, 40].map(|n| ms(unsure_rest(n, false))), [200, 200, 240, 1500]);
+        assert_eq!(ms(unsure_rest(0, true)), 60);
     }
 
     /// The dearest search is not asked of the same picture twice, and of a screen that may be another menu ever less.
