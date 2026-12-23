@@ -44,6 +44,8 @@ struct Told {
     failed: bool,
 }
 
+/// Whether they were all built when the one under way began.
+static AGAIN: AtomicBool = AtomicBool::new(false);
 static TOLD: Mutex<Option<Told>> = Mutex::new(None);
 
 fn tell(running: bool, failed: bool, text: String) {
@@ -54,7 +56,7 @@ fn tell(running: bool, failed: bool, text: String) {
 pub fn told(data: &Path) -> Value {
     let told = TOLD.lock().unwrap();
     let (running, failed, text) = told.as_ref().map_or((false, false, ""), |t| (t.running, t.failed, t.text.as_str()));
-    json!({ "built": built(data), "running": running, "failed": failed, "text": text })
+    json!({ "built": if running { AGAIN.load(Ordering::Relaxed) } else { built(data) }, "running": running, "failed": failed, "text": text })
 }
 
 /// What one map takes at most while it is made ready, in MB (Breezy Plains' art, its grey and enhanced copies; all
@@ -84,6 +86,7 @@ pub fn start(sh: &Arc<Shared>, data: PathBuf) {
     if TOLD.lock().unwrap().as_ref().is_some_and(|t| t.running) {
         return;
     }
+    AGAIN.store(built(&data), Ordering::Relaxed);
     tell(true, false, "Starting".into());
     let sh = sh.clone();
     std::thread::spawn(move || {

@@ -374,6 +374,7 @@ fn name_things(world: &mut World, game: &Value, scene: i64) {
 /// The region's map as the site and the installed game have it now, or the copy kept when the site can't be reached.
 /// `said` tells the page what goes on. This asks the site, and reads the game's data anew after an update: a tenth of a
 /// second to many. What is kept already is had by `kept`, at once.
+#[cfg(test)]
 pub fn load(data: &Path, region: &'static Region, said: &dyn Fn(String)) -> Result<World, String> {
     let (game, list, _) = renew(data, region, true, false, said)?;
     let world = assemble(data, region, &game, &list, true)?;
