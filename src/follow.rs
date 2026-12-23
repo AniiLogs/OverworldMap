@@ -85,6 +85,8 @@ pub struct Shared {
     pub report: Mutex<Report>,
     /// The world whose map is loaded (the player found on it or not yet).
     pub world: Mutex<Option<Arc<World>>>,
+    /// The world with what the site and the game have brought since it was loaded as it was kept (`start`).
+    pub renewed: Mutex<Option<World>>,
     /// Pins the player marked on the map (its right-click menu): the map's id, the pin's key, collected or not.
     pub marking: Mutex<Vec<(&'static str, String, bool)>>,
     /// Picked up by the game's prompt (prompt.rs): the map's id, and what.
@@ -587,6 +589,23 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
             Map::Failed(r, at) if at.elapsed() > Duration::from_secs(60) => start(&sh, &data, r, "tried again a minute after it could not be loaded"),
             m => m,
         };
+        // what the site or the game brought since: taken up while the full map is closed, where the player is stays
+        if sh.full.lock().unwrap().is_none() && search.is_none()
+            && let Some(new) = sh.renewed.lock().unwrap().take_if(|_| !map.busy())
+            && let Map::Ready(old) = &map
+            && old.region.id == new.region.id
+        {
+            let new = Arc::new(new);
+            crate::proof::line(&format!("map loaded: {}, with what is new in it: {}", new.region.name, world::summed(&new)));
+            if (old.art.w, old.art.h) != (new.art.w, new.art.h) {
+                track.forget();
+            }
+            let on = |w: &Arc<World>| if w.region.id == new.region.id { Some(new.clone()) } else { new.floors.iter().find(|f| f.region.id == w.region.id).cloned() };
+            inside = inside.as_ref().and_then(on).filter(|w| !Arc::ptr_eq(w, &new));
+            last_shown = last_shown.take().and_then(|(p, t, w)| Some((p, t, on(&w)?)));
+            *sh.world.lock().unwrap() = Some(new.clone());
+            map = Map::Ready(new);
+        }
         // the map's own window in front (right-clicked, its menu open) is the game in front too
         let front = game.is_valid() && (game.is_foreground() || ours_in_front() || sh.behind.load(Ordering::Relaxed));
         sh.game.store(game.handle, Ordering::Relaxed);
@@ -639,7 +658,9 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
         let arrow = facing.arrow();
         // the game's full map open: what part of the world it shows (its own map's, a cave's or a floor's or not)
         let map_said = said.is_some_and(|s| s.1.elapsed() < Duration::from_secs(3));
-        watch.step(&sh.full, &sh.over, (&sh.near, &sh.stir), sh.dragging.load(Ordering::Relaxed), &data, &top, &game, sh.full_map.load(Ordering::Relaxed), !arrow, map_said);
+        // (where the player was last, on the world's own art: the game opens its map there)
+        let at_last = last_shown.as_ref().filter(|l| Arc::ptr_eq(&l.2, &top) || top.floors.iter().any(|f| Arc::ptr_eq(f, &l.2))).map(|l| top.region.to_art(l.2.region.to_game(l.0)));
+        watch.step(&sh.full, &sh.over, (&sh.near, &sh.stir), sh.dragging.load(Ordering::Relaxed), &data, &top, &game, sh.full_map.load(Ordering::Relaxed), !arrow, map_said, at_last);
         // (what the game writes on another world's map is no place of the player's)
         if watch.away() {
             said = None;
@@ -928,6 +949,22 @@ fn start(sh: &Arc<Shared>, data: &Path, r: &'static Region, why: &str) -> Map {
     Map::Loading(r, std::thread::spawn(move || {
         below_normal();
         let t = Instant::now();
+        // As it was kept, at once; then the site is asked and the game's data read, and what they changed comes after.
+        let before = world::state(&data, r);
+        if let Some(w) = crate::cost::spent("map load", || world::kept(&data, r)) {
+            crate::proof::line(&format!("map loaded: {} in {} ms, as kept: {}", r.name, t.elapsed().as_millis(), world::summed(&w)));
+            let sh = sh.clone();
+            std::thread::spawn(move || {
+                below_normal();
+                let t = Instant::now();
+                let new = crate::cost::spent("map load: anything new", || world::renewed(&data, r) || world::state(&data, r) != before);
+                crate::proof::line(&format!("map looked after: {}, {} ({} ms)", r.name, if new { "something new" } else { "nothing new" }, t.elapsed().as_millis()));
+                if new && let Some(w) = world::kept(&data, r) {
+                    *sh.renewed.lock().unwrap() = Some(w);
+                }
+            });
+            return Ok(w);
+        }
         let got = crate::cost::spent("map load", || world::load(&data, r, &|said| note(&sh, |r| r.loading = Some(said.clone()))));
         match &got {
             Ok(w) => crate::proof::line(&format!("map loaded: {} in {} ms: {}", r.name, t.elapsed().as_millis(), world::summed(w))),

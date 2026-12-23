@@ -231,6 +231,7 @@ impl World {
 }
 
 /// World::half, for a world that needs it.
+#[cfg(test)]
 pub fn half(region: &Region, art: &Mat) -> Option<(Mat, crate::place::Small)> {
     region.far?;
     let half = halved(art);
@@ -339,11 +340,91 @@ fn name_things(world: &mut World, game: &Value, scene: i64) {
     world.said = said;
 }
 
-/// The region's map from the site, or the copy kept when the site can't be reached. `said` tells the page what goes on.
+/// The region's map as the site and the installed game have it now, or the copy kept when the site can't be reached.
+/// `said` tells the page what goes on. This asks the site, and reads the game's data anew after an update: a tenth of a
+/// second to many. What is kept already is had by `kept`, at once.
 pub fn load(data: &Path, region: &'static Region, said: &dyn Fn(String)) -> Result<World, String> {
+    let (game, list) = renew(data, region, said)?;
+    let world = assemble(data, region, &game, &list, true)?;
+    tell(data, &world);
+    Ok(world)
+}
+
+/// The region's map as it was kept on this PC, asking nobody: None when there is none (whole) yet. Loading waits for no
+/// site and no update of the game (up to 12 s in Astra, 23 Dec 2026, on the first start after an update): what has
+/// changed since is had by `load` after, when `state` says so.
+pub fn kept(data: &Path, region: &'static Region) -> Option<World> {
+    kept_as(data, region, true)
+}
+
+/// The same for a world the player isn't in, for its pins alone: without its picture, what finds the player on it, and
+/// its caves.
+pub fn kept_pins(data: &Path, region: &'static Region) -> Option<World> {
+    kept_as(data, region, false)
+}
+
+fn kept_as(data: &Path, region: &'static Region, whole: bool) -> Option<World> {
+    let home = data.join("maps").join(region.id);
+    if !home.join("version.txt").is_file() || !home.join("pins.json").is_file() {
+        return None;
+    }
+    let game = game_kept(data).and_then(|f| std::fs::read(f).ok()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_else(|| serde_json::from_str(SPOTS).unwrap_or_default());
+    let list = std::fs::read(home.join("floors.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    let world = assemble(data, region, &game, &list, whole).ok()?;
+    if whole {
+        tell(data, &world);
+    }
+    Some(world)
+}
+
+/// The newest copy of the game's data kept, whichever build's.
+fn game_kept(data: &Path) -> Option<PathBuf> {
+    std::fs::read_dir(data.join("maps")).ok()?.flatten().filter(|e| { let n = e.file_name().to_string_lossy().to_string(); n.starts_with("game-") && n.ends_with(".json") })
+        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path()))).max().map(|m| m.1)
+}
+
+/// What a world's map is made from, as it lies on this PC: another once the site or the game brought something.
+pub fn state(data: &Path, region: &Region) -> String {
+    let home = data.join("maps").join(region.id);
+    let stamp = |p: PathBuf| std::fs::metadata(p).ok().map_or(String::new(), |m| format!("{} {}", m.len(), m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis())));
+    let many = |p: PathBuf| std::fs::read_dir(p).into_iter().flatten().count();
+    let text = |p: PathBuf| std::fs::read_to_string(p).unwrap_or_default();
+    let mut out = vec![text(home.join("version.txt")), stamp(home.join("art.png")), stamp(home.join("pins.json")), text(home.join("floors.json")), many(home.join("icons")).to_string(),
+        many(crate::pictures::home(data)).to_string(), game_kept(data).map_or(String::new(), |p| p.display().to_string())];
+    let mut floors: Vec<PathBuf> = std::fs::read_dir(home.join("floors")).into_iter().flatten().flatten().map(|e| e.path()).collect();
+    floors.sort();
+    for f in floors {
+        out.extend([stamp(f.join("art.png")), stamp(f.join("pins.json")), many(f.join("icons")).to_string()]);
+    }
+    out.join("|")
+}
+
+/// Brings what is kept of a world up to the site and the installed game: whether that changed anything.
+pub fn renewed(data: &Path, region: &'static Region) -> bool {
+    let before = state(data, region);
+    renew(data, region, &|_| {}).is_ok() && state(data, region) != before
+}
+
+/// The site's index, asked for once in a minute: three worlds are looked after at a start.
+fn index_now() -> Result<Value, String> {
+    static LAST: std::sync::Mutex<Option<(std::time::Instant, Value)>> = std::sync::Mutex::new(None);
+    let mut last = LAST.lock().unwrap();
+    if let Some((_, v)) = last.as_ref().filter(|l| l.0.elapsed() < Duration::from_secs(60)) {
+        return Ok(v.clone());
+    }
+    let v = get("data/map_site_data.json", 20_000_000).and_then(|b| serde_json::from_slice::<Value>(&b).map_err(|e| e.to_string()))?;
+    *last = Some((std::time::Instant::now(), v.clone()));
+    Ok(v)
+}
+
+/// What is kept of a world brought up to the site and the game installed: the game's data, and the list of its floors.
+fn renew(data: &Path, region: &'static Region, said: &dyn Fn(String)) -> Result<(Value, Value), String> {
+    // (one world at a time: they share the game's data and the Journal's pictures)
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let home = data.join("maps").join(region.id);
     std::fs::create_dir_all(home.join("icons")).map_err(|e| e.to_string())?;
-    let index = get("data/map_site_data.json", 20_000_000).and_then(|b| serde_json::from_slice::<Value>(&b).map_err(|e| e.to_string()));
+    let index = index_now();
     // the game installed: where its things are now (live.rs), its dig spots and respawn times
     let game = live_spots(data);
     if let Ok(i) = &index {
@@ -361,20 +442,15 @@ pub fn load(data: &Path, region: &'static Region, said: &dyn Fn(String)) -> Resu
     {
         said(format!("{}: the kept pins are used ({why})", region.name));
     }
-    let mut world = open(&home, region)?;
     // the dig spots and respawn times: read from the game installed, else as they were at our last look (bundled)
     let game_spots = game.unwrap_or_else(|| serde_json::from_str(SPOTS).unwrap_or_default());
-    spots(&mut world, &game_spots, region.scene, &|_, _, _| true);
     // the Journey Journal's pages, where the game gives them (read from the game installed only)
     crate::pictures::ensure(data, &game_spots);
-    journal_pins(&mut world, &game_spots, region.scene, &crate::pictures::home(data));
-    shop_pictures(&mut world, &game_spots, region.scene, &crate::pictures::home(data));
-    pair_pages(&mut world);
-    name_things(&mut world, &game_spots, region.scene);
     // its caves, interiors and floors: as the site lists them now, else as it did last time
     let list = match &index {
         Ok(i) => {
-            let list = floors_of(i, region, world.art.w as f64, world.art.h as f64);
+            let (w, h) = image::image_dimensions(home.join("art.png")).map_err(|e| format!("the kept map can't be read: {e}"))?;
+            let list = floors_of(i, region, f64::from(w), f64::from(h));
             whole(&home.join("floors.json"), list.to_string().as_bytes())?;
             list
         }
@@ -387,43 +463,72 @@ pub fn load(data: &Path, region: &'static Region, said: &dyn Fn(String)) -> Resu
             continue;
         }
         // one that can't be had costs only itself
-        if let Ok(i) = &index {
-            keep_data_links(&fhome, i);
-        }
-        if let Ok(i) = &index
-            && let Err(why) = fetch(i, &fhome, r, None, said)
-        {
+        let Ok(i) = &index else { continue };
+        keep_data_links(&fhome, i);
+        if let Err(why) = fetch(i, &fhome, r, None, said) {
             said(format!("{}: {why}", r.name));
         }
-        if !fhome.join("version.txt").is_file() {
-            continue;
-        }
         // (its pins are as fetch made them; this asks again for an icon that could not be had then, once a start)
-        if index.is_ok() && !asked(&fhome) {
+        if fhome.join("version.txt").is_file() && !asked(&fhome) {
             let _ = make_pins(&fhome, r, None, true, said);
         }
-        if let Ok(mut w) = open(&fhome, r) {
+    }
+    Ok((game_spots, list))
+}
+
+/// A world made from what is kept of it. `all`: with its picture, what finds the player on it, and its floors; else its
+/// pins alone.
+fn assemble(data: &Path, region: &'static Region, game: &Value, list: &Value, all: bool) -> Result<World, String> {
+    let home = data.join("maps").join(region.id);
+    let pictures = crate::pictures::home(data);
+    // (its own pins, its picture and each floor side by side: one after the other they took two thirds of a second)
+    let (own, floors) = std::thread::scope(|s| {
+        let runs: Vec<_> = list.as_array().filter(|_| all).into_iter().flatten().enumerate().filter_map(|(n, f)| {
+            let r = floor_region(region, n, f)?;
+            let fhome = home.join("floors").join(r.id);
+            fhome.join("version.txt").is_file().then(|| (f, s.spawn(move || open(&fhome, r, true))))
+        }).collect();
+        let own = open(&home, region, all).map(|mut world| {
+            spots(&mut world, game, region.scene, &|_, _, _| true);
+            journal_pins(&mut world, game, region.scene, &pictures);
+            shop_pictures(&mut world, game, region.scene, &pictures);
+            pair_pages(&mut world);
+            name_things(&mut world, game, region.scene);
+            world
+        });
+        (own, runs.into_iter().filter_map(|(f, h)| Some((f, h.join().ok()?.ok()?))).collect::<Vec<_>>())
+    });
+    let mut world = own?;
+    let made: Vec<Arc<World>> = std::thread::scope(|s| {
+        let world = &world;
+        let runs: Vec<_> = floors.into_iter().map(|(f, mut w)| s.spawn(move || {
             w.outline = f["outline"].as_array().into_iter().flatten().filter_map(|p| Some((p[0].as_f64()?, p[1].as_f64()?))).collect();
             w.within = f["low"].as_f64().zip(f["high"].as_f64()).map(|(l, h)| (l as f32, h as f32));
             // the floor's own pins get the game's respawn times; its dig spots come from the world's, with the rest
-            spots(&mut w, &game_spots, region.scene, &|_, _, _| false);
-            take_in(&world, &mut w);
+            spots(&mut w, game, region.scene, &|_, _, _| false);
+            take_in(world, &mut w);
             pair_pages(&mut w);
-            name_things(&mut w, &game_spots, region.scene);
-            world.floors.push(Arc::new(w));
-        }
-    }
-    // what each kind is drawn with, into the log: the first time this world is loaded since the plug-in started
+            name_things(&mut w, game, region.scene);
+            Arc::new(w)
+        })).collect();
+        runs.into_iter().filter_map(|h| h.join().ok()).collect()
+    });
+    world.floors = made;
+    Ok(world)
+}
+
+/// What each kind is drawn with, into the log: the first time this world is loaded since the plug-in started.
+fn tell(data: &Path, world: &World) {
     static TOLD: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
-    let first = { let mut told = TOLD.lock().unwrap(); !told.contains(&region.id) && { told.push(region.id); true } };
+    let id = world.region.id;
+    let first = { let mut told = TOLD.lock().unwrap(); !told.contains(&id) && { told.push(id); true } };
     if first {
-        let names: Vec<String> = std::fs::read(home.join("pins.json")).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        let names: Vec<String> = std::fs::read(data.join("maps").join(id).join("pins.json")).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok())
             .map(|k| k["icons"].as_array().into_iter().flatten().filter_map(|i| i.as_str().map(str::to_string)).collect()).unwrap_or_default();
-        for line in told(&world, &names) {
+        for line in told(world, &names) {
             crate::proof::line(&line);
         }
     }
-    Ok(world)
 }
 
 /// The site's caves, interiors and floors of a world: each with where it lies on that world's art (`w` x `h`) and how
@@ -782,8 +887,53 @@ fn pixmap(path: &Path) -> Option<tiny_skia::Pixmap> {
     tiny_skia::Pixmap::load_png(path).ok()
 }
 
-fn open(home: &Path, region: &'static Region) -> Result<World, String> {
-    let (w, h) = image::image_dimensions(home.join("art.png")).map_err(|e| format!("the kept map can't be read: {e}"))?;
+/// A world or a floor from its folder. `all`: with its picture and what finds the player on it.
+fn open(home: &Path, region: &'static Region, all: bool) -> Result<World, String> {
+    std::thread::scope(|s| {
+        let seen = all.then(|| s.spawn(|| -> Result<_, String> {
+            let size = image::image_dimensions(home.join("art.png")).map_err(|e| format!("the kept map can't be read: {e}"))?;
+            let art = art_of(home, region.scene, size)?;
+            Ok(finders(home, region, &art)).map(|(small, half)| (art, small, half))
+        }));
+        let mut world = pins_of(home, region)?;
+        if let Some(h) = seen {
+            (world.art, world.small, world.half) = h.join().map_err(|_| "the kept map can't be read")??;
+        }
+        Ok(world)
+    })
+}
+
+/// What a whole-map search uses of a world's art, small (place.rs): the art shrunk for it is kept beside it, for the
+/// art.png it was made from. Shrinking it took 200 to 300 ms of every load.
+fn finders(home: &Path, region: &Region, art: &Mat) -> (crate::place::Small, Option<(Mat, crate::place::Small)>) {
+    use crate::place::Small;
+    let from = png_stamp(home);
+    let small = |name: &str, art: &Mat| {
+        let file = home.join(name);
+        let size = ((art.w / 4).max(1) as u32, (art.h / 4).max(1) as u32);
+        if let Some(s) = from.and_then(|f| read_bgr(&file, size, f)) {
+            return Small::of(&s);
+        }
+        let s = Small::shrunk(art);
+        if let Some(f) = from {
+            let _ = whole(&file, &bgr_bytes(&s, f));
+        }
+        Small::of(&s)
+    };
+    std::thread::scope(|s| {
+        let far = region.far.map(|_| s.spawn(|| { let half = halved(art); let f = small("small-far.bgr", &half); (half, f) }));
+        (small("small.bgr", art), far.and_then(|h| h.join().ok()))
+    })
+}
+
+/// The size and time of a map's art.png: what is made from it and kept is good for that one only.
+pub fn png_stamp(home: &Path) -> Option<(u64, u64)> {
+    let m = std::fs::metadata(home.join("art.png")).ok()?;
+    Some((m.len(), m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis() as u64)))
+}
+
+/// A world's pins, kinds and icons, without its picture.
+fn pins_of(home: &Path, region: &'static Region) -> Result<World, String> {
     let kept: Value = serde_json::from_slice(&std::fs::read(home.join("pins.json")).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
     let text = |v: &Value| v.as_str().map(str::to_string);
     let kinds: Vec<Kind> = kept["kinds"].as_array().into_iter().flatten().filter_map(|k| Some(Kind { id: text(&k[0])?, name: text(&k[1])?, layer: text(&k[2])? })).collect();
@@ -792,18 +942,21 @@ fn open(home: &Path, region: &'static Region) -> Result<World, String> {
             kind: p[4].as_u64().map(|k| k as usize).filter(|k| *k < kinds.len())?, key: text(&p[5])?, respawn: p[6].as_u64().map(|s| s as u32), check: text(&p[7]), height: p[8].as_f64().map(|h| h as f32), badge: p[9].as_u64().map(|b| b as usize) })
     }).collect();
     let links = serde_json::from_value(kept["links"].clone()).unwrap_or_default();
-    let icons = kept["icons"].as_array().into_iter().flatten().map(|i| pixmap(&home.join("icons").join(format!("{}.png", i.as_str()?)))).collect();
-    let art = art_of(home, region.scene, (w, h))?;
-    let small = crate::place::Small::new(&art);
-    Ok(World { region, half: half(region, &art), art, small, pins, icons, kinds, links, floors: vec![], outline: vec![], within: None, beside: vec![], said: HashMap::new() })
+    // (four at a time: Breezy Plains has 256)
+    let names: Vec<Option<&str>> = kept["icons"].as_array().into_iter().flatten().map(Value::as_str).collect();
+    let icons = std::thread::scope(|s| {
+        let runs: Vec<_> = names.chunks(names.len().div_ceil(4).max(1)).map(|part| s.spawn(move || part.iter().map(|i| pixmap(&home.join("icons").join(format!("{}.png", (*i)?)))).collect::<Vec<_>>())).collect();
+        runs.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
+    });
+    let art = Arc::new(Mat { w: 0, h: 0, c: 3, data: vec![] });
+    Ok(World { region, half: None, art, small: crate::place::Small::of(&Mat { w: 4, h: 4, c: 3, data: vec![0; 48] }), pins, icons, kinds, links, floors: vec![], outline: vec![], within: None, beside: vec![], said: HashMap::new() })
 }
 
 /// The `art.png` kept in `home`, `size` big, as place.rs reads art. Decoding the PNG takes seconds (Whisperwake's about
 /// 4 s), so its pixels are kept beside it once (`art.bgr`, valid while art.png's size and time are those it was made
 /// from): a world's map then loads in a fraction of a second each time the player goes there.
 pub fn art_of(home: &Path, scene: i64, (w, h): (u32, u32)) -> Result<Arc<Mat>, String> {
-    let png = std::fs::metadata(home.join("art.png")).ok();
-    let made_from = png.as_ref().map(|m| (m.len(), m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis() as u64)));
+    let made_from = png_stamp(home);
     let cache = home.join("art.bgr");
     if let Some(from) = made_from
         && let Some(art) = read_bgr(&cache, (w, h), from)
@@ -829,7 +982,15 @@ pub fn warm(data: &Path) {
         let floors = std::fs::read_dir(home.join("floors")).into_iter().flatten().flatten().map(|e| e.path());
         for dir in std::iter::once(home.clone()).chain(floors) {
             if let Ok(size) = image::image_dimensions(dir.join("art.png")) {
-                let _ = art_of(&dir, r.scene, size);
+                if let Ok(art) = art_of(&dir, r.scene, size) {
+                    let top = dir == home;
+                    if !dir.join("small.bgr").is_file() {
+                        let _ = finders(&dir, r, &art);
+                    }
+                    if top {
+                        let _ = crate::fullmap::Keys::load_or_make(&dir, Some(&art));
+                    }
+                }
             }
         }
     }
@@ -863,6 +1024,53 @@ fn read_bgr(file: &Path, (w, h): (u32, u32), from: (u64, u64)) -> Option<Mat> {
     }
     bytes.drain(..34);
     Some(Mat { w: w as usize, h: h as usize, c, data: bytes })
+}
+
+#[cfg(test)]
+mod load_times {
+    use super::*;
+    /// By hand (`OW_DATA`): how long each step of loading a world takes.
+    #[test]
+    #[ignore]
+    fn what_a_load_costs() {
+        let data = PathBuf::from(std::env::var("OW_DATA").unwrap());
+        for round in 0..2 {
+            for r in &REGIONS {
+                let home = data.join("maps").join(r.id);
+                let mut t = std::time::Instant::now();
+                let mut lap = |what: &str| { print!("{what} {} | ", t.elapsed().as_millis()); t = std::time::Instant::now(); };
+                print!("{round} {}: ", r.name);
+                let index = get("data/map_site_data.json", 20_000_000).and_then(|b| serde_json::from_slice::<Value>(&b).map_err(|e| e.to_string()));
+                lap("index");
+                let game = live_spots(&data);
+                lap("game");
+                let _ = index.clone().and_then(|i| fetch(&i, &home, r, game.as_ref(), &|_| {}));
+                lap("fetch");
+                let _ = make_pins(&home, r, game.as_ref(), true, &|_| {});
+                lap("make_pins");
+                let w = load(&data, r, &|_| {}).unwrap();
+                lap("(load in all)");
+                let w2 = kept(&data, r).unwrap();
+                lap("(kept)");
+                assert_eq!((w.pins.len(), w.floors.len(), w.said.len(), w.links.len()), (w2.pins.len(), w2.floors.len(), w2.said.len(), w2.links.len()));
+                let w3 = kept_pins(&data, r).unwrap();
+                lap("(kept pins)");
+                assert_eq!(w.pins.len(), w3.pins.len());
+                let (iw, ih) = image::image_dimensions(home.join("art.png")).unwrap();
+                let art = art_of(&home, r.scene, (iw, ih)).unwrap();
+                lap("art");
+                let _ = finders(&home, r, &art);
+                lap("finders");
+                let _ = pins_of(&home, r).unwrap();
+                lap("pins");
+                let k = crate::fullmap::Keys::load_or_make(&home, Some(&art));
+                let k = k.unwrap();
+                lap("keys");
+                drop(game);
+                println!("{} floors {}", w.floors.len(), k.size.0);
+            }
+        }
+    }
 }
 
 #[cfg(test)]

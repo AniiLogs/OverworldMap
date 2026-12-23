@@ -629,7 +629,15 @@ const SCALE: f32 = 64.0;
 
 impl Small {
     pub fn new(art: &Mat) -> Small {
-        let s = cv::resize(art, (art.w / QUARTER).max(1), (art.h / QUARTER).max(1), 0.0, 0.0, Interp::Area);
+        Small::of(&Small::shrunk(art))
+    }
+
+    /// The art as small as a search uses it: the dearer half of `new`, kept with the art (world.rs).
+    pub fn shrunk(art: &Mat) -> Mat {
+        cv::resize(art, (art.w / QUARTER).max(1), (art.h / QUARTER).max(1), 0.0, 0.0, Interp::Area)
+    }
+
+    pub fn of(s: &Mat) -> Small {
         // room around it for half a minimap to hang over the edges, where the sea goes on
         let grid = Grid::new(s.w + 2 * PAD, s.h + 2 * PAD);
         let (mut bg, mut rs) = (vec![Complex32::default(); grid.w * grid.h], vec![Complex32::default(); grid.w * grid.h]);
