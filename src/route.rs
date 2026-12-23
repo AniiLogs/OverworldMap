@@ -55,6 +55,10 @@ impl Done {
 
     /// Whether this pin is collected and not back yet.
     pub fn is(&self, world: &str, pin: &Pin, now: u64) -> bool {
+        // (one marked before 0.5.10 isn't any more)
+        if pin.stays() {
+            return false;
+        }
         if let Some(marked) = pin.check.as_deref().and_then(|id| self.site.marked(id)) {
             return marked;
         }
@@ -72,6 +76,11 @@ pub struct Shown {
     /// The target first, then the stops after it: places on the art.
     pub stops: Vec<P2>,
     pub name: String,
+    /// Without a route: what the player is at, for its name under the map.
+    pub at: Option<(P2, String)>,
+    /// The line under that: what marks it (Settings::hint). `room`: kept for it, so that the map stays put as it comes.
+    pub hint: String,
+    pub room: bool,
     /// How high the target lies, and whether that is below the ground there (ground.rs).
     pub height: Option<f32>,
     pub below: bool,
@@ -163,6 +172,9 @@ impl Route {
         Shown {
             map: world.region.id,
             path: vec![],
+            at: None,
+            hint: String::new(),
+            room: false,
             height: self.target.and_then(|t| world.pins[t].height),
             below: false,
             me: None,
@@ -182,6 +194,10 @@ impl Route {
         self.mark(world, t, true);
     }
 
+    pub fn target(&self, world: &World) -> Option<usize> {
+        self.target.filter(|_| self.world == world.region.id)
+    }
+
     /// Whether a pin is marked collected (or done) and not back yet.
     pub fn is_marked(&self, world: &World, i: usize) -> bool {
         world.pins.get(i).is_some_and(|p| self.done.is(world.region.id, p, now()))
@@ -190,7 +206,7 @@ impl Route {
     /// A pin marked collected (or done), or not any more, by the player's own word (the map's right-click menu, a
     /// checkmark the game shows): kept, on the checklist too, and undone by Undo like the rest.
     pub fn mark(&mut self, world: &World, t: usize, on: bool) {
-        if t >= world.pins.len() {
+        if world.pins.get(t).is_none_or(Pin::stays) {
             return;
         }
         let here = world.region.id;
@@ -231,14 +247,37 @@ impl Route {
         self.again();
     }
 
-    /// Starts over with what is being collected in this world: none of it counts as collected any more.
+    /// Pins on the route that were picked up and will be there again: what `reset` brings back now.
+    pub fn away(&self, world: &World) -> usize {
+        world.pins.iter().filter(|p| p.respawns() && self.kinds.contains(&world.kinds[p.kind].id) && self.done.is(world.region.id, p, now())).count()
+    }
+
+    /// Starts over with what respawns of what is on the route in this world: none of it counts as collected any more.
+    /// What is found once stays done.
     pub fn reset(&mut self, world: &World) {
         let of = self.done.worlds.entry(world.region.id.into()).or_default();
         let mut ids = vec![];
-        for p in world.pins.iter().filter(|p| self.kinds.contains(&world.kinds[p.kind].id)) {
+        for p in world.pins.iter().filter(|p| p.respawns() && self.kinds.contains(&world.kinds[p.kind].id)) {
             of.remove(&p.key);
             ids.extend(p.check.iter().filter(|id| self.done.site.marked(id) == Some(true)).cloned());
         }
+        self.done.site.change(&ids, false);
+        self.marked.clear();
+        self.error = self.done.save().err();
+        self.skipped.clear();
+        self.again();
+    }
+
+    /// The whole checklist cleared, in every world, and on the site for the character played while it is synced. What
+    /// it was is kept beside it (`.before-reset.json`), should it have been a mistake; without that nothing is cleared.
+    pub fn reset_all(&mut self) {
+        let ids = self.done.site.all();
+        let was = serde_json::json!({ "worlds": self.done.worlds, "site": ids }).to_string();
+        if let Err(e) = std::fs::write(self.done.file.with_extension("before-reset.json"), was) {
+            self.error = Some(format!("the checklist couldn't be reset: {e}"));
+            return;
+        }
+        self.done.worlds.clear();
         self.done.site.change(&ids, false);
         self.marked.clear();
         self.error = self.done.save().err();
@@ -368,8 +407,17 @@ mod tests {
         // kept for the next start
         let again = Done::open(file.clone());
         assert!(again.is(w.region.id, &w.pins[0], now()));
+        // only what respawns starts over
+        assert_eq!(r.away(&w), 1);
         r.reset(&w);
+        let s = r.step(&w, Some((0.0, 0.0)), &kinds, &Default::default());
+        assert_eq!((s.left, s.stops[0], r.away(&w)), (1, (20.0, 0.0), 0));
+        // everything, with what it was kept beside it
+        r.reset_all();
         assert_eq!(r.step(&w, Some((0.0, 0.0)), &kinds, &Default::default()).left, 3);
+        let kept = file.with_extension("before-reset.json");
+        assert!(std::fs::read_to_string(&kept).unwrap().contains("k10") && !Done::open(file.clone()).is(w.region.id, &w.pins[0], now()));
+        let _ = std::fs::remove_file(kept);
         let _ = std::fs::remove_file(file);
     }
 
@@ -428,6 +476,12 @@ mod tests {
         r.undo();
         assert_eq!(r.done.site.test_changes().len(), 1);
         assert_eq!(r.step(&w, Some((0.0, 0.0)), &kinds, &Default::default()).left, 2);
+        // starting over leaves the checklist alone; a full reset clears it
+        r.reset(&w);
+        assert!(r.done.site.test_changes().is_empty());
+        r.reset_all();
+        assert_eq!(r.done.site.test_changes(), [(vec!["pin:w:-15:collected".to_string()], false)]);
+        let _ = std::fs::remove_file(file.with_extension("before-reset.json"));
         let _ = std::fs::remove_file(file);
     }
 }

@@ -13,7 +13,8 @@ use std::time::Duration;
 
 const SITE: &str = "https://aniilogs-api.pages.dev/api/content/releases/3535596/";
 /// The game's minimap draws a world map at scene_data's miniMapImageScale x 0.4 screen pixels (1080p) a map pixel: 3 in
-/// both parts of Idyll; in Astra the second one, 2, as its close-up area (map_custom_area_config_data) is all of it.
+/// both parts of Idyll; in Astra the second one, 2, as its close-up area (map_custom_area_config_data) is all of it, and
+/// in some of its spots the first one, 0.8 (seen 22 Dec 2026 around -96, 257: it glides from one to the other).
 /// `art`: the size a world's art is kept at, so that every minimap draws a pixel of it at place.rs DRAWN (1.2).
 pub struct Region {
     pub scene: i64,
@@ -29,6 +30,8 @@ pub struct Region {
     /// The one close-up area: how the minimap draws the art in it (place.rs DRAWN elsewhere) and where it is, left, top,
     /// right and bottom on the art. The game changes over there within 0.3 s.
     pub close: Option<(f64, [f64; 4])>,
+    /// How else the minimap may draw the art anywhere: much smaller, more of the world at once.
+    pub far: Option<f64>,
 }
 
 /// Breezy Plains and Whisperwake Isles are on one map in the game: the second one's places are written moved by this much
@@ -83,18 +86,18 @@ impl Region {
 
 pub const REGIONS: [Region; 3] = [
     Region { scene: 3000, id: "country-of-time", name: "Breezy Plains", art: 1.0, metre: 1.5, ground: "Level_BW_CountryOfTime", lies: (2976.0, 1.5, 3072.0, 1.5),
-        close: Some((1.6, [549.0, 1962.0, 604.0, 2022.0])) },
-    Region { scene: 3003, id: "whisperwake-isles", name: "Whisperwake Isles", art: 1.0, metre: 1.5, ground: "Level_BW_CountryOfTime_Water", lies: (2560.0, 1.5, 2560.0, 1.5), close: None },
+        close: Some((1.6, [549.0, 1962.0, 604.0, 2022.0])), far: None },
+    Region { scene: 3003, id: "whisperwake-isles", name: "Whisperwake Isles", art: 1.0, metre: 1.5, ground: "Level_BW_CountryOfTime_Water", lies: (2560.0, 1.5, 2560.0, 1.5), close: None, far: None },
     Region { scene: 501, id: "astra", name: "Astra", art: 2.0 / 3.0, metre: 4.985 * 2.0 / 3.0, ground: "Level_BW_Ark",
-        lies: ((3840.0 - 49.349 * 4.98514) * 2.0 / 3.0, 4.98514 * 2.0 / 3.0, (665.0 + 1075.455 * 4.89812) * 2.0 / 3.0, 4.89812 * 2.0 / 3.0), close: None },
+        lies: ((3840.0 - 49.349 * 4.98514) * 2.0 / 3.0, 4.98514 * 2.0 / 3.0, (665.0 + 1075.455 * 4.89812) * 2.0 / 3.0, 4.89812 * 2.0 / 3.0), close: None, far: Some(0.48) },
 ];
 
 impl Region {
-    /// The ways the minimap may be drawn for a player at `at`: the usual one, and the close-up one in its area and a
-    /// little around it.
+    /// The ways the minimap may be drawn for a player at `at`: the usual one, the one from further away where
+    /// the world has it, and the close-up one in its area and a little around it.
     pub fn zooms(&self, at: (f64, f64)) -> impl Iterator<Item = f64> + use<> {
         let close = self.close.filter(|(_, [x0, y0, x1, y1])| (x0 - 30.0..x1 + 30.0).contains(&at.0) && (y0 - 30.0..y1 + 30.0).contains(&at.1));
-        [Some(crate::place::DRAWN), close.map(|c| c.0)].into_iter().flatten()
+        [Some(crate::place::DRAWN), close.map(|c| c.0), self.far].into_iter().flatten()
     }
 }
 
@@ -123,6 +126,21 @@ pub struct Pin {
 }
 
 impl Pin {
+    /// Whether it is there again some time after it was picked up.
+    pub fn respawns(&self) -> bool {
+        self.respawn.is_some_and(|s| s < NEVER)
+    }
+
+    /// How it is said to be done: a Sanctum (the game's own dungeons) or an event is completed, the rest collected.
+    pub fn done_word(&self) -> &'static str {
+        if self.layer == "teleports" || self.layer == "misc" { "completed" } else { "collected" }
+    }
+
+    /// A shop or another service, or a Bloom: always there, so never done.
+    pub fn stays(&self) -> bool {
+        (self.layer == "misc" || self.layer == "teleports") && self.check.is_none() && self.respawn.is_none()
+    }
+
     /// What the game's own map has a mark for: its map marks ("current-poi-<mark kind>"), its chests and its field
     /// bosses, by the site's ids for them. It may show its own icon there (fullmap.rs `shown_by_game`).
     pub fn marked(&self) -> bool {
@@ -168,6 +186,9 @@ pub struct World {
     /// The art in colour, shared by the follower and the drawing: the one copy in memory.
     pub art: Arc<Mat>,
     pub small: crate::place::Small,
+    /// Where the minimap also shows it from further away (Region::far): the art at half its size, as the game shrinks it
+    /// there, and its small copy.
+    pub half: Option<(Mat, crate::place::Small)>,
     pub pins: Vec<Pin>,
     pub icons: Vec<Option<tiny_skia::Pixmap>>,
     pub kinds: Vec<Kind>,
@@ -183,6 +204,9 @@ pub struct World {
     /// the page, and the pins there. Such a page is a small mark on the first of them that shows, not a pin over it
     /// (draw.rs).
     pub beside: Vec<(usize, Vec<usize>)>,
+    /// The game's own name of what lies at a pin, where it is another than the pin's kind (`name_things`): what its
+    /// prompt says there (prompt.rs).
+    pub said: HashMap<usize, String>,
 }
 
 impl World {
@@ -206,11 +230,33 @@ impl World {
     }
 }
 
+/// World::half, for a world that needs it.
+pub fn half(region: &Region, art: &Mat) -> Option<(Mat, crate::place::Small)> {
+    region.far?;
+    let half = halved(art);
+    let small = crate::place::Small::new(&half);
+    Some((half, small))
+}
+
+/// A picture at half its size, each pixel the mean of four.
+fn halved(a: &Mat) -> Mat {
+    let (w, h) = (a.w / 2, a.h / 2);
+    let mut out = Mat::new(w, h, 3);
+    for (y, line) in out.data.chunks_exact_mut(w * 3).enumerate() {
+        let (above, below) = (&a.data[y * 2 * a.w * 3..], &a.data[(y * 2 + 1) * a.w * 3..]);
+        for (i, v) in line.iter_mut().enumerate() {
+            let o = i / 3 * 6 + i % 3;
+            *v = ((u16::from(above[o]) + u16::from(above[o + 3]) + u16::from(below[o]) + u16::from(below[o + 3]) + 2) / 4) as u8;
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 impl World {
     pub fn of(region: &'static Region, pins: Vec<Pin>, kinds: Vec<Kind>) -> World {
         let art = Arc::new(Mat::filled(64, 64, 3, 90));
-        let mut world = World { region, small: crate::place::Small::new(&art), art, pins, icons: vec![], kinds, links: HashMap::new(), floors: vec![], outline: vec![], within: None, beside: vec![] };
+        let mut world = World { region, small: crate::place::Small::new(&art), half: half(region, &art), art, pins, icons: vec![], kinds, links: HashMap::new(), floors: vec![], outline: vec![], within: None, beside: vec![], said: HashMap::new() };
         pair_pages(&mut world);
         world
     }
@@ -237,7 +283,7 @@ fn get(path: &str, most: u64) -> Result<Vec<u8>, String> {
     Err(format!("{path}: {last}"))
 }
 
-fn whole(path: &Path, bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn whole(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let tmp = path.with_extension("tmp");
     std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, path)).map_err(|e| format!("{}: {e}", path.display()))
 }
@@ -254,6 +300,43 @@ fn picture(bytes: &[u8]) -> Result<image::RgbaImage, String> {
     limits.max_image_height = Some(12_000);
     reader.limits(limits);
     Ok(reader.decode().map_err(|e| e.to_string())?.to_rgba8())
+}
+
+/// Notes the game's own name of the chest or plant at each pin where the pin's kind is called otherwise (World::said):
+/// the nearest within 1.2 m that has a name, and lies as high (the same place on two floors). A Journal's page has the
+/// name of the very chest that gives it, and none where a quest does. An activity's pin (a boss's reward, a puzzle) has
+/// none either: what grows beside it is not it. Its Amber is, and the abnormal plant an activity is about.
+fn name_things(world: &mut World, game: &Value, scene: i64) {
+    let cell = |x: f64, z: f64| ((x / 2.0).floor() as i64, (z / 2.0).floor() as i64);
+    let mut things: HashMap<(i64, i64), Vec<(f64, f64, f64, &str)>> = HashMap::new();
+    for t in game["scenes"][scene.to_string()]["things"].as_array().into_iter().flatten().filter(|t| t[0] == "Chest" || t[0] == "CollectItem") {
+        if let (Some(x), Some(z), Some(h), Some(name)) = (t[3].as_f64(), t[4].as_f64(), t[5].as_f64(), t[6].as_str().filter(|n| !n.is_empty())) {
+            things.entry(cell(x, z)).or_default().push((x, z, h, name));
+        }
+    }
+    let id_of = |key: &str| key.rsplit_once('_').and_then(|(_, id)| id.parse::<i64>().ok());
+    let pages: HashMap<i64, &str> = {
+        let given: HashSet<i64> = game["journal"].as_array().into_iter().flatten().filter(|r| r[1] == "chest" && r[2].as_i64() == Some(scene)).filter_map(|r| r[3].as_i64()).collect();
+        game["scenes"][scene.to_string()]["things"].as_array().into_iter().flatten().filter(|t| t[0] == "Chest")
+            .filter_map(|t| Some((t[1].as_i64().filter(|id| given.contains(id))?, t[6].as_str().filter(|n| !n.is_empty())?))).collect()
+    };
+    let said = world.pins.iter().enumerate().filter(|(_, p)| p.layer != "aniimo" && p.layer != "teleports").filter_map(|(i, p)| {
+        if p.page() {
+            return Some((i, pages.get(&id_of(&p.key)?)?.to_string()));
+        }
+        let (x, z) = world.region.to_game((f64::from(p.x), f64::from(p.y)));
+        let (cx, cz) = cell(x, z);
+        let (_, name) = (-1..=1).flat_map(|a| (-1..=1).map(move |b| (cx + a, cz + b))).filter_map(|c| things.get(&c)).flatten()
+            .filter(|t| p.height.is_none_or(|h| (f64::from(h) - t.2).abs() <= 3.0))
+            .map(|t| ((t.0 - x).hypot(t.1 - z), t.3)).filter(|t| t.0 <= 1.2).min_by(|a, b| a.0.total_cmp(&b.0))?;
+        let its = match p.layer.as_str() {
+            "items" | "eggs" => true,
+            "ambers" => name == "Lumin Amber",
+            _ => name.starts_with("Abnormal "),
+        };
+        (its && name != world.kinds[p.kind].name).then(|| (i, name.to_string()))
+    }).collect();
+    world.said = said;
 }
 
 /// The region's map from the site, or the copy kept when the site can't be reached. `said` tells the page what goes on.
@@ -285,7 +368,9 @@ pub fn load(data: &Path, region: &'static Region, said: &dyn Fn(String)) -> Resu
     // the Journey Journal's pages, where the game gives them (read from the game installed only)
     crate::pictures::ensure(data, &game_spots);
     journal_pins(&mut world, &game_spots, region.scene, &crate::pictures::home(data));
+    shop_pictures(&mut world, &game_spots, region.scene, &crate::pictures::home(data));
     pair_pages(&mut world);
+    name_things(&mut world, &game_spots, region.scene);
     // its caves, interiors and floors: as the site lists them now, else as it did last time
     let list = match &index {
         Ok(i) => {
@@ -324,6 +409,7 @@ pub fn load(data: &Path, region: &'static Region, said: &dyn Fn(String)) -> Resu
             spots(&mut w, &game_spots, region.scene, &|_, _, _| false);
             take_in(&world, &mut w);
             pair_pages(&mut w);
+            name_things(&mut w, &game_spots, region.scene);
             world.floors.push(Arc::new(w));
         }
     }
@@ -384,7 +470,7 @@ fn floor_region(parent: &'static Region, n: usize, f: &Value) -> Option<&'static
         return Some(r);
     }
     let r: &'static Region = Box::leak(Box::new(Region { scene, id: Box::leak(id.to_string().into_boxed_str()), name: Box::leak(label.to_string().into_boxed_str()),
-        art: parent.art, metre: kx, ground: parent.ground, lies: (x0, kx, y0, ky), close: None }));
+        art: parent.art, metre: kx, ground: parent.ground, lies: (x0, kx, y0, ky), close: None, far: None }));
     made.push(r);
     Some(r)
 }
@@ -449,6 +535,12 @@ fn keep_list(home: &Path, data_url: &str) -> Result<(), String> {
     whole(&home.join("site-url.txt"), data_url.as_bytes())
 }
 
+/// The game's build a list of the site's was made from, as its address says ("...?v=20261222-build4192295-0016").
+fn build_of(list: &str) -> Option<&str> {
+    let b = list.split_once("-build")?.1;
+    Some(&b[..b.find(|c: char| !c.is_ascii_digit()).unwrap_or(b.len())]).filter(|b| !b.is_empty())
+}
+
 /// The kept pins (pins.json) from the site's list, with the kinds in live.rs read from the game's data (`game`, from
 /// live_spots) when there is one; remade when the list or the game's data changes. Icons not kept yet are fetched.
 /// One that could not be had (the site not answering for it) leaves its pins undrawn: up to 0.5.6 for as long as the
@@ -457,7 +549,7 @@ fn keep_list(home: &Path, data_url: &str) -> Result<(), String> {
 fn make_pins(home: &Path, region: &Region, game: Option<&Value>, online: bool, said: &dyn Fn(String)) -> Result<(), String> {
     let url = std::fs::read_to_string(home.join("site-url.txt")).map_err(|e| e.to_string())?;
     let data_links: Value = std::fs::read(home.join("lumin-data.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-    let made = key(&format!("3 {url} {} {}", game.map_or("site".to_string(), |g| g["build"].to_string()), if data_links.is_null() { String::new() } else { data_links.to_string() }));
+    let made = key(&format!("7 {url} {} {}", game.map_or("site".to_string(), |g| g["build"].to_string()), if data_links.is_null() { String::new() } else { data_links.to_string() }));
     let kept: Option<Value> = std::fs::read(home.join("pins.json")).ok().and_then(|b| serde_json::from_slice(&b).ok());
     if let Some(k) = kept.filter(|k| k["made"] == made.as_str()) {
         // (the folder listed once: looking for each of Breezy Plains' 256 icons by itself took 50 to 90 ms beside the game)
@@ -477,8 +569,11 @@ fn make_pins(home: &Path, region: &Region, game: Option<&Value>, online: bool, s
     if let Some(things) = game.and_then(|g| g["scenes"][region.scene.to_string()]["things"].as_array()).filter(|t| !t.is_empty()) {
         // the game's rows this list left out when it was first laid over the game: the site's choice, not new
         let kept: Option<Value> = std::fs::read(home.join("left-out.json")).ok().and_then(|b| serde_json::from_slice(&b).ok());
-        let left_out: Option<HashSet<String>> = kept.filter(|k| k["list"] == url.as_str()).and_then(|k| serde_json::from_value(k["rows"].clone()).ok());
-        let merged = crate::live::merge(&mut pins, things, region, f64::from(aw), f64::from(ah), left_out.as_ref());
+        let set = |k: &Value| serde_json::from_value::<HashSet<String>>(k.clone()).ok();
+        let left_out = kept.as_ref().filter(|k| k["list"] == url.as_str()).and_then(|k| set(&k["rows"]));
+        // a list written anew from the same game: what we added to the one before is still new to the site
+        let ours = kept.as_ref().filter(|k| k["list"].as_str().is_some_and(|l| build_of(l).is_some() && build_of(l) == build_of(&url))).and_then(|k| set(&k["added"])).unwrap_or_default();
+        let merged = crate::live::merge(&mut pins, things, region, f64::from(aw), f64::from(ah), left_out.as_ref(), &ours);
         let (added, gone): (usize, usize) = merged.tallies.values().filter(|t| !t.kept_site).fold((0, 0), |(a, g), t| (a + t.added, g + t.missing));
         let kept: Vec<&str> = merged.tallies.iter().filter(|(_, t)| t.kept_site).map(|(k, _)| k.as_str()).collect();
         if !kept.is_empty() {
@@ -487,9 +582,8 @@ fn make_pins(home: &Path, region: &Region, game: Option<&Value>, online: bool, s
         if added + gone > 0 {
             said(format!("{}: {added} new in the game, {gone} gone from it", region.name));
         }
-        if left_out.is_none() {
-            whole(&home.join("left-out.json"), serde_json::json!({ "list": url, "rows": merged.lacks }).to_string().as_bytes())?;
-        }
+        let rows = left_out.unwrap_or(merged.lacks);
+        whole(&home.join("left-out.json"), serde_json::json!({ "list": url, "rows": rows, "added": merged.added }).to_string().as_bytes())?;
         for (a, b) in merged.links {
             let to = lumin.links.entry(a).or_default();
             if !to.contains(&b) {
@@ -594,6 +688,14 @@ impl Lumin {
     }
 }
 
+/// Whether it is a shop or another service, or a Bloom (once a Nurture Point: Aniimo gather there, again and again; a
+/// Bloom Branch, 10406, is a place to travel to and another thing). The game's map marks for them are of sort 16, "Personnel" (Astra's 15: shops,
+/// the claw machine, the vendors), but for the one shop in the Carnival Park. (Who is challenged once, a Pathfinder,
+/// has a mark of another sort.)
+fn service(item: &str, name: &str) -> bool {
+    item == "current-poi-16" || item == "current-poi-10410" || item == "current-poi-35" && name.ends_with("Shop")
+}
+
 /// A pin's id on the player's checklist, as the website names it (explorer/app.js, spawnCompletionId): one-time finds
 /// only, not what respawns and not where an Aniimo lives.
 pub(crate) fn check_id(s: &Value, respawn: Option<u32>, sanctums: &HashSet<String>) -> Option<String> {
@@ -618,7 +720,7 @@ pub(crate) fn check_id(s: &Value, respawn: Option<u32>, sanctums: &HashSet<Strin
             return Some(format!("amber:{kind}:{map}:{scene}:{key}:collected"));
         }
     }
-    if marker == "aniimo_spawn" || respawn.is_some() {
+    if marker == "aniimo_spawn" || respawn.is_some() || service(item, text("display_name")) {
         return None;
     }
     // its own id where the site gives one: a floor's copy of a surface pin names the surface pin's, a field boss's
@@ -659,9 +761,11 @@ fn take_pins(data: &Value, w: f64, h: f64, sanctums: &HashSet<String>) -> (Vec<P
         // its Alpha or Omega badge
         let badge = s["special_badge_icon"].as_str().filter(|b| !b.is_empty() && !b.contains("://"))
             .map(|b| *at.entry(b.to_string()).or_insert_with(|| { icons.push(b.to_string()); icons.len() - 1 }));
-        // a Lumin Marking is named after its place: one kind all the same
+        // a Lumin Marking is named after its place: one kind all the same. And a Bloom Branch, marked once, is never the
+        // Bloom that can't be: Whisperwake Isles' list has both as "Bloom"
         let name = match (item["display_name"].as_str().or_else(|| s["display_name"].as_str()), s["display_type_label"].as_str()) {
             (_, Some("Lumin Marking")) => "Lumin Marking",
+            _ if s["item_id"] == "current-poi-10406" => "Bloom Branches",
             (Some(n), _) if !n.trim().is_empty() => n.trim(),
             _ => "Other",
         };
@@ -691,7 +795,7 @@ fn open(home: &Path, region: &'static Region) -> Result<World, String> {
     let icons = kept["icons"].as_array().into_iter().flatten().map(|i| pixmap(&home.join("icons").join(format!("{}.png", i.as_str()?)))).collect();
     let art = art_of(home, region.scene, (w, h))?;
     let small = crate::place::Small::new(&art);
-    Ok(World { region, art, small, pins, icons, kinds, links, floors: vec![], outline: vec![], within: None, beside: vec![] })
+    Ok(World { region, half: half(region, &art), art, small, pins, icons, kinds, links, floors: vec![], outline: vec![], within: None, beside: vec![], said: HashMap::new() })
 }
 
 /// The `art.png` kept in `home`, `size` big, as place.rs reads art. Decoding the PNG takes seconds (Whisperwake's about
@@ -807,6 +911,44 @@ mod tests {
             }
             println!("{}: {} Journal pins, {of_site} with the site's id, {unmatched_site} of the site's that no row here matched, {} places with more than one of a kind", r.name, journal.len(), places.values().filter(|n| **n > 1).count());
         }
+    }
+
+    /// A shop is always there, and a Bloom: not on the checklist, and one marked before isn't done; who is challenged
+    /// once is, and a Bloom Branch.
+    #[test]
+    fn a_shop_is_never_done() {
+        let spawn = |item: &str, name: &str, x: f64| serde_json::json!({ "item_id": item, "display_name": name, "marker_type": "misc", "layer_id": "misc", "map_id": "astra", "scene_id": "501",
+            "coordinate_key": format!("K{x}"), "icon": "a.png", "normalized": { "x": x, "y": 0.5 } });
+        let data = serde_json::json!({ "items": [], "spawns": [spawn("current-poi-16", "Super Claw", 0.1), spawn("current-poi-35", "Pawprint Shop", 0.2), spawn("current-poi-35", "Take a selfie!", 0.3), spawn("current-poi-10510", "Sarah", 0.4), spawn("current-poi-10410", "Bloom", 0.5), spawn("current-poi-10406", "Bloom", 0.6)] });
+        let (pins, _, kinds) = take_pins(&data, 100.0, 100.0, &HashSet::new());
+        assert_eq!(pins.iter().map(Pin::stays).collect::<Vec<_>>(), [true, true, false, false, true, false]);
+        assert_eq!((&*kinds[pins[4].kind].name, &*kinds[pins[5].kind].name), ("Bloom", "Bloom Branches"));
+        let w = World::of(&REGIONS[2], pins, kinds);
+        let dir = std::env::temp_dir().join(format!("overworld-shop-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("done.json"), format!(r#"{{"astra":{{"{}":1798007347,"{}":1798007347}}}}"#, w.pins[0].key, w.pins[3].key)).unwrap();
+        let mut route = crate::route::Route::new(crate::route::Done::open(dir.join("done.json")));
+        assert!(!route.is_marked(&w, 0) && route.is_marked(&w, 3));
+        route.mark(&w, 1, true);
+        route.mark(&w, 2, true);
+        assert!(!route.is_marked(&w, 1) && route.is_marked(&w, 2));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// By hand (`OW_DATA`): Astra's shops and which of the game's icons each has.
+    #[test]
+    #[ignore]
+    fn astras_shops() {
+        let t = std::time::Instant::now();
+        let data = PathBuf::from(std::env::var("OW_DATA").unwrap());
+        let w = load(&data, &REGIONS[2], &|_| {}).unwrap();
+        println!("loaded in {:.1} s", t.elapsed().as_secs_f64());
+        let game = live_spots(&data).unwrap();
+        for r in game["scenes"]["501"]["shops"].as_array().unwrap() {
+            let (x, y) = w.region.to_art((r[0].as_f64().unwrap(), r[1].as_f64().unwrap()));
+            println!("{} -> pin {:?}", r[2], w.pins.iter().find(|p| p.stays() && (f64::from(p.x) - x).hypot(f64::from(p.y) - y) < w.region.metre).map(|p| (p.icon, p.x, p.y)));
+        }
+        println!("{} that stay", w.pins.iter().filter(|p| p.stays()).count());
     }
 
     #[test]
@@ -1092,6 +1234,24 @@ fn journal_pins(world: &mut World, all: &Value, scene: i64, pictures: &Path) {
     }
 }
 
+/// Each shop with the icon the game's own map has for it (a vendor's money bag, a shirt, a cup of coffee), out of the
+/// installed game (pictures.rs); one the game names none for keeps the site's.
+fn shop_pictures(world: &mut World, all: &Value, scene: i64, pictures: &Path) {
+    let mut icon_of: HashMap<String, Option<usize>> = HashMap::new();
+    for r in all["scenes"][scene.to_string()]["shops"].as_array().into_iter().flatten() {
+        let (Some(x), Some(z), Some(name)) = (r[0].as_f64(), r[1].as_f64(), r[2].as_str()) else { continue };
+        let (ax, ay) = world.region.to_art((x, z));
+        let Some(i) = world.pins.iter().position(|p| p.stays() && (f64::from(p.x) - ax).hypot(f64::from(p.y) - ay) < world.region.metre) else { continue };
+        let icon = *icon_of.entry(name.to_string()).or_insert_with(|| {
+            world.icons.push(Some(crate::pictures::kept(pictures, name)?));
+            Some(world.icons.len() - 1)
+        });
+        if let Some(icon) = icon {
+            world.pins[i].icon = icon;
+        }
+    }
+}
+
 /// A loaded world in a few words, for the log.
 pub fn summed(w: &World) -> String {
     let bare = w.pins.iter().filter(|p| w.icons.get(p.icon).is_none_or(Option::is_none)).count();
@@ -1275,7 +1435,7 @@ pub fn live_spots(data: &Path) -> Option<Value> {
             }
         }
         let things = crate::live::read_scene(&mut pm_data, text.as_ref(), scene);
-        scenes.insert(scene.to_string(), serde_json::json!({ "collect": collect, "dig": digs, "things": things }));
+        scenes.insert(scene.to_string(), serde_json::json!({ "collect": collect, "dig": digs, "things": things, "shops": crate::live::shops(&mut pm_data, scene) }));
     }
     // a world read empty where the bundled copy has something (a table this reader can't make sense of any more): the
     // bundled copy's, which is better than none
@@ -1292,20 +1452,30 @@ pub fn live_spots(data: &Path) -> Option<Value> {
     // the Journey Journal's pages, where the open world gives them (journal.rs)
     let scene_ids: Vec<i64> = REGIONS.iter().map(|r| r.scene).collect();
     let journal = crate::journal::rows_of(&crate::journal::finds(&mut |t| pm_data.table(t).ok(), &scene_ids));
-    let v = serde_json::json!({ "build": stamp, "scenes": scenes, "journal": journal });
-    // the copies of older game data go
+    let v = serde_json::json!({ "build": stamp, "scenes": scenes, "journal": journal, "worlds": pm_data.table("scene_data").map(|t| crate::news::worlds(&t)).unwrap_or_default() });
+    // the copies of older game data go, once what the update brought is told (news.rs)
+    let (mut last, mut older): (Option<(std::time::SystemTime, PathBuf)>, Vec<PathBuf>) = (None, vec![]);
     for old in std::fs::read_dir(data.join("maps")).into_iter().flatten().flatten() {
         let name = old.file_name().to_string_lossy().to_string();
         if (name.starts_with("spots-") || name.starts_with("game-")) && name.ends_with(".json") {
-            let _ = std::fs::remove_file(old.path());
+            if name.starts_with("game-") && let Ok(t) = old.metadata().and_then(|m| m.modified()) && last.as_ref().is_none_or(|l| t > l.0) {
+                last = Some((t, old.path()));
+            }
+            older.push(old.path());
         }
+    }
+    if let Some(old) = last.and_then(|l| std::fs::read(l.1).ok()).and_then(|b| serde_json::from_slice::<Value>(&b).ok()) {
+        crate::news::read_anew(&data.join("maps"), &old, &v);
+    }
+    for old in older {
+        let _ = std::fs::remove_file(old);
     }
     let _ = whole(&kept, v.to_string().as_bytes());
     Some(v)
 }
 
 /// What the kept copy of the game's data holds: a new one is read when this changes.
-const GAME_FORMAT: u32 = 5;
+const GAME_FORMAT: u32 = 7;
 
 #[cfg(test)]
 mod live_by_hand {
@@ -1419,7 +1589,7 @@ mod live_compare {
             let things = game["scenes"][r.scene.to_string()]["things"].as_array().cloned().unwrap_or_default();
             let mut site: Value = serde_json::from_slice(&get(map["data_url"].as_str().unwrap(), 60_000_000).unwrap()).unwrap();
             let before = site.clone();
-            let tallies = crate::live::merge(&mut site, &things, r, w, h, None).tallies;
+            let tallies = crate::live::merge(&mut site, &things, r, w, h, None, &HashSet::new()).tallies;
             // the checklist ids: the same set, pin for pin
             let ids = |d: &Value| { let (pins, _, _) = take_pins(d, w, h, &HashSet::new()); pins.iter().filter_map(|p| p.check.clone()).collect::<std::collections::BTreeSet<_>>() };
             let (was, now) = (ids(&before), ids(&site));
@@ -1500,7 +1670,7 @@ mod site_update {
             // and rows to keep off on purpose (`OW_SKIP`, "e:<id>,m:<id>": a placeholder chest, say)
             let skip: HashSet<String> = std::env::var("OW_SKIP").unwrap_or_default().split(',').filter(|s| !s.is_empty()).map(str::to_string).collect();
             let left_out = (r.scene != 501).then(|| rows_of(&seen, r.scene).union(&skip).cloned().collect::<HashSet<_>>());
-            let m = crate::live::merge(&mut site, &things, r, w, h, left_out.as_ref());
+            let m = crate::live::merge(&mut site, &things, r, w, h, left_out.as_ref(), &HashSet::new());
             report += &format!("\n## {} (`{}`)\n\n| kind | site | now | moved > 2 m | gone | added |\n|---|---|---|---|---|---|\n", r.name, url.split('?').next().unwrap_or(url));
             for (k, t) in &m.tallies {
                 report += &format!("| {k} | {} | {} | {} | {} | {} |\n", t.site, t.live, t.moved, t.missing, t.added);

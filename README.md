@@ -17,7 +17,7 @@ own buttons, and only where the game's map shows nothing of its own: a chest, a 
 draws there is left to its icon (it draws most of them only when zoomed close in, so the pins step back as you zoom in
 and come back as you zoom out). *Also on the game's full map* on the plug-in's page turns them off.
 
-## Collecting
+## Collection
 
 Choose what to collect on the plug-in's page (chests, ambers, eggs, a plant, an Aniimo: anything with a pin) and it takes you
 from one to the next: a ring or an arrow on the map, the way there around cliffs and water with its length, and the next few after it. Press `]` in the game when

@@ -4,6 +4,38 @@ Each `## x.y.z` section is that version's patch notes: aLogs shows them (General
 the build puts them on the GitHub release. Write for players: what is different for them, not how it was done. Newest
 first; group under **New**, **Improved** and **Fixed**. The build fails when plugin.json's version has no section.
 
+## 0.5.10
+
+### New
+- **Mark what you're at with a shortcut,** with or without a route: ] on the keyboard, or hold RB and press the Xbox button on a controller. The keyboard one can have Shift, Ctrl or Alt held too.
+- **Shortcuts have their own place in the settings:** set *Mark as collected or completed* and *Skip for now* for the keyboard, a controller or both, each with something to hold or with nothing. Skipping is now RT and the Xbox button on a controller. LB + Xbox can't be chosen, because it opens Steam's menu.
+- **The shortcut shows under the map when you're at something you can mark,** for the controller or the keyboard, whichever you used last, with the controller's buttons as icons. You can turn it off.
+- **See what a game update added,** even when it wasn't announced: after an update, a *New in the game* list on the Map tab shows new kinds of things, more of what was already there, and what was removed.
+- **Pins on every area's map, wherever you are:** open Breezy Plains, Whisperwake Isles or Astra on the full map while you're somewhere else, and its pins show there too. Pins also slide in and out with the map as you drag it, instead of appearing in batches near the edges.
+
+### Improved
+- **The *Collecting* tab is now *Collection*, and says what it's for:** add what you're looking for to your route, then follow it on the map to each one. It's optional, and the map works without it. The route and marking options moved there from Settings, and it names your controller shortcuts too.
+- **Controller buttons show as icons everywhere in the settings,** for the controller you use: Xbox, PlayStation 5, PlayStation 4 or Nintendo Switch. It's found automatically, or you can choose. Point at a greyed-out button to see why it can't be used.
+- **Shortcuts can't clash with the game's own controls:** keys and buttons Aniimo already uses, alone or together, can't be chosen.
+- **Start over only brings back what respawns,** such as plants. Things you can only collect once stay collected.
+- **Reset your whole checklist** in the Collection tab. You type RESET to confirm.
+- **See the pin size while you choose it:** the settings show your pins beside the game's own minimap, both the size they are on your screen, and your pins change as you move the slider.
+- **Pins for new ground show while you drag the full map,** instead of only after you let go.
+- **Pins on the full map have smooth edges.**
+- **Your arrow and view cone turn evenly on the small map.**
+
+### Fixed
+- **Shops and vendors in Astra can't be marked as completed any more:** they're always there. Any you had marked are back on the map.
+- **Blooms can't be marked as completed any more:** you can use them again and again. Bloom Branches, the travel points, still can, and on Whisperwake Isles they now go by that name too.
+- **Astra's shops show the game's own map icons,** such as the vendors' money bag, instead of the same masks for all.
+- **The small map no longer loses you in Astra where the game's minimap zooms out:** it follows you there, and while the minimap zooms.
+- **Pins for things a game update added no longer disappear** when the map on aniilogs.app is updated before it has them.
+- **What you pick up is marked as collected by itself again,** with the game in English and on keyboard or controller: Coral Branch and other gatherables, chests, eggs, Lumin Ambers, dig spots and Journal finds. The route no longer sends you back to one you just took, and what grows back returns to the map when it's due.
+- **A plant beside you under a rock or an arch is no longer called "15 m below":** it only says so when it's sure, and a pick-up prompt beside you now tells it how high you are.
+- **Pins on the full map stay put.** They could be out of place after zooming with a controller or the map's own buttons, for as long as you kept dragging. They also flickered along the bottom of the screen, where the game darkens its map. And they no longer blink off for a second when you let go of the map. After a question from the game over its map, such as "Teleport?", they're back right away.
+- **The game no longer hitches for a moment when pins on the full map are redrawn,** for example after a drag or a zoom.
+- **The small map no longer stutters now and then while you move:** its frames now follow your screen's.
+
 ## 0.5.9
 
 ### New

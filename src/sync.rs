@@ -28,6 +28,14 @@ impl Site {
         self.on.then(|| self.waiting.get(id).copied().unwrap_or_else(|| self.marked.contains(id)))
     }
 
+    /// Every pin the checklist has marked, what isn't on the site yet counted.
+    pub fn all(&self) -> Vec<String> {
+        let mut all: Vec<String> = self.marked.iter().chain(self.waiting.keys()).filter(|id| self.marked(id) == Some(true)).cloned().collect();
+        all.sort();
+        all.dedup();
+        all
+    }
+
     pub fn change(&mut self, ids: &[String], on: bool) {
         if self.on && !ids.is_empty() {
             self.waiting.extend(ids.iter().map(|id| (id.clone(), on)));

@@ -1,7 +1,7 @@
 {
   "id": "overworld-map",
   "name": "Idyll Helper",
-  "version": "0.5.9",
+  "version": "0.5.10",
   "icon": null,
   "page": "page/index.html",
   "settings": null,
@@ -15,5 +15,5 @@
   "runs": "game",
   "default": true,
   "opt_in": false,
-  "about": "A live map of the open world over the game: where you are, which way you face, what's around you, and a route for collecting."
+  "about": "A live map of the open world over the game: where you are, which way you face, what's around you, and a route to what you want to collect."
 }

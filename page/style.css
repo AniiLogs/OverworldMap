@@ -19,6 +19,7 @@ dd { margin: 0; }
 button { font: inherit; color: var(--text); background: var(--panel-2); border: 1px solid var(--line); border-radius: 999px; padding: 8px 14px; cursor: pointer; }
 button:hover { border-color: var(--accent); }
 button:disabled { opacity: 0.45; cursor: default; }
+button.danger:not(:disabled) { border-color: var(--coral); background: var(--coral); color: var(--on-accent); font-weight: 700; }
 button.primary { border-color: var(--accent); background: var(--accent); color: var(--on-accent); font-weight: 700; }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 input[type="text"], select { font: inherit; color: var(--text); background: var(--panel-2); border: 1px solid var(--line); border-radius: 9px; padding: 7px 10px; }
@@ -31,12 +32,47 @@ label { display: block; margin: 10px 0 4px; }
 .note { font-size: 12.5px; color: var(--muted); }
 h2 { margin: 0 0 10px; color: var(--muted); font-size: 12px; font-weight: 750; letter-spacing: 0.06em; text-transform: uppercase; }
 h3 { margin: 18px 0 2px; font-size: 14px; font-weight: 650; }
+/* a card with more than one section: a line between them */
+.card > h3 ~ h3, .card > label ~ h3 { margin-top: 20px; padding-top: 18px; border-top: 1px solid var(--line); }
+.card > hr { margin: 16px 0 14px; border: 0; border-top: 1px solid var(--line); }
 h3 + .note { margin: 2px 0 6px; }
 .state { margin: 0 0 4px; font-size: 15px; }
 .check { display: flex; align-items: center; gap: 8px; margin: 8px 0; cursor: pointer; }
 .row { display: grid; grid-template-columns: 130px minmax(120px, 320px) 52px; align-items: center; gap: 12px; margin: 10px 0; }
 .row output { color: var(--muted); text-align: right; }
 .row + .note { margin-top: 0; }
+#wiping[hidden], button[hidden] { display: none; }
+#wiping { margin: 8px 0; padding: 4px 14px; border: 1px solid var(--coral); border-radius: 11px; }
+#wiping input { display: block; margin-top: 4px; width: 180px; }
+#sizes { display: flex; flex-wrap: wrap; gap: 8px 20px; margin: 12px 0 4px; }
+.choices[hidden], select[hidden] { display: none; }
+#sizes[hidden] { display: none; }
+#sizes figure { margin: 0; text-align: center; }
+#sizes canvas { display: block; }
+#ingame { border-radius: 50%; margin: 0 auto; }
+#preview { border-radius: 9px; }
+.hotkey { display: grid; grid-template-columns: 110px 140px 10px 140px; align-items: center; gap: 8px 10px; margin: 10px 0 14px; }
+/* a controller button's icon: a mask in the text's colour */
+.pad { display: inline-block; width: 22px; height: 22px; margin: -6px 1px; vertical-align: middle; background: currentColor; mask: center / contain no-repeat; }
+.note .pad { color: var(--text); }
+.clash { color: var(--gold-text); }
+.clash:empty { display: none; }
+.picker { position: relative; }
+.picker > button { display: flex; align-items: center; justify-content: space-between; width: 100%; height: 38px; padding: 0 10px 0 14px; border-radius: 9px; }
+.picker > button::after { content: ""; width: 7px; height: 7px; margin: -4px 2px 0 0; border: solid currentColor; border-width: 0 1.5px 1.5px 0; transform: rotate(45deg); }
+.picker .pad { width: 26px; height: 26px; margin: 0; }
+.choices { position: absolute; z-index: 5; top: calc(100% + 4px); left: 0; display: grid; grid-template-columns: repeat(4, 44px); gap: 4px; padding: 8px; border: 1px solid var(--line); border-radius: 11px; background: var(--panel); box-shadow: 0 10px 30px rgba(0, 0, 0, 0.4); }
+.choices button { display: grid; place-items: center; height: 40px; padding: 0; border-radius: 9px; }
+.choices button.words { grid-column: 1 / -1; height: 34px; }
+.choices button[aria-selected="true"] { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 22%, transparent); }
+.choices button[aria-disabled="true"] { cursor: not-allowed; }
+.choices button[aria-disabled="true"] > * { opacity: 0.25; }
+.choices button[aria-disabled="true"]:hover { border-color: var(--line); }
+.choices .why { grid-column: 1 / -1; min-height: 3em; margin: 2px 2px 0; }
+.choices .why .pad { width: 20px; height: 20px; margin: -5px 0; }
+.hotkey > select, .hotkey .key { width: 100%; height: 38px; min-width: 0; padding: 0 10px; border-radius: 9px; }
+.hotkey .key { text-align: left; padding-left: 14px; }
+@media (max-width: 460px) { .hotkey { grid-template-columns: 76px 1fr 10px 1fr; } }
 .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); }
 .foot { margin: 0; }
 @media (max-width: 420px) { .row { grid-template-columns: 1fr 52px; } .row input, .row select { grid-column: 1; } }

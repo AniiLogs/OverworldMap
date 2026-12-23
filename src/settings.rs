@@ -55,6 +55,19 @@ pub struct Settings {
     /// Windows key codes: this one is collected; not this one now. 0: none. Two keys the game itself doesn't use.
     pub key_done: i32,
     pub key_skip: i32,
+    /// Each only while this one is held (0: none; Shift 16, Ctrl 17, Alt 18).
+    pub key_hold: i32,
+    pub key_skip_hold: i32,
+    /// The same on a controller (pads.rs' bits): a button to hold (0: nothing) and one to press; pad_press 0: none.
+    pub pad_hold: u32,
+    pub pad_press: u32,
+    /// Not this one now, on a controller: two more; pad_skip 0: none.
+    pub pad_skip_hold: u32,
+    pub pad_skip: u32,
+    /// Which make's buttons the icons are (icons.rs MAKES), or `auto`: the controller's that is plugged in.
+    pub pad_icons: String,
+    /// Under the map, what marks the thing the player is at.
+    pub hint: bool,
     /// The map stays where it is: no dragging, zooming or resizing in the game, and the mouse goes through to the game.
     pub locked: bool,
     /// Right-clicking a pin offers to mark it collected (or completed), or not.
@@ -78,7 +91,7 @@ impl Default for Settings {
         Settings {
             show: true, shape: "square".into(), size: 320.0, x: 3.0, y: 67.0, zoom: 0.5, opacity: 0.95, turn: false, cone: true, fps: 60,
             recordable: true, travel: true, lumin: true, eggs: true, explore: true, items: false, aniimo: false, alphas: true, pin_size: 16.0,
-            collecting: false, collect: vec![], way: true, walk: true, sync: true, key_done: 0xDD, key_skip: 0xDB, locked: false, menu: true, ticks: true, keep_travel: true, keep_lumin: true, keep_alphas: true, keep_eggs: true, keep_explore: true, keep_items: true,
+            collecting: false, collect: vec![], way: true, walk: true, sync: true, key_done: 0xDD, key_skip: 0xDB, key_hold: 0, key_skip_hold: 0, pad_hold: crate::pads::RB, pad_press: crate::pads::XBOX, pad_skip_hold: crate::pads::RT, pad_skip: crate::pads::XBOX, pad_icons: "auto".into(), hint: true, locked: false, menu: true, ticks: true, keep_travel: true, keep_lumin: true, keep_alphas: true, keep_eggs: true, keep_explore: true, keep_items: true,
             full_map: true,
         }
     }
@@ -102,10 +115,39 @@ impl Settings {
                 *k = 0;
             }
         }
-        if self.key_skip == self.key_done {
+        for k in [&mut self.key_hold, &mut self.key_skip_hold] {
+            if ![0, 16, 17, 18].contains(k) {
+                *k = 0;
+            }
+        }
+        if !crate::icons::MAKES.iter().any(|m| m.1 == self.pad_icons) {
+            self.pad_icons = "auto".into();
+        }
+        if self.pad_hold | self.pad_press == crate::pads::LB | crate::pads::XBOX {
+            // (Steam's own; the test copies before 0.5.10 had it)
+            (self.pad_hold, self.pad_press) = (crate::pads::RB, crate::pads::XBOX);
+        }
+        if !crate::pads::pair(self.pad_hold, self.pad_press) {
+            self.pad_press = 0;
+        }
+        if !crate::pads::pair(self.pad_skip_hold, self.pad_skip) || self.pad_skip_hold | self.pad_skip == self.pad_hold | self.pad_press {
+            self.pad_skip = 0;
+        }
+        if self.key_skip == self.key_done && self.key_skip_hold == self.key_hold {
             self.key_skip = 0;
         }
         self
+    }
+
+    /// What marks a thing, as it is told to the player: on the controller or the keyboard, by what they use, and the other
+    /// where that has none. A controller's buttons are the letters that stand for their icons (icons.rs).
+    pub fn shortcut(&self, pad: bool) -> Option<String> {
+        let on_pad = crate::icons::letter(self.pad_press).map(|press| crate::icons::letter(self.pad_hold).map_or(press.to_string(), |hold| format!("{hold} + {press}")));
+        let on_keys = (self.key_done != 0).then(|| {
+            let key = crate::pads::key_name(self.key_done);
+            if self.key_hold == 0 { key } else { format!("{} + {key}", crate::pads::key_name(self.key_hold)) }
+        });
+        if pad { on_pad.or(on_keys) } else { on_keys.or(on_pad) }
     }
 
     /// What is being collected now.
@@ -273,6 +315,31 @@ mod tests {
         assert!(parse("{\"size\":").is_none());
         let s = parse(r#"{"key_done": 1, "key_skip": 219, "collect": ["eggs|Alpha Egg"]}"#).unwrap();
         assert_eq!((s.key_done, s.key_skip, s.kinds().len()), (0, 219, 0));
+        let s = parse(r#"{"key_hold": 5, "pad_hold": 256, "pad_press": 256}"#).unwrap();
+        assert_eq!((s.key_hold, s.pad_press), (0, 0));
+        // LB and Xbox is Steam's, either way round; the two shortcuts are never the same pair
+        let s = parse(r#"{"pad_hold": 1024, "pad_press": 256, "pad_skip_hold": 256, "pad_skip": 1024}"#).unwrap();
+        assert_eq!((s.pad_hold, s.pad_press, s.pad_skip), (512, 1024, 0));
+        assert!(crate::pads::pair(Settings::default().pad_skip_hold, Settings::default().pad_skip), "RT and Xbox");
+        let s = parse(r#"{"pad_skip_hold": 1024, "pad_skip": 512}"#).unwrap();
+        assert_eq!((s.pad_press, s.pad_skip), (1024, 0));
+        let s = parse(r#"{"pad_skip_hold": 512, "pad_skip": 32}"#).unwrap();
+        assert_eq!((s.pad_skip_hold, s.pad_skip), (512, 32));
+        // nothing held is a choice; one key for both only with another held
+        let s = parse(r#"{"pad_hold": 0, "pad_press": 32, "key_skip": 221, "key_skip_hold": 17}"#).unwrap();
+        assert_eq!((s.pad_hold, s.pad_press, s.key_done, s.key_skip), (0, 32, 221, 221));
+        assert_eq!(s.shortcut(true).unwrap().chars().count(), 1);
+        assert_eq!(parse(r#"{"key_skip": 221}"#).unwrap().key_skip, 0);
+    }
+
+    /// The hint names what the player uses now, and the other where that has no shortcut.
+    #[test]
+    fn the_shortcut_as_it_is_told() {
+        let s = Settings::default();
+        assert_eq!((s.shortcut(true).unwrap(), s.shortcut(false).unwrap()), ("\u{E009} + \u{E00A}".to_string(), "]".to_string()));
+        let s = Settings { key_hold: 17, key_done: 0x4B, pad_press: 0, ..Settings::default() };
+        assert_eq!((s.shortcut(true).unwrap(), s.shortcut(false).unwrap()), ("Ctrl + K".to_string(), "Ctrl + K".to_string()));
+        assert!(Settings { key_done: 0, pad_press: 0, ..Settings::default() }.shortcut(false).is_none());
     }
 
     #[test]
