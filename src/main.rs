@@ -18,6 +18,7 @@ mod mapcoord;
 #[cfg(test)]
 mod measure;
 mod mouse;
+mod news;
 mod part;
 mod pictures;
 mod place;
@@ -234,6 +235,7 @@ fn main() {
         if said.elapsed() >= Duration::from_secs(1) {
             said = Instant::now();
             let mut status = status(&shared, &drawn.lock().unwrap(), &file.now);
+            status["news"] = news::told(&data.join("maps"));
             if let Some(world) = &world {
                 collecting(&mut status, world, &way.lock().unwrap(), &route);
                 status["sync"] = if !file.now.sync { "off" } else if sync.state.is_empty() { "none" } else { sync.state.as_str() }.into();

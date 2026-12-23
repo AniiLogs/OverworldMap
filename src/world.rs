@@ -240,7 +240,7 @@ fn get(path: &str, most: u64) -> Result<Vec<u8>, String> {
     Err(format!("{path}: {last}"))
 }
 
-fn whole(path: &Path, bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn whole(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let tmp = path.with_extension("tmp");
     std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, path)).map_err(|e| format!("{}: {e}", path.display()))
 }
@@ -491,6 +491,12 @@ fn keep_list(home: &Path, data_url: &str) -> Result<(), String> {
     whole(&home.join("site-url.txt"), data_url.as_bytes())
 }
 
+/// The game's build a list of the site's was made from, as its address says ("...?v=20261222-build4192295-0016").
+fn build_of(list: &str) -> Option<&str> {
+    let b = list.split_once("-build")?.1;
+    Some(&b[..b.find(|c: char| !c.is_ascii_digit()).unwrap_or(b.len())]).filter(|b| !b.is_empty())
+}
+
 /// The kept pins (pins.json) from the site's list, with the kinds in live.rs read from the game's data (`game`, from
 /// live_spots) when there is one; remade when the list or the game's data changes. Icons not kept yet are fetched.
 /// One that could not be had (the site not answering for it) leaves its pins undrawn: up to 0.5.6 for as long as the
@@ -499,7 +505,7 @@ fn keep_list(home: &Path, data_url: &str) -> Result<(), String> {
 fn make_pins(home: &Path, region: &Region, game: Option<&Value>, online: bool, said: &dyn Fn(String)) -> Result<(), String> {
     let url = std::fs::read_to_string(home.join("site-url.txt")).map_err(|e| e.to_string())?;
     let data_links: Value = std::fs::read(home.join("lumin-data.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-    let made = key(&format!("3 {url} {} {}", game.map_or("site".to_string(), |g| g["build"].to_string()), if data_links.is_null() { String::new() } else { data_links.to_string() }));
+    let made = key(&format!("4 {url} {} {}", game.map_or("site".to_string(), |g| g["build"].to_string()), if data_links.is_null() { String::new() } else { data_links.to_string() }));
     let kept: Option<Value> = std::fs::read(home.join("pins.json")).ok().and_then(|b| serde_json::from_slice(&b).ok());
     if let Some(k) = kept.filter(|k| k["made"] == made.as_str()) {
         // (the folder listed once: looking for each of Breezy Plains' 256 icons by itself took 50 to 90 ms beside the game)
@@ -519,8 +525,11 @@ fn make_pins(home: &Path, region: &Region, game: Option<&Value>, online: bool, s
     if let Some(things) = game.and_then(|g| g["scenes"][region.scene.to_string()]["things"].as_array()).filter(|t| !t.is_empty()) {
         // the game's rows this list left out when it was first laid over the game: the site's choice, not new
         let kept: Option<Value> = std::fs::read(home.join("left-out.json")).ok().and_then(|b| serde_json::from_slice(&b).ok());
-        let left_out: Option<HashSet<String>> = kept.filter(|k| k["list"] == url.as_str()).and_then(|k| serde_json::from_value(k["rows"].clone()).ok());
-        let merged = crate::live::merge(&mut pins, things, region, f64::from(aw), f64::from(ah), left_out.as_ref());
+        let set = |k: &Value| serde_json::from_value::<HashSet<String>>(k.clone()).ok();
+        let left_out = kept.as_ref().filter(|k| k["list"] == url.as_str()).and_then(|k| set(&k["rows"]));
+        // a list written anew from the same game: what we added to the one before is still new to the site
+        let ours = kept.as_ref().filter(|k| k["list"].as_str().is_some_and(|l| build_of(l).is_some() && build_of(l) == build_of(&url))).and_then(|k| set(&k["added"])).unwrap_or_default();
+        let merged = crate::live::merge(&mut pins, things, region, f64::from(aw), f64::from(ah), left_out.as_ref(), &ours);
         let (added, gone): (usize, usize) = merged.tallies.values().filter(|t| !t.kept_site).fold((0, 0), |(a, g), t| (a + t.added, g + t.missing));
         let kept: Vec<&str> = merged.tallies.iter().filter(|(_, t)| t.kept_site).map(|(k, _)| k.as_str()).collect();
         if !kept.is_empty() {
@@ -529,9 +538,8 @@ fn make_pins(home: &Path, region: &Region, game: Option<&Value>, online: bool, s
         if added + gone > 0 {
             said(format!("{}: {added} new in the game, {gone} gone from it", region.name));
         }
-        if left_out.is_none() {
-            whole(&home.join("left-out.json"), serde_json::json!({ "list": url, "rows": merged.lacks }).to_string().as_bytes())?;
-        }
+        let rows = left_out.unwrap_or(merged.lacks);
+        whole(&home.join("left-out.json"), serde_json::json!({ "list": url, "rows": rows, "added": merged.added }).to_string().as_bytes())?;
         for (a, b) in merged.links {
             let to = lumin.links.entry(a).or_default();
             if !to.contains(&b) {
@@ -1334,20 +1342,30 @@ pub fn live_spots(data: &Path) -> Option<Value> {
     // the Journey Journal's pages, where the open world gives them (journal.rs)
     let scene_ids: Vec<i64> = REGIONS.iter().map(|r| r.scene).collect();
     let journal = crate::journal::rows_of(&crate::journal::finds(&mut |t| pm_data.table(t).ok(), &scene_ids));
-    let v = serde_json::json!({ "build": stamp, "scenes": scenes, "journal": journal });
-    // the copies of older game data go
+    let v = serde_json::json!({ "build": stamp, "scenes": scenes, "journal": journal, "worlds": pm_data.table("scene_data").map(|t| crate::news::worlds(&t)).unwrap_or_default() });
+    // the copies of older game data go, once what the update brought is told (news.rs)
+    let (mut last, mut older): (Option<(std::time::SystemTime, PathBuf)>, Vec<PathBuf>) = (None, vec![]);
     for old in std::fs::read_dir(data.join("maps")).into_iter().flatten().flatten() {
         let name = old.file_name().to_string_lossy().to_string();
         if (name.starts_with("spots-") || name.starts_with("game-")) && name.ends_with(".json") {
-            let _ = std::fs::remove_file(old.path());
+            if name.starts_with("game-") && let Ok(t) = old.metadata().and_then(|m| m.modified()) && last.as_ref().is_none_or(|l| t > l.0) {
+                last = Some((t, old.path()));
+            }
+            older.push(old.path());
         }
+    }
+    if let Some(old) = last.and_then(|l| std::fs::read(l.1).ok()).and_then(|b| serde_json::from_slice::<Value>(&b).ok()) {
+        crate::news::read_anew(&data.join("maps"), &old, &v);
+    }
+    for old in older {
+        let _ = std::fs::remove_file(old);
     }
     let _ = whole(&kept, v.to_string().as_bytes());
     Some(v)
 }
 
 /// What the kept copy of the game's data holds: a new one is read when this changes.
-const GAME_FORMAT: u32 = 5;
+const GAME_FORMAT: u32 = 6;
 
 #[cfg(test)]
 mod live_by_hand {
@@ -1461,7 +1479,7 @@ mod live_compare {
             let things = game["scenes"][r.scene.to_string()]["things"].as_array().cloned().unwrap_or_default();
             let mut site: Value = serde_json::from_slice(&get(map["data_url"].as_str().unwrap(), 60_000_000).unwrap()).unwrap();
             let before = site.clone();
-            let tallies = crate::live::merge(&mut site, &things, r, w, h, None).tallies;
+            let tallies = crate::live::merge(&mut site, &things, r, w, h, None, &HashSet::new()).tallies;
             // the checklist ids: the same set, pin for pin
             let ids = |d: &Value| { let (pins, _, _) = take_pins(d, w, h, &HashSet::new()); pins.iter().filter_map(|p| p.check.clone()).collect::<std::collections::BTreeSet<_>>() };
             let (was, now) = (ids(&before), ids(&site));
@@ -1542,7 +1560,7 @@ mod site_update {
             // and rows to keep off on purpose (`OW_SKIP`, "e:<id>,m:<id>": a placeholder chest, say)
             let skip: HashSet<String> = std::env::var("OW_SKIP").unwrap_or_default().split(',').filter(|s| !s.is_empty()).map(str::to_string).collect();
             let left_out = (r.scene != 501).then(|| rows_of(&seen, r.scene).union(&skip).cloned().collect::<HashSet<_>>());
-            let m = crate::live::merge(&mut site, &things, r, w, h, left_out.as_ref());
+            let m = crate::live::merge(&mut site, &things, r, w, h, left_out.as_ref(), &HashSet::new());
             report += &format!("\n## {} (`{}`)\n\n| kind | site | now | moved > 2 m | gone | added |\n|---|---|---|---|---|---|\n", r.name, url.split('?').next().unwrap_or(url));
             for (k, t) in &m.tallies {
                 report += &format!("| {k} | {} | {} | {} | {} | {} |\n", t.site, t.live, t.moved, t.missing, t.added);

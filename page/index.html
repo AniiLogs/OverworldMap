@@ -27,6 +27,11 @@
       <dt>Position match</dt><dd id="score">–</dd>
     </dl>
   </div>
+  <div class="card" id="news" hidden>
+    <h2>New in the game</h2>
+    <div id="updates"></div>
+    <p class="note">Found by comparing the game's files on this PC before and after an update. What the game's servers add by themselves doesn't show up here.</p>
+  </div>
   <div class="card">
     <h2>About</h2>
     <p>Idyll Helper shows a live map over the game that follows you around Breezy Plains, Whisperwake Isles and Astra. It has the same pins as the interactive map on aniilogs.app.</p>
@@ -204,7 +209,28 @@
       $("keys").textContent = r?.error || [done && `In the game, press ${done} to mark an item as collected`, skip && `${done ? "or " : "In the game, press "}${skip} to skip it`].filter(Boolean).join(", ") + (done || skip ? ". You can change these keys in Settings." : "");
       list();
     }
+    // what updates of the game brought (news.rs)
+    let newsAs = "";
+    function news_of(all) {
+      if (!Array.isArray(all)) return;
+      const as = JSON.stringify(all);
+      if (as === newsAs) return;
+      newsAs = as;
+      $("news").hidden = !all.length;
+      const box = $("updates"), add = (tag, text, cls) => { const e = document.createElement(tag); e.textContent = text; if (cls) e.className = cls; box.append(e); };
+      const places = (rows) => rows.map(([name, world, n]) => `${name} (${n} in ${world})`).join(", ");
+      box.replaceChildren();
+      for (const u of all) {
+        add("h3", `Update found ${new Date(u.when * 1000).toLocaleDateString()}`);
+        if (u.worlds?.length) add("p", `New world: Idyll Helper has no map for it yet (${u.worlds.map((w) => `number ${w}`).join(", ")}).`);
+        if (u.kinds?.length) add("p", `New kinds, which need a map update before they show: ${places(u.kinds)}`);
+        if (u.creatures) add("p", `New kinds of Aniimo or characters, which also need one: ${u.creatures}`);
+        if (u.more?.length) add("p", `More of what was already there: ${places(u.more)}`);
+        if (u.gone?.length) add("p", `Removed: ${places(u.gone)}`);
+      }
+    }
     function fill(s) {
+      news_of(s.status?.news);
       route(s);
       settings_of(s.settings);
       const now = s.status;

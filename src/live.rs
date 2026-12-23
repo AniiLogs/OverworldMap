@@ -219,12 +219,14 @@ pub struct Tally {
 /// same mark three times...). `left_out`: the rows it lacked when this list was first laid over the game (`row_id`);
 /// a row the site lacks that isn't one of them came with a later game update, and is added. None: this is that first
 /// time, and only rows newer than every one the list knows are added (the game hands out its ids in blocks that grow,
-/// so one above them all came after the list; one in an older block can't be told from the site's choice).
+/// so one above them all came after the list; one in an older block can't be told from the site's choice), and those we
+/// had added ourselves to an earlier list made from the same game (`ours`): that the site wrote its list anew says nothing
+/// of them.
 ///
 /// Returned: the tally; the rows this list lacks now; and the Lumin puzzles and Ambers that are one find (`amber:`
 /// completion ids, both ways): a puzzle and the Amber it gives are in one sandbox of the game's. That is the game's own
 /// tie; on Breezy Plains it gives exactly the site's 54 links (lumin-routes.js) that weren't hand-made, and no others.
-pub fn merge(data: &mut Value, things: &[Value], region: &Region, w: f64, h: f64, left_out: Option<&HashSet<String>>) -> Merged {
+pub fn merge(data: &mut Value, things: &[Value], region: &Region, w: f64, h: f64, left_out: Option<&HashSet<String>>, ours: &HashSet<String>) -> Merged {
     let things: Vec<Thing> = things.iter().filter_map(Thing::of).collect();
     let scene = region.scene.to_string();
     let metre = region.metre;
@@ -388,6 +390,7 @@ pub fn merge(data: &mut Value, things: &[Value], region: &Region, w: f64, h: f64
         }
     };
     let mut lacks: HashSet<String> = HashSet::new();
+    let mut added: HashSet<String> = HashSet::new();
     // the newest row the site's list knows
     let newest = used.iter().map(|&i| things[i].id).max().unwrap_or(i64::MAX);
     // the Lumin pins by the game's sandbox: (the pin, an Amber)
@@ -431,7 +434,7 @@ pub fn merge(data: &mut Value, things: &[Value], region: &Region, w: f64, h: f64
         let line = format!("{} {} {} ({:.1}, {:.1}) {}", th.src, th.id, th.sort, th.x, th.z, th.name);
         let new = match left_out {
             Some(l) => !l.contains(&row_id(th)),
-            None => th.id > newest,
+            None => th.id > newest || ours.contains(&row_id(th)),
         };
         if !new {
             lacks.insert(row_id(th));
@@ -440,6 +443,7 @@ pub fn merge(data: &mut Value, things: &[Value], region: &Region, w: f64, h: f64
             continue;
         }
         t.added += 1;
+        added.insert(row_id(th));
         t.added_list.push(line);
         let mut s = spawns[n].clone();
         // its key as its sort's others are written, in their frame
@@ -482,13 +486,15 @@ pub fn merge(data: &mut Value, things: &[Value], region: &Region, w: f64, h: f64
         }
     }
     data["spawns"] = Value::Array(out);
-    Merged { tallies, lacks, links }
+    Merged { tallies, lacks, added, links }
 }
 
 /// What merge found: see there.
 pub struct Merged {
     pub tallies: BTreeMap<String, Tally>,
     pub lacks: HashSet<String>,
+    /// The rows given a pin of ours, the site's list having none.
+    pub added: HashSet<String>,
     pub links: Vec<(String, String)>,
 }
 
@@ -517,7 +523,7 @@ mod tests {
             // two daisies whose site keys (made from older places) are each the other's now
             json!(["CollectItem", 4, 14001, 16.5, 100.0, 0.0, "Sunny Daisy", 0]), json!(["CollectItem", 5, 14001, 18.09, 100.0, 0.0, "Sunny Daisy", 0])];
         data["spawns"].as_array_mut().unwrap().extend([daisy("MAPCOORDINATE_0016_0100", 16.5), daisy("MAPCOORDINATE_0017_0100", 18.09)]);
-        merge(&mut data, &things, r, w, h, None);
+        merge(&mut data, &things, r, w, h, None, &HashSet::new());
         let s = data["spawns"].as_array().unwrap();
         assert_eq!((s[3]["x"].as_f64(), s[4]["x"].as_f64()), (Some(16.5), Some(18.09)));
         assert_eq!((s[0]["display_name"].as_str(), s[0]["x"].as_f64(), s[0]["normalized"].clone()), (Some("Red Cap"), Some(10.25), norm(10.25, 10.2)));
@@ -534,7 +540,7 @@ mod tests {
         let pin = |kind: &str, item: &str, key: &str, x: f64| json!({ "item_id": item, "marker_type": kind, "scene_id": "3000", "map_id": "country-of-time", "coordinate_key": key, "normalized": norm(x, 0.0) });
         let mut data = json!({ "spawns": [pin("lumin_marking", "current-poi-10401", "M", 0.0), pin("lumin_amber", "current-poi-10505", "A", 20.0), pin("lumin_amber", "current-poi-10505", "B", 40.0)] });
         let things = vec![json!(["m", 1, 10401, 0.0, 0.0, 0.0, "", 7]), json!(["Chest", 2, 11042, 20.0, 0.0, 0.0, "", 7]), json!(["Chest", 3, 11042, 40.0, 0.0, 0.0, "", 8])];
-        let links = merge(&mut data, &things, r, w, h, None).links;
+        let links = merge(&mut data, &things, r, w, h, None, &HashSet::new()).links;
         assert_eq!(links, [("amber:overworld:country-of-time:3000:A:collected".to_string(), "amber:lumin_marking:country-of-time:3000:M:collected".to_string()),
             ("amber:lumin_marking:country-of-time:3000:M:collected".to_string(), "amber:overworld:country-of-time:3000:A:collected".to_string())]);
     }
@@ -570,9 +576,12 @@ mod tests {
         let things = vec![json!(["Chest", 1, 11001, 11.0, 10.0, 5.0, "Chest"]), json!(["Chest", 10, 11001, 90.0, -20.0, 6.0, "Chest"]), json!(["Chest", 0, 11001, 300.0, 300.0, 6.0, "Chest"]),
             json!(["Chest", 4, 11001, 400.0, 0.0, 0.0, "Chest"]), json!(["Chest", 5, 11001, 500.0, 0.0, 0.0, "Chest"]), json!(["Chest", 6, 11001, 600.0, 0.0, 0.0, "Chest"])];
         // the first time: 10 is newer than all the site knows (1, 4, 5, 6), so added; 0 is older, the site's choice
-        let first = merge(&mut data.clone(), &things, r, w, h, None);
+        // unless it was ours before the site wrote its list anew
+        let again = merge(&mut data.clone(), &things, r, w, h, None, &HashSet::from(["e:0".to_string()]));
+        assert_eq!((again.lacks.len(), again.added), (0, HashSet::from(["e:0".to_string(), "e:10".to_string()])));
+        let first = merge(&mut data.clone(), &things, r, w, h, None, &HashSet::new());
         assert_eq!((first.lacks, first.tallies["treasure_chest"].added), (HashSet::from(["e:0".to_string()]), 1));
-        let t = merge(&mut data, &things, r, w, h, Some(&HashSet::from(["e:0".to_string()]))).tallies;
+        let t = merge(&mut data, &things, r, w, h, Some(&HashSet::from(["e:0".to_string()])), &HashSet::new()).tallies;
         let s = data["spawns"].as_array().unwrap();
         assert_eq!(s.len(), 6);
         assert_eq!(s[0]["coordinate_key"], "CURRENT_10_00_10_00");
@@ -583,7 +592,7 @@ mod tests {
         assert_eq!((c.site, c.by_id, c.missing, c.added, c.older, c.live, c.kept_site), (5, 4, 1, 1, 1, 5, false));
         // half of them gone: the game's data isn't read right, the site's pins stay
         let mut data2 = json!({ "spawns": (0..4).map(|i| json!({ "item_id": "chest:treasure", "marker_type": "treasure_chest", "scene_id": "3000", "coordinate_key": format!("K{i}"), "source_record_id": i.to_string(), "normalized": norm(f64::from(i) * 40.0, 0.0) })).collect::<Vec<_>>() });
-        let m = merge(&mut data2, &[json!(["Chest", 0, 11001, 0.0, 0.0, 0.0, ""]), json!(["Chest", 1, 11001, 40.0, 0.0, 0.0, ""])], r, w, h, None);
+        let m = merge(&mut data2, &[json!(["Chest", 0, 11001, 0.0, 0.0, 0.0, ""]), json!(["Chest", 1, 11001, 40.0, 0.0, 0.0, ""])], r, w, h, None, &HashSet::new());
         assert!(m.tallies["treasure_chest"].kept_site);
         assert_eq!(data2["spawns"].as_array().unwrap().len(), 4);
     }
