@@ -923,6 +923,12 @@ impl Hand {
     }
 }
 
+/// A number for a world's done and hidden pins, another when they are others: what is drawn is drawn anew by it.
+fn told_by(done: &HashSet<usize>, hidden: &HashSet<usize>) -> u64 {
+    let of = |s: &HashSet<usize>, by: u64| s.iter().fold(0u64, |a, i| a.wrapping_add((*i as u64 + 1).wrapping_mul(by).rotate_left(23).wrapping_mul(by)));
+    of(done, 0x9E37_79B9_7F4A_7C15) ^ of(hidden, 0xC2B2_AE3D_27D4_EB4F)
+}
+
 /// The pin drawn under a spot of the map (pixels from its corner), of those the player can mark: one-time finds and what
 /// comes back, not where an Aniimo lives. A Journal page drawn as a mark on another pin is found at that mark.
 fn pin_under(world: &World, look: &Look, way: &Shown, at: P2, turn: f64, (sx, sy): P2) -> Option<usize> {
@@ -936,7 +942,7 @@ fn pin_under(world: &World, look: &Look, way: &Shown, at: P2, turn: f64, (sx, sy
         (c + x * cos + y * sin, c - x * sin + y * cos)
     };
     world.pins.iter().enumerate()
-        .filter(|(i, p)| shows(*i) && (p.check.is_some() || p.respawn.is_some()))
+        .filter(|(i, p)| shows(*i) && look.settings.markable(p))
         .map(|(i, p)| match on.iter().find(|(page, _)| *page == i) {
             Some(&(_, pin)) => {
                 let (x, y) = drawn(&world.pins[pin]);
@@ -1745,9 +1751,9 @@ impl Over {
         // the route's done and hidden pins when it is the route's world
         let beside: Vec<_> = f.also.iter().map(|(w, lies, free)| {
             let theirs = way.map == w.region.id;
-            let mut look = Look::new(s, w, client, if theirs { way.version } else { 0 }, if theirs { way.marks_version } else { 0 });
+            let mut look = Look::new(s, w, client, if theirs { way.version } else { way.beside.iter().find(|b| b.0 == w.region.id).map_or(0, |b| told_by(&b.1, &b.2)) }, if theirs { way.marks_version } else { 0 });
             look.pin *= FULL_MAP_PINS;
-            let (hidden, done, marks) = if theirs { (&way.hidden, &way.done, &way.marks) } else { (&none, &none, &no_marks) };
+            let (hidden, done, marks) = if theirs { (&way.hidden, &way.done, &way.marks) } else { way.beside.iter().find(|b| b.0 == w.region.id).map_or((&none, &none, &no_marks), |b| (&b.2, &b.1, &no_marks)) };
             (w, crate::fullmap::View { by: view.by, at: (view.at.0 + lies.0, view.at.1 + lies.1) }, look, free, hidden, done, marks)
         }).collect();
         // the menu: a right-click on a pin opens it (the mouse goes on to the game too), a click on it chooses, a click
@@ -1761,7 +1767,7 @@ impl Over {
             // (this world's pins, and those of the worlds beside it)
             let all = std::iter::once((world, view, &look, &*f.free, hidden, done)).chain(beside.iter().map(|b| (b.0, b.1, &b.2, &**b.3, b.4, b.5)));
             let at = all.flat_map(|(world, view, look, free, hidden, done)| {
-                over_pins(world, look, hidden, free, &f.menus, view, f.size, 0.0).into_iter().filter(move |(i, _, _)| world.pins[*i].check.is_some() || world.pins[*i].respawn.is_some())
+                over_pins(world, look, hidden, free, &f.menus, view, f.size, 0.0).into_iter().filter(move |(i, _, _)| s.markable(&world.pins[*i]))
                     .map(move |(i, x, y)| (world, done, i, (x - f64::from(mx)).hypot(y - f64::from(my))))
             }).filter(|(_, _, _, d)| *d <= look.pin * 0.7).min_by(|a, b| a.3.total_cmp(&b.3));
             self.popup = at.map(|(world, done, i, _)| {
@@ -1805,7 +1811,7 @@ impl Over {
         // (which lists of pins the game leaves us: this world's and those of the worlds beside it)
         let _ = changed;
         let lists = f.also.iter().fold(Arc::as_ptr(&f.free) as usize, |all, a| all.wrapping_mul(31).wrapping_add(Arc::as_ptr(&a.2) as usize)).wrapping_mul(31).wrapping_add(Arc::as_ptr(&f.menus) as usize);
-        let now: Key = (view.by, look.route, look.marks, s.clone(), client, self.popup.as_ref().map(|m| m.since), lists);
+        let now: Key = (view.by, beside.iter().fold(look.route, |a, b| a.wrapping_mul(31).wrapping_add(b.2.route)), look.marks, s.clone(), client, self.popup.as_ref().map(|m| m.since), lists);
         let reach = (look.pin * 0.6) as f32;
         // How far a drawing made for the view `from` lies from the game's picture's corner now: so that the ground in
         // the picture's middle is the same in both. (At the same zoom that is all of it; at another, until the
@@ -2513,7 +2519,7 @@ mod tests {
     /// pixels west of the second; the Ambers' icon red, the pages' purple.
     fn pages() -> World {
         use crate::world::{Kind, Pin};
-        let pin = |x: f32, layer: &str, icon: usize, key: &str| Pin { x, y: 40.0, layer: layer.into(), icon, kind: icon, key: key.into(), respawn: Some(crate::world::NEVER), check: None, height: None, badge: None };
+        let pin = |x: f32, layer: &str, icon: usize, key: &str| Pin { x, y: 40.0, layer: layer.into(), icon, kind: icon, key: key.into(), respawn: Some(crate::world::NEVER), check: None, height: None, badge: None, rematch: 0 };
         let kind = |layer: &str, name: &str| Kind { id: format!("{layer}|{name}"), name: name.into(), layer: layer.into() };
         let pins = vec![pin(40.0, "ambers", 0, "a@1"), pin(100.0, "ambers", 0, "a@2"), pin(40.0, "misc", 1, "journal@1@3000_1"), pin(95.0, "misc", 1, "journal@2@3000_2")];
         let mut world = World::of(&crate::world::REGIONS[0], pins, vec![kind("ambers", "Lumin Amber"), kind("misc", "Journal: Curio")]);

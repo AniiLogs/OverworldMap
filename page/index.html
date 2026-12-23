@@ -93,6 +93,12 @@
     <p class="note">Kept pins get a check mark. The others disappear once collected. A pin shows where something can be, not whether it's there right now.</p>
   </div>
   <div class="card">
+    <h2>Pathfinder rematches</h2>
+    <label class="row">Always keep on the map <select data-key="rematches"><option value="none">None: they go like the rest</option><option value="endless">Elites you can fight endlessly</option><option value="all">Everyone with a rematch</option></select></label>
+    <p class="note">The ones you keep can't be marked as completed, so they never disappear. Marks you already made are kept, and come back if you change this.</p>
+    <p class="note">The nine Elite Pathfinders in Breezy Plains and Astra can be fought as often as you like. Most others have one harder rematch.</p>
+  </div>
+  <div class="card">
     <h2>Pin size</h2>
     <label class="row">Size <input type="range" data-key="pin_size" min="10" max="48" step="1"><output></output></label>
     <div id="sizes" hidden>
@@ -134,7 +140,7 @@
     <div id="progress"></div>
     <h2 class="next">Marking as collected</h2>
     <p class="note" id="marking"></p>
-    <label class="check"><input type="checkbox" data-key="ticks"> Read the game's green check marks <span class="note">(marks what you already have)</span></label>
+    <label class="check"><input type="checkbox" data-key="ticks"> Read the game's green check marks <span class="note">(open the full map to mark what you already have)</span></label>
     <label class="check"><input type="checkbox" data-key="menu"> Right-click a pin to mark it <span class="note">(hold Alt for the cursor)</span></label>
     <label class="check"><input type="checkbox" id="sync"> Sync with my checklist on aniilogs.app</label>
     <p class="note" id="synced"></p>

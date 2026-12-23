@@ -82,6 +82,9 @@ pub struct Settings {
     pub keep_eggs: bool,
     pub keep_explore: bool,
     pub keep_items: bool,
+    /// Which Pathfinders with a rematch stay on the map and can't be marked: "none", "endless" (the Elites that can be
+    /// fought again and again), "all" (also those with one harder rematch).
+    pub rematches: String,
     /// Our pins over the game's own full map (M), where it shows them (fullmap.rs).
     pub full_map: bool,
 }
@@ -92,7 +95,7 @@ impl Default for Settings {
             show: true, shape: "square".into(), size: 320.0, x: 3.0, y: 67.0, zoom: 0.5, opacity: 0.95, turn: false, cone: true, fps: 60,
             recordable: true, travel: true, lumin: true, eggs: true, explore: true, items: false, aniimo: false, alphas: true, pin_size: 16.0,
             collecting: false, collect: vec![], way: true, walk: true, sync: true, key_done: 0xDD, key_skip: 0xDB, key_hold: 0, key_skip_hold: 0, pad_hold: crate::pads::RB, pad_press: crate::pads::XBOX, pad_skip_hold: crate::pads::RT, pad_skip: crate::pads::XBOX, pad_icons: "auto".into(), hint: true, locked: false, menu: true, ticks: true, keep_travel: true, keep_lumin: true, keep_alphas: true, keep_eggs: true, keep_explore: true, keep_items: true,
-            full_map: true,
+            rematches: "none".into(), full_map: true,
         }
     }
 }
@@ -122,6 +125,9 @@ impl Settings {
         }
         if !crate::icons::MAKES.iter().any(|m| m.1 == self.pad_icons) {
             self.pad_icons = "auto".into();
+        }
+        if !["none", "endless", "all"].contains(&&*self.rematches) {
+            self.rematches = "none".into();
         }
         if self.pad_hold | self.pad_press == crate::pads::LB | crate::pads::XBOX {
             // (Steam's own; the test copies before 0.5.10 had it)
@@ -165,6 +171,16 @@ impl Settings {
             "aniimo" => self.aniimo,
             _ => false,
         }
+    }
+
+    /// Pathfinders with this many rematches (world.rs Pin::rematch) or more stay on the map, never done.
+    pub fn rematches_from(&self) -> u8 {
+        match &*self.rematches { "all" => 1, "endless" => 2, _ => u8::MAX }
+    }
+
+    /// Whether this pin can be marked as collected or completed.
+    pub fn markable(&self, p: &crate::world::Pin) -> bool {
+        (p.check.is_some() || p.respawn.is_some()) && p.rematch < self.rematches_from()
     }
 
     /// Whether a pin is on the map by its layer's switch (what is being collected shows besides: draw.rs).
@@ -297,7 +313,7 @@ mod tests {
     /// A done Alpha's or Omega's reward stays or goes by its own switch, not by Lumin's, though it is on Lumin's layer.
     #[test]
     fn an_alphas_reward_done_is_kept_by_its_own_switch() {
-        let pin = |key: &str| crate::world::Pin { x: 0.0, y: 0.0, layer: "ambers".into(), icon: 0, kind: 0, key: key.into(), respawn: None, check: None, height: None, badge: None };
+        let pin = |key: &str| crate::world::Pin { x: 0.0, y: 0.0, layer: "ambers".into(), icon: 0, kind: 0, key: key.into(), respawn: None, check: None, height: None, badge: None, rematch: 0 };
         let (alpha, amber) = (pin("current-field-boss-lumin-rewards@CURRENT_1_2"), pin("current-poi-10505@CURRENT_3_4"));
         let all = Settings::default();
         assert!(all.keeps(&alpha) && all.keeps(&amber), "all kept as it starts");
@@ -356,7 +372,7 @@ mod tests {
     #[test]
     fn alphas_and_omegas_show_where_they_roam_with_the_aniimo_layer_off() {
         use crate::world::Pin;
-        let pin = |layer: &str, badge: Option<usize>| Pin { x: 0.0, y: 0.0, layer: layer.into(), icon: 0, kind: 0, key: "k".into(), respawn: None, check: None, height: None, badge };
+        let pin = |layer: &str, badge: Option<usize>| Pin { x: 0.0, y: 0.0, layer: layer.into(), icon: 0, kind: 0, key: "k".into(), respawn: None, check: None, height: None, badge, rematch: 0 };
         let s = Settings::default();
         assert!(!s.aniimo && s.alphas);
         // the Alpha itself, not every Aniimo; and its reward's pin goes by the Lumin layer as before

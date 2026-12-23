@@ -89,6 +89,8 @@ pub struct Shared {
     pub renewed: Mutex<Option<World>>,
     /// Pins the player marked on the map (its right-click menu): the map's id, the pin's key, collected or not.
     pub marking: Mutex<Vec<(&'static str, String, bool)>>,
+    /// Seen ticked by the game: the world, its pins, and where ("minimap", "full map").
+    pub ticked: Mutex<Vec<(Arc<World>, Vec<usize>, &'static str)>>,
     /// Picked up by the game's prompt (prompt.rs): the map's id, and what.
     pub picked: Mutex<Vec<(&'static str, crate::prompt::Picked)>>,
     /// How high the player was by a prompt (prompt.rs height): the map's id, where, how high, and when.
@@ -733,6 +735,10 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
         let at_last = last_shown.as_ref().filter(|l| Arc::ptr_eq(&l.2, &top) || top.floors.iter().any(|f| Arc::ptr_eq(f, &l.2))).map(|l| top.region.to_art(l.2.region.to_game(l.0)));
         watch.step(&sh.full, &sh.over, (&sh.near, &sh.stir), sh.dragging.load(Ordering::Relaxed), &data, &top, &game, sh.full_map.load(Ordering::Relaxed), !arrow, map_said, at_last);
         // (what the game writes on another world's map is no place of the player's)
+        let seen = watch.ticked();
+        if sh.ticks.load(Ordering::Relaxed) && !seen.is_empty() {
+            sh.ticked.lock().unwrap().extend(seen.into_iter().map(|(w, pins)| (w, pins, "full map")));
+        }
         if watch.away() {
             said = None;
         }
@@ -865,8 +871,9 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
                 place = track.step(&mm, ui, cone, &world, at, t1);
                 // the game's checkmarks on what was collected (one-time finds)
                 if let (true, Some(p)) = (sh.ticks.load(Ordering::Relaxed), place) {
-                    for key in ticks.look(&mm, ui, track.zoom(), &world, p) {
-                        sh.marking.lock().unwrap().push((world.region.id, key, true));
+                    let seen: Vec<usize> = ticks.look(&mm, ui, track.zoom(), &world, p).iter().filter_map(|key| world.pins.iter().position(|p| p.key == *key)).collect();
+                    if !seen.is_empty() {
+                        sh.ticked.lock().unwrap().push((world.clone(), seen, "minimap"));
                     }
                     if ticks.other.len() != sh.other.lock().unwrap().len() {
                         sh.other.lock().unwrap().clone_from(&ticks.other);

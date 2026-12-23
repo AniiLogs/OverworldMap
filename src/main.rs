@@ -124,6 +124,8 @@ fn main() {
     let mut costed = { let p = cost::process(); (Instant::now(), p.0, p.1) };
     let mut placing: Option<Instant> = None;
     let mut said = Instant::now() - Duration::from_secs(1);
+    // the worlds beside this one on the full map: when their done pins were worked out, those, and `Route::changes` then
+    let mut beside: (Option<Instant>, Vec<route::Beside>, u64) = (None, vec![], 0);
     loop {
         if parent.is_some_and(|p| !process_alive(p)) || try_for.is_some_and(|t| begun.elapsed() > t) || follower.is_finished() {
             break;
@@ -201,7 +203,7 @@ fn main() {
             }
             // picked up in the game (prompt.rs)
             for (map, p) in std::mem::take(&mut *shared.picked.lock().unwrap()) {
-                let taken = if map == world.region.id { prompt::picked(world, &p.names, p.at, p.went, |i| route.is_marked(world, i)) } else { vec![] };
+                let taken = if map == world.region.id { prompt::picked(world, &p.names, p.at, p.went, |i| route.is_marked(world, i) || !route.done.can(&world.pins[i])) } else { vec![] };
                 // (what the prompt said is in the log only when it is a pin's name: it may be a player's else)
                 if taken.is_empty() {
                     crate::proof::line(&format!("F or Y on a prompt, gone since ({:.0} m on): no pin beside the player to mark", p.went));
@@ -215,6 +217,9 @@ fn main() {
             }
             // marked or unmarked on the map (its right-click menu)
             for (map, key, on) in std::mem::take(&mut *shared.marking.lock().unwrap()) {
+                // (on the full map it may be a pin of the world beside this one)
+                let other = if map == world.region.id { None } else { shared.full.lock().unwrap().as_ref().and_then(|f| f.also.iter().map(|a| &a.0).chain([&f.world]).find(|w| w.region.id == map).cloned()) };
+                let world = other.as_deref().unwrap_or(world);
                 if let (true, Some(i)) = (map == world.region.id, world.pins.iter().position(|p| p.key == key))
                     && (!on || !route.is_marked(world, i))
                 {
@@ -222,8 +227,20 @@ fn main() {
                     crate::proof::line(&format!("marked on the map: {} {}", world.kinds[world.pins[i].kind].name, if on { "done" } else { "not done" }));
                 }
             }
+            // what the game itself shows as had, by the green tick on its icon
+            for (world, pins, on) in std::mem::take(&mut *shared.ticked.lock().unwrap()) {
+                let new: Vec<usize> = pins.into_iter().filter(|&i| route.done.can(&world.pins[i]) && !route.is_marked(&world, i)).collect();
+                if !new.is_empty() {
+                    route.mark_all(&world, &new, true);
+                    let mut kinds = std::collections::BTreeMap::<&str, usize>::new();
+                    for &i in &new {
+                        *kinds.entry(&world.kinds[world.pins[i].kind].name).or_default() += 1;
+                    }
+                    proof::line(&format!("marked by the game's own ticks on its {on} ({}): {}", world.region.name, kinds.iter().map(|(k, n)| format!("{n} {k}")).collect::<Vec<_>>().join(", ")));
+                }
+            }
             // the shortcut: what the player is at, else what the route leads to
-            let open = |route: &route::Route, i: usize| { let p = &world.pins[i]; (file.now.shows(p) || file.now.kinds().contains(&world.kinds[p.kind].id)) && !route.is_marked(world, i) };
+            let open = |route: &route::Route, i: usize| { let p = &world.pins[i]; (file.now.shows(p) || file.now.kinds().contains(&world.kinds[p.kind].id)) && file.now.markable(p) && !route.is_marked(world, i) };
             if away && pressed.done.swap(0, Ordering::Relaxed) + pressed.skip.swap(0, Ordering::Relaxed) > 0 {
                 proof::line("a shortcut pressed with another world's map open: nothing done");
             }
@@ -280,10 +297,22 @@ fn main() {
                 let (up, down) = (marks.iter().filter(|m| **m > 0).count(), marks.iter().filter(|m| **m < 0).count());
                 crate::proof::line(&format!("height on {}: {}; pins above {up}, below {down}", world.region.name, me.map_or("not known".into(), |h| format!("{h:.1} m{}", if lv.sure { "" } else { " or under what is there" }))));
             }
+            route.rematches(file.now.rematches_from());
             let mut now = route.step(world, found, file.now.kinds(), &marks);
             (now.me, now.marks_version) = (me.filter(|_| lv.sure), version);
             // done ones stay, ticked, where the settings keep them; the others go
             now.hidden = Arc::new(now.done.iter().copied().filter(|i| world.pins.get(*i).is_none_or(|p| !file.now.keeps(p))).collect());
+            // the worlds beside it on the full map: worked out every two seconds, and when something was marked
+            let also: Vec<Arc<world::World>> = shared.full.lock().unwrap().as_ref().map_or(vec![], |f| f.also.iter().map(|a| a.0.clone()).chain([f.world.clone()]).filter(|w| w.region.id != world.region.id).collect());
+            if also.len() != beside.1.len() || beside.0.is_none_or(|t: Instant| t.elapsed() > Duration::from_secs(2)) || beside.2 != route.changes() {
+                let all: Vec<route::Beside> = also.iter().map(|w| {
+                    let done = route.done_in(w);
+                    let hidden = done.iter().copied().filter(|i| !file.now.keeps(&w.pins[*i])).collect();
+                    (w.region.id, Arc::new(done), Arc::new(hidden))
+                }).collect();
+                beside = (Some(Instant::now()), all, route.changes());
+            }
+            now.beside.clone_from(&beside.1);
             if file.now.walk {
                 now.path = walker.step(world.region, found, now.stops.first().copied(), now.height).unwrap_or_default();
                 now.below = walker.below;
@@ -356,13 +385,13 @@ fn status(sh: &follow::Shared, d: &draw::Drawn, s: &settings::Settings) -> Value
 fn collecting(status: &mut Value, world: &world::World, way: &route::Shown, route: &route::Route) {
     let mut count = vec![(0u32, 0u32); world.kinds.len()];
     let mut once = vec![true; world.kinds.len()];       // collected once and for all: what the page's progress counts
-    for (i, p) in world.pins.iter().enumerate() {
+    for (i, p) in world.pins.iter().enumerate().filter(|(_, p)| route.done.can(p)) {
         count[p.kind].0 += 1;
         once[p.kind] &= p.check.is_some() && !p.respawns();
         count[p.kind].1 += u32::from(!way.hidden.contains(&i));
     }
     status["world"] = world.region.name.into();
-    status["kinds"] = world.kinds.iter().zip(&count).enumerate().filter(|(n, _)| !world.pins.iter().filter(|p| p.kind == *n).all(world::Pin::stays)).map(|(n, (k, (all, left)))| json!([k.id, k.name, k.layer, all, left, once[n]])).collect();
+    status["kinds"] = world.kinds.iter().zip(&count).enumerate().filter(|(_, (_, count))| count.0 > 0).map(|(n, (k, (all, left)))| json!([k.id, k.name, k.layer, all, left, once[n]])).collect();
     status["route"] = json!({ "target": if way.stops.is_empty() { None } else { Some(&way.name) }, "left": way.left, "all": way.all,
         "away": route.away(world), "undo": route.can_undo(), "error": route.error });
 }
