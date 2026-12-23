@@ -566,6 +566,7 @@ fn assemble(data: &Path, region: &'static Region, game: impl FnOnce() -> Value, 
             spots(&mut world, &game, region.scene, &|_, _, _| true);
             journal_pins(&mut world, &game, region.scene, &pictures);
             shop_pictures(&mut world, &game, region.scene, &pictures);
+            alpha_icons(&mut world);
             pair_pages(&mut world);
             name_things(&mut world, &game, region.scene);
             if let Some(h) = picture {
@@ -1411,6 +1412,38 @@ mod tests {
         println!("{} that stay", w.pins.iter().filter(|p| p.stays()).count());
     }
 
+    /// By hand (`OW_DATA`, `OW_OUT`: a picture's path): every Alpha's pin, in rows of ten.
+    #[test]
+    #[ignore]
+    fn the_alphas_icons() {
+        let data = PathBuf::from(std::env::var("OW_DATA").unwrap());
+        let mut sheet = tiny_skia::Pixmap::new(1000, 400).unwrap();
+        sheet.fill(tiny_skia::Color::from_rgba8(150, 140, 110, 255));
+        let mut n = 0;
+        for r in &REGIONS {
+            let w = load(&data, r, &|_| {}).unwrap();
+            let (alphas, omegas): (Vec<&Pin>, Vec<&Pin>) = w.pins.iter().filter(|p| p.boss() || p.field_boss()).partition(|p| w.icons[p.badge.unwrap()].is_none());
+            println!("{}: {} pins of Alphas, {} of Omegas", r.name, alphas.len(), omegas.len());
+            for p in alphas.iter().filter(|p| p.boss()) {
+                sheet.draw_pixmap(n % 10 * 100, n / 10 * 100, w.icons[p.icon].as_ref().unwrap().as_ref(), &Default::default(), Default::default(), None);
+                n += 1;
+            }
+        }
+        sheet.save_png(std::env::var("OW_OUT").unwrap()).unwrap();
+    }
+
+    #[test]
+    fn an_alphas_pins_look_as_on_the_games_map_and_an_omegas_keep_their_badge() {
+        let pin = |layer: &str, icon: usize, key: &str, badge| Pin { x: 1.0, y: 1.0, layer: layer.into(), icon, kind: 0, key: key.into(), respawn: None, check: None, height: None, badge };
+        let mut w = World::of(&REGIONS[0], vec![pin("aniimo", 0, "aniimo:1:special:alpha@A", Some(1)), pin("ambers", 0, "current-field-boss-lumin-rewards@A", Some(1)),
+            pin("aniimo", 0, "aniimo:1:base@B", None), pin("aniimo", 0, "aniimo:1:special:omega@C", Some(2))],
+            vec![Kind { id: "aniimo|A".into(), name: "A".into(), layer: "aniimo".into() }]);
+        w.icons = (0..3).map(|_| tiny_skia::Pixmap::new(64, 64)).collect();
+        alpha_icons(&mut w);
+        assert_eq!(w.pins.iter().map(|p| p.icon).collect::<Vec<_>>(), [3, 3, 0, 0], "the same Aniimo in the wild, and an Omega, keep theirs");
+        assert!(w.pins[0].boss() && w.icons[w.pins[0].badge.unwrap()].is_none() && w.pins[3].badge == Some(2));
+    }
+
     #[test]
     fn a_journal_page_the_sites_map_lists_is_that_pin_and_not_a_second_one() {
         let site = Pin { x: 5.0, y: 5.0, layer: "misc".into(), icon: 0, kind: 0, key: "journal_curio@CURRENT_N10_00_20_00".into(), respawn: None,
@@ -1775,6 +1808,64 @@ pub fn pair_pages(world: &mut World) {
             .map(|(j, _)| j).collect();
         (!there.is_empty()).then_some((i, there))
     }).collect();
+}
+
+/// An Alpha (and its reward) as the game's own map shows it: the Aniimo's portrait in a red-edged diamond with two horns,
+/// and no badge (seen on Whisperwake Isles' map, 23 Dec 2026). Its badge stays with the pin, which tells an Alpha by it,
+/// as one without a picture. An Omega keeps the site's badge: how the game shows one was not seen.
+fn alpha_icons(world: &mut World) {
+    let Some(alpha) = world.pins.iter().find(|p| p.key.contains(":special:alpha@")).and_then(|p| p.badge) else { return };
+    let mut framed: HashMap<usize, Option<usize>> = HashMap::new();
+    let mut bare = None;
+    for i in 0..world.pins.len() {
+        let p = &world.pins[i];
+        if p.badge != Some(alpha) || !(p.boss() || p.field_boss()) {
+            continue;
+        }
+        let face = p.icon;
+        let icon = *framed.entry(face).or_insert_with(|| {
+            let made = in_diamond(world.icons.get(face)?.as_ref()?)?;
+            world.icons.push(Some(made));
+            Some(world.icons.len() - 1)
+        });
+        let Some(icon) = icon else { continue };
+        let none = *bare.get_or_insert_with(|| { world.icons.push(None); world.icons.len() - 1 });
+        (world.pins[i].icon, world.pins[i].badge) = (icon, Some(none));
+    }
+}
+
+/// A portrait cut to a dark diamond with a red edge, a red glow and two horns.
+fn in_diamond(face: &tiny_skia::Pixmap) -> Option<tiny_skia::Pixmap> {
+    use tiny_skia::{Color, FillRule, FilterQuality, Mask, PathBuilder, Pixmap, PixmapPaint, Stroke, Transform};
+    const SIDE: f32 = 96.0;
+    let (mid, half, id) = (SIDE / 2.0, 38.0, Transform::identity());
+    let shape = |pts: &[(f32, f32)]| {
+        let mut b = PathBuilder::new();
+        b.move_to(pts[0].0, pts[0].1);
+        for &(x, y) in &pts[1..] {
+            b.line_to(x, y);
+        }
+        b.close();
+        b.finish()
+    };
+    let diamond = shape(&[(mid, mid - half), (mid + half, mid), (mid, mid + half), (mid - half, mid)])?;
+    let mut p = Pixmap::new(SIDE as u32, SIDE as u32)?;
+    for (width, a) in [(15.0, 40), (10.0, 70)] {
+        p.stroke_path(&diamond, &paint(Color::from_rgba8(235, 70, 80, a)), &Stroke { width, ..Stroke::default() }, id, None);
+    }
+    let red = Color::from_rgba8(255, 120, 120, 255);
+    for side in [-1.0, 1.0] {
+        let horn = shape(&[(mid + side * 29.0, mid - 31.0), (mid + side * 28.0, mid - 12.0), (mid + side * 14.0, mid - 26.0)])?;
+        p.fill_path(&horn, &paint(red), FillRule::Winding, id, None);
+    }
+    p.fill_path(&diamond, &paint(Color::from_rgba8(52, 46, 58, 255)), FillRule::Winding, id, None);
+    let mut mask = Mask::new(SIDE as u32, SIDE as u32)?;
+    mask.fill_path(&diamond, FillRule::Winding, true, id);
+    let k = SIDE * 0.8 / face.width().max(face.height()) as f32;
+    let at = Transform::from_row(k, 0.0, 0.0, k, mid - face.width() as f32 * k / 2.0, mid - face.height() as f32 * k / 2.0);
+    p.draw_pixmap(0, 0, face.as_ref(), &PixmapPaint { quality: FilterQuality::Bicubic, ..PixmapPaint::default() }, at, Some(&mask));
+    p.stroke_path(&diamond, &paint(red), &Stroke { width: 4.5, ..Stroke::default() }, id, None);
+    Some(p)
 }
 
 /// A journal page's pin while its own picture is not there (pictures.rs): a book (Writings), a framed picture
