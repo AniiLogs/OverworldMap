@@ -192,6 +192,10 @@ fn main() {
                     Some("skip") => route.skip(world),
                     Some("undo") => route.undo(),
                     Some("start-over") => route.reset(world),
+                    Some(c @ ("add-missing" | "drop-missing")) if sync.own() => {
+                        proof::line(&format!("{} marked only on this PC: {}", route.done.only_here(world).len(), if c == "add-missing" { "put on the checklist" } else { "let go" }));
+                        route.settle(world, c == "add-missing");
+                    }
                     _ => {}
                 }
             }
@@ -308,6 +312,7 @@ fn main() {
             status["news"] = news::told(&data.join("maps"));
             if let Some(world) = &world {
                 collecting(&mut status, world, &way.lock().unwrap(), &route);
+                status["only_here"] = if sync.own() { route.done.only_here(world).len() } else { 0 }.into();
                 status["sync"] = if !file.now.sync { "off" } else if sync.state.is_empty() { "none" } else { sync.state.as_str() }.into();
             }
             status["pad"] = json!({"set": shown_as.word(), "found": make.word()});
