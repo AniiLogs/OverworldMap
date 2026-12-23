@@ -4,6 +4,8 @@
 //!
 //! By hand: `overworld-map --data <folder>`; `--try <seconds>` follows without drawing and prints what it reads.
 
+mod arrive;
+mod sight;
 mod build;
 mod card;
 mod cost;
@@ -426,14 +428,17 @@ fn keys(sh: &follow::Shared, settings: &Mutex<settings::Settings>, pressed: &Pre
             std::thread::sleep(Duration::from_millis(150));
             continue;
         }
-        let (key, key_skip, mark, not_now) = { let s = settings.lock().unwrap(); ((s.key_hold, s.key_done), (s.key_skip_hold, s.key_skip), (s.pad_hold, s.pad_press), (s.pad_skip_hold, s.pad_skip)) };
+        let (key, key_skip, mark, not_now, how) = { let s = settings.lock().unwrap(); ((s.key_hold, s.key_done), (s.key_skip_hold, s.key_skip), (s.pad_hold, s.pad_press), (s.pad_skip_hold, s.pad_skip), [&s.key_how, &s.key_skip_how, &s.pad_how, &s.pad_skip_how].map(|h| pads::How::of(h))) };
+        let now = Instant::now();
+        // (the two on one button, told apart by how it is pressed)
+        let (keys_apart, pad_apart) = (key != key_skip, mark != not_now);
         let down = |key: i32| key != 0 && key_held(key);
-        let pad = pads.look(Instant::now());
+        let pad = pads.look(now);
         let held = |button: u32| pad.buttons & button != 0;
-        if done.step(pads::ready(key, key_skip, down), down(key.1)) | on_pad.step(pads::pad_ready(mark, not_now, pad.buttons), held(mark.1)) {
+        if done.step(pads::ready(key, key_skip, down), down(key.1), how[0], keys_apart, now) | on_pad.step(pads::pad_ready(mark, not_now, pad.buttons), held(mark.1), how[2], pad_apart, now) {
             pressed.done.fetch_add(1, Ordering::Relaxed);
         }
-        if skip.step(pads::ready(key_skip, key, down), down(key_skip.1)) | skip_pad.step(pads::pad_ready(not_now, mark, pad.buttons), held(not_now.1)) {
+        if skip.step(pads::ready(key_skip, key, down), down(key_skip.1), how[1], keys_apart, now) | skip_pad.step(pads::pad_ready(not_now, mark, pad.buttons), held(not_now.1), how[3], pad_apart, now) {
             pressed.skip.fetch_add(1, Ordering::Relaxed);
         }
         pressed.pad.store(using.step(pad.used, pads::keys_now(), Instant::now()), Ordering::Relaxed);

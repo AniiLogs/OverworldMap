@@ -7,6 +7,8 @@ use std::time::{Duration, Instant};
 pub const LB: u32 = 0x100;
 pub const RB: u32 = 0x200;
 pub const XBOX: u32 = 0x400;
+pub const LS: u32 = 0x40;
+pub const RS: u32 = 0x80;
 pub const Y: u32 = 0x8000;
 pub const LT: u32 = 0x1_0000;
 pub const RT: u32 = 0x2_0000;
@@ -149,22 +151,79 @@ pub fn pad_ready(mine: (u32, u32), other: (u32, u32), held: u32) -> bool {
     ready(mine, other, |b| held & b != 0) && (mine.0 != 0 || held & (LB | RB | LT | RT) & !mine.1 == 0)
 }
 
-/// A press of one button (or key) while another is held: once for each press.
+/// How a shortcut's button is pressed, by its name in the settings (page/index.html has the same). The game hears every
+/// press too: held, or pressed so often in a row, a button it uses can be a shortcut all the same.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum How {
+    /// This often in a row.
+    Taps(u8),
+    /// Held, after it was tapped this often.
+    Hold(u8),
+}
+
+pub const HOWS: [(&str, How); 6] = [("press", How::Taps(1)), ("hold", How::Hold(0)), ("double", How::Taps(2)), ("triple", How::Taps(3)), ("four", How::Taps(4)), ("double_hold", How::Hold(1))];
+
+impl How {
+    pub fn of(name: &str) -> How {
+        HOWS.iter().find(|h| h.0 == name).map_or(How::Taps(1), |h| h.1)
+    }
+
+    /// As it is told to the player, with the button's name or icon.
+    pub fn told(self, button: &str) -> String {
+        match self {
+            How::Taps(1) => button.into(),
+            How::Taps(2) => format!("{button} twice"),
+            How::Taps(n) => format!("{button} {n} times"),
+            How::Hold(0) => format!("Hold {button}"),
+            How::Hold(_) => format!("Tap {button}, then hold it"),
+        }
+    }
+}
+
+/// Held this long is held; let go sooner it was a tap, and the next one belongs to it when it comes soon after.
+const HELD: Duration = Duration::from_millis(450);
+const GAP: Duration = Duration::from_millis(350);
+
+/// The presses of one button (or key), while another is held: once for each time it is pressed as it should be.
 #[derive(Default)]
 pub struct Combo {
     /// A button already down when this starts isn't a press.
     let_go: bool,
+    /// Presses in a row up to now, the one held now among them; when that began, and when the last ended.
+    count: u8,
+    down: Option<Instant>,
+    up: Option<Instant>,
 }
 
 impl Combo {
-    pub fn step(&mut self, hold: bool, press: bool) -> bool {
+    /// `hold`: what has to be held with it is. `alone`: no other shortcut is on this button; else so many presses count
+    /// only once no more of them come.
+    pub fn step(&mut self, hold: bool, press: bool, how: How, alone: bool, now: Instant) -> bool {
         let new = press && self.let_go;
         self.let_go = !press;
-        new && hold
+        if new {
+            let soon = self.up.is_some_and(|t| now.saturating_duration_since(t) <= GAP);
+            self.count = if !hold { 0 } else if soon { self.count.saturating_add(1) } else { 1 };
+            self.down = Some(now);
+        } else if !press && let Some(t) = self.down.take() {
+            if now.saturating_duration_since(t) >= HELD {
+                self.count = 0;
+            }
+            self.up = Some(now);
+        }
+        let done = match how {
+            How::Taps(n) if alone => new && self.count == n,
+            How::Taps(n) => self.count == n && self.down.is_none() && self.up.is_some_and(|t| now.saturating_duration_since(t) > GAP),
+            How::Hold(n) => hold && self.count == n + 1 && self.down.is_some_and(|t| now.saturating_duration_since(t) >= HELD),
+        };
+        if done {
+            self.count = 0;
+        }
+        done
     }
 
     pub fn forget(&mut self) {
-        self.let_go = false;
+        *self = Combo::default();
     }
 }
 
@@ -255,12 +314,49 @@ mod tests {
 
     #[test]
     fn a_combination_counts_once_and_only_with_the_other_held() {
-        let mut c = Combo::default();
-        assert!(!c.step(true, true), "down already when it starts");
-        assert!(!c.step(true, false) && c.step(true, true) && !c.step(true, true), "once a press");
-        assert!(!c.step(false, false) && !c.step(false, true), "alone it is the game's, or aLogs' switch");
-        assert!(!c.step(true, true), "the other held only after it: not a press");
-        assert!(!c.step(true, false) && c.step(true, true));
+        let (mut c, now) = (Combo::default(), Instant::now());
+        let mut step = |hold: bool, press: bool| c.step(hold, press, How::Taps(1), true, now);
+        assert!(!step(true, true), "down already when it starts");
+        assert!(!step(true, false) && step(true, true) && !step(true, true), "once a press");
+        assert!(!step(false, false) && !step(false, true), "alone it is the game's, or aLogs' switch");
+        assert!(!step(true, true), "the other held only after it: not a press");
+        assert!(!step(true, false) && step(true, true));
+    }
+
+    /// Every way to press, played as it is polled: (ms down, ms up after it) for each press.
+    #[test]
+    fn each_way_to_press_is_told_from_the_others() {
+        let t = Instant::now();
+        let play = |how: How, alone: bool, presses: &[(u64, u64)]| -> Vec<u64> {
+            let (mut c, mut at, mut got) = (Combo::default(), 0u64, vec![]);
+            let mut run = |press: bool, ms: u64| for _ in 0..ms / 12 {
+                at += 12;
+                if c.step(true, press, how, alone, t + Duration::from_millis(at)) {
+                    got.push(at);
+                }
+            };
+            run(false, 120);
+            for (down, up) in presses {
+                run(true, *down);
+                run(false, *up);
+            }
+            got
+        };
+        let (tap, held, rest) = ((96, 144), (960, 600), (96, 600));
+        let ways: [(&str, &[(u64, u64)]); 6] = [("press", &[rest]), ("hold", &[held]), ("double", &[tap, rest]), ("triple", &[tap, tap, rest]), ("four", &[tap, tap, tap, rest]), ("double_hold", &[tap, held])];
+        for (name, how) in HOWS {
+            for (made, presses) in ways {
+                // with another shortcut on the button only the very one; (a press held long is no press then)
+                assert_eq!(play(how, false, presses).len(), usize::from(name == made), "{name}: {made}");
+            }
+            assert_eq!(play(how, true, ways.iter().find(|w| w.0 == name).unwrap().1).len(), 1, "{name} alone");
+        }
+        // told while it is still held, not once let go; and two slow presses are no double
+        assert!(play(How::Hold(1), true, &[tap, held])[0] < 120 + 240 + 480);
+        assert!(play(How::Taps(2), true, &[(96, 480), rest]).is_empty() && play(How::Hold(0), true, &[tap, tap, tap]).is_empty());
+        // running with a stick pressed for long, now and then: nothing of the sticks' own shortcut
+        assert!(play(How::Hold(1), true, &[held, held, rest, held]).is_empty());
+        assert_eq!(How::of("double_hold").told("LS"), "Tap LS, then hold it");
     }
 
     #[test]

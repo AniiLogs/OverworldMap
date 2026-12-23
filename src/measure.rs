@@ -684,3 +684,62 @@ fn searches() {
         println!("  sure on another world: {wrong}");
     }
 }
+
+/// Players who just turned up: within 25 art pixels of a place to teleport to, and (the second half) anywhere else. The
+/// minimap comes in from the picture behind it: how much of it is there. How often arrive.rs places them right, wrong
+/// (every place said for one who is elsewhere is wrong) and what it costs. `OW_COUNT` of each a world.
+#[test]
+#[ignore]
+fn arrivals() {
+    let count = number("OW_COUNT", 150);
+    for which in 0..3 {
+        let w = load(which);
+        let spots = crate::arrive::Arrivals::default().spots(&w);
+        for there in [1.0, 0.85, 0.7, 0.5] {
+            let (next, all) = (AtomicUsize::new(0), Mutex::new(vec![]));
+            std::thread::scope(|s| (0..number("OW_THREADS", 3)).for_each(|_| { s.spawn(|| loop {
+                let n = next.fetch_add(1, Ordering::Relaxed);
+                if n >= count * 2 {
+                    break;
+                }
+                let mut r = Rnd::new(n + 4_000_000);
+                let at_one = n < count;
+                let at = if at_one {
+                    let (p, way, far) = (spots[(r.f() * spots.len() as f64) as usize], r.f() * std::f64::consts::TAU, 25.0 * r.f());
+                    (p.0 + way.cos() * far, p.1 + way.sin() * far)
+                } else {
+                    loop {
+                        let (p, _) = somewhere(&w, &mut r);
+                        if spots.iter().all(|q| apart(*q, p) > 60.0) {
+                            break p;
+                        }
+                    }
+                };
+                let how = How::new(&mut r, n, false);
+                let zoom = w.region.zooms(at).nth(if n % 5 == 0 { 1 } else { 0 }).unwrap_or(place::DRAWN);
+                let mut mm = drawn(&w, at, zoom, &how);
+                let side = mm.w;
+                let (a, b, bright) = (r.f() * 0.02, r.f() * 0.02, 60.0 + 120.0 * r.f());
+                for (i, v) in mm.data.iter_mut().enumerate() {
+                    let (x, y) = ((i / 3 % side) as f64, (i / 3 / side) as f64);
+                    let behind = bright + 30.0 * (x * a).sin() + 30.0 * (y * b).cos();
+                    *v = (f64::from(*v) * there + behind * (1.0 - there)) as u8;
+                }
+                let cone = place::camera(&mm, None);
+                let t = Instant::now();
+                let got = Track::default().arrived(&mm, how.ui, cone, &w, &spots);
+                let ms = t.elapsed().as_secs_f64() * 1000.0;
+                all.lock().unwrap().push((at_one, got.map(|g| apart(g.0.at, at)), ms, got.map(|g| (g.0.off, g.0.held)), shows(&w, at)));
+            }); }));
+            let all = all.into_inner().unwrap();
+            let mut ms: Vec<f64> = all.iter().map(|a| a.2).collect();
+            ms.sort_by(f64::total_cmp);
+            let of = |one: bool, f: &dyn Fn(f64) -> bool| all.iter().filter(|a| a.0 == one && a.1.is_some_and(f)).count();
+            println!("{:<18} {:3} spots, minimap {:3.0}% there: right {:3} of {count}, WRONG {}; elsewhere WRONG {} of {count}; {:.1} ms (90%: {:.1})", w.region.name, spots.len(), there * 100.0,
+                of(true, &|d| d < WRONG), of(true, &|d| d >= WRONG), of(false, &|d| d >= WRONG), ms[ms.len() / 2], ms[ms.len() * 9 / 10]);
+            for a in all.iter().filter(|a| a.1.is_some_and(|d| d >= WRONG)) {
+                println!("   wrong by {:.0} px: off and held {:.2?}, the land shows {:.1}", a.1.unwrap(), a.3.unwrap(), a.4);
+            }
+        }
+    }
+}

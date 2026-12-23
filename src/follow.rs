@@ -191,6 +191,11 @@ impl Facing {
         }
     }
 
+    /// Seen in the last look itself.
+    fn seen_now(&self) -> bool {
+        self.heading.is_some_and(|h| self.missed.is_none_or(|m| h.1 > m))
+    }
+
     fn arrow(&self) -> bool {
         self.heading.is_some_and(|h| h.1.elapsed() < Duration::from_millis(400))
     }
@@ -539,6 +544,11 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
     let mut bundles = crate::scenes::Bundles::new(game_data.join().ok().flatten()).kept_in(data.join("bundles.txt"));
     let mut told: Option<&'static Region> = None;
     let mut load_in = LoadIn::default();
+    // where players turn up after a loading screen: asked since the minimap came back so many times (arrive.rs)
+    let mut arrivals = crate::arrive::Arrivals::open(&data);
+    let (mut spots, mut spots_asked) = (None::<(Arc<World>, Vec<P2>)>, 0u32);
+    // the minimap as it was when the place was last read, and how many looks since saw something else there (sight.rs)
+    let (mut sight, mut unlike) = (None::<Vec<[u8; 3]>>, 0u32);
     let mut game = GameWindow::default();
     let mut game_at = None::<Instant>;
     let mut map = Map::None;
@@ -595,6 +605,10 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
                 space.clone_from(&log.current);
                 (new_space, found_here) = (true, false);
                 load_in.entered(t0);
+                // (the player is back there when they return to that world, most often)
+                if let Some((p, _, on)) = last_shown.as_ref().filter(|l| l.1.elapsed() < Duration::from_secs(300)) {
+                    arrivals.keep(on.region.id, *p);
+                }
                 // another space: looked for again at once
                 track.forget();
                 inside = None;
@@ -731,6 +745,7 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
         let arrow = facing.arrow();
         // the game's full map open: what part of the world it shows (its own map's, a cave's or a floor's or not)
         let map_said = said.is_some_and(|s| s.1.elapsed() < Duration::from_secs(3));
+        let now_seen = crate::sight::cells(&mm);
         // (where the player was last, on the world's own art: the game opens its map there)
         let at_last = last_shown.as_ref().filter(|l| Arc::ptr_eq(&l.2, &top) || top.floors.iter().any(|f| Arc::ptr_eq(f, &l.2))).map(|l| top.region.to_art(l.2.region.to_game(l.0)));
         watch.step(&sh.full, &sh.over, (&sh.near, &sh.stir), sh.dragging.load(Ordering::Relaxed), &data, &top, &game, sh.full_map.load(Ordering::Relaxed), !arrow, map_said, at_last);
@@ -810,7 +825,7 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
         // of looking, 0.4 s of waiting, then the second: 22 Dec 2026, the player not having moved). Asked for the
         // first second and a half; a player who was taken elsewhere is found by the search as before.
         if !arrow {
-            still_there = 0;
+            (still_there, spots_asked, spots) = (0, 0, None);
         } else if !track.going(t1) && still_there < 45
             && let Some((p, _, _)) = last_shown.as_ref().filter(|l| Arc::ptr_eq(&l.2, &world) && l.1.elapsed() < Duration::from_secs(900))
         {
@@ -819,6 +834,23 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
                 Trace::write(format!("place still {}: the minimap is back and shows the place had ({} looks after it)", world.region.scene, still_there));
                 track.set(fit.at, at, t1, zoom);
                 load_in.step(t1, "the place had fits");
+                (misses, found_in, search, found_here) = (0, Some(top.region), None, true);
+                spaces.found(space.as_deref(), top.region.scene);
+            }
+        }
+        // Taken elsewhere: to one of the places players turn up at, most often. Each of them asked, a few milliseconds for
+        // all, from the minimap's return on until it has come in whole enough to say; the search of the whole world goes on
+        // beside it, and is asked once more whether it agrees.
+        if arrow && !track.going(t1) && spots_asked < 90 {
+            if spots.as_ref().is_none_or(|s| !Arc::ptr_eq(&s.0, &world)) {
+                spots = Some((world.clone(), arrivals.spots(&world)));
+            }
+            spots_asked += 1;
+            if let Some((fit, zoom)) = spots.as_ref().and_then(|s| crate::cost::spent("places to arrive at", || track.arrived(&mm, ui, cone, &world, &s.1))) {
+                Trace::write(format!("place {} at a place to arrive at: {} off {:.2} held {:.2} ({} looks after the minimap's return)", world.region.scene, Trace::at(&world, Some(fit.at)), fit.off, fit.held, spots_asked));
+                track.set(fit.at, at, t1, zoom);
+                track.ask_soon();
+                load_in.step(t1, "a place to arrive at fits");
                 (misses, found_in, search, found_here) = (0, Some(top.region), None, true);
                 spaces.found(space.as_deref(), top.region.scene);
             }
@@ -855,7 +887,7 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
                     // (the first two again almost at once: right after a load-in the minimap was still coming in when the
                     // first look was taken, and the wait was most of the 783 and 1032 ms two of 27 load-ins took, the
                     // others at most 174; 23 Dec 2026)
-                    next_search = t1 + Duration::from_millis(match misses { 0..=2 => 60, 3..=8 => 400, 9..=14 => 1500, _ => 5000 });
+                    next_search = t1 + Duration::from_millis(match misses { 0..=1 => 0, 2 => 60, 3..=8 => 400, 9..=14 => 1500, _ => 5000 });
                     // nothing like it here, twice (or long nothing sure), and the log doesn't say which world: the next one
                     // (not found yet in this space: at once, a world's map now loads in well under a second)
                     if wanted.len() > 1 && misses.is_multiple_of(if !found_here { 1 } else if other == Answer::Elsewhere { 2 } else { 6 }) {
@@ -904,6 +936,10 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
                 let above: Vec<Arc<World>> = top.floors.iter().filter(|f| !looked.iter().any(|l| Arc::ptr_eq(l, f)) && f.region.lies == world.region.lies).cloned().collect();
                 looked.extend(above);
                 let look = track.whole(&mm, ui, cone);
+                // The first look at a minimap just back, most often still coming in: its slower half (0.2 to 0.35 s) is
+                // left out, and the next look has a better picture.
+                let first = !going && misses == 0;
+                let look = move |w: &World, better: &dyn Fn(f64) -> bool| look(w, &|off| first || better(off));
                 let maps = looked.clone();
                 let kind = if going { "search: check while following" } else { "search: lost" };
                 search = Some((world.region.scene, at, looked, std::thread::spawn(move || {
@@ -929,6 +965,19 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
                 })));
             }
         }
+        // Something else where the minimap was (a loading screen, a menu, the full map): our map goes too, in two looks
+        // (three while the arrow is still seen: the minimap goes blank for one now and then). Covered by nothing, only not
+        // read for a moment, it holds as before.
+        if place.is_some() {
+            (sight, unlike) = (Some(now_seen), 0);
+        } else if sight.as_ref().is_some_and(|s| crate::sight::other(s, &now_seen)) {
+            unlike += 1;
+            if unlike >= if facing.seen_now() { 3 } else { 2 } {
+                track.cover();
+            }
+        } else {
+            unlike = 0;
+        }
         // the minimap is there and just can't be read for a moment: the map holds still where it was
         let blind = arrow && track.blind();
         // a place is shown only fresh from a picture that pinned it down: never where the player was a while ago
@@ -936,8 +985,12 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
         note(&sh, |r| r.at = track.at.filter(|_| shown).map(|p| metres(&world, p)));
         trace.shown(&world, track.at.filter(|_| shown), &track, t1);
         if shown {
+            let arrived = load_in.back.is_some() && load_in.entered.is_some();
             load_in.shown(&world, t1);
             if let Some(p) = track.at {
+                if arrived {
+                    arrivals.keep(world.region.id, p);
+                }
                 last_shown = Some((p, t1, world.clone()));
                 last_place.keep(&top, &world, p, t1);
             }
@@ -1032,7 +1085,7 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
         // the minimap gone (a menu, the full map, a loading screen): a look only when the arrow is looked for again,
         // which is what tells of its return (the same 60 ms; every other picture is not even copied)
         // (a world being loaded, or the player looked for with no place to show: taken up as soon as it is there)
-        let pause = if map.busy() || !shown && search.is_some() { LOOK / 3 } else if arrow || shown { LOOK } else { Duration::from_millis(60) };
+        let pause = if map.busy() || !shown && search.is_some() { LOOK / 3 } else if arrow || shown || sh.full.lock().unwrap().as_ref().is_some_and(|f| !f.blind) { LOOK } else { Duration::from_millis(60) };
         std::thread::sleep(pause.saturating_sub(t0.elapsed()).max(Duration::from_millis(1)));
     }
 }

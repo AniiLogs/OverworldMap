@@ -39,6 +39,12 @@ const UNTOLD: Duration = Duration::from_millis(400);
 const HERE: f64 = 8.0;
 /// A place read this many art pixels from where the player was expected is taken as it is.
 const APART: f64 = 3.0;
+/// How far around a place the player may turn up at they are looked for, in art pixels.
+const REACH: i32 = 28;
+/// Taken there when the art is no further off than this and the place holds by this much: a minimap still coming in over
+/// the bare sky around Astra fitted twice in 720 tries by 6.4 and 6.7, held by 0.4 (measure.rs `arrivals`). The next look
+/// is 30 ms on.
+const CLEAR: (f64, f64) = (6.0, 0.6);
 /// The whole map is asked again this often while following.
 const CHECK_ALIKE: Duration = Duration::from_secs(3);
 const CHECK: Duration = Duration::from_secs(20);
@@ -116,6 +122,8 @@ pub struct Track {
     still: Option<Instant>,
     /// The last look found nothing like the minimap where the player was, or next to nothing on it (BLANK).
     blank: bool,
+    /// Something else altogether is where the minimap was (sight.rs): shown nowhere until a place is read again.
+    covered: bool,
 }
 
 /// What a search of the whole map came to.
@@ -160,12 +168,25 @@ impl Track {
 
     /// Whether the place may be shown now: read a moment ago and sure. `arrow`: the minimap itself shows.
     pub fn shows(&self, arrow: bool, now: Instant) -> bool {
+        if self.covered {
+            return false;
+        }
         // or seen standing still since (`near`)
         self.shown.max(self.still).is_some_and(|t| {
             let age = now.saturating_duration_since(t);
             let still = self.speed.0.hypot(self.speed.1) < STILL;
             age <= SHOWN || still && (!arrow && age <= COVERED || self.blank && age <= BLANK)
         })
+    }
+
+    /// A loading screen, a menu or the full map took the minimap's place.
+    pub fn cover(&mut self) {
+        self.covered = true;
+    }
+
+    /// The whole map is asked at once whether it agrees with the place just set.
+    pub fn ask_soon(&mut self) {
+        self.agreed = None;
     }
 
     /// How long ago the place was last sure enough to show.
@@ -353,7 +374,7 @@ impl Track {
             self.why = if !holds { if fit.holds() { "a look-alike close by" } else { "the ground does not pin the place" } } else { "waiting for the whole map to agree" };
             return None;
         }
-        self.shown = Some(when);
+        (self.shown, self.covered) = (Some(when), false);
         self.at
     }
 
@@ -366,6 +387,30 @@ impl Track {
             let view = View::new(mm, ui, zoom, cone, &self.tone, world);
             view.look.useful().then(|| (view.around(near, 40), zoom)).filter(|f| f.0.followed() && f.0.holds())
         }).min_by(|a, b| a.0.off.total_cmp(&b.0.off))
+    }
+
+    /// Which of these places, if any, the minimap shows, a little around each (arrive.rs): the ground pins it down there,
+    /// nothing close by fits as well, and no other of them does. As sure as a place found by a whole search must be.
+    pub fn arrived(&self, mm: &Mat, ui: f64, cone: Option<f64>, world: &World, spots: &[P2]) -> Option<(Fit, f64)> {
+        let mut views: Vec<(f64, View)> = vec![];
+        for p in spots {
+            for zoom in world.region.zooms(*p) {
+                if !views.iter().any(|v| v.0 == zoom) {
+                    views.push((zoom, View::new(mm, ui, zoom, cone, &self.tone, world)));
+                }
+            }
+        }
+        views.retain(|v| v.1.look.useful());
+        let asked: Vec<(usize, P2)> = spots.iter().flat_map(|p| {
+            let zooms: Vec<f64> = world.region.zooms(*p).collect();
+            views.iter().enumerate().filter(move |(_, v)| zooms.contains(&v.0)).map(|(i, _)| (i, *p))
+        }).collect();
+        let mut fits: Vec<(usize, Fit)> = place::side_by_side(asked.len(), 4, |i| (asked[i].0, views[asked[i].0].1.around(asked[i].1, REACH)));
+        fits.sort_by(|a, b| a.1.off.total_cmp(&b.1.off));
+        let (v, best) = *fits.first()?;
+        let next = fits.iter().find(|f| (f.1.at.0 - best.at.0).hypot(f.1.at.1 - best.at.1) > 24.0).map_or(99.0, |f| f.1.off);
+        let found = Found { at: best.at, off: best.off, next, held: best.held, shift: best.shift };
+        (found.sure() && best.off <= CLEAR.0 && best.held >= CLEAR.1 && views[v].1.alone(&best)).then_some((best, views[v].0))
     }
 }
 
