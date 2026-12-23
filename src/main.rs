@@ -4,6 +4,7 @@
 //!
 //! By hand: `overworld-map --data <folder>`; `--try <seconds>` follows without drawing and prints what it reads.
 
+mod build;
 mod card;
 mod cost;
 mod draw;
@@ -147,6 +148,7 @@ fn main() {
                 Some("place") => placing = Some(Instant::now()),
                 Some("place-done") => placing = None,
                 Some("icons") => icons_for = Some((Instant::now(), c["have"].as_str().unwrap_or("").to_string())),
+                Some("build-maps") => build::start(&shared, data.clone()),
                 Some("preview") => preview.asked(c["have"].as_u64()),
                 _ => {}
             }
@@ -300,6 +302,7 @@ fn main() {
         if said.elapsed() >= Duration::from_secs(1) {
             said = Instant::now();
             let mut status = status(&shared, &drawn.lock().unwrap(), &file.now);
+            status["build"] = build::told(&data);
             status["news"] = news::told(&data.join("maps"));
             if let Some(world) = &world {
                 collecting(&mut status, world, &way.lock().unwrap(), &route);

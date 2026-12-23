@@ -993,26 +993,37 @@ fn start(sh: &Arc<Shared>, data: &Path, r: &'static Region, why: &str) -> Map {
         let _ = std::fs::write(last_world(&data), r.id);
         if let Some(w) = ahead.or_else(|| crate::cost::spent("map load", || world::kept(&data, r))) {
             crate::proof::line(&format!("map loaded: {} in {} ms, as kept: {}", r.name, t.elapsed().as_millis(), world::summed(&w)));
-            let sh = sh.clone();
-            std::thread::spawn(move || {
-                below_normal();
-                std::thread::sleep(AFTER_FIRST);
-                let t = Instant::now();
-                let new = crate::cost::spent("map load: anything new", || world::renewed(&data, r) || world::state(&data, r) != before);
-                crate::proof::line(&format!("map looked after: {}, {} ({} ms)", r.name, if new { "something new" } else { "nothing new" }, t.elapsed().as_millis()));
-                if new && let Some(w) = world::kept(&data, r) {
-                    *sh.renewed.lock().unwrap() = Some(w);
-                }
-            });
+            look_after(&sh, data, r, before, AFTER_FIRST);
             return Ok(w);
         }
-        let got = crate::cost::spent("map load", || world::load(&data, r, &|said| note(&sh, |r| r.loading = Some(said.clone()))));
+        // the first visit: its map as soon as it is here, its caves after
+        let got = crate::cost::spent("map load", || world::load_first(&data, r, &|said| note(&sh, |r| r.loading = Some(said.clone()))));
         match &got {
-            Ok(w) => crate::proof::line(&format!("map loaded: {} in {} ms: {}", r.name, t.elapsed().as_millis(), world::summed(w))),
+            Ok(w) => {
+                crate::proof::line(&format!("map loaded: {} in {} ms, for the first time: {}", r.name, t.elapsed().as_millis(), world::summed(w)));
+                let before = world::state(&data, r);
+                look_after(&sh, data, r, before, Duration::ZERO);
+            }
             Err(why) => crate::proof::line(&format!("map not loaded: {}: {why}", r.name)),
         }
         got
     }))
+}
+
+/// What the site and the game have of a world since it was as it is shown (`before`, `world::state`), had on a thread
+/// of its own; handed over when it is another.
+fn look_after(sh: &Arc<Shared>, data: PathBuf, r: &'static Region, before: String, wait: Duration) {
+    let sh = sh.clone();
+    std::thread::spawn(move || {
+        below_normal();
+        std::thread::sleep(wait);
+        let t = Instant::now();
+        let new = crate::cost::spent("map load: anything new", || world::renewed(&data, r) || world::state(&data, r) != before);
+        crate::proof::line(&format!("map looked after: {}, {} ({} ms)", r.name, if new { "something new" } else { "nothing new" }, t.elapsed().as_millis()));
+        if new && let Some(w) = world::kept(&data, r) {
+            *sh.renewed.lock().unwrap() = Some(w);
+        }
+    });
 }
 
 /// The minimap as the game draws it now: the picture, the interface's scale, and when it was taken.

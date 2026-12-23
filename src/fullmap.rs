@@ -81,10 +81,13 @@ impl Points {
     fn of(art: &Mat) -> Points {
         let gray = cv::bgr2gray(art);
         let (mut pts, mut desc) = (vec![], vec![]);
-        for s in [1.0, 0.5, 0.25] {
+        // (side by side: the full size is three quarters of the work)
+        let each = crate::world::at_once(&[1.0, 0.5, 0.25], 3, |&s| {
             let g = if s == 1.0 { gray.clone() } else { cv::resize(&gray, 0, 0, s, s, Interp::Area) };
             let n = (g.w * g.h / 400).clamp(500, 40_000);
-            let (k, d) = features::orb(&cv2::clahe(&g), n);
+            (s, features::orb(&cv2::clahe(&g), n))
+        }, |_| {});
+        for (s, (k, d)) in each {
             pts.extend(k.iter().map(|p| ((f64::from(p.x) / s) as f32, (f64::from(p.y) / s) as f32)));
             desc.extend(d);
         }
@@ -1869,11 +1872,26 @@ impl Maps {
         }
         // what is kept of them was enough to begin with: now what the site and the game have since, once a start; taken up
         // while no map is open
-        if !self.renewed && self.renewing.is_none() && self.others.is_some() && self.home.beside.is_some() && self.home.looking.is_none() {
+        // (and the worlds the player has not been to, whole: their first visit then has their maps already, instead of
+        // waiting for them to come from the site)
+        if on && !self.renewed && self.renewing.is_none() && self.home.keys.is_some() && (self.others.is_some() || !here()) && self.home.beside.is_some() && self.home.looking.is_none() {
             let (data, from) = (data.to_path_buf(), world.region);
             self.renewing = Some((id, std::thread::spawn(move || {
                 crate::follow::below_normal();
-                crate::world::REGIONS.iter().filter(|r| r.id != from.id && data.join("maps").join(r.id).join("version.txt").is_file()).filter(|r| crate::world::renewed(&data, r)).count() > 0
+                let new = |r: &&crate::world::Region| -> bool {
+                    let first = !data.join("maps").join(r.id).join("version.txt").is_file();
+                    let t = Instant::now();
+                    let new = crate::world::REGIONS.iter().find(|x| x.id == r.id).is_some_and(|r| crate::world::renewed(&data, r));
+                    if first {
+                        Trace::write(format!("the map of {} fetched ahead of a first visit: {} ({} ms)", r.name, if new { "kept" } else { "not had" }, t.elapsed().as_millis()));
+                    }
+                    new
+                };
+                let any = crate::world::REGIONS.iter().filter(|r| r.id != from.id).filter(new).count() > 0;
+                if any {
+                    crate::world::warm(&data);
+                }
+                any
             })));
         }
         if !open && self.home.looking.is_none()
@@ -1885,6 +1903,11 @@ impl Maps {
                 (self.others, self.home.beside) = (None, None);
                 self.home.others.clear();
             }
+        }
+        // every map was built anew from the settings (build.rs)
+        if !open && self.home.looking.is_none() && self.loading.is_none() && crate::build::BUILT.swap(false, Ordering::Relaxed) {
+            (self.others, self.home.beside, self.home.keys) = (None, None, None);
+            self.home.others.clear();
         }
         let Some((i, view)) = self.home.turned.take() else { return };
         let (Some((_, others)), Some(keys)) = (&self.others, &self.home.keys) else { return };
@@ -1902,6 +1925,12 @@ impl Maps {
     }
 }
 
+/// All that is made from a world's art for the full map, kept beside it.
+pub fn ready(home: &Path, art: &Mat) {
+    let _ = Keys::load_or_make(home, Some(art));
+    let _ = Points::load_or_make(home, (art.w, art.h));
+}
+
 /// A world the player isn't in, for its pins and its map's key points.
 fn other(data: &Path, r: &'static crate::world::Region, size: (usize, usize)) -> Option<(World, Keys)> {
     let home = data.join("maps").join(r.id);
@@ -1911,7 +1940,7 @@ fn other(data: &Path, r: &'static crate::world::Region, size: (usize, usize)) ->
     {
         return Some((w, k.ready_for(size)));
     }
-    let mut w = crate::world::load(data, r, &|_| {}).ok()?;
+    let mut w = crate::world::load_first(data, r, &|_| {}).ok()?;
     let k = Keys::load_or_make(&home, Some(&w.art))?.ready_for(size);
     // (its art is only for its key points and the small arts kept with them: 110 MB for Breezy Plains', held for as
     // long as the map had been opened once)

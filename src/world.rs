@@ -263,12 +263,43 @@ impl World {
     }
 }
 
+/// The connections to the site, kept open from one file to the next: a new one for each took longer than the file.
+static SITE_LINE: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+/// Files asked of the site at once.
+const AT_ONCE: usize = 16;
+
+/// `f` of each of these, `most` at a time, in their order; `done` is told, on this thread, how many are.
+pub fn at_once<T: Sync, R: Send>(things: &[T], most: usize, f: impl Fn(&T) -> R + Sync, mut done: impl FnMut(usize)) -> Vec<R> {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let (tell, told) = std::sync::mpsc::channel();
+    let mut got: Vec<(usize, R)> = std::thread::scope(|s| {
+        for _ in 0..most.min(things.len()) {
+            let (tell, next, f) = (tell.clone(), &next, &f);
+            s.spawn(move || {
+                crate::build::pace();
+                while let Some((i, t)) = { let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed); things.get(i).map(|t| (i, t)) } {
+                    let _ = tell.send((i, f(t)));
+                }
+            });
+        }
+        drop(tell);
+        let mut got = vec![];
+        for g in &told {
+            got.push(g);
+            done(got.len());
+        }
+        got
+    });
+    got.sort_by_key(|g| g.0);
+    got.into_iter().map(|g| g.1).collect()
+}
+
 fn get(path: &str, most: u64) -> Result<Vec<u8>, String> {
     let url = if path.starts_with("https://aniilogs.app/") { path.to_string() } else { format!("{SITE}{}", path.trim_start_matches("./")) };
     let mut last = String::new();
     for wait in [0, 2, 6] {
         std::thread::sleep(Duration::from_secs(wait));
-        match ureq::get(&url).timeout(Duration::from_secs(40)).set("User-Agent", "aLogs-overworld-map").call() {
+        match SITE_LINE.get_or_init(|| ureq::AgentBuilder::new().max_idle_connections_per_host(AT_ONCE).build()).get(&url).timeout(Duration::from_secs(40)).set("User-Agent", "aLogs-overworld-map").call() {
             Ok(r) => {
                 let mut out = Vec::new();
                 match r.into_reader().take(most + 1).read_to_end(&mut out) {
@@ -344,7 +375,16 @@ fn name_things(world: &mut World, game: &Value, scene: i64) {
 /// `said` tells the page what goes on. This asks the site, and reads the game's data anew after an update: a tenth of a
 /// second to many. What is kept already is had by `kept`, at once.
 pub fn load(data: &Path, region: &'static Region, said: &dyn Fn(String)) -> Result<World, String> {
-    let (game, list) = renew(data, region, said)?;
+    let (game, list, _) = renew(data, region, true, false, said)?;
+    let world = assemble(data, region, &game, &list, true)?;
+    tell(data, &world);
+    Ok(world)
+}
+
+/// The same for a world the player has not been to: without the caves, interiors and floors not kept yet, which are had
+/// by `renewed` after (they were two thirds of the wait).
+pub fn load_first(data: &Path, region: &'static Region, said: &dyn Fn(String)) -> Result<World, String> {
+    let (game, list, _) = renew(data, region, false, false, said)?;
     let world = assemble(data, region, &game, &list, true)?;
     tell(data, &world);
     Ok(world)
@@ -402,7 +442,7 @@ pub fn state(data: &Path, region: &Region) -> String {
 /// Brings what is kept of a world up to the site and the installed game: whether that changed anything.
 pub fn renewed(data: &Path, region: &'static Region) -> bool {
     let before = state(data, region);
-    renew(data, region, &|_| {}).is_ok() && state(data, region) != before
+    renew(data, region, true, false, &|_| {}).is_ok() && state(data, region) != before
 }
 
 /// The site's index, asked for once in a minute: three worlds are looked after at a start.
@@ -417,35 +457,42 @@ fn index_now() -> Result<Value, String> {
     Ok(v)
 }
 
-/// What is kept of a world brought up to the site and the game installed: the game's data, and the list of its floors.
-fn renew(data: &Path, region: &'static Region, said: &dyn Fn(String)) -> Result<(Value, Value), String> {
-    // (one world at a time: they share the game's data and the Journal's pictures)
-    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _one = ONE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+/// What is kept of a world brought up to the site and the game installed: the game's data, and the list of its floors
+/// (`floors`: those too), with what could not be had. `anew`: all of it is fetched and made again, the same as what is
+/// kept or not.
+fn renew(data: &Path, region: &'static Region, floors: bool, anew: bool, said: &dyn Fn(String)) -> Result<(Value, Value, Vec<String>), String> {
+    let mut lacks = vec![];
+    // (Each world by one thread at a time; the game's data and the Journal's pictures, which they share, by one of them
+    // at a time. One world at a time altogether, the player's would wait for one that is only fetched ahead.)
+    static EACH: [std::sync::Mutex<()>; REGIONS.len()] = [const { std::sync::Mutex::new(()) }; REGIONS.len()];
+    static SHARED: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let hold = |m: &'static std::sync::Mutex<()>| m.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _one = hold(&EACH[REGIONS.iter().position(|r| r.id == region.id).unwrap_or(0)]);
     let home = data.join("maps").join(region.id);
     std::fs::create_dir_all(home.join("icons")).map_err(|e| e.to_string())?;
     let index = index_now();
     // the game installed: where its things are now (live.rs), its dig spots and respawn times
-    let game = live_spots(data);
+    let game = { let _shared = hold(&SHARED); live_spots(data) };
     if let Ok(i) = &index {
         keep_data_links(&home, i);
     }
-    if let Err(why) = index.clone().and_then(|i| fetch(&i, &home, region, game.as_ref(), said)) {
+    if let Err(why) = index.clone().and_then(|i| fetch(&i, &home, region, game.as_ref(), anew, said)) {
         if !home.join("version.txt").is_file() {
             return Err(why);
         }
+        lacks.push(format!("{}: {why}", region.name));
         said(format!("{}: the kept map is used ({why})", region.name));
     }
     // the site's pins laid over the game's of this build, once a build (and a site's list)
     if home.join("version.txt").is_file()
-        && let Err(why) = make_pins(&home, region, game.as_ref(), index.is_ok(), said)
+        && let Err(why) = make_pins(&home, region, game.as_ref(), index.is_ok(), false, said)
     {
         said(format!("{}: the kept pins are used ({why})", region.name));
     }
     // the dig spots and respawn times: read from the game installed, else as they were at our last look (bundled)
     let game_spots = game.unwrap_or_else(|| serde_json::from_str(SPOTS).unwrap_or_default());
     // the Journey Journal's pages, where the game gives them (read from the game installed only)
-    crate::pictures::ensure(data, &game_spots);
+    { let _shared = hold(&SHARED); crate::pictures::ensure(data, &game_spots); }
     // its caves, interiors and floors: as the site lists them now, else as it did last time
     let list = match &index {
         Ok(i) => {
@@ -456,24 +503,28 @@ fn renew(data: &Path, region: &'static Region, said: &dyn Fn(String)) -> Result<
         }
         Err(_) => std::fs::read(home.join("floors.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default(),
     };
-    for (n, f) in list.as_array().into_iter().flatten().enumerate() {
-        let Some(r) = floor_region(region, n, f) else { continue };
+    let each: Vec<&'static Region> = list.as_array().filter(|_| floors).into_iter().flatten().enumerate().filter_map(|(n, f)| floor_region(region, n, f)).collect();
+    let whys = at_once(&each, 3, |r| {
+        let r = *r;
         let fhome = home.join("floors").join(r.id);
         if std::fs::create_dir_all(fhome.join("icons")).is_err() {
-            continue;
+            return None;
         }
         // one that can't be had costs only itself
-        let Ok(i) = &index else { continue };
+        let i = index.as_ref().ok()?;
         keep_data_links(&fhome, i);
-        if let Err(why) = fetch(i, &fhome, r, None, said) {
-            said(format!("{}: {why}", r.name));
-        }
+        let got = fetch(i, &fhome, r, None, anew, &|_| {});
         // (its pins are as fetch made them; this asks again for an icon that could not be had then, once a start)
         if fhome.join("version.txt").is_file() && !asked(&fhome) {
-            let _ = make_pins(&fhome, r, None, true, said);
+            let _ = make_pins(&fhome, r, None, true, false, &|_| {});
         }
+        got.err().map(|why| format!("{}: {why}", r.name))
+    }, |_| {});
+    for why in whys.into_iter().flatten() {
+        said(why.clone());
+        lacks.push(why);
     }
-    Ok((game_spots, list))
+    Ok((game_spots, list, lacks))
 }
 
 /// A world made from what is kept of it. `all`: with its picture, what finds the player on it, and its floors; else its
@@ -584,7 +635,7 @@ fn kx_ok(l: &[f64]) -> bool {
     l.len() == 4 && l.iter().all(|v| v.is_finite()) && l[1] > 0.1 && l[3] > 0.1
 }
 
-fn fetch(index: &Value, home: &Path, region: &Region, game: Option<&Value>, said: &dyn Fn(String)) -> Result<(), String> {
+fn fetch(index: &Value, home: &Path, region: &Region, game: Option<&Value>, anew: bool, said: &dyn Fn(String)) -> Result<(), String> {
     let map = index["maps"].as_array().and_then(|l| l.iter().find(|m| m["id"] == region.id)).ok_or("the site has no such map")?;
     let tiles = map["tiles"].as_array().filter(|t| !t.is_empty() && t.len() <= 200).ok_or("the site's map has no tiles")?;
     let data_url = map["data_url"].as_str().ok_or("the site's map has no pins")?;
@@ -592,21 +643,27 @@ fn fetch(index: &Value, home: &Path, region: &Region, game: Option<&Value>, said
     let version = key(&format!("6 {} {} {data_url}", region.art, names.join(" ")));
     // the site's list as it was when the pins were made (kept since this plug-in lays the game's over them)
     let have_list = std::fs::read_to_string(home.join("site-url.txt")).is_ok_and(|u| u == data_url) && home.join("site.json").is_file();
-    if std::fs::read_to_string(home.join("version.txt")).is_ok_and(|v| v == version) {
+    if !anew && std::fs::read_to_string(home.join("version.txt")).is_ok_and(|v| v == version) {
         if have_list {
             return Ok(());
         }
         // a copy kept before the site's list was: only the list is fetched
         said(format!("Getting the pins of {}", region.name));
         keep_list(home, data_url)?;
-        return make_pins(home, region, game, true, said);
+        return make_pins(home, region, game, true, false, said);
     }
     let side = |v: &Value| v.as_u64().filter(|n| *n > 0 && *n <= 12_000).map(|n| n as u32).ok_or("the site's map has no size");
     let (w, h) = (side(&map["width"])?, side(&map["height"])?);
     let mut art = image::RgbaImage::from_pixel(w, h, image::Rgba([20, 20, 20, 255]));
-    for (i, t) in tiles.iter().enumerate() {
-        said(format!("Getting the map of {} ({} of {})", region.name, i + 1, tiles.len()));
-        let part = picture(&get(t["image"].as_str().ok_or("a tile without a picture")?, 20_000_000)?)?;
+    // (the list of its pins meanwhile)
+    let (parts, list) = std::thread::scope(|s| {
+        let list = s.spawn(|| keep_list(home, data_url));
+        let parts = at_once(tiles, AT_ONCE, |t| picture(&get(t["image"].as_str().ok_or("a tile without a picture")?, 20_000_000)?), |n| said(format!("Getting the map of {} ({n} of {})", region.name, tiles.len())));
+        (parts, list.join().unwrap_or_else(|_| Err("the list of pins could not be kept".into())))
+    });
+    list?;
+    for (t, part) in tiles.iter().zip(parts) {
+        let part = part?;
         let at = |k: &str| t[k].as_i64().unwrap_or(0);
         let part = if i64::from(part.width()) != at("width") || i64::from(part.height()) != at("height") {
             let (tw, th) = (at("width").clamp(1, 4096) as u32, at("height").clamp(1, 4096) as u32);
@@ -618,15 +675,73 @@ fn fetch(index: &Value, home: &Path, region: &Region, game: Option<&Value>, said
     }
     let (aw, ah) = (((f64::from(w) * region.art).round() as u32).max(1), ((f64::from(h) * region.art).round() as u32).max(1));
     if (aw, ah) != (w, h) {
-        art = image::imageops::resize(&art, aw, ah, image::imageops::FilterType::Triangle);
+        art = resized(&art, aw, ah);
     }
-    keep_list(home, data_url)?;
-    let mut out = std::io::Cursor::new(Vec::new());
-    art.write_to(&mut out, image::ImageFormat::Png).map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    // (packed lightly: the usual way took seconds, for a file a little smaller)
+    art.write_with_encoder(image::codecs::png::PngEncoder::new_with_quality(&mut out, image::codecs::png::CompressionType::Fast, image::codecs::png::FilterType::Sub)).map_err(|e| e.to_string())?;
     let _ = std::fs::remove_file(home.join("version.txt"));
-    whole(&home.join("art.png"), out.get_ref())?;
-    make_pins(home, region, game, true, said)?;
+    whole(&home.join("art.png"), &out)?;
+    // its pixels as `art_of` keeps them, which would read the file just written (seconds)
+    if let Some(from) = png_stamp(home) {
+        let bgr = Mat { w: aw as usize, h: ah as usize, c: 3, data: art.pixels().flat_map(|p| [p.0[2], p.0[1], p.0[0]]).collect() };
+        let _ = whole(&home.join("art.bgr"), &bgr_bytes(&bgr, from));
+    }
+    make_pins(home, region, game, true, anew, said)?;
     whole(&home.join("version.txt"), version.as_bytes())
+}
+
+/// As `image::imageops::resize` with its Triangle filter, the rows shared out: by that one Astra's art took 2.1 s, half
+/// of the first visit's wait.
+fn resized(a: &image::RgbaImage, w: u32, h: u32) -> image::RgbaImage {
+    // for each place along the new side, the first of the old ones it is made of and what each counts
+    let weights = |from: u32, to: u32| -> Vec<(usize, Vec<f32>)> {
+        let ratio = from as f32 / to as f32;
+        let reach = ratio.max(1.0);
+        (0..to).map(|o| {
+            let at = (o as f32 + 0.5) * ratio;
+            let left = ((at - reach).floor() as i64).clamp(0, i64::from(from) - 1);
+            let right = ((at + reach).ceil() as i64).clamp(left + 1, i64::from(from));
+            let mut ws: Vec<f32> = (left..right).map(|i| (1.0 - ((i as f32 - (at - 0.5)) / reach).abs()).max(0.0)).collect();
+            let all: f32 = ws.iter().sum();
+            ws.iter_mut().for_each(|v| *v /= all);
+            (left as usize, ws)
+        }).collect()
+    };
+    let (across, down) = (weights(a.width(), w), weights(a.height(), h));
+    let (old, line) = (a.as_raw(), a.width() as usize * 4);
+    let mut out = vec![0u8; w as usize * h as usize * 4];
+    let threads = crate::build::threads();
+    let rows = (h as usize).div_ceil(threads).max(1);
+    std::thread::scope(|s| {
+        for (part, down) in out.chunks_mut(rows * w as usize * 4).zip(down.chunks(rows)) {
+            let across = &across;
+            s.spawn(move || {
+                crate::build::pace();
+                let mut row = vec![0f32; line];
+                for (to, (top, ws)) in part.chunks_exact_mut(w as usize * 4).zip(down) {
+                    row.fill(0.0);
+                    for (i, k) in ws.iter().enumerate() {
+                        for (r, v) in row.iter_mut().zip(&old[(top + i) * line..][..line]) {
+                            *r += f32::from(*v) * k;
+                        }
+                    }
+                    for (p, (left, ws)) in to.chunks_exact_mut(4).zip(across) {
+                        let mut sum = [0f32; 4];
+                        for (k, q) in ws.iter().zip(row[left * 4..].chunks_exact(4)) {
+                            for c in 0..4 {
+                                sum[c] += q[c] * k;
+                            }
+                        }
+                        for c in 0..4 {
+                            p[c] = sum[c].round().clamp(0.0, 255.0) as u8;
+                        }
+                    }
+                }
+            });
+        }
+    });
+    image::RgbaImage::from_raw(w, h, out).expect("as many bytes as its size says")
 }
 
 /// The site's list of pins for a map and its Lumin puzzles, kept as they are.
@@ -650,13 +765,13 @@ fn build_of(list: &str) -> Option<&str> {
 /// live_spots) when there is one; remade when the list or the game's data changes. Icons not kept yet are fetched.
 /// One that could not be had (the site not answering for it) leaves its pins undrawn: up to 0.5.6 for as long as the
 /// list and the game stayed the same, since nothing asked again. Now it is asked for again once each time the plug-in
-/// starts, while the site answers (`online`).
-fn make_pins(home: &Path, region: &Region, game: Option<&Value>, online: bool, said: &dyn Fn(String)) -> Result<(), String> {
+/// starts, while the site answers (`online`). `anew`: made again all the same, an icon that can't be read fetched again.
+fn make_pins(home: &Path, region: &Region, game: Option<&Value>, online: bool, anew: bool, said: &dyn Fn(String)) -> Result<(), String> {
     let url = std::fs::read_to_string(home.join("site-url.txt")).map_err(|e| e.to_string())?;
     let data_links: Value = std::fs::read(home.join("lumin-data.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
     let made = key(&format!("7 {url} {} {}", game.map_or("site".to_string(), |g| g["build"].to_string()), if data_links.is_null() { String::new() } else { data_links.to_string() }));
     let kept: Option<Value> = std::fs::read(home.join("pins.json")).ok().and_then(|b| serde_json::from_slice(&b).ok());
-    if let Some(k) = kept.filter(|k| k["made"] == made.as_str()) {
+    if let Some(k) = kept.filter(|k| !anew && k["made"] == made.as_str()) {
         // (the folder listed once: looking for each of Breezy Plains' 256 icons by itself took 50 to 90 ms beside the game)
         let lacks = || {
             let have: HashSet<String> = std::fs::read_dir(home.join("icons")).into_iter().flatten().flatten().filter_map(|e| e.file_name().into_string().ok()).collect();
@@ -697,13 +812,12 @@ fn make_pins(home: &Path, region: &Region, game: Option<&Value>, online: bool, s
         }
     }
     let (pins, icons, kinds) = take_pins(&pins, f64::from(aw), f64::from(ah), &lumin.sanctums);
-    for (i, icon) in icons.iter().enumerate() {
-        let file = home.join("icons").join(format!("{}.png", key(icon)));
-        if file.is_file() {
-            continue;
-        }
-        if i % 10 == 0 {
-            said(format!("Getting the pins of {} ({} of {})", region.name, i + 1, icons.len()));
+    let lacking: Vec<(&String, PathBuf)> = icons.iter().map(|i| (i, home.join("icons").join(format!("{}.png", key(i))))).filter(|(_, f)| !f.is_file() || anew && pixmap(f).is_none()).collect();
+    // (many are another map's too: a cave's nearly all its world's)
+    let others = if lacking.is_empty() { vec![] } else { icon_folders(home) };
+    at_once(&lacking, AT_ONCE, |(icon, file)| -> Result<(), String> {
+        if let Some(b) = file.file_name().and_then(|n| others.iter().find_map(|o| std::fs::read(o.join(n)).ok().filter(|b| picture(b).is_ok()))) {
+            return whole(file, &b);
         }
         // a missing icon costs its own pins only
         if let Ok(p) = get(icon, 4_000_000).and_then(|b| picture(&b)) {
@@ -711,14 +825,22 @@ fn make_pins(home: &Path, region: &Region, game: Option<&Value>, online: bool, s
             let small = image::imageops::resize(&p, ((f64::from(p.width()) * k) as u32).max(1), ((f64::from(p.height()) * k) as u32).max(1), image::imageops::FilterType::Triangle);
             let mut out = std::io::Cursor::new(Vec::new());
             if small.write_to(&mut out, image::ImageFormat::Png).is_ok() {
-                whole(&file, out.get_ref())?;
+                whole(file, out.get_ref())?;
             }
         }
-    }
+        Ok(())
+    }, |n| if n % 10 == 0 { said(format!("Getting the pins of {} ({n} of {})", region.name, lacking.len())) }).into_iter().collect::<Result<(), String>>()?;
     let kept = serde_json::json!({ "made": made, "pins": pins.iter().map(|p| serde_json::json!([p.x, p.y, p.layer, p.icon, p.kind, p.key, p.respawn, p.check, p.height, p.badge])).collect::<Vec<_>>(), "icons": icons.iter().map(|i| key(i)).collect::<Vec<_>>(),
         "links": lumin.links.iter().filter(|(id, _)| pins.iter().any(|p| p.check.as_ref() == Some(id))).collect::<HashMap<_, _>>(),
         "kinds": kinds.iter().map(|k| serde_json::json!([k.id, k.name, k.layer])).collect::<Vec<_>>() });
     whole(&home.join("pins.json"), kept.to_string().as_bytes())
+}
+
+/// Where the other maps' icons are kept, of the maps kept beside this one.
+fn icon_folders(home: &Path) -> Vec<PathBuf> {
+    let Some(maps) = home.ancestors().find(|a| a.file_name().is_some_and(|n| n == "maps")) else { return vec![] };
+    let within = |p: PathBuf| std::fs::read_dir(p).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect::<Vec<_>>();
+    within(maps.to_path_buf()).into_iter().flat_map(|w| std::iter::once(w.clone()).chain(within(w.join("floors")))).filter(|w| w != home).map(|w| w.join("icons")).collect()
 }
 
 /// The maps whose icons were looked for since the plug-in started.
@@ -977,23 +1099,61 @@ pub fn art_of(home: &Path, scene: i64, (w, h): (u32, u32)) -> Result<Arc<Mat>, S
 /// Every kept world's and floor's pixels made ready (art.bgr) once, on a thread of its own when the plug-in starts, so
 /// that even the first trip to a world after a site update doesn't wait seconds for its map.
 pub fn warm(data: &Path) {
-    for r in &REGIONS {
-        let home = data.join("maps").join(r.id);
-        let floors = std::fs::read_dir(home.join("floors")).into_iter().flatten().flatten().map(|e| e.path());
-        for dir in std::iter::once(home.clone()).chain(floors) {
-            if let Ok(size) = image::image_dimensions(dir.join("art.png")) {
-                if let Ok(art) = art_of(&dir, r.scene, size) {
-                    let top = dir == home;
-                    if !dir.join("small.bgr").is_file() {
-                        let _ = finders(&dir, r, &art);
-                    }
-                    if top {
-                        let _ = crate::fullmap::Keys::load_or_make(&dir, Some(&art));
-                    }
-                }
+    let _one = READYING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    for (home, r, top) in homes(data) {
+        if let Some(art) = art_kept(&home, r) {
+            if !home.join("small.bgr").is_file() {
+                let _ = finders(&home, r, &art);
+            }
+            if top {
+                let _ = crate::fullmap::Keys::load_or_make(&home, Some(&art));
             }
         }
     }
+}
+
+/// What is made from the maps' pictures is written by one at a time.
+static READYING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// The folder of every map kept, a world's own (true) and its floors'.
+fn homes(data: &Path) -> Vec<(PathBuf, &'static Region, bool)> {
+    REGIONS.iter().flat_map(|r| {
+        let home = data.join("maps").join(r.id);
+        let floors: Vec<_> = std::fs::read_dir(home.join("floors")).into_iter().flatten().flatten().map(|e| (e.path(), r, false)).collect();
+        std::iter::once((home, r, true)).chain(floors)
+    }).filter(|h| h.0.join("art.png").is_file()).collect()
+}
+
+fn art_kept(home: &Path, r: &Region) -> Option<Arc<Mat>> {
+    art_of(home, r.scene, image::image_dimensions(home.join("art.png")).ok()?).ok()
+}
+
+/// Every world with its caves fetched from the site and made ready again, whatever is kept of them (a map that can't
+/// be had stays as it was): how many maps there are now, and what could not be had. `at_most` maps are made ready side
+/// by side.
+pub fn build(data: &Path, at_most: usize, said: &(dyn Fn(String) + Sync)) -> (usize, Vec<String>) {
+    said("Checking for maps".into());
+    let regions: Vec<&'static Region> = REGIONS.iter().collect();
+    let mut lacks: Vec<String> = at_once(&regions, regions.len(), |r| match renew(data, r, true, true, &|s| said(s)) {
+        Ok((_, _, lacks)) => lacks,
+        Err(why) => vec![format!("{}: {why}", r.name)],
+    }, |_| {}).into_iter().flatten().collect();
+    let _one = READYING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    // (the worlds first: theirs take the longest)
+    let mut homes = homes(data);
+    homes.sort_by_key(|h| !h.2);
+    said(format!("Preparing the maps (0 of {})", homes.len()));
+    let made = at_once(&homes, at_most.max(1), |(home, r, top)| {
+        let Some(art) = art_kept(home, r) else { return false };
+        // (a floor has no farther look: `far` is its world's)
+        let _ = if *top { finders(home, r, &art) } else { finders(home, &Region { far: None, ..**r }, &art) };
+        if *top {
+            crate::fullmap::ready(home, &art);
+        }
+        true
+    }, |n| said(format!("Preparing the maps ({n} of {})", homes.len())));
+    lacks.extend(homes.iter().zip(&made).filter(|(_, ok)| !**ok).map(|((_, r, _), _)| format!("{}: a map can't be read", r.name)));
+    (made.iter().filter(|ok| **ok).count(), lacks)
 }
 
 /// `art.bgr`: "OWBGR1", width, height, channels (u32 LE), the PNG's size and modified time (ms, u64 LE), the pixels.
@@ -1029,6 +1189,23 @@ fn read_bgr(file: &Path, (w, h): (u32, u32), from: (u64, u64)) -> Option<Mat> {
 #[cfg(test)]
 mod load_times {
     use super::*;
+    /// By hand (`OW_DATA`, an empty folder; `OW_WORLD`): how long the first visit to a world takes until its map can
+    /// show, and until its caves are there too; its picture as kept is the one its file holds.
+    #[test]
+    #[ignore]
+    fn what_a_first_visit_costs() {
+        let data = PathBuf::from(std::env::var("OW_DATA").unwrap());
+        let r = &REGIONS[std::env::var("OW_WORLD").map_or(0, |s| s.parse().unwrap())];
+        let t = std::time::Instant::now();
+        let w = load_first(&data, r, &|s| println!("    {:5} ms {s}", t.elapsed().as_millis())).unwrap();
+        println!("  {}: its map in {} ms, {} pins, {} without a picture, {} floors", r.name, t.elapsed().as_millis(), w.pins.len(), w.icons.iter().filter(|i| i.is_none()).count(), w.floors.len());
+        let new = renewed(&data, r);
+        let w2 = kept(&data, r).unwrap();
+        println!("  and its caves in {} ms ({new}): {} floors, {} without a picture", t.elapsed().as_millis(), w2.floors.len(), w2.floors.iter().flat_map(|f| &f.icons).filter(|i| i.is_none()).count());
+        let png = image::open(data.join("maps").join(r.id).join("art.png")).unwrap().to_rgb8();
+        assert!(png.pixels().zip(w2.art.data.chunks_exact(3)).all(|(p, a)| p.0 == [a[2], a[1], a[0]]), "the pixels kept are the file's");
+    }
+
     /// By hand (`OW_DATA`): how long each step of loading a world takes.
     #[test]
     #[ignore]
@@ -1044,9 +1221,9 @@ mod load_times {
                 lap("index");
                 let game = live_spots(&data);
                 lap("game");
-                let _ = index.clone().and_then(|i| fetch(&i, &home, r, game.as_ref(), &|_| {}));
+                let _ = index.clone().and_then(|i| fetch(&i, &home, r, game.as_ref(), false, &|_| {}));
                 lap("fetch");
-                let _ = make_pins(&home, r, game.as_ref(), true, &|_| {});
+                let _ = make_pins(&home, r, game.as_ref(), true, false, &|_| {});
                 lap("make_pins");
                 let w = load(&data, r, &|_| {}).unwrap();
                 lap("(load in all)");
@@ -1076,6 +1253,24 @@ mod load_times {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_picture_is_resized_as_the_library_does() {
+        let a = image::RgbaImage::from_fn(613, 401, |x, y| image::Rgba([(x * 7 % 256) as u8, (y * 5 % 256) as u8, ((x * y) % 256) as u8, 255]));
+        for (w, h) in [(420, 275), (613, 200), (900, 700)] {
+            let (ours, theirs) = (resized(&a, w, h), image::imageops::resize(&a, w, h, image::imageops::FilterType::Triangle));
+            assert!(ours.as_raw().iter().zip(theirs.as_raw()).all(|(a, b)| a.abs_diff(*b) <= 1), "{w} x {h}");
+        }
+    }
+
+    #[test]
+    fn what_is_done_side_by_side_comes_in_its_order() {
+        let mut told = vec![];
+        let got = at_once(&(0..100).collect::<Vec<u32>>(), 7, |n| n * 2, |n| told.push(n));
+        assert_eq!(got, (0..100).map(|n| n * 2).collect::<Vec<_>>());
+        assert_eq!(told, (1..=100).collect::<Vec<_>>());
+        assert!(at_once(&[] as &[u32], 7, |n| *n, |_| {}).is_empty());
+    }
 
     /// The map the game shows Breezy Plains and Whisperwake Isles on ends at the same places on each one's art; a world
     /// with a map of its own has no such ends.

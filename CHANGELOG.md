@@ -6,8 +6,12 @@ first; group under **New**, **Improved** and **Fixed**. The build fails when plu
 
 ## 0.5.11
 
+### New
+- **Build every map in one go:** *Build Maps* in the settings downloads and prepares every area's map and caves, usually in well under a minute, so nothing has to load the first time you go there. It uses most of your PC's power until it's done. Afterwards the button says *Rebuild Maps*, for when a map looks wrong. It's optional, and maps still update by themselves.
+
 ### Improved
-- **Everything loads in under half a second:** opening the full map, switching it to another area and back, teleporting, entering a cave and turning Idyll Helper on. Pins used to take up to 2.5 seconds to show on Astra's map. The first load of an area's map, and the first one after a game update, can still take longer.
+- **Everything loads in under half a second:** opening the full map, switching it to another area and back, teleporting, entering a cave and turning Idyll Helper on. Pins used to take up to 2.5 seconds to show on Astra's map. The very first map to load, and the first one after a game update, can still take a few seconds.
+- **Areas you haven't been to yet are downloaded ahead of time,** so their maps are ready when you get there. The first download is also much faster: a few seconds instead of up to a minute for Breezy Plains and its caves.
 - **Pins find the full map even when another window covers part of it.**
 
 ## 0.5.10
