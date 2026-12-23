@@ -1666,6 +1666,7 @@ impl Icons {
     pub fn after(mut self, id: &'static str, world: &World, pic: &Picture, keys: &Keys, view: View, had: &Arc<HashSet<usize>>, moving: bool, unseen: bool) -> (Icons, Arc<HashSet<usize>>) {
         // (with our own pins in the picture it begins with nothing: one kept drawn would hide the icon that says otherwise)
         let another = (self.by / view.by - 1.0).abs() > 0.005;
+        let same = self.world == id;
         if self.world != id || another && !unseen {
             self = Icons { world: id, by: view.by, ..Icons::default() };
         } else if another {
@@ -1688,11 +1689,15 @@ impl Icons {
             let e = WHOLE_ICON * pic.per();
             (q.0 >= e && q.1 >= e && q.0 < pic.size.0 as f64 - e && q.1 < pic.size.1 as f64 - e && ![(-e, -e), (e, -e), (-e, e), (e, e)].iter().any(|d| covered((q.0 + d.0, q.1 + d.1), pic.size))).then(|| (i, q, p.marked(), was))
         }).collect();
+        // Drawn and in the picture, but not told yet (free by its kind): it stays until two looks say otherwise of the
+        // pin itself. One icon told of a kind took all of the kind not told yet off at once, up to 16 at a time, and
+        // most came back within half a second (the map zoomed all the way out in one go, 23 Dec 2026).
+        let held: HashSet<usize> = if same && unseen { in_view.iter().map(|q| q.0).filter(|i| had.contains(i) && !self.shown.contains_key(i)).collect() } else { HashSet::new() };
         for (i, said) in shown_by_game(pic, keys, view, &in_view) {
             match said {
                 // (told otherwise than before: once more, before a pin goes or comes for it. Some pins were told one
                 // way and the other in turn, 1170 times in 300 pictures of a drag.)
-                Some(shown) if self.shown.get(&i).is_some_and(|was| *was != shown) && self.other.insert(i) => {}
+                Some(shown) if self.shown.get(&i).map_or(shown && held.contains(&i), |was| *was != shown) && self.other.insert(i) => {}
                 Some(shown) => {
                     self.shown.insert(i, shown);
                     self.asked.remove(&i);
@@ -1717,7 +1722,7 @@ impl Icons {
         }
         let ours = |p: &Pin| !p.marked() || of_kind.get(&p.kind).is_some_and(|k| k.0 >= 3 && k.1 == 0);
         let free: HashSet<usize> = self.shown.iter().filter(|(_, shown)| !**shown).map(|(i, _)| *i)
-            .chain(world.pins.iter().enumerate().filter(|(i, p)| unseen && !self.shown.contains_key(i) && ours(p)).map(|(i, _)| i)).collect();
+            .chain(world.pins.iter().enumerate().filter(|(i, p)| unseen && !self.shown.contains_key(i) && (held.contains(i) || ours(p))).map(|(i, _)| i)).collect();
         // the same list as before stays the very same: the drawing tells by that that nothing is to be drawn anew
         let free = if free == **had { had.clone() } else { Arc::new(free) };
         (self, free)
@@ -3020,6 +3025,33 @@ mod tests {
         assert_eq!(*back, HashSet::from([0, 1]));
         let (_, two) = one.after("a", &world, &icon(), &k, zoomed, &free, false, true);
         assert_eq!(*two, HashSet::from([1]), "the game's own icon there, seen twice");
+    }
+
+    /// One of the game's icons told of a kind takes no other pin of the kind off that is drawn already; the pin under
+    /// the icon goes once two looks told it.
+    #[test]
+    fn one_icon_does_not_take_its_whole_kind_off() {
+        let k = keys(4000, 3000);
+        let view = View { by: 1.2, at: (900.0, 700.0) };
+        let moved = View { by: 1.2, at: (view.at.0 + 1.2 * 300.0, view.at.1) };
+        let pin = |x: f64, y: f64| crate::world::Pin { x: (view.at.0 + view.by * x) as f32, y: (view.at.1 + view.by * y) as f32, layer: "items".into(), icon: 0, kind: 0, key: "chest:treasure@a".into(), respawn: None, check: None, height: None, badge: None };
+        let world = World::of(&crate::world::REGIONS[0], vec![pin(700.0, 500.0), pin(1100.0, 700.0), pin(900.0, 300.0), pin(2000.0, 500.0), pin(2050.0, 1070.0)], vec![]);
+        let (icons, free) = Icons::default().after("a", &world, &Picture::of(&picture(view, (1920, 1080))), &k, view, &Arc::default(), false, true);
+        assert_eq!(*free, HashSet::from([0, 1, 2, 3, 4]), "three told, the rest free by their kind");
+        // the map dragged: the last two are in the picture, one under the game's icon, one its icon would not be whole at
+        let icon = || {
+            let mut m = picture(moved, (1920, 1080));
+            for py in 482..518 {
+                for px in 1682..1718 {
+                    m.data[py * 1920 + px] = 252;
+                }
+            }
+            Picture::of(&m)
+        };
+        let (icons, free) = icons.after("a", &world, &icon(), &k, moved, &free, false, true);
+        assert_eq!(*free, HashSet::from([0, 1, 2, 3, 4]), "one look takes nothing off");
+        let (_, free) = icons.after("a", &world, &icon(), &k, moved, &free, false, true);
+        assert!(!free.contains(&3) && [0, 1, 2].iter().all(|i| free.contains(i)), "only the one under the icon: {free:?}");
     }
 
     /// The game draws its map darker towards the picture's bottom: ground of strong tones there is no icon.
