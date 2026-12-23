@@ -4,6 +4,12 @@ Each `## x.y.z` section is that version's patch notes: aLogs shows them (General
 the build puts them on the GitHub release. Write for players: what is different for them, not how it was done. Newest
 first; group under **New**, **Improved** and **Fixed**. The build fails when plugin.json's version has no section.
 
+## 0.5.11
+
+### Improved
+- **Everything loads in under half a second:** opening the full map, switching it to another area and back, teleporting, entering a cave and turning Idyll Helper on. Pins used to take up to 2.5 seconds to show on Astra's map. The first load of an area's map, and the first one after a game update, can still take longer.
+- **Pins find the full map even when another window covers part of it.**
+
 ## 0.5.10
 
 ### New

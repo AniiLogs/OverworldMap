@@ -2334,6 +2334,11 @@ impl Watch {
                 Err(_) => (self.had, self.steady, self.sent) = (None, None, None),
             }
         }
+        // (Another world's map: that one's watch goes on. One look more from here, begun on it, took the pins off again
+        // that the other's had just put there.)
+        if self.turned.is_some() {
+            return;
+        }
         if !(on && open) {
             self.stop();
             if full.lock().unwrap().take().is_some() {

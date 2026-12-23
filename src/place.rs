@@ -721,20 +721,33 @@ impl Sums {
             (0..3).for_each(|c| sum[c] += w * v[c]);
             power += w * v.iter().map(|v| v * v).sum::<f32>();
         }
-        let (a, b) = (g.forward(a), g.forward(b));
         let k = 1.0 / size as f32;
-        let cross = g.back(small.bg.iter().zip(&a).zip(small.rs.iter().zip(&b)).map(|((x, a), (y, b))| (x * a.conj() + y * b.conj()) * k).collect());
         let at = |o: usize| (o / small.w + PAD) * g.w + o % small.w + PAD;
-        let plain = (0..small.w * small.h).map(|o| power - 2.0 * cross[at(o)].re).collect();
-        // the sums for a shift cost as much again: left out where it is not forgiven
-        let by = if shifts {
-            let m = g.forward(m);
-            let bg = g.back(small.bg.iter().zip(&m).map(|(x, m)| x * m.conj() * k).collect());
-            let r = g.back(small.rs.iter().zip(&m).map(|(x, m)| x * m.conj() * k).collect());
-            (0..small.w * small.h).map(|o| { let i = at(o); [bg[i].re, bg[i].im, r[i].re] }).collect()
-        } else {
-            vec![]
-        };
+        let places = small.w * small.h;
+        // (each transform some 25 ms of a large map: as many at once as do not need one another)
+        let (plain, by) = std::thread::scope(|s| {
+            // the sums for a shift cost as much again: left out where it is not forgiven
+            let shifted = shifts.then(|| s.spawn(move || {
+                crate::follow::below_normal();
+                let m = g.forward(m);
+                let of = |x: &[Complex32]| g.back(x.iter().zip(&m).map(|(x, m)| x * m.conj() * k).collect());
+                std::thread::scope(|s| {
+                    let r = s.spawn(|| { crate::follow::below_normal(); of(&small.rs) });
+                    let bg = of(&small.bg);
+                    let r = r.join().expect("a part of a search");
+                    (0..places).map(|o| { let i = at(o); [bg[i].re, bg[i].im, r[i].re] }).collect()
+                })
+            }));
+            let (a, b) = if shifts {
+                let b = s.spawn(move || { crate::follow::below_normal(); g.forward(b) });
+                (g.forward(a), b.join().expect("a part of a search"))
+            } else {
+                (g.forward(a), g.forward(b))
+            };
+            let cross = g.back(small.bg.iter().zip(&a).zip(small.rs.iter().zip(&b)).map(|((x, a), (y, b))| (x * a.conj() + y * b.conj()) * k).collect());
+            let plain = (0..places).map(|o| power - 2.0 * cross[at(o)].re).collect();
+            (plain, shifted.map_or(vec![], |h| h.join().expect("a part of a search")))
+        });
         Sums { plain, by, sum, n, count }
     }
 
@@ -750,11 +763,11 @@ impl Sums {
 fn spots(look: &Look, small: &Small, sliced: bool) -> Vec<P2> {
     let mut off = if sliced {
         let mut all = vec![0.0f32; small.w * small.h];
-        for part in 0..PARTS {
-            let s = Sums::new(&mut look.quarter.iter().filter(|p| {
+        let slices = side_by_side(PARTS, PARTS, |part| Sums::new(&mut look.quarter.iter().filter(|p| {
                 let way = f64::from(p.x).atan2(f64::from(p.y)).to_degrees().rem_euclid(360.0);
                 (way / (360.0 / PARTS as f64)) as usize % PARTS == part
-            }), small, false);
+            }), small, false));
+        for s in slices {
             if s.count < 8 {
                 continue;
             }
@@ -779,12 +792,28 @@ fn spots(look: &Look, small: &Small, sliced: bool) -> Vec<P2> {
     out
 }
 
+/// `f` of each number up to `n`, in their order, on `threads` threads.
+fn side_by_side<T: Send>(n: usize, threads: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    let each = n.div_ceil(threads).max(1);
+    std::thread::scope(|s| {
+        let runs: Vec<_> = (0..n).step_by(each).map(|from| {
+            let f = &f;
+            s.spawn(move || {
+                crate::follow::below_normal();
+                (from..(from + each).min(n)).map(f).collect::<Vec<T>>()
+            })
+        }).collect();
+        runs.into_iter().flat_map(|h| h.join().expect("a part of a search")).collect()
+    })
+}
+
 /// Over the whole map: the places that fit best, the best first (`look` from Look::whole). `sliced`: see `spots`.
 pub fn places(look: &Look, art: &Mat, small: &Small, sliced: bool) -> Vec<Fit> {
     if look.quarter.len() < 60 || !look.useful() {
         return vec![];
     }
-    let mut out: Vec<Fit> = spots(look, small, sliced).into_iter().map(|at| look.around(art, at, 5)).collect();
+    let spots = spots(look, small, sliced);
+    let mut out: Vec<Fit> = side_by_side(spots.len(), 4, |i| look.around(art, spots[i], 5));
     // nothing fits: the screen or the capture may change the colours; each place is given the shift it would need
     if out.iter().all(|f| f.off > UNFIT) {
         for f in &mut out {
@@ -813,7 +842,14 @@ const PARTS: usize = 6;
 const CAPPED: f32 = 8.0;
 
 /// Over the whole map: the best place and how it stands against the others.
+#[cfg(test)]
 pub fn search(look: &Look, art: &Mat, small: &Small) -> Option<Found> {
+    search_unless(look, art, small, &|_| false)
+}
+
+/// `search`, but for its slower half (in slices) where `better` says that another map has a clearly better place than
+/// the best here, so far off.
+pub fn search_unless(look: &Look, art: &Mat, small: &Small, better: &dyn Fn(f64) -> bool) -> Option<Found> {
     let found = |all: &[Fit]| {
         let best = all.first()?;
         let next = all.iter().find(|s| (s.at.0 - best.at.0).hypot(s.at.1 - best.at.1) > 24.0);
@@ -823,7 +859,7 @@ pub fn search(look: &Look, art: &Mat, small: &Small) -> Option<Found> {
     let alone = |f: Found| if f.sure() { Found { next: f.next.min(look.shifted(f.shift).rival(art, f.at)), ..f } } else { f };
     let mut all = places(look, art, small, false);
     let first = alone(found(&all)?);
-    if first.sure() {
+    if first.sure() || better(first.off) {
         return Some(first);
     }
     // not sure: something may lie over part of the minimap, and the right place not be among these at all

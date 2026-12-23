@@ -363,7 +363,7 @@ fn rides() {
             }));
             if search.is_none() && if going { track.followed(now) && track.asks(now) } else { k % 15 == 0 } {
                 track.asked(now);
-                search = Some((k + 6, now, track.whole(&mm, how.ui, cone)(&world)));
+                search = Some((k + 6, now, track.whole(&mm, how.ui, cone)(&world, &|_| false)));
             }
             if told && k.is_multiple_of(number("OW_EVERY", 10)) {
                 println!("  {k}: at {at:.0?} shown {p:.0?} {track:.2?}");

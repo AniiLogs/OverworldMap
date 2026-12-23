@@ -13,7 +13,7 @@ use alogs_sanctum::engine::heading::{AngleFilter, HeadingSmoother, corner_rect, 
 use alogs_sanctum::shared_capture;
 use alogs_sanctum::vision::{self, HeadingDetector, P2};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -830,14 +830,16 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
                     let before = crate::cost::thread_time();
                     let _counted = Counted(kind, before);
                     // lost, with floors to look at: every map at once, six at a time (one after the other the first
-                    // place in a cave took 0.8 s, 23 Dec 2026)
-                    let said = if going || maps.len() < 2 { vec![] } else { each_at_once(maps.len(), 6, |i| look(&maps[i])) };
-                    let look = |i: usize| said.get(i).copied().unwrap_or_else(|| look(&maps[i]));
-                    let sure = |i: usize| look(i).filter(|f| f.0.sure()).map(|f| (i, f));
+                    // place in a cave took 0.8 s, 23 Dec 2026); sure on the map followed, the others are not waited for
+                    if !going && maps.len() > 1 {
+                        return each_map(look, maps);
+                    }
+                    let look = |w: &World| look(w, &|_| false);
+                    let sure = |i: usize| look(&maps[i]).filter(|f| f.0.sure()).map(|f| (i, f));
                     let best = |a: &(usize, (Found, f64)), b: &(usize, (Found, f64))| a.1.0.off.total_cmp(&b.1.0.off);
                     // the map followed when it is sure there (or a floor above or below it that fits better); else the
                     // surest of the others
-                    let mine = look(0);
+                    let mine = look(&maps[0]);
                     if mine.is_some_and(|f| f.0.sure()) {
                         return (stacked..maps.len()).filter_map(sure).chain(std::iter::once((0, mine.unwrap()))).min_by(best);
                     }
@@ -1345,31 +1347,61 @@ mod live {
     }
 }
 
-/// `f` of each number up to `n`, `most` at a time, in their order.
-fn each_at_once<T: Send + Default>(n: usize, most: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let mut got: Vec<(usize, T)> = std::thread::scope(|s| {
-        let runs: Vec<_> = (0..n.min(most)).map(|_| s.spawn(|| {
+/// The player looked for on every one of these maps at once: the first when it is sure there (the others are then left),
+/// else the surest of the others, else what the first said. (A cave's own map says so in 10 to 30 ms, the world's
+/// after its slower half in 400: that is left out once another map's place fits better by a quarter than any here.)
+fn each_map(look: impl Fn(&World, &dyn Fn(f64) -> bool) -> Option<(Found, f64)> + Send + Sync + 'static, maps: Vec<Arc<World>>) -> Option<(usize, (Found, f64))> {
+    let (look, maps, next, over) = (Arc::new(look), Arc::new(maps), Arc::new(AtomicUsize::new(1)), Arc::new(AtomicBool::new(false)));
+    let (tell, told) = std::sync::mpsc::channel();
+    let best = Arc::new(Mutex::new(f64::MAX));
+    for _ in 1..maps.len().min(6) {
+        let (look, maps, next, over, tell, best) = (look.clone(), maps.clone(), next.clone(), over.clone(), tell.clone(), best.clone());
+        std::thread::spawn(move || {
             below_normal();
-            let mut mine = vec![];
-            loop {
+            let _counted = Counted("search: lost, the other maps", crate::cost::thread_time());
+            while !over.load(Ordering::Relaxed) {
                 let i = next.fetch_add(1, Ordering::Relaxed);
-                if i >= n {
-                    return mine;
+                let Some(w) = maps.get(i) else { return };
+                let better = |off: f64| *best.lock().unwrap() < 0.75 * off;
+                if let Some(f) = look(w, &better).filter(|f| f.0.sure()) {
+                    let mut b = best.lock().unwrap();
+                    *b = b.min(f.0.off);
+                    let _ = tell.send((i, f));
                 }
-                mine.push((i, f(i)));
             }
-        })).collect();
-        runs.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
-    });
-    got.sort_by_key(|g| g.0);
-    let mut all: Vec<T> = (0..n).map(|_| T::default()).collect();
-    got.into_iter().for_each(|(i, v)| all[i] = v);
-    all
+        });
+    }
+    drop(tell);
+    let mine = look(&maps[0], &|off| *best.lock().unwrap() < 0.75 * off);
+    if mine.is_some_and(|f| f.0.sure()) {
+        over.store(true, Ordering::Relaxed);
+        return mine.map(|f| (0, f));
+    }
+    told.iter().min_by(|a: &(usize, (Found, f64)), b| a.1.0.off.total_cmp(&b.1.0.off)).or(mine.map(|f| (0, f)))
 }
 
 #[cfg(test)]
 mod tests {
+    /// By hand: how soon the player is found when a world begins with them lost, on each of its maps (`OW_DATA`,
+    /// `OW_WORLD`): minimaps made from their arts, at six pins' places each.
+    #[test]
+    #[ignore]
+    fn how_soon_a_cave_is_found() {
+        let w = Arc::new(crate::world::kept(std::path::Path::new(&std::env::var("OW_DATA").unwrap()), &crate::world::REGIONS[std::env::var("OW_WORLD").map_or(1, |s| s.parse().unwrap())]).unwrap());
+        let maps: Vec<Arc<super::World>> = std::iter::once(w.clone()).chain(w.floors.iter().cloned()).collect();
+        for (i, of) in maps.iter().enumerate() {
+            for n in 1..7 {
+                let Some(p) = of.pins.get(of.pins.len() * n / 7) else { continue };
+                let mm = crate::place::tests::minimap(&of.art, (f64::from(p.x), f64::from(p.y)), 2.0, &Default::default(), 30.0);
+                let t = std::time::Instant::now();
+                let got = super::each_map(crate::track::Track::default().whole(&mm, 2.0, Some(30.0)), maps.clone());
+                let took = t.elapsed().as_millis();
+                println!("  {}: {took} ms, {}", of.region.name, got.map_or("nothing".into(), |(on, f)| format!("{} on {} off {:.1}{}", if f.0.sure() { "sure" } else { "unsure" }, maps[on].region.name, f.0.off, if on == i && (f.0.at.0 - f64::from(p.x)).hypot(f.0.at.1 - f64::from(p.y)) < 6.0 { ", right" } else { ", OTHER" })));
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        }
+    }
+
     use super::*;
 
     /// The log compares the game's own map with the place had in the game's metres: there and back they are the same, in
