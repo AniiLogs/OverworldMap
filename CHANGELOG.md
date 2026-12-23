@@ -10,6 +10,9 @@ first; group under **New**, **Improved** and **Fixed**. The build fails when plu
 - **What you already have marks itself:** open the game's full map and everything it shows with a green check mark (chests, Ambers, Pathfinders, Sanctums and more) is marked for you, on your checklist too. Move the map around to pick up the rest. One *Undo* takes back a whole batch. It's the *Read the game's green check marks* switch on the Collection tab.
 - **Keep Pathfinders you can rematch on the map:** on the Pins tab, choose the Elites you can fight endlessly, or everyone with a rematch. They stay on the map and can't be marked as completed. What you marked before is kept in case you change your mind.
 
+### Improved
+- **The small map comes back sooner after some teleports:** when the first look isn't sure where you are, the next one follows right away.
+
 ### Fixed
 - **Breezy Plains and Whisperwake Isles on the full map:** pins of the one you're not in now show what you've completed there, and right-clicking them marks them.
 

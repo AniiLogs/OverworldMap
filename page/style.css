@@ -114,3 +114,5 @@ summary { cursor: pointer; font-weight: 600; }
 .pick button, .tabs button { padding: 6px 14px; border: 0; border-radius: 8px; background: transparent; color: var(--muted); }
 .pick button:hover, .tabs button:hover { color: var(--text); }
 .pick button[aria-pressed="true"], .tabs button[aria-selected="true"] { background: color-mix(in srgb, var(--accent) 16%, transparent); color: var(--accent-text); font-weight: 650; }
+/* two short cards beside a tall one */
+.stack { display: grid; gap: inherit; align-content: start; }

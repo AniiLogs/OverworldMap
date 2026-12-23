@@ -852,7 +852,10 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
                 other => {
                     misses += 1;
                     // seldom after a while: the player is somewhere these maps don't show
-                    next_search = t1 + Duration::from_millis(match misses { 0..=6 => 400, 7..=12 => 1500, _ => 5000 });
+                    // (the first two again almost at once: right after a load-in the minimap was still coming in when the
+                    // first look was taken, and the wait was most of the 783 and 1032 ms two of 27 load-ins took, the
+                    // others at most 174; 23 Dec 2026)
+                    next_search = t1 + Duration::from_millis(match misses { 0..=2 => 60, 3..=8 => 400, 9..=14 => 1500, _ => 5000 });
                     // nothing like it here, twice (or long nothing sure), and the log doesn't say which world: the next one
                     // (not found yet in this space: at once, a world's map now loads in well under a second)
                     if wanted.len() > 1 && misses.is_multiple_of(if !found_here { 1 } else if other == Answer::Elsewhere { 2 } else { 6 }) {
