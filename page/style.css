@@ -52,7 +52,7 @@ h3 + .note { margin: 2px 0 6px; }
 #sizes canvas { display: block; }
 #ingame { border-radius: 50%; margin: 0 auto; }
 #preview { border-radius: 9px; }
-.hotkey { display: grid; grid-template-columns: 78px minmax(0, 1fr) 10px minmax(0, 1fr) minmax(0, 1.25fr); align-items: center; gap: 8px; margin: 10px 0 14px; }
+.hotkey { display: grid; grid-template-columns: 74px minmax(0, 1fr) 8px minmax(0, 0.9fr) minmax(0, 1.4fr); align-items: center; gap: 8px 6px; margin: 10px 0 14px; }
 /* a controller button's icon: a mask in the text's colour */
 .pad { display: inline-block; width: 22px; height: 22px; margin: -6px 1px; vertical-align: middle; background: currentColor; mask: center / contain no-repeat; }
 .note .pad { color: var(--text); }
