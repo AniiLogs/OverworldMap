@@ -549,7 +549,7 @@ fn build_of(list: &str) -> Option<&str> {
 fn make_pins(home: &Path, region: &Region, game: Option<&Value>, online: bool, said: &dyn Fn(String)) -> Result<(), String> {
     let url = std::fs::read_to_string(home.join("site-url.txt")).map_err(|e| e.to_string())?;
     let data_links: Value = std::fs::read(home.join("lumin-data.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-    let made = key(&format!("6 {url} {} {}", game.map_or("site".to_string(), |g| g["build"].to_string()), if data_links.is_null() { String::new() } else { data_links.to_string() }));
+    let made = key(&format!("7 {url} {} {}", game.map_or("site".to_string(), |g| g["build"].to_string()), if data_links.is_null() { String::new() } else { data_links.to_string() }));
     let kept: Option<Value> = std::fs::read(home.join("pins.json")).ok().and_then(|b| serde_json::from_slice(&b).ok());
     if let Some(k) = kept.filter(|k| k["made"] == made.as_str()) {
         // (the folder listed once: looking for each of Breezy Plains' 256 icons by itself took 50 to 90 ms beside the game)
@@ -761,9 +761,11 @@ fn take_pins(data: &Value, w: f64, h: f64, sanctums: &HashSet<String>) -> (Vec<P
         // its Alpha or Omega badge
         let badge = s["special_badge_icon"].as_str().filter(|b| !b.is_empty() && !b.contains("://"))
             .map(|b| *at.entry(b.to_string()).or_insert_with(|| { icons.push(b.to_string()); icons.len() - 1 }));
-        // a Lumin Marking is named after its place: one kind all the same
+        // a Lumin Marking is named after its place: one kind all the same. And a Bloom Branch, marked once, is never the
+        // Bloom that can't be: Whisperwake Isles' list has both as "Bloom"
         let name = match (item["display_name"].as_str().or_else(|| s["display_name"].as_str()), s["display_type_label"].as_str()) {
             (_, Some("Lumin Marking")) => "Lumin Marking",
+            _ if s["item_id"] == "current-poi-10406" => "Bloom Branches",
             (Some(n), _) if !n.trim().is_empty() => n.trim(),
             _ => "Other",
         };
@@ -920,6 +922,7 @@ mod tests {
         let data = serde_json::json!({ "items": [], "spawns": [spawn("current-poi-16", "Super Claw", 0.1), spawn("current-poi-35", "Pawprint Shop", 0.2), spawn("current-poi-35", "Take a selfie!", 0.3), spawn("current-poi-10510", "Sarah", 0.4), spawn("current-poi-10410", "Bloom", 0.5), spawn("current-poi-10406", "Bloom", 0.6)] });
         let (pins, _, kinds) = take_pins(&data, 100.0, 100.0, &HashSet::new());
         assert_eq!(pins.iter().map(Pin::stays).collect::<Vec<_>>(), [true, true, false, false, true, false]);
+        assert_eq!((&*kinds[pins[4].kind].name, &*kinds[pins[5].kind].name), ("Bloom", "Bloom Branches"));
         let w = World::of(&REGIONS[2], pins, kinds);
         let dir = std::env::temp_dir().join(format!("overworld-shop-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();

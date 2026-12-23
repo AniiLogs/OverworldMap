@@ -26,7 +26,7 @@ first; group under **New**, **Improved** and **Fixed**. The build fails when plu
 
 ### Fixed
 - **Shops and vendors in Astra can't be marked as completed any more:** they're always there. Any you had marked are back on the map.
-- **Blooms can't be marked as completed any more:** you can use them again and again. Bloom Branches still can.
+- **Blooms can't be marked as completed any more:** you can use them again and again. Bloom Branches, the travel points, still can, and on Whisperwake Isles they now go by that name too.
 - **Astra's shops show the game's own map icons,** such as the vendors' money bag, instead of the same masks for all.
 - **The small map no longer loses you in Astra where the game's minimap zooms out:** it follows you there, and while the minimap zooms.
 - **Pins for things a game update added no longer disappear** when the map on aniilogs.app is updated before it has them.
