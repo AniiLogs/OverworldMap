@@ -1640,6 +1640,7 @@ impl Over {
         // watch seeing the picture change, and of the glances taken meanwhile.
         let ui_now = ui_scale(client.2.max(1) as usize, client.3.max(1) as usize);
         self.track.of((client.2.max(1) as usize, client.3.max(1) as usize), ui_now, ends_of(&f));
+        self.track.zooms(f.world.region.wheel_zooms());
         let traced = self.trace();
         let wrote = |file: &mut Option<std::fs::File>, exact: bool, v: crate::fullmap::View, taken: Instant| {
             use std::io::Write;

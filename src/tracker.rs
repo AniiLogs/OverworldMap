@@ -72,13 +72,27 @@ const STANDS: f64 = 4.0;
 /// A notch of the wheel over the game's map makes it this many times as large (or as small), about the ground under
 /// the pointer, in under a tenth of a second: 1.086 to 1.090 in 12 turns of one to three notches, the ground under the
 /// pointer within 3 px of where it was while that in the picture's middle went 62 to 156 px (the wheel turned by a
-/// program with the pointer off the middle, 22 Dec 2026). The map is never shown smaller or larger than `ZOOMS` (how
+/// program with the pointer off the middle, 22 Dec 2026). The map is never shown smaller or larger than `Zooms` (how
 /// many picture pixels an art pixel, at 1080p: 0.888 and 3.2 at 4K in every recording), and fifteen notches take it
 /// from the one to the other: 1.08922 each. (Told by key points of the screen itself: 3.1998, fourteen notches out
 /// 0.967, one more 0.888 and no further; one notch in from there 0.967 again, four more 1.361. At 1.0887 the wheel's
 /// own count was 0.7% off after fourteen, 27 px at a 4K picture's edge.)
-const NOTCH: f64 = 1.08922;
-const ZOOMS: (f64, f64) = (0.444, 1.6);
+pub const IDYLL: Zooms = Zooms { notch: 1.08922, least: 0.444, most: 1.6 };
+
+/// How the wheel zooms one of the game's maps (`Region::wheel_zooms`): Astra's goes further with each notch than Idyll's. With
+/// Idyll's taken for it the pins stopped short there, and went the rest of the way, up to 900 px, half a second later.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Zooms {
+    pub notch: f64,
+    pub least: f64,
+    pub most: f64,
+}
+
+impl Default for Zooms {
+    fn default() -> Zooms {
+        IDYLL
+    }
+}
 /// How long the game takes over a notch: a picture of the map before that is of the zoom on its way (at 160 ms it is
 /// within six parts in ten thousand of where it goes; at 110, as this was, half a percent off, and the pins set by such a
 /// picture went 4 to 7 px a moment later).
@@ -357,6 +371,7 @@ pub struct Tracker {
     stirred: Option<Instant>,
     zoomed: Option<Instant>,
     wheeled: Option<Instant>,
+    zooms: Zooms,
     /// On its way to the zoom the wheel sent it to: from which view, since when.
     glide: Option<(View, Instant)>,
     /// The game's picture's size (px), how many times a 1080p picture's it is, where the game's map ends on the art
@@ -400,6 +415,11 @@ const STOPPED: Duration = Duration::from_millis(12);
 const KEPT: Duration = Duration::from_millis(2000);
 
 impl Tracker {
+    /// Which of the game's maps it is: how the wheel zooms it.
+    pub fn zooms(&mut self, zooms: Zooms) {
+        self.zooms = zooms;
+    }
+
     /// The game's picture and its map's ends, as they are now.
     pub fn of(&mut self, size: (usize, usize), ui: f64, ends: Option<(f64, f64, f64, f64)>) {
         if self.ends != ends {
@@ -464,7 +484,7 @@ impl Tracker {
     }
 
     /// The wheel was turned over the map, `notches` of it (in is positive), with the pointer at `pointer` of the
-    /// game's picture. The map goes to where that takes it (`NOTCH`) within a tenth of a second, and that is where
+    /// game's picture. The map goes to where that takes it (`Zooms`) within a tenth of a second, and that is where
     /// it is taken to be from now: the pins can be drawn for it while it is on its way, and be there when it arrives.
     /// (Told from the views alone, the pins were back a third of a second after the map had stopped.) The views
     /// after it say whether it did.
@@ -473,7 +493,7 @@ impl Tracker {
         let (Some(from), Some(p)) = (self.at(when), pointer) else { return };
         let ui = self.ui.max(0.1);
         // (art pixels a picture pixel: the least when the map is shown largest)
-        let by = (from.by / NOTCH.powf(notches)).clamp(1.0 / (ZOOMS.1 * ui), 1.0 / (ZOOMS.0 * ui));
+        let by = (from.by / self.zooms.notch.powf(notches)).clamp(1.0 / (self.zooms.most * ui), 1.0 / (self.zooms.least * ui));
         if (by / from.by - 1.0).abs() < 1e-4 {
             return;
         }
@@ -1408,7 +1428,7 @@ mod tests {
         let p = (600.0, 300.0);
         t.wheel(at(1000), 2.0, Some(p));
         let to = t.at(at(1001)).unwrap();
-        assert!((to.by * NOTCH * NOTCH - 1.0).abs() < 1e-9, "{to:?}");
+        assert!((to.by * IDYLL.notch * IDYLL.notch - 1.0).abs() < 1e-9, "{to:?}");
         let (a, b) = (v.to_art(p), to.to_art(p));
         assert!((a.0 - b.0).abs() < 1e-6 && (a.1 - b.1).abs() < 1e-6, "the ground under the pointer: {a:?} then {b:?}");
         assert!(!t.zoom_stands(at(1050)) && t.zoom_stands(at(1130)) && t.zooming(at(1500)));
@@ -1423,7 +1443,7 @@ mod tests {
         // (at the largest a notch in changes nothing, and nothing is less known for it)
         let mut far = Tracker::default();
         far.of(SIZE, 1.0, None);
-        far.view(View { by: 1.0 / ZOOMS.1 * NOTCH, at: (1000.0, 800.0) }, at(0), at(100), true);
+        far.view(View { by: 1.0 / IDYLL.most * IDYLL.notch, at: (1000.0, 800.0) }, at(0), at(100), true);
         far.wheel(at(1000), 1.0, Some(p));
         far.wheel(at(1060), 1.0, Some(p));
         assert!(!far.zoom_stands(at(1070)) && far.zoom_known(at(1070)));
@@ -1447,10 +1467,20 @@ mod tests {
         // at its largest a notch in is nothing
         let mut t = Tracker::default();
         t.of(SIZE, 1.0, None);
-        let largest = View { by: 1.0 / ZOOMS.1, at: (1000.0, 800.0) };
+        let largest = View { by: 1.0 / IDYLL.most, at: (1000.0, 800.0) };
         t.view(largest, at(0), at(100), true);
         t.wheel(at(1000), 1.0, Some(p));
         assert_eq!(t.at(at(1001)), Some(largest));
         assert!(t.zoom_stands(at(1001)));
+        // Astra's map goes further with each notch, and there is more to come: as its pictures had it, four notches in
+        let mut t = Tracker::default();
+        t.of(SIZE, 2.0, None);
+        t.zooms(crate::world::REGIONS[2].wheel_zooms());
+        t.view(View { by: 0.595782, at: (1056.54, 1935.94) }, at(0), at(100), true);
+        for n in 0..4 {
+            t.wheel(at(1000 + n * 60), 1.0, Some((2000.0, 1000.0)));
+        }
+        let to = t.at(at(1400)).unwrap();
+        assert!((to.by / 0.380108 - 1.0).abs() < 0.001 && (to.at.0 - 1488.39).abs() < 2.0 && (to.at.1 - 2151.19).abs() < 2.0, "{to:?}");
     }
 }

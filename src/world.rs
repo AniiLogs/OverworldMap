@@ -75,6 +75,14 @@ impl Region {
         Some((left - lies.0, top - lies.1, left + side - lies.0, top + side - lies.1))
     }
 
+    /// How the wheel zooms the game's map of this world: how many times as large a notch makes it, and how many picture
+    /// pixels an art pixel is at its smallest and its largest (at 1080p). Fifteen notches from the one to the other on
+    /// both of the game's maps, but not the same ones: Idyll's as tracker.rs has it; Astra's 1.1187 to 1.1192 in seven
+    /// turns of one to six notches, 1.2811 and 0.2382 art px a pixel of a 4K picture at its ends (23 Dec 2026).
+    pub fn wheel_zooms(&self) -> crate::tracker::Zooms {
+        if self.shared().is_some() { crate::tracker::IDYLL } else { crate::tracker::Zooms { notch: 1.1189, least: 0.3903, most: 2.099 } }
+    }
+
     pub fn to_game(&self, p: (f64, f64)) -> (f64, f64) {
         ((p.0 - self.lies.0) / self.lies.1, (self.lies.2 - p.1) / self.lies.3)
     }
@@ -1280,6 +1288,12 @@ mod tests {
         assert_eq!(REGIONS[1].map_ends(), Some((-3584.0, -3584.0, 5632.0, 5632.0)), "as recorded on Whisperwake Isles' art");
         assert_eq!(REGIONS[0].map_ends(), Some((-96.0, 0.0, 9120.0, 9216.0)));
         assert_eq!(REGIONS[2].map_ends(), None);
+        // and each map's own zooms: fifteen notches from the smallest to the largest
+        assert!(REGIONS[0].wheel_zooms() == crate::tracker::IDYLL && REGIONS[1].wheel_zooms() == crate::tracker::IDYLL && REGIONS[2].wheel_zooms() != crate::tracker::IDYLL);
+        for r in &REGIONS {
+            let z = r.wheel_zooms();
+            assert!((z.notch.powi(15) / (z.most / z.least) - 1.0).abs() < 0.006, "{}", r.id);
+        }
     }
 
     /// Breezy Plains and Whisperwake Isles are one map in the game: the same place is 3488 px further left and 3584 px
