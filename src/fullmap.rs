@@ -1965,13 +1965,68 @@ pub struct Maps {
     /// any changed.
     renewing: Option<(&'static str, JoinHandle<bool>)>,
     renewed: bool,
-    /// The game's title on its map, by which it is told at once when that goes; and whether it was missed last.
+    /// When the map last went from under the pins, as last looked at here (`Watch::went`).
+    went: Option<Instant>,
+}
+
+/// The map gone from under our pins (a loading screen, a menu, the world again): they go in that very frame, not when a
+/// look for the view has failed. Told by the map's own title (sight.rs), a small part of the picture, by the pins'
+/// drawing itself: the follower comes round only every 75 to 110 ms while the map is open (23 Dec 2026).
+#[derive(Default)]
+pub struct Gone {
     title: crate::sight::Title,
-    title_reader: Option<Part>,
-    wrong: bool,
+    reader: Option<Part>,
+    last: f64,
+    /// The title was seen since the pins are shown; or since when it is not, though they are.
+    there: bool,
+    missing: Option<Instant>,
+}
+
+impl Gone {
+    /// `shown`: when the picture was taken that the pins' view was read from. True, once: the map went.
+    pub fn look(&mut self, full: &Mutex<Option<Shown>>, went: &Mutex<Option<Instant>>, game: usize, size: (i32, i32), shown: Instant) -> bool {
+        let reader = self.reader.get_or_insert_with(|| Part::new(8));
+        let Some(m) = reader.read(game, size, crate::sight::Title::part(size)).filter(|_| reader.stamp() != self.last) else { return false };
+        self.last = reader.stamp();
+        let taken = Instant::now() - reader.age();
+        // (a picture from before the view's says nothing of it)
+        if taken < shown {
+            return false;
+        }
+        match self.title.there(&m) {
+            Some(true) => (self.there, self.missing) = (true, None),
+            None => {}
+            // still coming in with the map; or for long: it looks another way now, and is learned anew
+            Some(false) if !self.there => {
+                if self.missing.get_or_insert(taken).elapsed() > Duration::from_secs(2) {
+                    self.title.forget();
+                    self.missing = None;
+                }
+            }
+            Some(false) => {
+                self.there = false;
+                *went.lock().unwrap() = Some(taken);
+                if let Some(f) = full.lock().unwrap().as_mut() {
+                    (f.blind, f.alive) = (true, Instant::now());
+                }
+                Trace::write("full map: the game's map went; no pins".into());
+                return true;
+            }
+        }
+        false
+    }
+
+    /// The pins are not shown.
+    pub fn rest(&mut self) {
+        (self.there, self.missing) = (false, None);
+    }
 }
 
 impl Maps {
+    pub fn new(went: Arc<Mutex<Option<Instant>>>) -> Maps {
+        Maps { home: Watch { went, ..Default::default() }, ..Default::default() }
+    }
+
     /// The pins the full map was newly seen to tick, each once a run (one unmarked by hand after stays so).
     pub fn ticked(&mut self) -> Vec<(Arc<World>, Vec<usize>)> {
         let mut seen = std::mem::take(&mut self.home.ticks);
@@ -1982,34 +2037,6 @@ impl Maps {
     /// Another world's map is open than the player's.
     pub fn away(&self) -> bool {
         self.away.is_some()
-    }
-
-    /// The map gone from under our pins (a loading screen, a menu, the world again): they go now, not when a look for the
-    /// view has failed. Told by the map's own title (sight.rs), a small part of the picture, each turn of the loop.
-    fn gone(&mut self, full: &Mutex<Option<Shown>>, game: &GameWindow) {
-        let Some(shown) = full.lock().unwrap().as_ref().filter(|f| !f.blind).map(|f| f.taken) else { return };
-        let size = (game.client.2, game.client.3);
-        let reader = self.title_reader.get_or_insert_with(|| Part::new(8));
-        let Some(m) = reader.read(game.handle, size, crate::sight::Title::part(size)) else { return };
-        let taken = Instant::now() - reader.age();
-        // (a picture from before the view's says nothing of it)
-        if taken < shown || self.title.there(&m) != Some(false) {
-            return;
-        }
-        // (a view found since it went, and still no title: it is the title that is another now, learned anew)
-        if self.home.went.lock().unwrap().is_some_and(|w| shown > w + Duration::from_millis(300)) && self.wrong {
-            self.title.forget();
-            self.wrong = false;
-            return;
-        }
-        self.wrong = true;
-        *self.home.went.lock().unwrap() = Some(taken);
-        if let Some(f) = full.lock().unwrap().as_mut() {
-            (f.blind, f.alive) = (true, Instant::now());
-        }
-        Trace::write("full map: the game's map went; no pins".into());
-        let watch = self.away.as_mut().map_or(&mut self.home, |a| &mut a.1);
-        (watch.steady, watch.stood, watch.next) = (None, None, None);
     }
 
     /// As `Watch::step`, `world` being the one the player is in.
@@ -2027,9 +2054,14 @@ impl Maps {
             self.home.others.clear();
         }
         if !(on && open) {
-            (self.away, self.wrong) = (None, false);
+            self.away = None;
         }
-        self.gone(full, game);
+        let went = *self.home.went.lock().unwrap();
+        if went != self.went {
+            self.went = went;
+            let watch = self.away.as_mut().map_or(&mut self.home, |a| &mut a.1);
+            (watch.steady, watch.stood, watch.next) = (None, None, None);
+        }
         if let Some((there, watch)) = &mut self.away {
             let there = there.clone();
             watch.step(full, over, hints, dragging, data, &there, game, on, open, map_said);
@@ -2596,7 +2628,11 @@ impl Watch {
         }
         if !(on && open) {
             self.stop();
-            if full.lock().unwrap().take().is_some() {
+            // (a look still on its way put the pins back for a moment after the map was closed)
+            if self.looking.is_some() || full.lock().unwrap().is_some() {
+                *self.went.lock().unwrap() = Some(Instant::now());
+            }
+            if full.lock().unwrap().take().is_some_and(|f| !f.blind) {
                 Trace::write("full map: closed".into());
             }
             return;

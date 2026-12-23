@@ -1319,6 +1319,8 @@ struct Over {
     empty: Option<crate::fullmap::View>,
     /// A drawing being made on another thread (`Drawing`), for the view and of the things it is made for.
     job: Option<Job>,
+    /// Whether the game's map is still there under them.
+    gone: crate::fullmap::Gone,
     /// The mouse, event by event (mouse.rs), while the pins are shown; and whether listening was tried.
     hand: Option<crate::mouse::Hand>,
     hand_tried: bool,
@@ -1639,9 +1641,16 @@ impl Over {
         // ran long.)
         let fresh = Duration::from_millis(2000);
         let (Some(f), Some(client), true) = (full.filter(|f| f.alive.elapsed() < fresh), window, s.show && s.full_map) else {
+            self.gone.rest();
             self.park(sh);
             return;
         };
+        let mut f = f;
+        if f.blind {
+            self.gone.rest();
+        } else {
+            f.blind = self.gone.look(&sh.full, &sh.went, sh.game.load(Ordering::Relaxed), (client.2, client.3), f.taken);
+        }
         if !self.hand_tried {
             (self.hand, self.hand_tried) = (crate::mouse::Hand::start(), true);
             crate::proof::line(if self.hand.is_some() { "the pins over the full map go with the mouse as it moves, event by event" } else { "the mouse's events could not be listened to: the pins over the full map go by where it is each frame" });
@@ -1779,6 +1788,17 @@ impl Over {
                 Popup::within(world.region.id, p.key.clone(), !is_done, words, (mx, my), (client.2 as usize, client.3 as usize), ui)
             });
             changed = true;
+        }
+        // a place to teleport to, clicked: likely where the player is next (arrive.rs)
+        if left && !self.left
+            && let Some((mx, my)) = mouse
+        {
+            let near = std::iter::once((world, view)).chain(beside.iter().map(|b| (b.0, b.1)))
+                .flat_map(|(w, view)| crate::arrive::teleports(w).map(move |p| { let q = view.to_screen(p); (w.region.id, p, (q.0 - f64::from(mx)).hypot(q.1 - f64::from(my))) }))
+                .filter(|n| n.2 < 30.0 * ui).min_by(|a, b| a.2.total_cmp(&b.2));
+            if let Some((id, p, _)) = near {
+                *sh.aimed.lock().unwrap() = Some((id, p, Instant::now()));
+            }
         }
         let on_popup = |m: &Popup| mouse.is_some_and(|(x, y)| (m.rect.0..m.rect.0 + m.rect.2).contains(&x) && (m.rect.1..m.rect.1 + m.rect.3).contains(&y));
         let _ = events;

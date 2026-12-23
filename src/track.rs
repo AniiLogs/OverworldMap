@@ -45,6 +45,8 @@ const REACH: i32 = 28;
 /// the bare sky around Astra fitted twice in 720 tries by 6.4 and 6.7, held by 0.4 (measure.rs `arrivals`). The next look
 /// is 30 ms on.
 const CLEAR: (f64, f64) = (6.0, 0.6);
+/// Where the player clicked to go: off by no more, held by so much, and the next of the places so many times as far off.
+const AIMED: (f64, f64, f64) = (14.0, 0.5, 1.15);
 /// The whole map is asked again this often while following.
 const CHECK_ALIKE: Duration = Duration::from_secs(3);
 const CHECK: Duration = Duration::from_secs(20);
@@ -391,7 +393,9 @@ impl Track {
 
     /// Which of these places, if any, the minimap shows, a little around each (arrive.rs): the ground pins it down there,
     /// nothing close by fits as well, and no other of them does. As sure as a place found by a whole search must be.
-    pub fn arrived(&self, mm: &Mat, ui: f64, cone: Option<f64>, world: &World, spots: &[P2]) -> Option<(Fit, f64)> {
+    /// `aimed`: the one the player clicked on the game's map, taken of a minimap still coming in, if it is the best of
+    /// them all.
+    pub fn arrived(&self, mm: &Mat, ui: f64, cone: Option<f64>, world: &World, spots: &[P2], aimed: Option<P2>) -> Option<(Fit, f64)> {
         let mut views: Vec<(f64, View)> = vec![];
         for p in spots {
             for zoom in world.region.zooms(*p) {
@@ -410,6 +414,9 @@ impl Track {
         let (v, best) = *fits.first()?;
         let next = fits.iter().find(|f| (f.1.at.0 - best.at.0).hypot(f.1.at.1 - best.at.1) > 24.0).map_or(99.0, |f| f.1.off);
         let found = Found { at: best.at, off: best.off, next, held: best.held, shift: best.shift };
+        if aimed.is_some_and(|a| (a.0 - best.at.0).hypot(a.1 - best.at.1) < f64::from(REACH)) && best.off <= AIMED.0 && best.held >= AIMED.1 && next >= best.off * AIMED.2 {
+            return Some((best, views[v].0));
+        }
         (found.sure() && best.off <= CLEAR.0 && best.held >= CLEAR.1 && views[v].1.alone(&best)).then_some((best, views[v].0))
     }
 }

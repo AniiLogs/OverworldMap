@@ -692,7 +692,7 @@ fn searches() {
 #[ignore]
 fn arrivals() {
     let count = number("OW_COUNT", 150);
-    for which in 0..3 {
+    for which in (0..3).filter(|w| var("OW_WORLD").is_none_or(|o| o == w.to_string())) {
         let w = load(which);
         let spots = crate::arrive::Arrivals::default().spots(&w);
         for there in [1.0, 0.85, 0.7, 0.5] {
@@ -727,7 +727,9 @@ fn arrivals() {
                 }
                 let cone = place::camera(&mm, None);
                 let t = Instant::now();
-                let got = Track::default().arrived(&mm, how.ui, cone, &w, &spots);
+                // (`OW_AIMED`: the place they are at was clicked; for one elsewhere, any)
+                let aimed = (number("OW_AIMED", 0) > 0).then(|| if at_one { *spots.iter().min_by(|a, b| apart(**a, at).total_cmp(&apart(**b, at))).unwrap() } else { spots[(r.f() * spots.len() as f64) as usize] });
+                let got = Track::default().arrived(&mm, how.ui, cone, &w, &spots, aimed);
                 let ms = t.elapsed().as_secs_f64() * 1000.0;
                 all.lock().unwrap().push((at_one, got.map(|g| apart(g.0.at, at)), ms, got.map(|g| (g.0.off, g.0.held)), shows(&w, at)));
             }); }));

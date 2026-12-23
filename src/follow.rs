@@ -104,6 +104,10 @@ pub struct Shared {
     /// Our pins over the game's own full map (the settings' switch), and what it shows (fullmap.rs).
     pub full_map: AtomicBool,
     pub full: Arc<Mutex<Option<crate::fullmap::Shown>>>,
+    /// When the game's map last went from under the pins: no view of a picture from before that is shown.
+    pub went: Arc<Mutex<Option<Instant>>>,
+    /// The place to teleport to that was clicked last on the game's map: the world's id, the place, and when.
+    pub aimed: Mutex<Option<(&'static str, P2, Instant)>>,
     /// The pins drawn over the full map of late (draw.rs `Over`): since when, where on the game's picture, and how
     /// far around each is drawn. The watch leaves those places out of its pictures (fullmap.rs `Picture::without`).
     pub over: Mutex<Vec<(Instant, Arc<Vec<(f32, f32)>>, f32)>>,
@@ -538,7 +542,7 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
         });
     }
     let mut found_here = false;
-    let mut watch = crate::fullmap::Maps::default();
+    let mut watch = crate::fullmap::Maps::new(sh.went.clone());
     // the world of the space entered, as the game's bundles say it (scenes.rs)
     let mut named = crate::scenes::Named::new(player_log());
     let mut bundles = crate::scenes::Bundles::new(game_data.join().ok().flatten()).kept_in(data.join("bundles.txt"));
@@ -846,7 +850,11 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
                 spots = Some((world.clone(), arrivals.spots(&world)));
             }
             spots_asked += 1;
-            if let Some((fit, zoom)) = spots.as_ref().and_then(|s| crate::cost::spent("places to arrive at", || track.arrived(&mm, ui, cone, &world, &s.1))) {
+            let aimed = sh.aimed.lock().unwrap().filter(|a| a.0 == world.region.id && a.2.elapsed() < Duration::from_secs(120) && load_in.back.is_some()).map(|a| a.1);
+            if let Some((fit, zoom)) = spots.as_ref().and_then(|s| crate::cost::spent("places to arrive at", || track.arrived(&mm, ui, cone, &world, &s.1, aimed))) {
+                if aimed.is_some_and(|a| (a.0 - fit.at.0).hypot(a.1 - fit.at.1) < 60.0) {
+                    load_in.step(t1, "it was clicked on the game's map");
+                }
                 Trace::write(format!("place {} at a place to arrive at: {} off {:.2} held {:.2} ({} looks after the minimap's return)", world.region.scene, Trace::at(&world, Some(fit.at)), fit.off, fit.held, spots_asked));
                 track.set(fit.at, at, t1, zoom);
                 track.ask_soon();
