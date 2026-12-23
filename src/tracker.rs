@@ -79,9 +79,16 @@ const STANDS: f64 = 4.0;
 /// own count was 0.7% off after fourteen, 27 px at a 4K picture's edge.)
 const NOTCH: f64 = 1.08922;
 const ZOOMS: (f64, f64) = (0.444, 1.6);
-/// How long the game takes over a notch (56 to 86 ms as the screen showed it): a picture of the map before that is of
-/// the zoom on its way.
-const NOTCH_TAKES: Duration = Duration::from_millis(110);
+/// How long the game takes over a notch: a picture of the map before that is of the zoom on its way (at 160 ms it is
+/// within six parts in ten thousand of where it goes; at 110, as this was, half a percent off, and the pins set by such a
+/// picture went 4 to 7 px a moment later).
+const NOTCH_TAKES: Duration = Duration::from_millis(160);
+/// How the game's map goes to the zoom the wheel sent it to: what is left of the way grows less by the same share in
+/// each time, to 0.757 of it in 8.3 ms, in and out alike, and the next notch goes on from where it is (each frame of
+/// the screen read over 14 notches, shake.rs `how_the_game_zooms`, 23 Dec 2026). It is seen to begin 25 ms after the
+/// wheel, 4 more than the mouse is behind on a dragged map (draw.rs `PANE_AHEAD` and a frame).
+const GLIDES: f64 = 0.030;
+const GLIDES_AFTER: f64 = 0.004;
 /// Two zooms within this of each other are one zoom told twice (six parts in a thousand: 13 px at a 4K picture's
 /// corner). A glance tells the zoom that nearly; the look after it, exactly.
 const ONE_ZOOM: f64 = 0.006;
@@ -350,6 +357,8 @@ pub struct Tracker {
     stirred: Option<Instant>,
     zoomed: Option<Instant>,
     wheeled: Option<Instant>,
+    /// On its way to the zoom the wheel sent it to: from which view, since when.
+    glide: Option<(View, Instant)>,
     /// The game's picture's size (px), how many times a 1080p picture's it is, where the game's map ends on the art
     /// (left, top, right, bottom; world.rs `map_ends`), and whether a view has shown the picture past those ends
     /// (then they are not what we think, and nothing is held at them).
@@ -468,6 +477,7 @@ impl Tracker {
         if (by / from.by - 1.0).abs() < 1e-4 {
             return;
         }
+        self.glide = self.on_its_way(when).map(|v| (v, when));
         let ground = from.to_art(p);
         let to = self.within(View { by, at: (ground.0 - by * p.0, ground.1 - by * p.1) });
         (self.told, self.unsure) = (Some((to, when)), (4.0 * ui).powi(2));
@@ -822,6 +832,26 @@ impl Tracker {
 
     /// Where the pins are put at `now`: where the map is taken to be (`place`), with what the last view set right
     /// still being let in.
+    /// Where the map is on its way to the zoom the wheel sent it to: `at` is where it is going.
+    pub fn on_its_way(&self, now: Instant) -> Option<View> {
+        let to = self.at(now)?;
+        let Some((from, since)) = self.glide else { return Some(to) };
+        let left = (-(now.saturating_duration_since(since).as_secs_f64() - GLIDES_AFTER).max(0.0) / GLIDES).exp();
+        if left < 0.002 || (from.by / to.by - 1.0).abs() < 1e-6 {
+            return Some(to);
+        }
+        let by = to.by * (from.by / to.by).powf(left);
+        // (the ground under one spot of the picture stays under it: the corner goes evenly with the zoom)
+        let gone = (from.by - by) / (from.by - to.by);
+        Some(View { by, at: (from.at.0 + (to.at.0 - from.at.0) * gone, from.at.1 + (to.at.1 - from.at.1) * gone) })
+    }
+
+    /// The zoom is known at every moment: it stands, or the wheel is what changes it (`on_its_way`). Not so when a view
+    /// showed another than was thought (a controller's zoom, the map's own buttons).
+    pub fn zoom_known(&self, now: Instant) -> bool {
+        self.zoom_stands(now) || self.glide.is_some_and(|g| self.zoomed == Some(g.1))
+    }
+
     pub fn at(&self, now: Instant) -> Option<View> {
         let mut v = self.place(now)?;
         if let Some((off, since)) = self.settle {
@@ -1382,6 +1412,21 @@ mod tests {
         let (a, b) = (v.to_art(p), to.to_art(p));
         assert!((a.0 - b.0).abs() < 1e-6 && (a.1 - b.1).abs() < 1e-6, "the ground under the pointer: {a:?} then {b:?}");
         assert!(!t.zoom_stands(at(1050)) && t.zoom_stands(at(1130)) && t.zooming(at(1500)));
+        // on its way there: as large as the game had it at each frame of the screen, the ground under the pointer the same
+        assert_eq!(t.on_its_way(at(1003)), Some(v));
+        for (ms, large) in [(4 + 8, 1.0415), (4 + 25, 1.1010), (4 + 58, 1.1580), (4 + 200, 1.1864)] {
+            let on = t.on_its_way(at(1000 + ms)).unwrap();
+            assert!((1.0 / on.by - large).abs() < 0.004, "{ms}: {}", 1.0 / on.by);
+            assert!((on.to_art(p).0 - a.0).abs() < 1e-6 && (on.to_art(p).1 - a.1).abs() < 1e-6);
+        }
+        assert!(t.zoom_known(at(1050)));
+        // (at the largest a notch in changes nothing, and nothing is less known for it)
+        let mut far = Tracker::default();
+        far.of(SIZE, 1.0, None);
+        far.view(View { by: 1.0 / ZOOMS.1 * NOTCH, at: (1000.0, 800.0) }, at(0), at(100), true);
+        far.wheel(at(1000), 1.0, Some(p));
+        far.wheel(at(1060), 1.0, Some(p));
+        assert!(!far.zoom_stands(at(1070)) && far.zoom_known(at(1070)));
         // a picture taken 60 ms after the wheel: the map on its way
         t.view(View { by: 0.93, at: (1020.0, 810.0) }, at(1100), at(1150), false);
         assert_eq!(t.at(at(1160)), Some(to));

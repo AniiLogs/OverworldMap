@@ -1038,6 +1038,10 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
     let mut over = Over::default();
     let (mut turns, mut did) = (crate::cost::Turns::default(), "drawing: nothing shown");
     let mut surface = crate::surface::Surface::new();
+    let mut shots = (last, None::<std::path::PathBuf>);
+    // (with the full map's trace: each frame of the small one, into `small-map.csv`: when, its zoom and size, the place,
+    // the way the player looks, how long it took, and whether its sheet is of this zoom)
+    let mut small: Option<std::fs::File> = None;
     while !sh.quit.load(Ordering::Relaxed) {
         turns.turn(did);
         did = "drawing: nothing shown";
@@ -1085,6 +1089,12 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
             over.step(&sh, &s, &way, window, hide, &events);
         }
         let mut moved = glide.step(&seen, now, dt);
+        if shots.0.elapsed() >= Duration::from_secs(1) {
+            shots = (now, shot_asked("shot-small-map"));
+            let file = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("trace-full-map"))).filter(|f| f.is_file());
+            small = small.take().filter(|_| file.is_some()).or_else(|| std::fs::OpenOptions::new().create(true).append(true).open(file?.with_file_name("small-map.csv")).ok());
+        }
+        moved |= shots.1.is_some();
         let (Some(client), Some(world), Some(at), true) = (seen.client, &seen.world, glide.at, s.show) else {
             if let (true, Some(client)) = (unlocked, window) {
                 let ui = ui_scale(client.2.max(1) as usize, client.3.max(1) as usize);
@@ -1227,10 +1237,18 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
                 if let (Some(m), Some(mut to)) = (&popup, PixmapMut::from_bytes(&mut out, look.side as u32, high as u32)) {
                     m.draw(&mut to, ui as f32);
                 }
+                if let Some(file) = shots.1.take() {
+                    shot(&file, (&out, look.side, high), (x, y), "");
+                }
                 // through one kept bitmap (surface.rs), not a new one a frame
                 surface.show(win.hwnd, &out, look.side as i32, high as i32, x, y);
                 if parked {
                     crate::proof::line(&format!("the map is shown: {} at zoom {:.2}, {} px, at {x},{y} of the screen", world.region.name, s.zoom, look.side));
+                }
+                if let Some(file) = &mut small {
+                    use std::io::Write;
+                    let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
+                    let _ = writeln!(file, "{ms},{:.3},{},{:.2},{:.2},{:.1},{:.2},{}", s.zoom, look.side, at.0, at.1, glide.heading.unwrap_or(-1.0), t0.elapsed().as_secs_f64() * 1000.0, u8::from(h.look == look));
                 }
                 (spot, parked, drew) = ((x, y), false, Some((look.side, look.scale)));
                 (frames, spent) = (frames + 1, spent + t0.elapsed());
@@ -1307,6 +1325,10 @@ struct Over {
     /// Since when the map has stood (for a new drawing), and when the last drawing was asked for.
     rested: Option<Instant>,
     asked_at: Option<Instant>,
+    /// With the trace: each drawing asked for, with its pins and where, into `full-map-drawn.csv`.
+    drawn_list: Option<std::fs::File>,
+    /// Asked for once, for measuring by hand (`shot_asked`).
+    shot: Option<std::path::PathBuf>,
     /// The pane with the drawing is on the screen (not taken off while the zoom changes): for the trace.
     seen_now: bool,
     /// For the trace: why the drawings since its last line were asked for (`step`).
@@ -1476,6 +1498,20 @@ const FULL_MAP_PINS: f64 = 1.75;
 /// had no pins until the next drawing, and they came and went there in lots, 23 Dec 2026.)
 const PAST_THE_EDGE: f64 = 128.0;
 
+/// For measuring by hand: a file of this name beside the program (`shot-full-map`, `shot-small-map`) asks once for what
+/// is drawn there, written as it is (shake.rs lays it over a copy of the game's picture, which has none of it).
+fn shot_asked(name: &str) -> Option<std::path::PathBuf> {
+    let dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
+    let file = dir.join(name);
+    (file.is_file() && std::fs::remove_file(&file).is_ok()).then_some(file)
+}
+
+/// The drawing (premultiplied RGBA, `w` x `h`) whose corner lies at `x`, `y` of the screen, and what is told of it.
+fn shot(file: &std::path::Path, (data, w, h): (&[u8], usize, usize), (x, y): (i32, i32), told: &str) {
+    let _ = std::fs::write(file.with_extension("rgba"), data);
+    let _ = std::fs::write(file.with_extension("txt"), format!("{w} {h} {x} {y}\n{told}"));
+}
+
 /// The pins drawn over the full map: where on the game's picture (px), those of its world shown with these settings,
 /// none under the game's interface, nor for a pin past the picture's edge under what is of it at the edge there.
 /// `past`: those that far outside the picture too (0: only those all of which is in it).
@@ -1538,10 +1574,11 @@ impl Over {
             self.marked = beside.as_ref().is_some_and(|d| d.join("mark-full-map").is_file());
             if wanted && self.trace.1.is_none() {
                 let open = |name: &str| beside.as_ref().and_then(|d| std::fs::OpenOptions::new().create(true).append(true).open(d.join(name)).ok());
-                (self.trace.1, self.views) = (open("full-map-trace.csv"), open("full-map-views.csv"));
+                (self.trace.1, self.views, self.drawn_list) = (open("full-map-trace.csv"), open("full-map-views.csv"), open("full-map-drawn.csv"));
             } else if !wanted {
-                (self.trace.1, self.views) = (None, None);
+                (self.trace.1, self.views, self.drawn_list) = (None, None, None);
             }
+            self.shot = self.shot.take().or_else(|| shot_asked("shot-full-map").filter(|_| wanted));
         }
         self.trace.1.is_some()
     }
@@ -1569,8 +1606,9 @@ impl Over {
         // what the mouse did since the last frame, each at its own moment (mouse.rs); then where it is now
         let did = self.hand.as_ref().map(crate::mouse::Hand::take).unwrap_or_default();
         self.heard += did.len();
+        let swapped = crate::mouse::swapped();
         for (when, p, down, wheel) in did {
-            self.track.mouse(when, Some(p), down != 0 && self.popup.is_none(), on_interface(Some(p)));
+            self.track.mouse(when, Some(p), crate::mouse::drags(down, swapped) && self.popup.is_none(), on_interface(Some(p)));
             if wheel != 0 {
                 // (over the map itself, with where on the game's picture the pointer is: the map zooms about it)
                 let on_map = window.filter(|_| !on_interface(Some(p))).map(|c| (f64::from(p.0 - c.0), f64::from(p.1 - c.1)));
@@ -1579,8 +1617,7 @@ impl Over {
             self.wheel += wheel;
         }
         let at = Instant::now();
-        // (whichever button the game drags its map with)
-        let held = button(0x01) || button(0x02) || button(0x04);
+        let held = crate::mouse::drags(u8::from(button(0x01)) | u8::from(button(0x02)) << 1, swapped);
         let pointer = cursor();
         self.track.mouse(at, pointer, held && self.popup.is_none(), on_interface(pointer));
         // the map going with the hand, at a speed of its own, or followed by glances: the watch keeps the view it has
@@ -1628,6 +1665,8 @@ impl Over {
         // (counted from the screen's own frame, not from when this turn happens to begin)
         let frame = screen_clock().and_then(|(next, each)| next.checked_sub(each)).filter(|t| *t <= at && at.duration_since(*t) < Duration::from_millis(20)).unwrap_or(at);
         let view = self.track.at(frame.checked_sub(PANE_AHEAD).unwrap_or(at)).unwrap_or(f.view);
+        // (and on its way to the zoom the wheel has sent it to: where the pane goes; `view` is where that ends)
+        let going = self.track.on_its_way(frame.checked_sub(PANE_AHEAD).unwrap_or(at)).unwrap_or(view);
         *sh.near.lock().unwrap() = Some((view, at));
         // Glances while the map moves or may be about to, when no pin of ours is in a copy of the screen (a glance
         // leaves nothing out of its picture).
@@ -1644,10 +1683,10 @@ impl Over {
             if let Some(file) = &mut self.trace.1 {
                 let (px, py) = pointer.unwrap_or((-1, -1));
                 let lags = self.track.lags();
-                let _ = writeln!(file, "{ms},{:.6},{:.2},{:.2},{:.6},{:.2},{:.2},{},{},{},{},{},{px},{py},{},{},{},{},{},{},{},{},{:.6},{},{}", view.by, view.at.0, view.at.1, f.view.by, f.view.at.0, f.view.at.1,
+                let _ = writeln!(file, "{ms},{:.6},{:.2},{:.2},{:.6},{:.2},{:.2},{},{},{},{},{},{px},{py},{},{},{},{},{},{},{},{},{:.6},{},{},{}", going.by, going.at.0, going.at.1, f.view.by, f.view.at.0, f.view.at.1,
                     f.taken.elapsed().as_millis(), u8::from(self.track.dragging()), u8::from(held), u8::from(self.track.going()), lags.0.as_millis(),
                     self.wheel, self.redrawn, u8::from(self.job.is_some()), self.heard, self.glances, u8::from(stirring), lags.1.as_millis(),
-                    u8::from(self.seen_now), self.drawn.as_ref().map_or(0.0, |d| d.0), std::mem::take(&mut self.why), u8::from(f.blind));
+                    u8::from(self.seen_now), self.drawn.as_ref().map_or(0.0, |d| d.0), std::mem::take(&mut self.why), u8::from(f.blind), if self.parked { 0 } else { self.places.len() });
                 (self.wheel, self.redrawn, self.heard, self.glances) = (0, 0, 0, 0);
             }
         }
@@ -1760,10 +1799,11 @@ impl Over {
         // the picture's middle is the same in both. (At the same zoom that is all of it; at another, until the
         // drawing at this zoom is there, the middle is right and the edges are off by how much the zoom changed.)
         let middle = (f64::from(client.2) / 2.0, f64::from(client.3) / 2.0);
-        let gone = |from: crate::fullmap::View| {
-            let there = from.to_screen(view.to_art(middle));
+        let from_to = |from: crate::fullmap::View, to: crate::fullmap::View| {
+            let there = from.to_screen(to.to_art(middle));
             ((middle.0 - there.0).round() as i32, (middle.1 - there.1).round() as i32)
         };
+        let gone = |from| from_to(from, going);
         // The card's window shows a drawing at any zoom: at its own, whole pixels off (each pin as sharp as drawn);
         // at another, as much larger or smaller as the map is now, all of it where it belongs.
         let free = win.free();
@@ -1771,12 +1811,12 @@ impl Over {
         let past = if free { (PAST_THE_EDGE * ui).round() as i32 } else { 0 };
         let wide = |v: crate::fullmap::View| crate::fullmap::View { by: v.by, at: (v.at.0 - f64::from(past) * v.by, v.at.1 - f64::from(past) * v.by) };
         let lies = |from: crate::fullmap::View| {
-            let by = from.by / view.by;
+            let by = from.by / going.by;
             if !free || (by - 1.0).abs() < 1e-6 {
                 let m = gone(from);
                 return crate::card::Lies { by: 1.0, at: (f64::from(m.0 - past), f64::from(m.1 - past)) };
             }
-            crate::card::Lies { by, at: view.to_screen(wide(from).at) }
+            crate::card::Lies { by, at: going.to_screen(wide(from).at) }
         };
         // The map stands (for the drawing: neither dragged, nor going, nor its zoom changing), and since when.
         let moving = self.track.dragging() || self.track.going() || !self.track.zoom_stands(at);
@@ -1819,12 +1859,14 @@ impl Over {
         // nearly, and the look that then tells it exactly has the drawing made anew where it is, on a map that
         // stands, without the pins going off again.)
         let zoom_of = self.drawn.as_ref().filter(|_| !self.parked).map(|d| d.0);
-        self.seen_now = zoom_of.is_some_and(|of| free || (of / view.by - 1.0).abs() < 0.006) && self.track.zoom_stands(at);
+        self.seen_now = zoom_of.is_some_and(|of| free || (of / view.by - 1.0).abs() < 0.006) && if free { self.track.zoom_known(at) } else { self.track.zoom_stands(at) };
         if zoom_of.is_some() {
             win.show(self.seen_now);
         }
-        let gone_far = f64::from(self.moved.0.abs()) > 0.5 * f64::from(client.2) || f64::from(self.moved.1.abs()) > 0.5 * f64::from(client.3);
-        let wanted = self.parked || self.drawn.as_ref() != Some(&now) || self.moved.0.abs().max(self.moved.1.abs()) > (match (moving, free) { (false, _) => 8.0, (true, true) => 24.0, _ => 40.0 } * ui) as i32;
+        // (from where the drawing was made to where the map is going)
+        let to_go = self.drawn_at.map_or(self.moved, |was| from_to(was, view));
+        let gone_far = f64::from(to_go.0.abs()) > 0.5 * f64::from(client.2) || f64::from(to_go.1.abs()) > 0.5 * f64::from(client.3);
+        let wanted = self.shot.is_some() || self.parked || self.drawn.as_ref() != Some(&now) || to_go.0.abs().max(to_go.1.abs()) > (match (moving, free) { (false, _) => 8.0, (true, true) => 24.0, _ => 40.0 } * ui) as i32;
         // (one at once when the map comes to stand, for the ground that came into the picture; another only when it
         // has stood a third of a second: between two strokes a quarter of a second apart the second drawing came to
         // be seen as the next stroke began)
@@ -1837,7 +1879,7 @@ impl Over {
         let zoom_new = hand_off && self.drawn.as_ref().is_some_and(|d| (d.0 / now.0 - 1.0).abs() > 1e-9);
         let overtaken = zoom_new && self.job.as_ref().is_some_and(|j| (j.key.0 / now.0 - 1.0).abs() > 1e-9);
         // The card's window: whenever other pins are wanted, moving or not (none of this costs the screen anything).
-        let may = free || self.parked || first_of_rest || long_rest || gone_far && self.track.zoom_stands(at) || zoom_new;
+        let may = free || self.shot.is_some() || self.parked || first_of_rest || long_rest || gone_far && self.track.zoom_stands(at) || zoom_new;
         if self.job.is_some() && !overtaken || !wanted || !may {
             return;
         }
@@ -1879,6 +1921,26 @@ impl Over {
             ui: ui as f32,
             mark: self.marked,
         };
+        if let Some(file) = self.shot.take() {
+            // every pin these settings show whose place is in the picture, drawn or why not
+            let told: String = std::iter::once((world, view, &look, &*f.free, hidden, &drawn)).chain(beside.iter().zip(&drawn_beside).map(|(b, d)| (b.0, b.1, &b.2, &**b.3, b.4, d))).flat_map(|(w, v, look, free, hidden, drawn)| {
+                let is: HashSet<usize> = drawn.iter().map(|d| d.0).collect();
+                w.pins.iter().enumerate().filter_map(move |(i, p)| {
+                    let (x, y) = v.to_screen((f64::from(p.x), f64::from(p.y)));
+                    let inside = x >= 0.0 && y >= 0.0 && x < f64::from(client.2) && y < f64::from(client.3);
+                    let shows = look.settings.layer(&p.layer) || look.settings.kinds().contains(&w.kinds[p.kind].id);
+                    let why = if is.contains(&i) { "drawn" } else if hidden.contains(&i) { "left out by the route" } else if !free.contains(&i) { "the game shows it" } else { "under the interface" };
+                    (inside && shows).then(|| format!("{why}\t{}\t{}\t{x:.0}\t{y:.0}\n", w.region.id, w.kinds[p.kind].name))
+                }).collect::<Vec<_>>()
+            }).collect();
+            drawing.made(&mut |data, w, h, _| shot(&file, (data, w, h), (client.0 - past, client.1 - past), &told));
+        }
+        if let Some(file) = &mut self.drawn_list {
+            use std::io::Write;
+            let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
+            let ids: Vec<String> = drawn.iter().map(|d| format!("{}:{:.0}:{:.0}", d.0, d.1, d.2)).collect();
+            let _ = writeln!(file, "{ms},{:.4},{}", view.by, ids.join(" "));
+        }
         win.draw(Box::new(drawing), client);
         self.job = Some(Job { view, key: now, places });
     }

@@ -1409,6 +1409,10 @@ impl Sums {
     }
 }
 
+/// How far around a place the game's darkening of its map is told (pixels of `half` each way): several icons wide, so
+/// that one icon there does not say it.
+const SHADE: usize = 24;
+
 /// Whether the game's own map shows something of its own at each of these places of its picture (the pin's number,
 /// where, and whether the game has a map mark for what the pin is): our pin is not drawn over it. Told from the
 /// picture, not from the game's tables: the game shows its chests, Lumin and challenges only at its two closest zooms
@@ -1457,6 +1461,20 @@ pub fn shown_by_game(pic: &Picture, keys: &Keys, view: View, pins: &[(usize, (f6
     for c in 0..3 {
         let a = Sums::of(w, h, |i| if on_art(i) { f64::from(drawn[i * 3 + c]) } else { 0.0 });
         let p = Sums::of(w, h, |i| f64::from(pic.colours.data[i * 3 + c]));
+        // How strongly the picture shows the art's tones about a place: the game draws its map darker towards the
+        // picture's bottom and sides, and there a pond's edge was as far off the art as an icon is (chests beside
+        // one were not drawn, 23 Dec 2026).
+        let sees = |i: usize| told(i);
+        let (sn, sa, sp) = (Sums::of(w, h, |i| f64::from(u8::from(sees(i)))), Sums::of(w, h, |i| if sees(i) { f64::from(drawn[i * 3 + c]) } else { 0.0 }), Sums::of(w, h, |i| if sees(i) { f64::from(pic.colours.data[i * 3 + c]) } else { 0.0 }));
+        let saa = Sums::of(w, h, |i| if sees(i) { f64::from(drawn[i * 3 + c]).powi(2) } else { 0.0 });
+        let sap = Sums::of(w, h, |i| if sees(i) { f64::from(drawn[i * 3 + c]) * f64::from(pic.colours.data[i * 3 + c]) } else { 0.0 });
+        let strength = |x: usize, y: usize| -> f32 {
+            let (x0, y0, x1, y1) = (x.saturating_sub(SHADE), y.saturating_sub(SHADE), (x + SHADE + 1).min(w), (y + SHADE + 1).min(h));
+            let (n, a, p) = (sn.over(x0, y0, x1, y1), sa.over(x0, y0, x1, y1), sp.over(x0, y0, x1, y1));
+            let (var, cov) = (saa.over(x0, y0, x1, y1) - a * a / n.max(1.0), sap.over(x0, y0, x1, y1) - a * p / n.max(1.0));
+            // (ground all of one tone says nothing)
+            if n < 1.0 || var < n * 9.0 { 1.0 } else { (cov / var).clamp(0.4, 1.0) as f32 }
+        };
         for y in 0..h {
             for x in 0..w {
                 let i = y * w + x;
@@ -1465,7 +1483,7 @@ pub fn shown_by_game(pic: &Picture, keys: &Keys, view: View, pins: &[(usize, (f6
                 }
                 let (x0, y0, x1, y1) = (x.saturating_sub(AROUND), y.saturating_sub(AROUND), (x + AROUND + 1).min(w), (y + AROUND + 1).min(h));
                 let n = there.over(x0, y0, x1, y1);
-                let art_lifted = drawn[i * 3 + c] - (a.over(x0, y0, x1, y1) / n) as f32;
+                let art_lifted = (drawn[i * 3 + c] - (a.over(x0, y0, x1, y1) / n) as f32) * strength(x, y);
                 let pic_lifted = f32::from(pic.colours.data[i * 3 + c]) - (p.over(x0, y0, x1, y1) / ((x1 - x0) * (y1 - y0)) as f64) as f32;
                 most[i] = most[i].max((pic_lifted - art_lifted).abs());
             }
@@ -1619,6 +1637,8 @@ fn calm(now: &(usize, Vec<bool>), last: &(usize, Vec<bool>), had: &(usize, Vec<b
 pub struct Icons {
     /// Told otherwise than in `shown`, once.
     other: HashSet<usize>,
+    /// Those of `shown` told at the zoom before, not at this one yet.
+    before: HashSet<usize>,
     world: &'static str,
     by: f64,
     /// Told: the game shows its own there, or not.
@@ -1644,12 +1664,24 @@ impl Icons {
     /// not told yet of a kind the game has no mark for is free until it is told, so that it comes in with the map.
     #[allow(clippy::too_many_arguments)]
     pub fn after(mut self, id: &'static str, world: &World, pic: &Picture, keys: &Keys, view: View, had: &Arc<HashSet<usize>>, moving: bool, unseen: bool) -> (Icons, Arc<HashSet<usize>>) {
-        if self.world != id || (self.by / view.by - 1.0).abs() > 0.005 {
+        // (with our own pins in the picture it begins with nothing: one kept drawn would hide the icon that says otherwise)
+        let another = (self.by / view.by - 1.0).abs() > 0.005;
+        if self.world != id || another && !unseen {
             self = Icons { world: id, by: view.by, ..Icons::default() };
+        } else if another {
+            // Another zoom: the game may show others. What was told of the pins in the picture holds until two looks say
+            // otherwise, as at one zoom: begun with nothing, by the first look alone, taken of a map still settling,
+            // up to 9 of 360 pins went off for one drawing and came back (every drawing of 41 notches, 23 Dec 2026).
+            let in_picture = |i: &usize| world.pins.get(*i).is_some_and(|p| {
+                let q = view.to_screen((f64::from(p.x), f64::from(p.y)));
+                q.0 >= 0.0 && q.1 >= 0.0 && q.0 < pic.size.0 as f64 && q.1 < pic.size.1 as f64
+            });
+            let shown: HashMap<usize, bool> = self.shown.into_iter().filter(|(i, _)| in_picture(i)).collect();
+            self = Icons { world: id, by: view.by, before: shown.keys().copied().collect(), shown, ..Icons::default() };
         }
         let in_view: Vec<(usize, (f64, f64), bool, Option<bool>)> = world.pins.iter().enumerate().filter_map(|(i, p)| {
             let was = self.shown.get(&i).copied();
-            if moving && was.is_some() {
+            if moving && was.is_some() && !self.before.contains(&i) {
                 return None;
             }
             let q = view.to_screen((f64::from(p.x), f64::from(p.y)));
@@ -1665,6 +1697,7 @@ impl Icons {
                     self.shown.insert(i, shown);
                     self.asked.remove(&i);
                     self.other.remove(&i);
+                    self.before.remove(&i);
                 }
                 None if !self.shown.contains_key(&i) => {
                     let n = self.asked.entry(i).or_default();
@@ -2957,6 +2990,56 @@ mod tests {
         // most of the picture "under a menu" is not a menu: nothing is left out
         let all = (told.0, vec![true; told.1.len()]);
         assert!(Picture::of(&m).under(&all).plain.is_empty());
+    }
+
+    /// With our pins in no picture, what was told holds from one zoom to the next until two looks say otherwise: no pin
+    /// goes off for one look of a map still settling.
+    #[test]
+    fn a_new_zoom_takes_no_pin_off_for_one_look() {
+        let k = keys(4000, 3000);
+        let view = View { by: 1.2, at: (900.0, 700.0) };
+        let zoomed = View { by: 1.0, at: (view.at.0 + 0.2 * 960.0, view.at.1 + 0.2 * 540.0) };
+        let pin = |x: f64, y: f64| crate::world::Pin { x: (view.at.0 + view.by * x) as f32, y: (view.at.1 + view.by * y) as f32, layer: "items".into(), icon: 0, kind: 0, key: "chest:treasure@a".into(), respawn: None, check: None, height: None, badge: None };
+        let world = World::of(&crate::world::REGIONS[0], vec![pin(700.0, 500.0), pin(1100.0, 700.0)], vec![]);
+        let clear = || Picture::of(&picture(zoomed, (1920, 1080)));
+        let icon = || {
+            let (x, y) = zoomed.to_screen((f64::from(world.pins[0].x), f64::from(world.pins[0].y)));
+            let mut m = picture(zoomed, (1920, 1080));
+            for py in y as usize - 18..y as usize + 18 {
+                for px in x as usize - 18..x as usize + 18 {
+                    m.data[py * 1920 + px] = 252;
+                }
+            }
+            Picture::of(&m)
+        };
+        let (icons, free) = Icons::default().after("a", &world, &Picture::of(&picture(view, (1920, 1080))), &k, view, &Arc::default(), false, true);
+        assert_eq!(*free, HashSet::from([0, 1]));
+        let (one, free) = icons.clone().after("a", &world, &icon(), &k, zoomed, &free, false, true);
+        assert_eq!(*free, HashSet::from([0, 1]), "one look at the new zoom takes nothing off");
+        let (_, back) = one.clone().after("a", &world, &clear(), &k, zoomed, &free, false, true);
+        assert_eq!(*back, HashSet::from([0, 1]));
+        let (_, two) = one.after("a", &world, &icon(), &k, zoomed, &free, false, true);
+        assert_eq!(*two, HashSet::from([1]), "the game's own icon there, seen twice");
+    }
+
+    /// The game draws its map darker towards the picture's bottom: ground of strong tones there is no icon.
+    #[test]
+    fn a_darkened_map_is_not_taken_for_icons() {
+        let k = keys(4000, 3000);
+        let view = View { by: 1.2, at: (900.0, 700.0) };
+        let mut m = picture(view, (1920, 1080));
+        m.data.iter_mut().for_each(|v| *v = (f64::from(*v) * 0.55) as u8);
+        for py in 382..418 {
+            for px in 582..618 {
+                m.data[py * 1920 + px] = 235;
+            }
+        }
+        let places: Vec<(usize, (f64, f64), bool, Option<bool>)> = std::iter::once((0, (600.0, 400.0), true, None))
+            .chain((0..60).map(|i| (i + 1, (250.0 + f64::from(i as u32 % 12) * 120.0, 520.0 + f64::from(i as u32 / 12) * 70.0), true, None))).collect();
+        let told = shown_by_game(&Picture::of(&m), &k, view, &places);
+        assert_eq!(told[0].1, Some(true), "an icon on the darkened map is one");
+        let wrong = told[1..].iter().filter(|t| t.1 == Some(true)).count();
+        assert_eq!(wrong, 0, "{wrong} of 60 places of bare ground");
     }
 
     /// What was told holds while we draw over it and cannot see; another zoom forgets it all (the game shows other

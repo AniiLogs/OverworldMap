@@ -66,6 +66,8 @@ fn drag() {
 /// Each frame the screen shows until `over` says so.
 fn frames(over: &dyn Fn() -> bool) -> windows::core::Result<Vec<Frame>> {
     unsafe {
+        let mut first = 0;
+        QueryPerformanceCounter(&mut first);
         let (mut device, mut context) = (None, None);
         D3D11CreateDevice(None, D3D_DRIVER_TYPE_HARDWARE, HMODULE::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT, None, D3D11_SDK_VERSION, Some(&mut device), None, Some(&mut context))?;
         let (device, context) = (device.unwrap(), context.unwrap());
@@ -79,8 +81,7 @@ fn frames(over: &dyn Fn() -> bool) -> windows::core::Result<Vec<Frame>> {
         let read = read.unwrap();
         let mut a_second = 0;
         QueryPerformanceFrequency(&mut a_second);
-        let (mut out, mut first) = (vec![], 0);
-        QueryPerformanceCounter(&mut first);
+        let mut out = vec![];
         while !over() {
             let (mut info, mut what) = (DXGI_OUTDUPL_FRAME_INFO::default(), None);
             if copy.AcquireNextFrame(50, &mut info, &mut what).is_err() {
@@ -147,6 +148,109 @@ fn gone(a: (&[u8], &[u8]), b: (&[u8], &[u8]), near: (i32, i32)) -> (i32, i32) {
     best(a.0, b.0, w, h, (c.0 * 4, c.1 * 4), 5, 3)
 }
 
+/// By hand: how the game's map goes from one zoom to the next, frame by frame of the screen, by the wheel (`OW_WHEEL`:
+/// "notches ms-between;..."), the pointer in the middle of the part read: each frame's size against the first, and
+/// when, from the wheel's first turn.
+#[test]
+#[ignore]
+fn how_the_game_zooms() {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::MOUSEEVENTF_WHEEL;
+    crate::true_pixels();
+    let (w, h) = (PART.2 / 4, PART.3 / 4);
+    let (mx, my) = (w as f64 / 2.0, h as f64 / 2.0);
+    for one in std::env::var("OW_WHEEL").unwrap().split(';') {
+        let n: [i32; 2] = one.split_whitespace().map(|v| v.parse().unwrap()).collect::<Vec<i32>>().try_into().unwrap();
+        unsafe { SetCursorPos((PART.0 + PART.2 / 2) as i32, (PART.1 + PART.3 / 2) as i32) };
+        std::thread::sleep(Duration::from_millis(500));
+        let t0 = Instant::now();
+        let turned = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(400));
+            let mut at = vec![];
+            for _ in 0..n[0].abs() {
+                at.push(t0.elapsed().as_secs_f64());
+                unsafe { mouse_event(MOUSEEVENTF_WHEEL, 0, 0, 120 * n[0].signum(), 0) };
+                std::thread::sleep(Duration::from_millis(n[1] as u64));
+            }
+            at
+        });
+        let all = frames(&|| t0.elapsed() > Duration::from_millis(1000 + n[0].unsigned_abs() as u64 * n[1] as u64)).unwrap();
+        let turned = turned.join().unwrap();
+        println!("ZOOM {one}: turned at {:?} ms", turned.iter().map(|t| ((t - turned[0]) * 1000.0).round()).collect::<Vec<_>>());
+        let had = all.iter().filter(|f| f.at < turned[0]).next_back().map(|f| small(&f.map)).unwrap();
+        // the first picture seen so much larger about the pointer
+        let off = |b: &[u8], by: f64| {
+            let (mut sum, mut n) = (0.0, 0.0);
+            for y in (0..h).step_by(2) {
+                for x in (0..w).step_by(2) {
+                    let (ax, ay) = ((x as f64 + 0.5 - mx) / by + mx - 0.5, (y as f64 + 0.5 - my) / by + my - 0.5);
+                    if ax < 0.0 || ay < 0.0 || ax >= (w - 1) as f64 || ay >= (h - 1) as f64 {
+                        continue;
+                    }
+                    let (i, fx, fy) = (ay as usize * w + ax as usize, ax.fract(), ay.fract());
+                    let v = |i: usize| f64::from(had[i]);
+                    let a = (v(i) * (1.0 - fx) + v(i + 1) * fx) * (1.0 - fy) + (v(i + w) * (1.0 - fx) + v(i + w + 1) * fx) * fy;
+                    (sum, n) = (sum + (a - f64::from(b[y * w + x])).abs().min(30.0), n + 1.0);
+                }
+            }
+            sum / n
+        };
+        let mut last = 1.0f64;
+        for f in all.iter().filter(|f| f.at > turned[0] - 0.02) {
+            let b = small(&f.map);
+            let near = (-40..=40).map(|k| last * (1.0 + f64::from(k) * 0.004)).min_by(|p, q| off(&b, *p).total_cmp(&off(&b, *q))).unwrap();
+            let by = (-8..=8).map(|k| near * (1.0 + f64::from(k) * 0.0005)).min_by(|p, q| off(&b, *p).total_cmp(&off(&b, *q))).unwrap();
+            last = by;
+            println!("ZOOM   {:.1} {by:.4} {:.2}", (f.at - turned[0]) * 1000.0, off(&b, by));
+        }
+    }
+}
+
+fn shot(what: &str, name: &str) {
+    let var = |k: &str| std::path::PathBuf::from(std::env::var(k).unwrap());
+    let (dir, out) = (var("OW_IN"), var("OW_OUT"));
+    for e in ["rgba", "txt"] {
+        let _ = std::fs::remove_file(dir.join(what).with_extension(e));
+    }
+    let mut game = alogs_sanctum::capture::GameWindow::default();
+    game.refresh("Aniimo");
+    let (gx, gy, w, h) = game.client;
+    std::fs::write(dir.join(what), "").unwrap();
+    let t = Instant::now();
+    while !dir.join(what).with_extension("txt").is_file() {
+        if t.elapsed() > Duration::from_secs(5) {
+            println!("SHOT {name}: nothing drawn");
+            let _ = std::fs::remove_file(dir.join(what));
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    std::thread::sleep(Duration::from_millis(150));
+    let m = (0..200).find_map(|_| {
+        std::thread::sleep(Duration::from_millis(15));
+        alogs_sanctum::shared_capture::try_grab(game.handle, w, h, (0, 0, w, h), false, false)
+    }).expect("a picture of the game");
+    let mut p = image::RgbImage::from_fn(m.w as u32, m.h as u32, |x, y| { let i = (y as usize * m.w + x as usize) * m.c; image::Rgb([m.data[i + 2], m.data[i + 1], m.data[i]]) });
+    let (data, told) = (std::fs::read(dir.join(what).with_extension("rgba")).unwrap(), std::fs::read_to_string(dir.join(what).with_extension("txt")).unwrap());
+    let n: Vec<i32> = told.lines().next().unwrap().split(' ').map(|v| v.parse().unwrap()).collect();
+    for (i, c) in data.chunks_exact(4).enumerate().filter(|(_, c)| c[3] > 0) {
+        let (x, y) = (i as i32 % n[0] + n[2] - gx, i as i32 / n[0] + n[3] - gy);
+        if x >= 0 && y >= 0 && x < w && y < h {
+            let to = p.get_pixel_mut(x as u32, y as u32);
+            for k in 0..3 {
+                to[k] = (u32::from(c[k]) + u32::from(to[k]) * (255 - u32::from(c[3])) / 255).min(255) as u8;
+            }
+        }
+    }
+    p.save(out.join(format!("{name}.png"))).unwrap();
+    let mut why = std::collections::BTreeMap::new();
+    told.lines().skip(1).for_each(|l| *why.entry(l.split('\t').next().unwrap().to_string()).or_insert(0) += 1);
+    std::fs::write(out.join(format!("{name}.txt")), &told).unwrap();
+    println!("SHOT {name}: {why:?}");
+    for e in ["rgba", "txt"] {
+        let _ = std::fs::remove_file(dir.join(what).with_extension(e));
+    }
+}
+
 /// By hand: drags one after the other (`OW_DO`: "name button x y dx dy ms;..." on the screen; button l, r, m or n for
 /// none; `map` closes and opens the game's map, `wheel` turns the wheel `dx` notches at x, y), each with when it began and ended,
 /// for the pins' trace (`Over::trace`): a drag the game's map does not go with must not move them.
@@ -159,6 +263,23 @@ fn drags() {
     for one in std::env::var("OW_DO").unwrap().split(';') {
         let w: Vec<&str> = one.split_whitespace().collect();
         let began = ms();
+        // `shot name`: the game's picture with our pins (or our small map) laid over it, into `OW_OUT` (what is drawn is
+        // asked of the plug-in with a file in its folder, `OW_IN`), and the list of the pins there
+        if w[0] == "shot" || w[0] == "small" {
+            shot(if w[0] == "shot" { "shot-full-map" } else { "shot-small-map" }, w[1]);
+            continue;
+        }
+        // (`down` and `up`: a key, by its virtual key and scan code; Alt shows the pointer in the game)
+        if w[0] == "down" || w[0] == "up" {
+            unsafe { keybd_event(w[1].parse().unwrap(), w[2].parse().unwrap(), if w[0] == "up" { KEYEVENTF_KEYUP } else { 0 }, 0) };
+            println!("DID {began} {} {one}", ms());
+            std::thread::sleep(Duration::from_millis(250));
+            continue;
+        }
+        if w[0] == "wait" {
+            std::thread::sleep(Duration::from_millis(w[1].parse().unwrap()));
+            continue;
+        }
         if w[0] == "map" {
             for wait in [1500, 2000] {
                 unsafe { keybd_event(0x4D, 0x32, 0, 0) };
@@ -176,6 +297,7 @@ fn drags() {
                 unsafe { mouse_event(MOUSEEVENTF_WHEEL, 0, 0, 120 * n[2].signum(), 0) };
                 std::thread::sleep(Duration::from_millis(60));
             }
+            println!("DID {began} {} {one}", ms());
             std::thread::sleep(Duration::from_millis(std::env::var("OW_PAUSE").map_or(900, |p| p.parse().unwrap())));
             continue;
         }
