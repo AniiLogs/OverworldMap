@@ -1736,6 +1736,19 @@ pub struct Watch {
     sure: bool,
     /// The look on its way only follows on from where the pins have the map.
     hurried: bool,
+    /// When the map was last dragged with the mouse.
+    dragged: Option<Instant>,
+}
+
+/// After a drag the pins stay where the mouse left the map for this long without a look that says so. One look that
+/// found nothing took them off as the hand let go, and they were back 1 to 1.5 s later at the very same place (two of
+/// three such times with the map dragged by the game's shores, 23 Dec 2026).
+const LET_GO: Duration = Duration::from_secs(1);
+
+/// Whether the mouse's word for the map's place still holds with no look to say so: while it is dragged, and
+/// `LET_GO` after.
+fn by_hand(dragging: bool, dragged: Option<Instant>, now: Instant) -> bool {
+    dragging || dragged.is_some_and(|t| now.saturating_duration_since(t) < LET_GO)
 }
 
 /// How long after our pins over the map were drawn anew or taken off a picture may still show them as they were: the
@@ -1878,7 +1891,7 @@ impl Watch {
         (self.had, self.steady, self.stood, self.missed, self.misses, self.looked) = (None, None, None, None, 0, None);
         (self.icons, self.free) = Default::default();
         (self.icons_beside, self.free_beside, self.by_world, self.menus, self.menus_told) = Default::default();
-        (self.sure, self.next, self.turned) = (false, None, None);
+        (self.sure, self.next, self.turned, self.dragged) = (false, None, None, None);
     }
 
     /// The game's map is open and this world is not on it, as far as can be told (one look without a view is common
@@ -1899,6 +1912,10 @@ impl Watch {
     /// place a moment ago (only it does), so it is open for sure.
     #[allow(clippy::too_many_arguments)]
     pub fn step(&mut self, full: &Arc<Mutex<Option<Shown>>>, over: &Mutex<Vec<(Instant, Arc<Vec<(f32, f32)>>, f32)>>, (hint, stir): (&Mutex<Option<(View, Instant)>>, &AtomicBool), dragging: bool, data: &Path, world: &Arc<World>, game: &GameWindow, on: bool, open: bool, map_said: bool) {
+        if dragging {
+            self.dragged = Some(Instant::now());
+        }
+        let by_hand = by_hand(dragging, self.dragged, Instant::now());
         let id = world.region.id;
         // where the pins have the map now (tracker.rs: the views, gone on with the mouse)
         let pins = hint.lock().unwrap().filter(|h| h.1.elapsed() < Duration::from_millis(250)).map(|h| h.0);
@@ -1958,7 +1975,11 @@ impl Watch {
                         }
                     } else {
                         self.steady = None;
-                        if !dragging {
+                        if !dragging && by_hand {
+                            if let Some(f) = full.lock().unwrap().as_mut() {
+                                f.alive = Instant::now();
+                            }
+                        } else if !dragging {
                             // No pins from now on. Where they have the map is kept all the same, for the next looks
                             // to follow on from (`Shown::blind`); forgotten when they have it nowhere.
                             let mut f = full.lock().unwrap();
@@ -2213,7 +2234,7 @@ impl Watch {
                 None => {
                     // not where it was: nothing is drawn while it is looked for (but a map going with the mouse, and
                     // a picture all but the one the view was had from: see `little`)
-                    if near.is_some() && !dragging && !few
+                    if near.is_some() && !by_hand && !few
                         && let Some(f) = full.lock().unwrap().as_mut()
                     {
                         (f.blind, f.alive) = (true, Instant::now());
@@ -2317,6 +2338,15 @@ mod tests {
             if covered(q, (w, h)) { 10 } else { ground(v.to_art(q).0, v.to_art(q).1) as u8 }
         }).collect();
         Mat { w, h, c: 1, data }
+    }
+
+    #[test]
+    fn a_dragged_map_keeps_its_pins_for_a_moment_after_the_hand_lets_go() {
+        let now = Instant::now();
+        assert!(!by_hand(false, None, now), "never dragged");
+        assert!(by_hand(true, Some(now), now));
+        assert!(by_hand(false, Some(now), now + Duration::from_millis(600)), "just let go");
+        assert!(!by_hand(false, Some(now), now + LET_GO), "no look has said so for too long");
     }
 
     #[test]
@@ -2989,7 +3019,7 @@ mod measure_by_hand {
     use std::time::Instant;
 
     /// By hand, while someone drags the game's full map: the pictures as the watch reads them, each that changed and shows
-    /// one of the worlds' maps (`OW_DATA`; nothing else on the screen is kept), into `OW_OUT` until there are `OW_COUNT` (300) or `OW_SECONDS` (600) are over. Never commit the pictures.
+    /// one of the worlds' maps (`OW_DATA`; nothing else on the screen is kept), into `OW_OUT` until there are `OW_COUNT` (300) or `OW_SECONDS` (600) are over. `OW_ALL`: those it can't line up too (open only the map meanwhile). Never commit the pictures.
     #[test]
     #[ignore]
     fn record_a_drag() {
@@ -3019,7 +3049,7 @@ mod measure_by_hand {
                 tried = Some(Instant::now());
                 arts.iter().enumerate().find_map(|(i, a)| Some((i, find(&pic, a, None).ok()?.view)))
             });
-            if had.is_none() {
+            if had.is_none() && var("OW_ALL").is_none() {
                 continue;
             }
             image::RgbImage::from_fn(m.w as u32, m.h as u32, |x, y| { let i = (y as usize * m.w + x as usize) * 3; image::Rgb([m.data[i + 2], m.data[i + 1], m.data[i]]) }).save(out.join(format!("d{n:04}-{:06}.png", t.elapsed().as_millis()))).unwrap();
