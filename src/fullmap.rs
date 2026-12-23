@@ -484,6 +484,7 @@ pub fn look(pic: &Picture, keys: &Keys, near: Option<View>) -> Result<Seen, Miss
 
 /// The view when none is had to follow from: looked for all over the art (`sweep`), which is the cheaper and holds
 /// where the game's own icons crowd its map; else by key points (`by_points`), near `near` first.
+#[cfg(test)]
 pub fn find(pic: &Picture, keys: &Keys, near: Option<View>) -> Result<Seen, Miss> {
     by_sweep(pic, keys, &AtomicBool::new(false)).map_or_else(|| by_points(pic, keys, near), Ok)
 }
@@ -2959,6 +2960,28 @@ mod tests {
         let squares = |n: usize| (0..144).map(|i| i < n).collect::<Vec<bool>>();
         assert!(little(&squares(0)) && little(&squares(10)) && little(&squares(35)));
         assert!(!little(&squares(36)) && !little(&squares(144)) && !little(&[]));
+    }
+
+    /// The owner's standard (23 Dec 2026): nothing takes longer than half a second to load, and as near to at once as
+    /// can be. A map just come up is found all over its art, with a dark window of another program over a corner of it,
+    /// while another art is asked too: 40 to 130 ms on the owner's PC.
+    #[test]
+    fn a_map_is_found_all_over_the_art_well_within_half_a_second() {
+        let k = [keys(4000, 3000).ready_for((1920, 1080)), keys(4000, 3000).ready_for((1920, 1080))];
+        for v in [View { by: 0.7, at: (900.0, 700.0) }, View { by: 1.1, at: (1300.0, 500.0) }] {
+            let mut m = picture(v, (1920, 1080));
+            for y in 40..520 {
+                m.data[y * 1920 + 1500..y * 1920 + 1900].fill(30);
+            }
+            let pic = Picture::sized(&m, (1920, 1080));
+            let t = Instant::now();
+            let got = std::thread::scope(|s| k.each_ref().map(|k| { let pic = &pic; s.spawn(move || by_sweep(pic, k, &AtomicBool::new(false))) }).map(|h| h.join().unwrap()));
+            let took = t.elapsed();
+            let got = got[0].as_ref().expect("found").view;
+            let q = got.to_screen(v.to_art((960.0, 540.0)));
+            assert!((q.0 - 960.0).hypot(q.1 - 540.0) < 3.0 && (got.by / v.by - 1.0).abs() < 0.003, "{got:?} for {v:?}");
+            assert!(took < Duration::from_millis(500), "{took:?}");
+        }
     }
 
     #[test]

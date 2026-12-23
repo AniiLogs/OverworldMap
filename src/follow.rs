@@ -829,11 +829,15 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
                     below_normal();
                     let before = crate::cost::thread_time();
                     let _counted = Counted(kind, before);
-                    let sure = |i: usize| look(&maps[i]).filter(|f| f.0.sure()).map(|f| (i, f));
+                    // lost, with floors to look at: every map at once, six at a time (one after the other the first
+                    // place in a cave took 0.8 s, 23 Dec 2026)
+                    let said = if going || maps.len() < 2 { vec![] } else { each_at_once(maps.len(), 6, |i| look(&maps[i])) };
+                    let look = |i: usize| said.get(i).copied().unwrap_or_else(|| look(&maps[i]));
+                    let sure = |i: usize| look(i).filter(|f| f.0.sure()).map(|f| (i, f));
                     let best = |a: &(usize, (Found, f64)), b: &(usize, (Found, f64))| a.1.0.off.total_cmp(&b.1.0.off);
                     // the map followed when it is sure there (or a floor above or below it that fits better); else the
                     // surest of the others
-                    let mine = look(&maps[0]);
+                    let mine = look(0);
                     if mine.is_some_and(|f| f.0.sure()) {
                         return (stacked..maps.len()).filter_map(sure).chain(std::iter::once((0, mine.unwrap()))).min_by(best);
                     }
@@ -1339,6 +1343,29 @@ mod live {
     fn number_of(k: &str, usual: u64) -> u64 {
         std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(usual)
     }
+}
+
+/// `f` of each number up to `n`, `most` at a time, in their order.
+fn each_at_once<T: Send + Default>(n: usize, most: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let mut got: Vec<(usize, T)> = std::thread::scope(|s| {
+        let runs: Vec<_> = (0..n.min(most)).map(|_| s.spawn(|| {
+            below_normal();
+            let mut mine = vec![];
+            loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                if i >= n {
+                    return mine;
+                }
+                mine.push((i, f(i)));
+            }
+        })).collect();
+        runs.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
+    });
+    got.sort_by_key(|g| g.0);
+    let mut all: Vec<T> = (0..n).map(|_| T::default()).collect();
+    got.into_iter().for_each(|(i, v)| all[i] = v);
+    all
 }
 
 #[cfg(test)]
