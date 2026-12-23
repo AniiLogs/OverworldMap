@@ -1539,7 +1539,7 @@ impl Over {
         (self.parked, self.drawn, self.drawn_at, self.popup, self.seen, self.glanced, self.empty) = (true, None, None, None, None, None, None);
         (self.job, self.hand, self.hand_tried, self.glancer) = (None, None, false, None);
         self.track.forget();
-        *sh.near.lock().unwrap() = None;
+        sh.near.lock().unwrap().clear();
         CANVAS.lock().unwrap().take();
         Over::tell(sh, vec![], 0.0);
     }
@@ -1672,12 +1672,19 @@ impl Over {
         let view = self.track.at(frame.checked_sub(PANE_AHEAD).unwrap_or(at)).unwrap_or(f.view);
         // (and on its way to the zoom the wheel has sent it to: where the pane goes; `view` is where that ends)
         let going = self.track.on_its_way(frame.checked_sub(PANE_AHEAD).unwrap_or(at)).unwrap_or(view);
-        *sh.near.lock().unwrap() = Some((view, at));
+        let was = {
+            let mut was = sh.near.lock().unwrap();
+            was.push_back((view, at));
+            while was.front().is_some_and(|w| at.saturating_duration_since(w.1) > crate::fullmap::WAS) {
+                was.pop_front();
+            }
+            was.clone()
+        };
         // Glances while the map moves or may be about to, when no pin of ours is in a copy of the screen (a glance
         // leaves nothing out of its picture).
         let stirring = self.track.stirring(at);
         if self.unseen && stirring && !f.blind {
-            let ask = crate::fullmap::Ask { game: sh.game.load(Ordering::Relaxed), size: (client.2, client.3), near: view, arts: f.arts.clone(), zooming: self.track.zooming(at), fast: self.track.let_go_lately(at) || self.track.drag_begins(at) };
+            let ask = crate::fullmap::Ask { game: sh.game.load(Ordering::Relaxed), size: (client.2, client.3), near: view, was, arts: f.arts.clone(), zooming: self.track.zooming(at), fast: self.track.let_go_lately(at) || self.track.drag_begins(at) };
             self.glancer.get_or_insert_with(crate::fullmap::Glancer::start).ask(Some(ask));
         } else if let Some(g) = &self.glancer {
             g.ask(None);

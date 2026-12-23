@@ -109,7 +109,7 @@ pub struct Shared {
     pub dragging: AtomicBool,
     /// Where the pins have the map now (tracker.rs), and when: a look follows on from there when it is not where the
     /// last look had it (after a stroke the map is half a picture on).
-    pub near: Mutex<Option<(crate::fullmap::View, Instant)>>,
+    pub near: Mutex<crate::fullmap::Near>,
     /// The watch saw the map's picture change, before any look at it: it may be moving (glances begin).
     pub stir: AtomicBool,
 }
