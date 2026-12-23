@@ -25,6 +25,48 @@ pub fn pair(hold: u32, press: u32) -> bool {
     (hold == 0 || name(hold).is_some()) && name(press).is_some() && hold != press && hold | press != LB | XBOX
 }
 
+/// The make of the controller plugged in, as Windows lists its devices. One that Steam or another program passes on as an
+/// Xbox pad is there as itself too, and is what the player holds; an Xbox pad where there is none of the others.
+#[cfg(windows)]
+pub fn make() -> crate::icons::Make {
+    use crate::icons::Make;
+    use windows_sys::Win32::UI::Input::{GetRawInputDeviceInfoW, GetRawInputDeviceList, RAWINPUTDEVICELIST, RID_DEVICE_INFO, RIDI_DEVICEINFO, RIM_TYPEHID};
+    let one = std::mem::size_of::<RAWINPUTDEVICELIST>() as u32;
+    let mut n = 0u32;
+    let mut list: Vec<RAWINPUTDEVICELIST> = vec![];
+    unsafe {
+        GetRawInputDeviceList(std::ptr::null_mut(), &mut n, one);
+        list.resize_with(n as usize + 8, || std::mem::zeroed());
+        n = list.len() as u32;
+        let got = GetRawInputDeviceList(list.as_mut_ptr(), &mut n, one);
+        list.truncate(if got == u32::MAX { 0 } else { got as usize });
+    }
+    list.iter().filter(|d| d.dwType == RIM_TYPEHID).filter_map(|d| unsafe {
+        let mut info: RID_DEVICE_INFO = std::mem::zeroed();
+        let mut size = std::mem::size_of::<RID_DEVICE_INFO>() as u32;
+        info.cbSize = size;
+        let got = GetRawInputDeviceInfoW(d.hDevice, RIDI_DEVICEINFO, (&raw mut info).cast(), &mut size);
+        (got != u32::MAX && got > 0).then(|| { let h = info.Anonymous.hid; (h.dwVendorId, h.dwProductId, h.usUsagePage, h.usUsage) })
+    }).find_map(|(vendor, product, page, usage)| made_by(vendor, product, page, usage)).unwrap_or(Make::Xbox)
+}
+
+#[cfg(not(windows))]
+pub fn make() -> crate::icons::Make {
+    crate::icons::Make::Xbox
+}
+
+/// Sony's and Nintendo's own numbers, of joysticks (4) and game pads (5) only: they make other things as well.
+fn made_by(vendor: u32, product: u32, page: u16, usage: u16) -> Option<crate::icons::Make> {
+    use crate::icons::Make;
+    match (vendor, product) {
+        _ if page != 1 || !(4..=5).contains(&usage) => None,
+        (0x054C, 0x05C4 | 0x09CC | 0x0BA0) => Some(Make::Ps4),
+        (0x054C, _) => Some(Make::Ps5),
+        (0x057E, _) => Some(Make::Switch),
+        _ => None,
+    }
+}
+
 /// One look at the controllers: the buttons held on any of them, and whether one is in use (a button or a stick).
 #[derive(Clone, Copy, Default)]
 pub struct Held {
@@ -242,6 +284,16 @@ mod tests {
         assert!(pair(RB, XBOX) && pair(LB, Y) && pair(XBOX, RB));
         assert!(!pair(LB, XBOX) && !pair(XBOX, LB) && !pair(RB, RB) && !pair(RB, 0) && !pair(3, XBOX) && !pair(0, 0));
         assert!(pair(0, XBOX) && pair(0, LB), "nothing held");
+    }
+
+    #[test]
+    fn the_make_of_a_controller() {
+        use crate::icons::Make;
+        assert_eq!(made_by(0x054C, 0x0CE6, 1, 5), Some(Make::Ps5));
+        assert_eq!(made_by(0x054C, 0x09CC, 1, 5), Some(Make::Ps4));
+        assert_eq!(made_by(0x057E, 0x2009, 1, 5), Some(Make::Switch));
+        assert_eq!((made_by(0x045E, 0x028E, 1, 5), made_by(0x054C, 0x0CE6, 12, 1)), (None, None));
+        println!("here: {:?}", make());
     }
 
     #[test]

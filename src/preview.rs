@@ -86,7 +86,7 @@ fn jpeg(rgb: &[u8], w: usize, h: usize) -> Option<String> {
     Some(url("jpeg", &out))
 }
 
-fn url(kind: &str, bytes: &[u8]) -> String {
+pub fn url(kind: &str, bytes: &[u8]) -> String {
     format!("data:image/{kind};base64,{}", base64(bytes))
 }
 

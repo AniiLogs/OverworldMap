@@ -64,6 +64,8 @@ pub struct Settings {
     /// Not this one now, on a controller: two more; pad_skip 0: none.
     pub pad_skip_hold: u32,
     pub pad_skip: u32,
+    /// Which make's buttons the icons are (icons.rs MAKES), or `auto`: the controller's that is plugged in.
+    pub pad_icons: String,
     /// Under the map, what marks the thing the player is at.
     pub hint: bool,
     /// The map stays where it is: no dragging, zooming or resizing in the game, and the mouse goes through to the game.
@@ -89,7 +91,7 @@ impl Default for Settings {
         Settings {
             show: true, shape: "square".into(), size: 320.0, x: 3.0, y: 67.0, zoom: 0.5, opacity: 0.95, turn: false, cone: true, fps: 60,
             recordable: true, travel: true, lumin: true, eggs: true, explore: true, items: false, aniimo: false, alphas: true, pin_size: 16.0,
-            collecting: false, collect: vec![], way: true, walk: true, sync: true, key_done: 0xDD, key_skip: 0xDB, key_hold: 0, key_skip_hold: 0, pad_hold: crate::pads::RB, pad_press: crate::pads::XBOX, pad_skip_hold: crate::pads::RT, pad_skip: crate::pads::XBOX, hint: true, locked: false, menu: true, ticks: true, keep_travel: true, keep_lumin: true, keep_alphas: true, keep_eggs: true, keep_explore: true, keep_items: true,
+            collecting: false, collect: vec![], way: true, walk: true, sync: true, key_done: 0xDD, key_skip: 0xDB, key_hold: 0, key_skip_hold: 0, pad_hold: crate::pads::RB, pad_press: crate::pads::XBOX, pad_skip_hold: crate::pads::RT, pad_skip: crate::pads::XBOX, pad_icons: "auto".into(), hint: true, locked: false, menu: true, ticks: true, keep_travel: true, keep_lumin: true, keep_alphas: true, keep_eggs: true, keep_explore: true, keep_items: true,
             full_map: true,
         }
     }
@@ -117,6 +119,9 @@ impl Settings {
             if ![0, 16, 17, 18].contains(k) {
                 *k = 0;
             }
+        }
+        if !crate::icons::MAKES.iter().any(|m| m.1 == self.pad_icons) {
+            self.pad_icons = "auto".into();
         }
         if self.pad_hold | self.pad_press == crate::pads::LB | crate::pads::XBOX {
             // (Steam's own; the test copies before 0.5.10 had it)

@@ -150,9 +150,12 @@
       <span>Keyboard</span><select data-key="key_skip_hold" data-number data-with="key_skip" aria-label="Skip, keyboard: key to hold"><option value="0">Nothing</option><option value="16">Shift</option><option value="17">Ctrl</option><option value="18">Alt</option></select><span>+</span><button type="button" class="key" data-key="key_skip" aria-label="Skip, keyboard: key to press"></button>
       <span>Controller</span><select data-key="pad_skip_hold" data-number data-pad="pad_skip" aria-label="Skip, controller: button to hold"><option value="0">Nothing</option><option value="256">LB</option><option value="512">RB</option><option value="65536">LT</option><option value="131072">RT</option><option value="64">LS (press)</option><option value="128">RS (press)</option><option value="1024">Xbox</option><option value="32">View</option><option value="16">Menu</option><option value="4096">A</option><option value="8192">B</option><option value="16384">X</option><option value="32768">Y</option><option value="1">D-pad up</option><option value="2">D-pad down</option><option value="4">D-pad left</option><option value="8">D-pad right</option></select><span>+</span><select data-key="pad_skip" data-number data-pad="pad_skip_hold" aria-label="Skip, controller: button to press"><option value="0">Off</option><option value="256">LB</option><option value="512">RB</option><option value="65536">LT</option><option value="131072">RT</option><option value="64">LS (press)</option><option value="128">RS (press)</option><option value="1024">Xbox</option><option value="32">View</option><option value="16">Menu</option><option value="4096">A</option><option value="8192">B</option><option value="16384">X</option><option value="32768">Y</option><option value="1">D-pad up</option><option value="2">D-pad down</option><option value="4">D-pad left</option><option value="8">D-pad right</option></select>
     </div>
+    <h3>Button icons</h3>
+    <label class="row">Controller <select data-key="pad_icons"><option value="auto">Automatic</option><option value="xbox">Xbox</option><option value="ps5">PlayStation 5</option><option value="ps4">PlayStation 4</option><option value="switch">Nintendo Switch</option></select></label>
+    <p class="note" id="padfound"></p>
     <hr>
     <p class="note">To change a key, click it and press a new one. Press Esc to remove it.</p>
-    <p class="note">The game still gets controller buttons, so choose ones that don't do anything there. LB + Xbox can't be used: it opens Steam's menu.</p>
+    <p class="note">The game still gets controller buttons, so choose ones that don't do anything there. <span data-button="256">LB</span> + <span data-button="1024">Xbox</span> can't be used: it opens Steam's menu.</p>
   </div>
   <div class="card">
     <h2>Performance and recording</h2>
@@ -163,6 +166,7 @@
   <p class="foot"><button type="button" id="reset">Restore default settings</button> <span class="note" id="said"></span></p>
   </section>
   <script src="alogs.js"></script>
+  <script src="buttons.js"></script>
   <script src="settings.js"></script>
   <script src="preview.js"></script>
   <script>
@@ -229,10 +233,13 @@
       no_character: "Sync starts once aLogs detects which character you're playing.", not_linked: "This character isn't linked to your AniiLogs account yet, so nothing is being synced.",
       offline: "Can't reach the site. What you mark is saved here and will sync later.", dev: "Sync is unavailable in aLogs' developer mode.",
     };
-    // the shortcuts as they are set, on the keyboard and on a controller: "] on the keyboard or RB + Xbox on a controller"
+    // the shortcuts as they are set, on the keyboard and on a controller: "] on the keyboard or RB + Xbox on a controller",
+    // the controller's buttons as their icons (buttons.js); [] when there is none
     function shortcuts(s) {
-      const button = (v) => document.querySelector(`[data-key="pad_hold"] option[value="${Number(v)}"]`)?.textContent.replace(" (press)", "");
-      const say = (key, hold, press) => [key && `${key} on the keyboard`, press && `${hold ? `${button(hold)} + ` : ""}${button(press)} on a controller`].filter(Boolean).join(" or ");
+      const say = (key, hold, press) => {
+        const pad = press ? [...(hold ? [button(hold), " + "] : []), button(press), " on a controller"] : [];
+        return [...(key ? [`${key} on the keyboard`] : []), ...(key && pad.length ? [" or "] : []), ...pad];
+      };
       const keyed = (hold, key) => key && ({ 16: "Shift + ", 17: "Ctrl + ", 18: "Alt + " }[hold] || "") + key;
       return [say(keyed(s.key_hold, KEY(s.key_done ?? 221)), s.pad_hold ?? 512, s.pad_press ?? 1024), say(keyed(s.key_skip_hold, KEY(s.key_skip ?? 219)), s.pad_skip_hold ?? 131072, s.pad_skip ?? 1024)];
     }
@@ -271,8 +278,8 @@
       for (const b of document.querySelectorAll("[data-do]")) b.disabled = b.dataset.do === "undo" ? !r?.undo : !r?.target;
       $("over").disabled = !r?.away;
       const [mark, skip] = shortcuts(s.settings || {});
-      $("keys").textContent = r?.error || (skip ? `In the game, skip to the next one with ${skip}.` : "");
-      $("marking").textContent = "What you pick up in the game is marked by itself." + (mark ? ` To mark something yourself, stand next to it and use ${mark}.` : "") + " You can change the shortcuts under Settings › Shortcuts.";
+      $("keys").replaceChildren(...(r?.error ? [r.error] : skip.length ? ["In the game, skip to the next one with ", ...skip, "."] : []));
+      $("marking").replaceChildren("What you pick up in the game is marked by itself.", ...(mark.length ? [" To mark something yourself, stand next to it and use ", ...mark, "."] : []), " You can change the shortcuts under Settings › Shortcuts.");
       list();
     }
     // what updates of the game brought (news.rs)
@@ -300,6 +307,7 @@
       route(s);
       settings_of(s.settings);
       preview_of(s);
+      buttons_of(s);
       const now = s.status;
       const on = s.settings?.show !== false;
       $("show").checked = on;

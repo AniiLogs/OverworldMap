@@ -75,6 +75,8 @@ fn main() {
     let settings = Arc::new(Mutex::new(file.now.clone()));
     let shared = Arc::new(follow::Shared::default());
     let mut preview = preview::Preview::default();
+    // the make of the controller there is, and when the page asked for the icons, with the ones it has
+    let (mut make, mut make_at, mut icons_for): (icons::Make, Option<Instant>, Option<(Instant, String)>) = (icons::Make::Xbox, None, None);
     shared.behind.store(try_for.is_some(), Ordering::Relaxed);
     let drawn = Arc::new(Mutex::new(draw::Drawn::default()));
     let way = Arc::new(Mutex::new(route::Shown::default()));
@@ -129,6 +131,7 @@ fn main() {
                 // unlocked for a while only: the page says so again while it is open
                 Some("place") => placing = Some(Instant::now()),
                 Some("place-done") => placing = None,
+                Some("icons") => icons_for = Some((Instant::now(), c["have"].as_str().unwrap_or("").to_string())),
                 Some("preview") => preview.asked(c["have"].as_u64()),
                 _ => {}
             }
@@ -138,6 +141,12 @@ fn main() {
             route.reset_all();
             proof::line("the whole checklist was reset from the page");
         }
+        if make_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(3)) {
+            make_at = Some(Instant::now());
+            make = pads::make();
+        }
+        let shown_as = icons::Make::chosen(&file.now.pad_icons, make);
+        shown_as.show();
         placing = placing.filter(|t| t.elapsed() < Duration::from_secs(8));
         shared.placing.store(placing.is_some(), Ordering::Relaxed);
         shared.ticks.store(file.now.ticks, Ordering::Relaxed);
@@ -275,6 +284,10 @@ fn main() {
             if let Some(world) = &world {
                 collecting(&mut status, world, &way.lock().unwrap(), &route);
                 status["sync"] = if !file.now.sync { "off" } else if sync.state.is_empty() { "none" } else { sync.state.as_str() }.into();
+            }
+            status["pad"] = json!({"set": shown_as.word(), "found": make.word()});
+            if icons_for.as_ref().is_some_and(|(at, have)| at.elapsed() < Duration::from_secs(8) && have != shown_as.word()) {
+                status["pad"]["icons"] = icons::for_page();
             }
             preview.tell(&mut status, &file.now, &shared.last, &way.lock().unwrap());
             if try_for.is_some() {

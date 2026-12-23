@@ -14,6 +14,7 @@ first; group under **New**, **Improved** and **Fixed**. The build fails when plu
 
 ### Improved
 - **The *Collecting* tab is now *Collection*, and says what it's for:** add what you're looking for to your route, then follow it on the map to each one. It's optional, and the map works without it. The route and marking options moved there from Settings, and it names your controller shortcuts too.
+- **Controller buttons show as icons everywhere in the settings,** for the controller you use: Xbox, PlayStation 5, PlayStation 4 or Nintendo Switch. It's found automatically, or you can choose.
 - **Start over only brings back what respawns,** such as plants. Things you can only collect once stay collected.
 - **Reset your whole checklist** in the Collection tab. You type RESET to confirm.
 - **See the pin size while you choose it:** the settings show your pins beside the game's own minimap, both the size they are on your screen, and your pins change as you move the slider.
