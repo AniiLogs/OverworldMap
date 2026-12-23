@@ -16,7 +16,9 @@ use std::time::{Instant, SystemTime};
 
 /// The side of a kept picture: the size the site's pin icons are kept at.
 const SIDE: u32 = 64;
-const LIKELY: [&str; 2] = ["ar_xgui_icon_item_i_", "ar_xgui_image_itemvi_"];
+const LIKELY: [&str; 3] = ["ar_xgui_icon_item_i_", "ar_xgui_image_itemvi_", MARKS];
+/// The nine bundles with the map's own icons.
+const MARKS: &str = "mres_xgui_texture_expng_";
 const BUNDLES: &str = r"cvs\res\uab\win\DefaultPackage";
 
 /// Where the pictures are kept.
@@ -29,6 +31,11 @@ pub fn name_of(written: &str) -> Option<String> {
     let name = written.trim().trim_start_matches('$');
     let name = name.rsplit_once('.').map_or(name, |(a, _)| a).to_lowercase();
     (!name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')).then_some(name)
+}
+
+/// The icons the game's map has for its shops (live_spots' `shops`).
+fn shops(game: &Value) -> HashSet<String> {
+    game["scenes"].as_object().into_iter().flat_map(|s| s.values()).flat_map(|s| s["shops"].as_array().into_iter().flatten()).filter_map(|r| r[2].as_str().map(str::to_string)).collect()
 }
 
 /// The pictures the Journal's rows name (live_spots' `journal`, each row's tenth value).
@@ -48,6 +55,7 @@ pub fn kept(home: &Path, name: &str) -> Option<tiny_skia::Pixmap> {
 pub fn ensure(data: &Path, game: &Value) {
     static BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     let (home, want) = (home(data), wanted(game));
+    shop_icons(&home, &shops(game), game["build"].as_str().unwrap_or_default());
     let have: HashSet<String> = std::fs::read_dir(&home).into_iter().flatten().flatten().filter_map(|e| e.file_name().into_string().ok()).collect();
     let lacking: HashSet<String> = want.iter().filter(|n| !have.contains(&format!("{n}.png"))).cloned().collect();
     let build = game["build"].as_str().unwrap_or_default().to_string();
@@ -69,6 +77,23 @@ pub fn ensure(data: &Path, game: &Value) {
         // this build is done with: what it doesn't have is not looked for again
         let _ = std::fs::write(home.join("looked.txt"), build);
     });
+}
+
+/// The shops' icons, taken at once (they are in a few bundles), so that the pins have them from the start; looked for
+/// once a build of the game.
+fn shop_icons(home: &Path, want: &HashSet<String>, build: &str) {
+    let lacking: HashSet<String> = want.iter().filter(|n| !home.join(format!("{n}.png")).is_file()).cloned().collect();
+    if lacking.is_empty() || build.is_empty() || std::fs::read_to_string(home.join("looked-shops.txt")).is_ok_and(|b| b == build) || std::fs::create_dir_all(home).is_err() {
+        return;
+    }
+    let Some(game_data) = alogs_gamedata::gamedata::find_game_data(Some(&crate::follow::player_log())).and_then(|pm| crate::scenes::Bundles::game_data(&pm)) else { return };
+    let t = Instant::now();
+    let (shipped, _) = bundles(&game_data);
+    let named = |p: &&PathBuf| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(MARKS));
+    let mut got = HashMap::new();
+    look(shipped.iter().filter(named), &lacking, home, &mut got);
+    crate::proof::line(&format!("shop icons: {} of {} taken from the installed game in {:.1} s", got.len(), lacking.len(), t.elapsed().as_secs_f64()));
+    let _ = std::fs::write(home.join("looked-shops.txt"), build);
 }
 
 /// The game's bundles: those it shipped (by name) and those it downloaded since.
@@ -219,7 +244,7 @@ mod tests {
     }
 
     /// By hand: the names and sizes of the game's sprites that have one of `OW_NAMES` (a|b|c, small letters) in them,
-    /// looked for in every bundle by `OW_THREADS` threads (4).
+    /// looked for in every bundle by `OW_THREADS` threads (4); with `OW_OUT`, their pictures into it (never to commit).
     #[test]
     #[ignore]
     fn the_sprites_named() {
@@ -238,6 +263,11 @@ mod tests {
                             let name = env.peek_name(o).unwrap_or_default();
                             if words.iter().any(|w| name.to_lowercase().contains(w)) {
                                 println!("{name} in {}", f.file_name().unwrap().to_string_lossy());
+                                if let (Ok(out), Ok(img)) = (std::env::var("OW_OUT"), env.read(o).and_then(|s| env.sprite_from(o, &s)))
+                                    && let Some(p) = pin_picture(img.width, img.height, &img.data)
+                                {
+                                    p.save(Path::new(&out).join(format!("{}.png", name.to_lowercase()))).unwrap();
+                                }
                             }
                         }
                     }

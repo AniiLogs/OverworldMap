@@ -7,7 +7,8 @@ first; group under **New**, **Improved** and **Fixed**. The build fails when plu
 ## 0.5.10
 
 ### New
-- **Mark what you're at with a shortcut,** with or without a collecting route: ] on the keyboard, or hold RB and press the Xbox button on a controller. Change both under *Settings › Collecting*; the keyboard one can now have Shift, Ctrl or Alt held too.
+- **Mark what you're at with a shortcut,** with or without a collecting route: ] on the keyboard, or hold RB and press the Xbox button on a controller. The keyboard one can have Shift, Ctrl or Alt held too.
+- **Shortcuts have their own place in the settings:** set *Mark as collected or completed* and *Skip for now* for the keyboard, a controller or both. Skipping is now RT and the Xbox button on a controller. LB + Xbox can't be chosen, because it opens Steam's menu.
 - **The shortcut shows under the map when you're at something you can mark,** for the controller or the keyboard, whichever you used last, with the controller's buttons as icons. You can turn it off.
 - **See what a game update added,** even when it wasn't announced: after an update, a *New in the game* list on the Map tab shows new kinds of things, more of what was already there, and what was removed.
 
@@ -17,6 +18,8 @@ first; group under **New**, **Improved** and **Fixed**. The build fails when plu
 - **Your arrow and view cone turn evenly on the small map.**
 
 ### Fixed
+- **Shops and vendors in Astra can't be marked as completed any more:** they're always there. Any you had marked are back on the map.
+- **Astra's shops show the game's own map icons,** such as the vendors' money bag, instead of the same masks for all.
 - **The small map no longer loses you in Astra where the game's minimap zooms out:** it follows you there, and while the minimap zooms.
 - **Pins for things a game update added no longer disappear** when the map on aniilogs.app is updated before it has them.
 - **What you pick up is marked as collected by itself again,** with the game in English and on keyboard or controller: Coral Branch and other gatherables, chests, eggs, Lumin Ambers, dig spots and Journal finds. The route no longer sends you back to one you just took, and what grows back returns to the map when it's due.

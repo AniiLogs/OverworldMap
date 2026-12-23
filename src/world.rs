@@ -131,6 +131,11 @@ impl Pin {
         if self.layer == "teleports" || self.layer == "misc" { "completed" } else { "collected" }
     }
 
+    /// A shop or another service: always there, so never done.
+    pub fn stays(&self) -> bool {
+        self.layer == "misc" && self.check.is_none() && self.respawn.is_none()
+    }
+
     /// What the game's own map has a mark for: its map marks ("current-poi-<mark kind>"), its chests and its field
     /// bosses, by the site's ids for them. It may show its own icon there (fullmap.rs `shown_by_game`).
     pub fn marked(&self) -> bool {
@@ -358,6 +363,7 @@ pub fn load(data: &Path, region: &'static Region, said: &dyn Fn(String)) -> Resu
     // the Journey Journal's pages, where the game gives them (read from the game installed only)
     crate::pictures::ensure(data, &game_spots);
     journal_pins(&mut world, &game_spots, region.scene, &crate::pictures::home(data));
+    shop_pictures(&mut world, &game_spots, region.scene, &crate::pictures::home(data));
     pair_pages(&mut world);
     name_things(&mut world, &game_spots, region.scene);
     // its caves, interiors and floors: as the site lists them now, else as it did last time
@@ -538,7 +544,7 @@ fn build_of(list: &str) -> Option<&str> {
 fn make_pins(home: &Path, region: &Region, game: Option<&Value>, online: bool, said: &dyn Fn(String)) -> Result<(), String> {
     let url = std::fs::read_to_string(home.join("site-url.txt")).map_err(|e| e.to_string())?;
     let data_links: Value = std::fs::read(home.join("lumin-data.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-    let made = key(&format!("4 {url} {} {}", game.map_or("site".to_string(), |g| g["build"].to_string()), if data_links.is_null() { String::new() } else { data_links.to_string() }));
+    let made = key(&format!("5 {url} {} {}", game.map_or("site".to_string(), |g| g["build"].to_string()), if data_links.is_null() { String::new() } else { data_links.to_string() }));
     let kept: Option<Value> = std::fs::read(home.join("pins.json")).ok().and_then(|b| serde_json::from_slice(&b).ok());
     if let Some(k) = kept.filter(|k| k["made"] == made.as_str()) {
         // (the folder listed once: looking for each of Breezy Plains' 256 icons by itself took 50 to 90 ms beside the game)
@@ -677,6 +683,13 @@ impl Lumin {
     }
 }
 
+/// Whether it is a shop or another service. The game's map marks for them are of sort 16, "Personnel" (Astra's 15: shops,
+/// the claw machine, the vendors), but for the one shop in the Carnival Park. (Who is challenged once, a Pathfinder,
+/// has a mark of another sort.)
+fn service(item: &str, name: &str) -> bool {
+    item == "current-poi-16" || item == "current-poi-35" && name.ends_with("Shop")
+}
+
 /// A pin's id on the player's checklist, as the website names it (explorer/app.js, spawnCompletionId): one-time finds
 /// only, not what respawns and not where an Aniimo lives.
 pub(crate) fn check_id(s: &Value, respawn: Option<u32>, sanctums: &HashSet<String>) -> Option<String> {
@@ -701,7 +714,7 @@ pub(crate) fn check_id(s: &Value, respawn: Option<u32>, sanctums: &HashSet<Strin
             return Some(format!("amber:{kind}:{map}:{scene}:{key}:collected"));
         }
     }
-    if marker == "aniimo_spawn" || respawn.is_some() {
+    if marker == "aniimo_spawn" || respawn.is_some() || service(item, text("display_name")) {
         return None;
     }
     // its own id where the site gives one: a floor's copy of a surface pin names the surface pin's, a field boss's
@@ -890,6 +903,42 @@ mod tests {
             }
             println!("{}: {} Journal pins, {of_site} with the site's id, {unmatched_site} of the site's that no row here matched, {} places with more than one of a kind", r.name, journal.len(), places.values().filter(|n| **n > 1).count());
         }
+    }
+
+    /// A shop is always there: not on the checklist, and one marked before isn't done; who is challenged once is.
+    #[test]
+    fn a_shop_is_never_done() {
+        let spawn = |item: &str, name: &str, x: f64| serde_json::json!({ "item_id": item, "display_name": name, "marker_type": "misc", "layer_id": "misc", "map_id": "astra", "scene_id": "501",
+            "coordinate_key": format!("K{x}"), "icon": "a.png", "normalized": { "x": x, "y": 0.5 } });
+        let data = serde_json::json!({ "items": [], "spawns": [spawn("current-poi-16", "Super Claw", 0.1), spawn("current-poi-35", "Pawprint Shop", 0.2), spawn("current-poi-35", "Take a selfie!", 0.3), spawn("current-poi-10510", "Sarah", 0.4)] });
+        let (pins, _, kinds) = take_pins(&data, 100.0, 100.0, &HashSet::new());
+        assert_eq!(pins.iter().map(Pin::stays).collect::<Vec<_>>(), [true, true, false, false]);
+        let w = World::of(&REGIONS[2], pins, kinds);
+        let dir = std::env::temp_dir().join(format!("overworld-shop-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("done.json"), format!(r#"{{"astra":{{"{}":1798007347,"{}":1798007347}}}}"#, w.pins[0].key, w.pins[3].key)).unwrap();
+        let mut route = crate::route::Route::new(crate::route::Done::open(dir.join("done.json")));
+        assert!(!route.is_marked(&w, 0) && route.is_marked(&w, 3));
+        route.mark(&w, 1, true);
+        route.mark(&w, 2, true);
+        assert!(!route.is_marked(&w, 1) && route.is_marked(&w, 2));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// By hand (`OW_DATA`): Astra's shops and which of the game's icons each has.
+    #[test]
+    #[ignore]
+    fn astras_shops() {
+        let t = std::time::Instant::now();
+        let data = PathBuf::from(std::env::var("OW_DATA").unwrap());
+        let w = load(&data, &REGIONS[2], &|_| {}).unwrap();
+        println!("loaded in {:.1} s", t.elapsed().as_secs_f64());
+        let game = live_spots(&data).unwrap();
+        for r in game["scenes"]["501"]["shops"].as_array().unwrap() {
+            let (x, y) = w.region.to_art((r[0].as_f64().unwrap(), r[1].as_f64().unwrap()));
+            println!("{} -> pin {:?}", r[2], w.pins.iter().find(|p| p.stays() && (f64::from(p.x) - x).hypot(f64::from(p.y) - y) < w.region.metre).map(|p| (p.icon, p.x, p.y)));
+        }
+        println!("{} that stay", w.pins.iter().filter(|p| p.stays()).count());
     }
 
     #[test]
@@ -1175,6 +1224,24 @@ fn journal_pins(world: &mut World, all: &Value, scene: i64, pictures: &Path) {
     }
 }
 
+/// Each shop with the icon the game's own map has for it (a vendor's money bag, a shirt, a cup of coffee), out of the
+/// installed game (pictures.rs); one the game names none for keeps the site's.
+fn shop_pictures(world: &mut World, all: &Value, scene: i64, pictures: &Path) {
+    let mut icon_of: HashMap<String, Option<usize>> = HashMap::new();
+    for r in all["scenes"][scene.to_string()]["shops"].as_array().into_iter().flatten() {
+        let (Some(x), Some(z), Some(name)) = (r[0].as_f64(), r[1].as_f64(), r[2].as_str()) else { continue };
+        let (ax, ay) = world.region.to_art((x, z));
+        let Some(i) = world.pins.iter().position(|p| p.stays() && (f64::from(p.x) - ax).hypot(f64::from(p.y) - ay) < world.region.metre) else { continue };
+        let icon = *icon_of.entry(name.to_string()).or_insert_with(|| {
+            world.icons.push(Some(crate::pictures::kept(pictures, name)?));
+            Some(world.icons.len() - 1)
+        });
+        if let Some(icon) = icon {
+            world.pins[i].icon = icon;
+        }
+    }
+}
+
 /// A loaded world in a few words, for the log.
 pub fn summed(w: &World) -> String {
     let bare = w.pins.iter().filter(|p| w.icons.get(p.icon).is_none_or(Option::is_none)).count();
@@ -1358,7 +1425,7 @@ pub fn live_spots(data: &Path) -> Option<Value> {
             }
         }
         let things = crate::live::read_scene(&mut pm_data, text.as_ref(), scene);
-        scenes.insert(scene.to_string(), serde_json::json!({ "collect": collect, "dig": digs, "things": things }));
+        scenes.insert(scene.to_string(), serde_json::json!({ "collect": collect, "dig": digs, "things": things, "shops": crate::live::shops(&mut pm_data, scene) }));
     }
     // a world read empty where the bundled copy has something (a table this reader can't make sense of any more): the
     // bundled copy's, which is better than none
@@ -1398,7 +1465,7 @@ pub fn live_spots(data: &Path) -> Option<Value> {
 }
 
 /// What the kept copy of the game's data holds: a new one is read when this changes.
-const GAME_FORMAT: u32 = 6;
+const GAME_FORMAT: u32 = 7;
 
 #[cfg(test)]
 mod live_by_hand {

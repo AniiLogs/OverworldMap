@@ -2332,14 +2332,15 @@ mod tests {
         }
     }
 
-    /// By hand: the map as a new install shows it on a 1440p screen around places of Breezy Plains' art, and closer
-    /// (`OW_DATA`; `OW_AT`: "x,y;x,y"; `OW_OUT`: a folder).
+    /// By hand: the map as a new install shows it on a 1440p screen around places of a world's art, and closer
+    /// (`OW_DATA`; `OW_REGION`: 0, Breezy Plains, to 2, Astra; `OW_AT`: "x,y;x,y"; `OW_OUT`: a folder).
     #[test]
     #[ignore]
     fn around() {
         let data = std::path::PathBuf::from(std::env::var("OW_DATA").unwrap());
         let out = std::path::PathBuf::from(std::env::var("OW_OUT").unwrap());
-        let world = crate::world::load(&data, &crate::world::REGIONS[0], &|_| {}).unwrap();
+        let region = std::env::var("OW_REGION").ok().and_then(|n| n.parse().ok()).unwrap_or(0usize);
+        let world = crate::world::load(&data, &crate::world::REGIONS[region], &|_| {}).unwrap();
         println!("pages at another pin's place: {:?}", world.beside.iter().map(|(p, there)| (world.pins[*p].key.clone(), there.iter().map(|j| world.kinds[world.pins[*j].kind].name.clone()).collect::<Vec<_>>())).collect::<Vec<_>>());
         for (n, at) in std::env::var("OW_AT").unwrap().split(';').enumerate() {
             let (x, y) = at.split_once(',').unwrap();

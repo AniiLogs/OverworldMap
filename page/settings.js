@@ -2,7 +2,7 @@
 "use strict";
 (() => {
 // the same as Settings::default() in src/settings.rs (a test there compares them)
-const DEFAULTS = { "show": true, "shape": "square", "size": 320, "x": 3, "y": 67, "zoom": 0.5, "opacity": 0.95, "turn": false, "cone": true, "fps": 60, "recordable": true, "travel": true, "lumin": true, "eggs": true, "explore": true, "items": false, "aniimo": false, "alphas": true, "pin_size": 16, "collecting": false, "collect": [], "way": true, "walk": true, "sync": true, "key_done": 221, "key_skip": 219, "key_hold": 0, "pad_hold": 512, "pad_press": 1024, "hint": true, "locked": false, "menu": true, "ticks": true, "keep_travel": true, "keep_lumin": true, "keep_alphas": true, "keep_eggs": true, "keep_explore": true, "keep_items": true, "full_map": true };
+const DEFAULTS = { "show": true, "shape": "square", "size": 320, "x": 3, "y": 67, "zoom": 0.5, "opacity": 0.95, "turn": false, "cone": true, "fps": 60, "recordable": true, "travel": true, "lumin": true, "eggs": true, "explore": true, "items": false, "aniimo": false, "alphas": true, "pin_size": 16, "collecting": false, "collect": [], "way": true, "walk": true, "sync": true, "key_done": 221, "key_skip": 219, "key_hold": 0, "pad_hold": 512, "pad_press": 1024, "pad_skip_hold": 131072, "pad_skip": 1024, "hint": true, "locked": false, "menu": true, "ticks": true, "keep_travel": true, "keep_lumin": true, "keep_alphas": true, "keep_eggs": true, "keep_explore": true, "keep_items": true, "full_map": true };
 const fields = [...document.querySelectorAll("[data-key]:not(.key)")];
 const keys = [...document.querySelectorAll(".key")];
 let picking = null, touched = 0;
@@ -34,6 +34,20 @@ function fill(settings) {
     shown(f);
   }
   for (const k of keys) if (picking !== k) keyShown(k, all[k.dataset.key]);
+  pairs();
+}
+// the controller's pairs that can't be chosen: a button with itself, LB + Xbox (Steam's menu), the other shortcut's pair
+// (Settings::checked in src/settings.rs keeps to the same)
+function pairs() {
+  const of = (key) => fields.find((f) => f.dataset.key === key);
+  for (const f of fields.filter((f) => f.dataset.pad)) {
+    const partner = Number(of(f.dataset.pad).value), skip = f.dataset.key.startsWith("pad_skip");
+    const [a, b] = (skip ? ["pad_hold", "pad_press"] : ["pad_skip_hold", "pad_skip"]).map((k) => Number(of(k).value));
+    for (const o of f.options) {
+      const v = Number(o.value), both = v | partner;
+      o.disabled = v !== 0 && partner !== 0 && (v === partner || both === (256 | 1024) || (a !== 0 && b !== 0 && both === (a | b)));
+    }
+  }
 }
 const NAMES = { 0: "None", 8: "Backspace", 9: "Tab", 13: "Enter", 19: "Pause", 20: "Caps Lock", 32: "Space", 33: "Page Up", 34: "Page Down", 35: "End", 36: "Home", 37: "Left", 38: "Up", 39: "Right", 40: "Down", 45: "Insert", 46: "Delete", 106: "Num *", 107: "Num +", 109: "Num -", 110: "Num .", 111: "Num /", 144: "Num Lock", 145: "Scroll Lock", 186: ";", 187: "=", 188: ",", 189: "-", 190: ".", 191: "/", 192: "`", 219: "[", 220: "\\", 221: "]", 222: "'", 226: "<" };
 function keyShown(k, code) {
@@ -53,7 +67,7 @@ function soon(key, v) {
   waiting[key] = v;
   if (!timer) timer = setTimeout(() => { const all = waiting; waiting = {}; timer = 0; save(all); }, 150);
 }
-for (const f of fields) f.addEventListener("input", () => { shown(f); soon(f.dataset.key, value(f)); });
+for (const f of fields) f.addEventListener("input", () => { shown(f); pairs(); soon(f.dataset.key, value(f)); });
 document.getElementById("reset").addEventListener("click", () => { const { collect, collecting, ...look } = DEFAULTS; fill({}); save(look); });      // what is being collected stays
 fill({});
 // with each look of the page, unless something was changed here a moment ago

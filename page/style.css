@@ -37,6 +37,8 @@ h3 + .note { margin: 2px 0 6px; }
 .row { display: grid; grid-template-columns: 130px minmax(120px, 320px) 52px; align-items: center; gap: 12px; margin: 10px 0; }
 .row output { color: var(--muted); text-align: right; }
 .row + .note { margin-top: 0; }
+.row.two { grid-template-columns: 130px 1fr; }
+.row.two > span:last-child { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); }
 .foot { margin: 0; }
 @media (max-width: 420px) { .row { grid-template-columns: 1fr 52px; } .row input, .row select { grid-column: 1; } }

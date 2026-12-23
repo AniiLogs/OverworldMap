@@ -4,18 +4,25 @@
 use std::time::{Duration, Instant};
 
 /// XInput's bits; the triggers, pulled past half way, as aLogs numbers them (its gamepad.rs).
+pub const LB: u32 = 0x100;
 pub const RB: u32 = 0x200;
 pub const XBOX: u32 = 0x400;
 pub const Y: u32 = 0x8000;
 const LT: u32 = 0x1_0000;
-const RT: u32 = 0x2_0000;
+pub const RT: u32 = 0x2_0000;
 
 /// The buttons by the names the game shows them under.
-pub const NAMES: [(u32, &str); 17] = [(0x100, "LB"), (RB, "RB"), (LT, "LT"), (RT, "RT"), (0x40, "LS"), (0x80, "RS"), (XBOX, "Xbox"), (0x20, "View"), (0x10, "Menu"),
+pub const NAMES: [(u32, &str); 17] = [(LB, "LB"), (RB, "RB"), (LT, "LT"), (RT, "RT"), (0x40, "LS"), (0x80, "RS"), (XBOX, "Xbox"), (0x20, "View"), (0x10, "Menu"),
     (0x1000, "A"), (0x2000, "B"), (0x4000, "X"), (Y, "Y"), (0x1, "D-pad up"), (0x2, "D-pad down"), (0x4, "D-pad left"), (0x8, "D-pad right")];
 
 pub fn name(button: u32) -> Option<&'static str> {
     NAMES.iter().find(|n| n.0 == button).map(|n| n.1)
+}
+
+/// Whether these two can be a shortcut, one held and one pressed: two different buttons, and not LB and Xbox, which opens
+/// Steam's menu (seen 23 Dec 2026; Steam leaves RB and Xbox alone).
+pub fn pair(hold: u32, press: u32) -> bool {
+    name(hold).is_some() && name(press).is_some() && hold != press && hold | press != LB | XBOX
 }
 
 /// One look at the controllers: the buttons held on any of them, and whether one is in use (a button or a stick).
@@ -106,19 +113,45 @@ impl Combo {
     }
 }
 
-/// Which the player uses now, a controller or the keyboard and mouse: whichever was used last.
+/// Which the player uses now, a controller or the keyboard and mouse: whichever was used last. As aLogs tells it for the
+/// label of its button (overlay_button.rs InputWatch): Windows' time of the last input can't say, it moves for a
+/// controller too, and a stick may move the pointer and a button click, so the mouse counts only once the controller has
+/// been left alone for `PAD_MOUSE`.
 #[derive(Default)]
 pub struct Using {
     pub pad: bool,
-    /// When Windows last had a key or the mouse (its own clock; controllers don't count there).
-    keys: Option<u32>,
+    keys: Option<Keys>,
+    pad_at: Option<Instant>,
+}
+
+const PAD_MOUSE: Duration = Duration::from_millis(500);
+
+/// The keys and mouse buttons held (a bit for each of Windows' key codes) and where the pointer is.
+#[derive(Clone, Copy, Default, PartialEq)]
+pub struct Keys {
+    pub held: [u64; 4],
+    pub pointer: (i32, i32),
+}
+
+impl Keys {
+    /// Used since `before`: a key newly down, or (`mouse`) a mouse button or the pointer moved more than 2 px.
+    fn since(&self, before: &Keys, mouse: bool) -> bool {
+        // the mouse's buttons: codes 1, 2, 4, 5 and 6
+        let not = if mouse { 0 } else { 0b111_0110 };
+        (0..4).any(|i| self.held[i] & !before.held[i] & !(if i == 0 { not } else { 0 }) != 0)
+            || mouse && ((self.pointer.0 - before.pointer.0).abs() > 2 || (self.pointer.1 - before.pointer.1).abs() > 2)
+    }
 }
 
 impl Using {
-    pub fn step(&mut self, pad: bool, keys: u32) -> bool {
+    pub fn step(&mut self, pad: bool, keys: Keys, now: Instant) -> bool {
+        if pad {
+            self.pad_at = Some(now);
+        }
+        let mouse = self.pad_at.is_none_or(|t| now.saturating_duration_since(t) > PAD_MOUSE);
         if pad {
             self.pad = true;
-        } else if self.keys.is_some_and(|k| k != keys) {
+        } else if self.keys.is_some_and(|before| keys.since(&before, mouse)) {
             self.pad = false;
         }
         self.keys = Some(keys);
@@ -126,17 +159,26 @@ impl Using {
     }
 }
 
-/// When a key or the mouse was last used, by Windows' clock.
-pub fn last_key() -> u32 {
+/// The keys held and the pointer now. (Not the codes some drivers give a controller's buttons, 0xC3 to 0xDA.)
+pub fn keys_now() -> Keys {
     #[cfg(windows)]
     unsafe {
-        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
-        let mut i = LASTINPUTINFO { cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
-        GetLastInputInfo(&raw mut i);
-        return i.dwTime;
+        use windows_sys::Win32::Foundation::POINT;
+        use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
+        let mut k = Keys::default();
+        for code in (1..=0xFEi32).filter(|c| !(0xC3..=0xDA).contains(c)) {
+            if alogs_sanctum::input::key_held(code) {
+                k.held[code as usize / 64] |= 1 << (code % 64);
+            }
+        }
+        let mut p = POINT { x: 0, y: 0 };
+        if GetCursorPos(&raw mut p) != 0 {
+            k.pointer = (p.x, p.y);
+        }
+        return k;
     }
     #[cfg(not(windows))]
-    0
+    Keys::default()
 }
 
 /// A key of the keyboard by its name (Windows' key code), as the settings page names it (page/settings.js).
@@ -168,9 +210,23 @@ mod tests {
 
     #[test]
     fn what_was_used_last_is_what_is_shown() {
+        let t = Instant::now();
+        let at = |ms: u64| t + Duration::from_millis(ms);
+        let keys = |code: usize, x: i32| { let mut k = Keys { pointer: (x, 0), ..Keys::default() }; if code > 0 { k.held[code / 64] |= 1 << (code % 64); } k };
         let mut u = Using::default();
-        assert!(!u.step(false, 5) && u.step(true, 5) && u.step(false, 5), "the pad put down: still the pad");
-        assert!(!u.step(false, 9), "a key");
-        assert!(!u.step(false, 9) && u.step(true, 12));
+        assert!(!u.step(false, keys(0, 0), at(0)) && u.step(true, keys(0, 0), at(10)) && u.step(false, keys(0, 0), at(900)), "the pad put down: still the pad");
+        assert!(!u.step(false, keys(0, 9), at(950)), "the mouse");
+        // the controller's stick moves the pointer, its button clicks: still the controller, and after it is let go
+        assert!(u.step(true, keys(0, 50), at(1000)) && u.step(false, keys(1, 90), at(1100)) && u.step(false, keys(0, 130), at(1400)));
+        assert!(u.step(false, keys(0, 130), at(1600)) && u.step(false, keys(0, 131), at(2000)), "a pointer at rest");
+        assert!(!u.step(false, keys(0x57, 131), at(2100)), "W");
+        assert!(u.step(true, keys(0x57, 131), at(2200)) && u.step(false, keys(0x57, 131), at(2210)), "a key held on isn't new");
+        assert!(!u.step(false, keys(0x44, 131), at(2220)), "a key counts at once");
+    }
+
+    #[test]
+    fn steams_own_pair_is_no_shortcut() {
+        assert!(pair(RB, XBOX) && pair(LB, Y) && pair(XBOX, RB));
+        assert!(!pair(LB, XBOX) && !pair(XBOX, LB) && !pair(RB, RB) && !pair(RB, 0) && !pair(3, XBOX));
     }
 }

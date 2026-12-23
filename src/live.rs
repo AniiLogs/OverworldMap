@@ -78,6 +78,18 @@ pub fn read_scene(pm: &mut alogs_gamedata::pmdata::PmData, text: Option<&alogs_g
     out
 }
 
+/// The icon the game's map has for each of its shops (marks of sort 16 and 35, world.rs `service`): `[x, z, picture]` (the
+/// picture's name as pictures.rs keeps it).
+pub fn shops(pm: &mut alogs_gamedata::pmdata::PmData, scene: i64) -> Vec<Value> {
+    use alogs_pyval::Value as V;
+    let num = |v: &V, i: i64| v.as_dict().and_then(|d| d.get(&V::Int(i))).and_then(V::as_f64);
+    let Ok(marks) = pm.table(&format!("Scene.{scene}.scene_mark_point_data")) else { return vec![] };
+    marks.as_dict().into_iter().flat_map(|d| d.iter()).filter(|(_, m)| [16, 35].contains(&m.get("markConfigId").as_i64().unwrap_or(0))).filter_map(|(_, m)| {
+        let p = m.get("markPosition");
+        Some(json!([num(p, 1)?, num(p, 3)?, crate::pictures::name_of(m.get("POIIcon").as_str()?)?]))
+    }).collect()
+}
+
 /// The game's text without its style tags.
 fn plain(s: &str) -> String {
     let mut out = String::new();

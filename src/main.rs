@@ -307,7 +307,7 @@ fn collecting(status: &mut Value, world: &world::World, way: &route::Shown, rout
         count[p.kind].1 += u32::from(!way.hidden.contains(&i));
     }
     status["world"] = world.region.name.into();
-    status["kinds"] = world.kinds.iter().zip(&count).map(|(k, (all, left))| json!([k.id, k.name, k.layer, all, left])).collect();
+    status["kinds"] = world.kinds.iter().zip(&count).enumerate().filter(|(n, _)| !world.pins.iter().filter(|p| p.kind == *n).all(world::Pin::stays)).map(|(_, (k, (all, left)))| json!([k.id, k.name, k.layer, all, left])).collect();
     status["route"] = json!({ "target": if way.stops.is_empty() { None } else { Some(&way.name) }, "left": way.left, "all": way.all,
         "undo": route.can_undo(), "error": route.error });
 }
@@ -330,29 +330,29 @@ struct Pressed {
 /// in another program). They are only looked at: the game gets them as ever.
 fn keys(sh: &follow::Shared, settings: &Mutex<settings::Settings>, pressed: &Pressed) {
     use alogs_sanctum::input::key_held;
-    let (mut done, mut skip, mut on_pad) = (pads::Combo::default(), pads::Combo::default(), pads::Combo::default());
+    let (mut done, mut skip, mut on_pad, mut skip_pad) = (pads::Combo::default(), pads::Combo::default(), pads::Combo::default(), pads::Combo::default());
     let (mut pads, mut using) = (pads::Pads::default(), pads::Using::default());
     while !sh.quit.load(Ordering::Relaxed) {
         let on = { let s = sh.seen.lock().unwrap(); s.client.is_some() && s.place.is_some() };
         if !on {
             // a key already down when this starts isn't a press
-            for c in [&mut done, &mut skip, &mut on_pad] {
+            for c in [&mut done, &mut skip, &mut on_pad, &mut skip_pad] {
                 c.forget();
             }
             std::thread::sleep(Duration::from_millis(150));
             continue;
         }
-        let (key, hold, skips, pad_hold, pad_press) = { let s = settings.lock().unwrap(); (s.key_done, s.key_hold, s.key_skip, s.pad_hold, s.pad_press) };
+        let (key, hold, skips, mark, not_now) = { let s = settings.lock().unwrap(); (s.key_done, s.key_hold, s.key_skip, (s.pad_hold, s.pad_press), (s.pad_skip_hold, s.pad_skip)) };
         let down = |key: i32| key != 0 && key_held(key);
         let pad = pads.look(Instant::now());
         let held = |button: u32| pad.buttons & button != 0;
-        if done.step(hold == 0 || down(hold), down(key)) | on_pad.step(held(pad_hold), held(pad_press)) {
+        if done.step(hold == 0 || down(hold), down(key)) | on_pad.step(held(mark.0), held(mark.1)) {
             pressed.done.fetch_add(1, Ordering::Relaxed);
         }
-        if skip.step(true, down(skips)) {
+        if skip.step(true, down(skips)) | skip_pad.step(held(not_now.0), held(not_now.1)) {
             pressed.skip.fetch_add(1, Ordering::Relaxed);
         }
-        pressed.pad.store(using.step(pad.used, pads::last_key()), Ordering::Relaxed);
+        pressed.pad.store(using.step(pad.used, pads::keys_now(), Instant::now()), Ordering::Relaxed);
         std::thread::sleep(Duration::from_millis(12));
     }
 }

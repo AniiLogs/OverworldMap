@@ -55,6 +55,10 @@ impl Done {
 
     /// Whether this pin is collected and not back yet.
     pub fn is(&self, world: &str, pin: &Pin, now: u64) -> bool {
+        // (one marked before 0.5.10 isn't any more)
+        if pin.stays() {
+            return false;
+        }
         if let Some(marked) = pin.check.as_deref().and_then(|id| self.site.marked(id)) {
             return marked;
         }
@@ -202,7 +206,7 @@ impl Route {
     /// A pin marked collected (or done), or not any more, by the player's own word (the map's right-click menu, a
     /// checkmark the game shows): kept, on the checklist too, and undone by Undo like the rest.
     pub fn mark(&mut self, world: &World, t: usize, on: bool) {
-        if t >= world.pins.len() {
+        if world.pins.get(t).is_none_or(Pin::stays) {
             return;
         }
         let here = world.region.id;

@@ -60,6 +60,9 @@ pub struct Settings {
     /// The same on a controller (pads.rs' bits): a button to hold and one to press; pad_press 0: none.
     pub pad_hold: u32,
     pub pad_press: u32,
+    /// Not this one now, on a controller: two more; pad_skip 0: none.
+    pub pad_skip_hold: u32,
+    pub pad_skip: u32,
     /// Under the map, what marks the thing the player is at.
     pub hint: bool,
     /// The map stays where it is: no dragging, zooming or resizing in the game, and the mouse goes through to the game.
@@ -85,7 +88,7 @@ impl Default for Settings {
         Settings {
             show: true, shape: "square".into(), size: 320.0, x: 3.0, y: 67.0, zoom: 0.5, opacity: 0.95, turn: false, cone: true, fps: 60,
             recordable: true, travel: true, lumin: true, eggs: true, explore: true, items: false, aniimo: false, alphas: true, pin_size: 16.0,
-            collecting: false, collect: vec![], way: true, walk: true, sync: true, key_done: 0xDD, key_skip: 0xDB, key_hold: 0, pad_hold: crate::pads::RB, pad_press: crate::pads::XBOX, hint: true, locked: false, menu: true, ticks: true, keep_travel: true, keep_lumin: true, keep_alphas: true, keep_eggs: true, keep_explore: true, keep_items: true,
+            collecting: false, collect: vec![], way: true, walk: true, sync: true, key_done: 0xDD, key_skip: 0xDB, key_hold: 0, pad_hold: crate::pads::RB, pad_press: crate::pads::XBOX, pad_skip_hold: crate::pads::RT, pad_skip: crate::pads::XBOX, hint: true, locked: false, menu: true, ticks: true, keep_travel: true, keep_lumin: true, keep_alphas: true, keep_eggs: true, keep_explore: true, keep_items: true,
             full_map: true,
         }
     }
@@ -113,8 +116,15 @@ impl Settings {
             self.key_hold = 0;
         }
         // on a controller always two: every button alone is the game's
-        if crate::pads::name(self.pad_hold).is_none() || crate::pads::name(self.pad_press).is_none() || self.pad_hold == self.pad_press {
+        if self.pad_hold | self.pad_press == crate::pads::LB | crate::pads::XBOX {
+            // (Steam's own; the test copies before 0.5.10 had it)
+            (self.pad_hold, self.pad_press) = (crate::pads::RB, crate::pads::XBOX);
+        }
+        if !crate::pads::pair(self.pad_hold, self.pad_press) {
             self.pad_press = 0;
+        }
+        if !crate::pads::pair(self.pad_skip_hold, self.pad_skip) || self.pad_skip_hold | self.pad_skip == self.pad_hold | self.pad_press {
+            self.pad_skip = 0;
         }
         if self.key_skip == self.key_done {
             self.key_skip = 0;
@@ -300,6 +310,14 @@ mod tests {
         assert_eq!((s.key_done, s.key_skip, s.kinds().len()), (0, 219, 0));
         let s = parse(r#"{"key_hold": 5, "pad_hold": 256, "pad_press": 256}"#).unwrap();
         assert_eq!((s.key_hold, s.pad_press), (0, 0));
+        // LB and Xbox is Steam's, either way round; the two shortcuts are never the same pair
+        let s = parse(r#"{"pad_hold": 1024, "pad_press": 256, "pad_skip_hold": 256, "pad_skip": 1024}"#).unwrap();
+        assert_eq!((s.pad_hold, s.pad_press, s.pad_skip), (512, 1024, 0));
+        assert!(crate::pads::pair(Settings::default().pad_skip_hold, Settings::default().pad_skip), "RT and Xbox");
+        let s = parse(r#"{"pad_skip_hold": 1024, "pad_skip": 512}"#).unwrap();
+        assert_eq!((s.pad_press, s.pad_skip), (1024, 0));
+        let s = parse(r#"{"pad_skip_hold": 512, "pad_skip": 32}"#).unwrap();
+        assert_eq!((s.pad_skip_hold, s.pad_skip), (512, 32));
     }
 
     /// The hint names what the player uses now, and the other where that has no shortcut.
