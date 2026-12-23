@@ -13,7 +13,8 @@ use std::time::Duration;
 
 const SITE: &str = "https://aniilogs-api.pages.dev/api/content/releases/3535596/";
 /// The game's minimap draws a world map at scene_data's miniMapImageScale x 0.4 screen pixels (1080p) a map pixel: 3 in
-/// both parts of Idyll; in Astra the second one, 2, as its close-up area (map_custom_area_config_data) is all of it.
+/// both parts of Idyll; in Astra the second one, 2, as its close-up area (map_custom_area_config_data) is all of it, and
+/// in some of its spots the first one, 0.8 (seen 22 Dec 2026 around -96, 257: it glides from one to the other).
 /// `art`: the size a world's art is kept at, so that every minimap draws a pixel of it at place.rs DRAWN (1.2).
 pub struct Region {
     pub scene: i64,
@@ -29,6 +30,8 @@ pub struct Region {
     /// The one close-up area: how the minimap draws the art in it (place.rs DRAWN elsewhere) and where it is, left, top,
     /// right and bottom on the art. The game changes over there within 0.3 s.
     pub close: Option<(f64, [f64; 4])>,
+    /// How else the minimap may draw the art anywhere: much smaller, more of the world at once.
+    pub far: Option<f64>,
 }
 
 /// Breezy Plains and Whisperwake Isles are on one map in the game: the second one's places are written moved by this much
@@ -83,18 +86,18 @@ impl Region {
 
 pub const REGIONS: [Region; 3] = [
     Region { scene: 3000, id: "country-of-time", name: "Breezy Plains", art: 1.0, metre: 1.5, ground: "Level_BW_CountryOfTime", lies: (2976.0, 1.5, 3072.0, 1.5),
-        close: Some((1.6, [549.0, 1962.0, 604.0, 2022.0])) },
-    Region { scene: 3003, id: "whisperwake-isles", name: "Whisperwake Isles", art: 1.0, metre: 1.5, ground: "Level_BW_CountryOfTime_Water", lies: (2560.0, 1.5, 2560.0, 1.5), close: None },
+        close: Some((1.6, [549.0, 1962.0, 604.0, 2022.0])), far: None },
+    Region { scene: 3003, id: "whisperwake-isles", name: "Whisperwake Isles", art: 1.0, metre: 1.5, ground: "Level_BW_CountryOfTime_Water", lies: (2560.0, 1.5, 2560.0, 1.5), close: None, far: None },
     Region { scene: 501, id: "astra", name: "Astra", art: 2.0 / 3.0, metre: 4.985 * 2.0 / 3.0, ground: "Level_BW_Ark",
-        lies: ((3840.0 - 49.349 * 4.98514) * 2.0 / 3.0, 4.98514 * 2.0 / 3.0, (665.0 + 1075.455 * 4.89812) * 2.0 / 3.0, 4.89812 * 2.0 / 3.0), close: None },
+        lies: ((3840.0 - 49.349 * 4.98514) * 2.0 / 3.0, 4.98514 * 2.0 / 3.0, (665.0 + 1075.455 * 4.89812) * 2.0 / 3.0, 4.89812 * 2.0 / 3.0), close: None, far: Some(0.48) },
 ];
 
 impl Region {
-    /// The ways the minimap may be drawn for a player at `at`: the usual one, and the close-up one in its area and a
-    /// little around it.
+    /// The ways the minimap may be drawn for a player at `at`: the usual one, the one from further away where
+    /// the world has it, and the close-up one in its area and a little around it.
     pub fn zooms(&self, at: (f64, f64)) -> impl Iterator<Item = f64> + use<> {
         let close = self.close.filter(|(_, [x0, y0, x1, y1])| (x0 - 30.0..x1 + 30.0).contains(&at.0) && (y0 - 30.0..y1 + 30.0).contains(&at.1));
-        [Some(crate::place::DRAWN), close.map(|c| c.0)].into_iter().flatten()
+        [Some(crate::place::DRAWN), close.map(|c| c.0), self.far].into_iter().flatten()
     }
 }
 
@@ -168,6 +171,9 @@ pub struct World {
     /// The art in colour, shared by the follower and the drawing: the one copy in memory.
     pub art: Arc<Mat>,
     pub small: crate::place::Small,
+    /// Where the minimap also shows it from further away (Region::far): the art at half its size, as the game shrinks it
+    /// there, and its small copy.
+    pub half: Option<(Mat, crate::place::Small)>,
     pub pins: Vec<Pin>,
     pub icons: Vec<Option<tiny_skia::Pixmap>>,
     pub kinds: Vec<Kind>,
@@ -209,11 +215,33 @@ impl World {
     }
 }
 
+/// World::half, for a world that needs it.
+pub fn half(region: &Region, art: &Mat) -> Option<(Mat, crate::place::Small)> {
+    region.far?;
+    let half = halved(art);
+    let small = crate::place::Small::new(&half);
+    Some((half, small))
+}
+
+/// A picture at half its size, each pixel the mean of four.
+fn halved(a: &Mat) -> Mat {
+    let (w, h) = (a.w / 2, a.h / 2);
+    let mut out = Mat::new(w, h, 3);
+    for (y, line) in out.data.chunks_exact_mut(w * 3).enumerate() {
+        let (above, below) = (&a.data[y * 2 * a.w * 3..], &a.data[(y * 2 + 1) * a.w * 3..]);
+        for (i, v) in line.iter_mut().enumerate() {
+            let o = i / 3 * 6 + i % 3;
+            *v = ((u16::from(above[o]) + u16::from(above[o + 3]) + u16::from(below[o]) + u16::from(below[o + 3]) + 2) / 4) as u8;
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 impl World {
     pub fn of(region: &'static Region, pins: Vec<Pin>, kinds: Vec<Kind>) -> World {
         let art = Arc::new(Mat::filled(64, 64, 3, 90));
-        let mut world = World { region, small: crate::place::Small::new(&art), art, pins, icons: vec![], kinds, links: HashMap::new(), floors: vec![], outline: vec![], within: None, beside: vec![], said: HashMap::new() };
+        let mut world = World { region, small: crate::place::Small::new(&art), half: half(region, &art), art, pins, icons: vec![], kinds, links: HashMap::new(), floors: vec![], outline: vec![], within: None, beside: vec![], said: HashMap::new() };
         pair_pages(&mut world);
         world
     }
@@ -426,7 +454,7 @@ fn floor_region(parent: &'static Region, n: usize, f: &Value) -> Option<&'static
         return Some(r);
     }
     let r: &'static Region = Box::leak(Box::new(Region { scene, id: Box::leak(id.to_string().into_boxed_str()), name: Box::leak(label.to_string().into_boxed_str()),
-        art: parent.art, metre: kx, ground: parent.ground, lies: (x0, kx, y0, ky), close: None }));
+        art: parent.art, metre: kx, ground: parent.ground, lies: (x0, kx, y0, ky), close: None, far: None }));
     made.push(r);
     Some(r)
 }
@@ -741,7 +769,7 @@ fn open(home: &Path, region: &'static Region) -> Result<World, String> {
     let icons = kept["icons"].as_array().into_iter().flatten().map(|i| pixmap(&home.join("icons").join(format!("{}.png", i.as_str()?)))).collect();
     let art = art_of(home, region.scene, (w, h))?;
     let small = crate::place::Small::new(&art);
-    Ok(World { region, art, small, pins, icons, kinds, links, floors: vec![], outline: vec![], within: None, beside: vec![], said: HashMap::new() })
+    Ok(World { region, half: half(region, &art), art, small, pins, icons, kinds, links, floors: vec![], outline: vec![], within: None, beside: vec![], said: HashMap::new() })
 }
 
 /// The `art.png` kept in `home`, `size` big, as place.rs reads art. Decoding the PNG takes seconds (Whisperwake's about

@@ -24,6 +24,10 @@ const COVERED: Duration = Duration::from_millis(1500);
 const STILL: f64 = 1.5;
 /// Back from such a stretch, the place near by may be a look-alike: the whole map has this long to agree.
 const DOUBT: Duration = Duration::from_millis(1500);
+/// Between two ways the minimap is drawn the game glides for about 0.3 s: while it does, every size between them is tried,
+/// each this many times the one before (2% off, a place still holds well), for this long after the ground last told the
+/// place, and one is taken when the place holds by this much.
+const GLIDE: (f64, Duration, f64) = (1.04, Duration::from_millis(1000), 1.0);
 /// Not told for this long is such a stretch.
 const UNTOLD: Duration = Duration::from_millis(400);
 /// A sure search of the whole map and the place followed agree when they are this close, in art pixels (5 m): further,
@@ -34,6 +38,44 @@ const APART: f64 = 3.0;
 /// The whole map is asked again this often while following.
 const CHECK_ALIKE: Duration = Duration::from_secs(3);
 const CHECK: Duration = Duration::from_secs(20);
+
+/// The minimap read as drawn at one size, and the art it is compared with: drawn much smaller, the game shrinks the art,
+/// and a copy at half its size (World::half) is what it looks like. Places are the whole art's.
+pub struct View<'a> {
+    look: Look,
+    art: &'a Mat,
+    by: f64,
+}
+
+impl View<'_> {
+    pub fn new<'a>(mm: &Mat, ui: f64, zoom: f64, cone: Option<f64>, tone: &Tone, world: &'a World) -> View<'a> {
+        let (art, by) = match &world.half {
+            Some((half, _)) if zoom < 0.8 => (half, 2.0),
+            _ => (&*world.art, 1.0),
+        };
+        View { look: Look::new(mm, ui, zoom * by, cone, tone), art, by }
+    }
+
+    fn fit(&self, f: Fit) -> Fit {
+        Fit { at: (f.at.0 * self.by, f.at.1 * self.by), ..f }
+    }
+
+    fn own(&self, at: P2) -> P2 {
+        (at.0 / self.by, at.1 / self.by)
+    }
+
+    pub fn around(&self, near: P2, reach: i32) -> Fit {
+        self.fit(self.look.around(self.art, self.own(near), (f64::from(reach) / self.by).ceil() as i32))
+    }
+
+    fn expected(&self, near: P2, reach: i32) -> Fit {
+        self.fit(self.look.expected(self.art, self.own(near), (f64::from(reach) / self.by).ceil() as i32))
+    }
+
+    fn alone(&self, fit: &Fit) -> bool {
+        self.look.alone(self.art, &Fit { at: self.own(fit.at), ..*fit })
+    }
+}
 
 #[derive(Default)]
 #[cfg_attr(test, derive(Debug))]
@@ -186,31 +228,64 @@ impl Track {
     /// is like it, where the ground doesn't pin it down (it is carried on unseen for a while: `followed`), and while the
     /// whole map has yet to agree after such a stretch.
     pub fn step(&mut self, mm: &Mat, ui: f64, cone: Option<f64>, world: &World, when: Instant, now: Instant) -> Option<P2> {
-        let look = Look::new(mm, ui, self.zoom, cone, &self.tone);
-        if !look.useful() {
+        let mut view = View::new(mm, ui, self.zoom, cone, &self.tone, world);
+        if !view.look.useful() {
             self.why = "the minimap shows too little";
             return None;
         }
-        let mut place = self.near(&look, world, when, now);
-        // into or out of a close-up area: the other way it is drawn
-        if place.is_none() && self.last.is_some_and(|t| when.saturating_duration_since(t) > Duration::from_millis(200))
-            && let Some(here) = self.at
+        let ahead = self.ahead(when);
+        let mut fit = ahead.map(|(at, reach)| view.expected(at, reach));
+        // into or out of an area the game draws another way
+        if let (Some(ahead), Some(had)) = (ahead, &fit)
+            && let Some((zoom, other, found)) = self.redrawn(mm, ui, cone, world, ahead, had, now)
         {
-            let drawn = self.zoom;
-            for zoom in world.region.zooms(here).filter(|z| *z != drawn) {
-                place = self.near(&Look::new(mm, ui, zoom, cone, &self.tone), world, when, now);
-                if place.is_some() {
-                    self.zoom = zoom;
-                }
-            }
+            (self.zoom, view, fit) = (zoom, other, Some(found));
+            self.alone.1 = 0;
         }
+        let place = self.near(&view, fit, when, now);
         if let Some(p) = place.filter(|_| self.off < 5.0 && self.held > 1.0) {
-            self.tone.learn(&look, &world.art, p, 0.02);
+            self.tone.learn(&view.look, view.art, view.own(p), 0.02);
         }
         place
     }
 
-    fn near(&mut self, look: &Look, world: &World, when: Instant, now: Instant) -> Option<P2> {
+    /// Where the player is expected in a picture taken at `when`, and how far around they may be; None for the same picture
+    /// again.
+    fn ahead(&self, when: Instant) -> Option<(P2, i32)> {
+        let (at, last) = (self.at?, self.last?);
+        let dt = when.saturating_duration_since(last).as_secs_f64();
+        // walking, riding and flying stay well under 250 map pixels a second
+        // (from a search: as far as a rider gets meanwhile)
+        (dt >= 0.004).then(|| ((at.0 + self.speed.0 * dt.min(0.4), at.1 + self.speed.1 * dt.min(0.4)), (6.0 + 250.0 * dt).min(if dt > 0.5 { 110.0 } else { 60.0 }) as i32))
+    }
+
+    /// The minimap drawn another way than last (Region::zooms) or on the way there: how, and the place then. Nothing while
+    /// it is as it was, or none holds better.
+    fn redrawn<'a>(&self, mm: &Mat, ui: f64, cone: Option<f64>, world: &'a World, (expected, reach): (P2, i32), had: &Fit, now: Instant) -> Option<(f64, View<'a>, Fit)> {
+        let ways: Vec<f64> = world.region.zooms(expected).collect();
+        let between = !ways.contains(&self.zoom);
+        if ways.len() < 2 && !between || had.followed() && had.holds() && !between || self.told.is_none_or(|t| now.saturating_duration_since(t) > GLIDE.1) {
+            return None;
+        }
+        let tried = |zoom: f64| {
+            let view = View::new(mm, ui, zoom, cone, &self.tone, world);
+            let fit = view.look.useful().then(|| view.expected(expected, reach))?;
+            (fit.followed() && fit.held > GLIDE.2 && fit.off < had.off).then_some((zoom, view, fit))
+        };
+        let best = |a: Option<(f64, View<'a>, Fit)>, b: Option<(f64, View<'a>, Fit)>| match (a, b) {
+            (Some(a), Some(b)) => Some(if b.2.off < a.2.off { b } else { a }),
+            (a, b) => a.or(b),
+        };
+        let usual = ways.iter().filter(|z| **z != self.zoom).map(|z| tried(*z)).fold(None, best);
+        // fits as well as the right size does: held 2% off it, a place still holds by about 2 and by 3 at it
+        if usual.as_ref().is_some_and(|u| u.2.held > 1.5) {
+            return usual;
+        }
+        let (least, most) = ways.iter().fold((self.zoom, self.zoom), |(a, b), z| (a.min(*z), b.max(*z)));
+        std::iter::successors(Some(least * GLIDE.0), |z| Some(z * GLIDE.0)).take_while(|z| *z < most).map(tried).fold(usual, best)
+    }
+
+    fn near(&mut self, view: &View, fit: Option<Fit>, when: Instant, now: Instant) -> Option<P2> {
         let (at, last) = (self.at?, self.last?);
         let dt = when.saturating_duration_since(last).as_secs_f64();
         if dt < 0.004 {
@@ -223,11 +298,7 @@ impl Track {
             }
             return None;
         }
-        let expected = (at.0 + self.speed.0 * dt.min(0.4), at.1 + self.speed.1 * dt.min(0.4));
-        // walking, riding and flying stay well under 250 map pixels a second
-        // (from a search: as far as a rider gets meanwhile)
-        let reach = (6.0 + 250.0 * dt).min(if dt > 0.5 { 110.0 } else { 60.0 }) as i32;
-        let fit = look.expected(&world.art, expected, reach);
+        let ((expected, _), fit) = (self.ahead(when)?, fit?);
         (self.off, self.held) = (fit.off, fit.held);
         if !fit.followed() {
             self.why = "nothing like the minimap near the place";
@@ -238,7 +309,7 @@ impl Track {
         // the place is not where it was expected, which is how a hop to such a stretch shows)
         let apart = (fit.at.0 - expected.0).hypot(fit.at.1 - expected.1);
         if fit.holds() && (self.alone.1 == 0 || apart > APART) {
-            self.alone = (look.alone(&world.art, &fit), 3);
+            self.alone = (view.alone(&fit), 3);
         } else {
             self.alone.1 = self.alone.1.saturating_sub(1);
         }
@@ -284,8 +355,8 @@ impl Track {
     /// nothing; one was Astra's place on Breezy Plains' map, two a cave's on the world's.)
     pub fn checked(&self, mm: &Mat, ui: f64, cone: Option<f64>, world: &World, near: P2) -> Option<(Fit, f64)> {
         world.region.zooms(near).filter_map(|zoom| {
-            let look = Look::new(mm, ui, zoom, cone, &self.tone);
-            look.useful().then(|| (look.around(&world.art, near, 40), zoom)).filter(|f| f.0.followed() && f.0.holds())
+            let view = View::new(mm, ui, zoom, cone, &self.tone, world);
+            view.look.useful().then(|| (view.around(near, 40), zoom)).filter(|f| f.0.followed() && f.0.holds())
         }).min_by(|a, b| a.0.off.total_cmp(&b.0.off))
     }
 }
@@ -294,6 +365,13 @@ impl Track {
 pub fn find(mm: &Mat, ui: f64, cone: Option<f64>, world: &World, tone: &Tone) -> Option<(Found, f64)> {
     let look = Look::whole(mm, ui, place::DRAWN, cone, tone);
     let best = place::search(&look, &world.art, &world.small).map(|f| (f, place::DRAWN));
+    // from further away: asked too unless this one is as good as the right place is
+    if let (Some(zoom), Some((half, small))) = (world.region.far, &world.half)
+        && !best.is_some_and(|b| b.0.sure() && b.0.off < 5.0)
+    {
+        let far = place::search(&Look::whole(mm, ui, zoom * 2.0, cone, tone), half, small).map(|f| (Found { at: (f.at.0 * 2.0, f.at.1 * 2.0), ..f }, zoom));
+        return [best, far].into_iter().flatten().min_by(|a, b| b.0.sure().cmp(&a.0.sure()).then(a.0.off.total_cmp(&b.0.off)));
+    }
     // the close-up area is small: looked over as it is
     let Some((zoom, [x0, y0, x1, y1])) = world.region.close else { return best };
     let look = Look::new(mm, ui, zoom, cone, tone);
@@ -324,7 +402,7 @@ mod tests {
             }
         }
         let art = Arc::new(art);
-        World { region: &REGIONS[0], small: place::Small::new(&art), art, pins: vec![], icons: vec![], kinds: vec![], links: Default::default(), floors: vec![], outline: vec![], within: None, beside: vec![], said: Default::default() }
+        World { region: &REGIONS[0], small: place::Small::new(&art), half: None, art, pins: vec![], icons: vec![], kinds: vec![], links: Default::default(), floors: vec![], outline: vec![], within: None, beside: vec![], said: Default::default() }
     }
 
     /// The place the game's map said is taken where the minimap shows that very ground, and not where it shows ground
@@ -417,5 +495,58 @@ mod tests {
             let p = track.step(&mm, 2.0, place::camera(&mm, None), &world, now, now).unwrap_or_else(|| panic!("{k}: hidden after starting again"));
             assert!((p.0 - at.0).hypot(p.1 - at.1) < 2.0, "{k}: shown {p:?} at {at:?}");
         }
+    }
+
+    /// Astra's minimap glides to a view from further away and back: the place stays shown all the way, and a search finds
+    /// it seen from there too.
+    #[test]
+    fn followed_while_the_minimap_zooms_out_and_back() {
+        let art = Arc::new(world());
+        let region = &REGIONS[2];
+        let world = World { region, small: place::Small::new(&art), half: crate::world::half(region, &art), art, pins: vec![], icons: vec![], kinds: vec![], links: Default::default(), floors: vec![], outline: vec![], within: None, beside: vec![], said: Default::default() };
+        let far = region.far.unwrap();
+        let tone = Tone::default();
+        // drawn at a size: the art resized to it, as the test's own minimap draws one art pixel at DRAWN
+        let seen = |at: P2, zoom: f64| {
+            let k = zoom / place::DRAWN;
+            let (w, h) = ((world.art.w as f64 * k) as usize, (world.art.h as f64 * k) as usize);
+            let mut small = Mat::new(w, h, 3);
+            for (i, v) in small.data.iter_mut().enumerate() {
+                let (x, y, c) = (i / 3 % w, i / 3 / w, i % 3);
+                let of = |a: usize, most: usize| ((a as f64 / k) as usize).min(most - 1)..(((a + 1) as f64 / k).ceil() as usize).min(most);
+                let (mut sum, mut n) = (0u32, 0u32);
+                for y in of(y, world.art.h) {
+                    for x in of(x, world.art.w) {
+                        (sum, n) = (sum + u32::from(world.art.data[(y * world.art.w + x) * 3 + c]), n + 1);
+                    }
+                }
+                *v = (sum / n.max(1)) as u8;
+            }
+            minimap(&small, (at.0 * k, at.1 * k), 2.0, &tone, 30.0)
+        };
+        let t0 = Instant::now();
+        let mut track = Track::default();
+        let mut at = (420.0, 340.0);
+        track.set(at, t0, t0, place::DRAWN);
+        let mut hidden = 0;
+        for k in 1..=60u64 {
+            let now = t0 + Duration::from_millis(33 * k);
+            at.0 += 1.0;
+            // 10 pictures as usual, 10 on the way out, 15 there, 10 back, 15 as usual
+            let out = match k { 0..=10 => 0.0, 11..=20 => (k - 10) as f64 / 10.0, 21..=35 => 1.0, 36..=45 => (45 - k) as f64 / 10.0, _ => 0.0 };
+            let zoom = place::DRAWN + (far - place::DRAWN) * out;
+            let mm = seen(at, zoom);
+            match track.step(&mm, 2.0, place::camera(&mm, None), &world, now, now) {
+                Some(p) => assert!((p.0 - at.0).hypot(p.1 - at.1) < 3.0, "{k}: shown {p:?} at {at:?}, drawn {zoom:.2} read {:.2}", track.zoom),
+                None => hidden += 1,
+            }
+            if k == 30 {
+                assert_eq!(track.zoom, far);
+                let (f, z) = find(&mm, 2.0, place::camera(&mm, None), &world, &tone).unwrap();
+                assert!(f.sure() && z == far && (f.at.0 - at.0).hypot(f.at.1 - at.1) < 3.0, "{f:?} {z}");
+            }
+        }
+        assert_eq!(track.zoom, place::DRAWN);
+        assert!(hidden <= 2, "hidden in {hidden} pictures");
     }
 }

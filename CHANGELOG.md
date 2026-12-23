@@ -15,6 +15,7 @@ first; group under **New**, **Improved** and **Fixed**. The build fails when plu
 - **Your arrow and view cone turn evenly on the small map.**
 
 ### Fixed
+- **The small map no longer loses you in Astra where the game's minimap zooms out:** it follows you there, and while the minimap zooms.
 - **Pins for things a game update added no longer disappear** when the map on aniilogs.app is updated before it has them.
 - **What you pick up is marked as collected by itself again,** with the game in English and on keyboard or controller: Coral Branch and other gatherables, chests, eggs, Lumin Ambers, dig spots and Journal finds. The route no longer sends you back to one you just took, and what grows back returns to the map when it's due.
 - **A plant beside you under a rock or an arch is no longer called "15 m below":** it only says so when it's sure, and a pick-up prompt beside you now tells it how high you are.

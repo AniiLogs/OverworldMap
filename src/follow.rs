@@ -1182,7 +1182,7 @@ mod live {
         std::fs::create_dir_all(&home).unwrap();
         art.save(home.join("art.png")).unwrap();
         let art = world::art_of(&home, 3000, (part.width(), part.height())).unwrap();
-        let world = World { region: &world::REGIONS[0], small: place::Small::new(&art), art, pins: vec![], icons: vec![], kinds: vec![], links: Default::default(), floors: vec![], outline: vec![], within: None, beside: vec![], said: Default::default() };
+        let world = World { region: &world::REGIONS[0], small: place::Small::new(&art), half: None, art, pins: vec![], icons: vec![], kinds: vec![], links: Default::default(), floors: vec![], outline: vec![], within: None, beside: vec![], said: Default::default() };
         let mut game = GameWindow::default();
         game.refresh("Aniimo");
         for k in 0..6 {
@@ -1303,6 +1303,39 @@ mod tests {
 #[cfg(test)]
 mod checks_by_hand {
     use super::*;
+
+    /// By hand: at which size the minimap in recorded pictures (`OW_PICS`, a folder of `record`'s; `OW_UI`, screen
+    /// pixels a 1080p pixel in them) fits the art of a world (`OW_DATA`, `OW_WORLD` its number) around a place
+    /// (`OW_AT`, game metres "x,z"): each picture's best of many sizes, whether it is followed into it, and what a search says.
+    #[test]
+    #[ignore]
+    fn sizes_in_pictures() {
+        let var = |k: &str| std::env::var(k).unwrap();
+        let w = world::load(Path::new(&var("OW_DATA")), &world::REGIONS[var("OW_WORLD").parse::<usize>().unwrap()], &|_| {}).unwrap();
+        let at: Vec<f64> = var("OW_AT").split(',').map(|v| v.parse().unwrap()).collect();
+        let (near, ui) = (w.region.to_art((at[0], at[1])), var("OW_UI").parse::<f64>().unwrap());
+        let mut files: Vec<_> = std::fs::read_dir(var("OW_PICS")).unwrap().flatten().map(|e| e.path()).filter(|p| p.file_name().unwrap().to_string_lossy().starts_with('f')).collect();
+        files.sort();
+        for f in files {
+            let p = image::open(&f).unwrap().to_rgb8();
+            let rc = detectors::to_client(MINIMAP, Anchor::TopLeft, p.width() as usize, p.height() as usize);
+            let (x0, y0, pw, ph) = (rc.0 as u32, rc.1 as u32, rc.2 as u32, rc.3 as u32);
+            let mm = Mat { w: pw as usize, h: ph as usize, c: 3, data: (0..ph).flat_map(|y| (0..pw).map(move |x| (x, y))).flat_map(|(x, y)| { let q = p.get_pixel(x0 + x, y0 + y).0; [q[2], q[1], q[0]] }).collect() };
+            let cone = place::camera(&mm, None);
+            let mut all: Vec<(f64, crate::place::Fit)> = (40..=130).step_by(2).map(|z| f64::from(z) / 100.0).map(|z| (z, crate::track::View::new(&mm, ui, z, cone, &Default::default(), &w).around(near, 60))).collect();
+            all.sort_by(|a, b| a.1.off.total_cmp(&b.1.off));
+            println!("{}: {}", f.file_name().unwrap().to_string_lossy(), all.iter().take(3).map(|(z, f)| { let g = w.region.to_game(f.at); format!("x{z:.2} off {:.2} held {:.2} at {:.0},{:.0}", f.off, f.held, g.0, g.1) }).collect::<Vec<_>>().join(" | "));
+            // followed into it, from the usual size and a little beside the place
+            let (mut track, t0) = (crate::track::Track::default(), Instant::now());
+            track.set((all[0].1.at.0 + 4.0, all[0].1.at.1 - 3.0), t0, t0, place::DRAWN);
+            let when = t0 + Duration::from_millis(60);
+            let got = track.step(&mm, ui, cone, &w, when, when);
+            println!("    followed: {} x{:.2} in {:.1} ms", got.map_or("no".into(), |p| format!("{:.1} px off", (p.0 - all[0].1.at.0).hypot(p.1 - all[0].1.at.1))), track.zoom(), t0.elapsed().as_secs_f64() * 1000.0);
+            let t = Instant::now();
+            let found = crate::track::find(&mm, ui, cone, &w, &Default::default());
+            println!("    searched: {:?} in {} ms", found.map(|(f, z)| { let g = w.region.to_game(f.at); format!("{} x{z:.2} off {:.2} next {:.2} held {:.2} at {:.0},{:.0}", if f.sure() { "sure" } else { "unsure" }, f.off, f.next, f.held, g.0, g.1) }), t.elapsed().as_millis());
+        }
+    }
 
     /// By hand, with the game open: the minimap (`OW_OUT/mm.png`, and `mm-pins.png` with a cross where each pin of the
     /// map found lies), for reading the game's checkmarks. `OW_DATA`: the maps.
