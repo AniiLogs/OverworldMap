@@ -55,6 +55,13 @@ pub struct Settings {
     /// Windows key codes: this one is collected; not this one now. 0: none. Two keys the game itself doesn't use.
     pub key_done: i32,
     pub key_skip: i32,
+    /// The first of them only while this one is held (0: none; Shift 16, Ctrl 17, Alt 18).
+    pub key_hold: i32,
+    /// The same on a controller (pads.rs' bits): a button to hold and one to press; pad_press 0: none.
+    pub pad_hold: u32,
+    pub pad_press: u32,
+    /// Under the map, what marks the thing the player is at.
+    pub hint: bool,
     /// The map stays where it is: no dragging, zooming or resizing in the game, and the mouse goes through to the game.
     pub locked: bool,
     /// Right-clicking a pin offers to mark it collected (or completed), or not.
@@ -78,7 +85,7 @@ impl Default for Settings {
         Settings {
             show: true, shape: "square".into(), size: 320.0, x: 3.0, y: 67.0, zoom: 0.5, opacity: 0.95, turn: false, cone: true, fps: 60,
             recordable: true, travel: true, lumin: true, eggs: true, explore: true, items: false, aniimo: false, alphas: true, pin_size: 16.0,
-            collecting: false, collect: vec![], way: true, walk: true, sync: true, key_done: 0xDD, key_skip: 0xDB, locked: false, menu: true, ticks: true, keep_travel: true, keep_lumin: true, keep_alphas: true, keep_eggs: true, keep_explore: true, keep_items: true,
+            collecting: false, collect: vec![], way: true, walk: true, sync: true, key_done: 0xDD, key_skip: 0xDB, key_hold: 0, pad_hold: crate::pads::LB, pad_press: crate::pads::XBOX, hint: true, locked: false, menu: true, ticks: true, keep_travel: true, keep_lumin: true, keep_alphas: true, keep_eggs: true, keep_explore: true, keep_items: true,
             full_map: true,
         }
     }
@@ -102,10 +109,28 @@ impl Settings {
                 *k = 0;
             }
         }
+        if ![0, 16, 17, 18].contains(&self.key_hold) {
+            self.key_hold = 0;
+        }
+        // on a controller always two: every button alone is the game's
+        if crate::pads::name(self.pad_hold).is_none() || crate::pads::name(self.pad_press).is_none() || self.pad_hold == self.pad_press {
+            self.pad_press = 0;
+        }
         if self.key_skip == self.key_done {
             self.key_skip = 0;
         }
         self
+    }
+
+    /// What marks a thing, as it is told to the player: on the controller or the keyboard, by what they use, and the other
+    /// where that has none.
+    pub fn shortcut(&self, pad: bool) -> Option<String> {
+        let on_pad = crate::pads::name(self.pad_press).zip(crate::pads::name(self.pad_hold)).map(|(press, hold)| format!("{hold} + {press}"));
+        let on_keys = (self.key_done != 0).then(|| {
+            let key = crate::pads::key_name(self.key_done);
+            if self.key_hold == 0 { key } else { format!("{} + {key}", crate::pads::key_name(self.key_hold)) }
+        });
+        if pad { on_pad.or(on_keys) } else { on_keys.or(on_pad) }
     }
 
     /// What is being collected now.
@@ -273,6 +298,18 @@ mod tests {
         assert!(parse("{\"size\":").is_none());
         let s = parse(r#"{"key_done": 1, "key_skip": 219, "collect": ["eggs|Alpha Egg"]}"#).unwrap();
         assert_eq!((s.key_done, s.key_skip, s.kinds().len()), (0, 219, 0));
+        let s = parse(r#"{"key_hold": 5, "pad_hold": 256, "pad_press": 256}"#).unwrap();
+        assert_eq!((s.key_hold, s.pad_press), (0, 0));
+    }
+
+    /// The hint names what the player uses now, and the other where that has no shortcut.
+    #[test]
+    fn the_shortcut_as_it_is_told() {
+        let s = Settings::default();
+        assert_eq!((s.shortcut(true).unwrap(), s.shortcut(false).unwrap()), ("LB + Xbox".to_string(), "]".to_string()));
+        let s = Settings { key_hold: 17, key_done: 0x4B, pad_press: 0, ..Settings::default() };
+        assert_eq!((s.shortcut(true).unwrap(), s.shortcut(false).unwrap()), ("Ctrl + K".to_string(), "Ctrl + K".to_string()));
+        assert!(Settings { key_done: 0, pad_press: 0, ..Settings::default() }.shortcut(false).is_none());
     }
 
     #[test]

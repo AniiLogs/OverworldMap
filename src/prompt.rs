@@ -201,51 +201,14 @@ impl Pickups {
 
 /// The game's pick-up button, held down now: F, or Y on a controller (one the game sees as an Xbox pad). In the game's
 /// own files both are fixed to "Interact" (the test `the_pick_up_button`).
+#[derive(Default)]
 pub struct Button {
-    /// Which of the four pads are there, and the next one asked after: asking for one that isn't takes Windows long.
-    pads: [bool; 4],
-    next: usize,
-    asked: Option<Instant>,
-}
-
-impl Default for Button {
-    fn default() -> Button {
-        Button { pads: [false; 4], next: 0, asked: None }
-    }
+    pads: crate::pads::Pads,
 }
 
 impl Button {
     pub fn down(&mut self, now: Instant) -> bool {
-        // (one missing pad a second: a controller plugged in is found within four)
-        let new = self.asked.is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(1)).then(|| {
-            self.asked = Some(now);
-            self.next = (self.next + 1) % 4;
-            self.next
-        });
-        let mut y = false;
-        for (i, there) in self.pads.iter_mut().enumerate() {
-            if *there || new == Some(i) {
-                let pad = pad(i as u32);
-                *there = pad.is_some();
-                y |= pad.is_some_and(|buttons| buttons & 0x8000 != 0);
-            }
-        }
-        y || f_down()
-    }
-}
-
-/// The buttons held on a controller (XInput's bits), None where there is none.
-fn pad(i: u32) -> Option<u16> {
-    #[cfg(windows)]
-    unsafe {
-        use windows_sys::Win32::UI::Input::XboxController::{XINPUT_STATE, XInputGetState};
-        let mut s: XINPUT_STATE = std::mem::zeroed();
-        return (XInputGetState(i, &mut s) == 0).then_some(s.Gamepad.wButtons);
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = i;
-        None
+        self.pads.look(now).buttons & crate::pads::Y != 0 || f_down()
     }
 }
 
@@ -341,11 +304,27 @@ pub fn picked(world: &crate::world::World, names: &[String], at: P2, went: f64, 
         let fits = |i: usize| says(world, i).map_or(0.0, |s| alike(name, s));
         let best = near.iter().map(|&i| fits(i)).fold(0.0, f64::max);
         let first = near.iter().copied().filter(|&i| best > 0.0 && fits(i) >= best).min_by(|a, b| far(*a).total_cmp(&far(*b)))?;
-        let (x, y) = (world.pins[first].x, world.pins[first].y);
-        let with = near.iter().copied().filter(|&i| i != first && world.pins[i].kind != world.pins[first].kind && says(world, i) == says(world, first)
-            && f64::from(world.pins[i].x - x).hypot(f64::from(world.pins[i].y - y)) <= world.region.metre);
-        Some(std::iter::once(first).chain(with).collect())
+        Some(with(world, first, &near))
     }).unwrap_or_default()
+}
+
+/// A pin, and of these others the ones that are the very same thing (a Journal's page and the chest that gives it).
+fn with(world: &crate::world::World, first: usize, near: &[usize]) -> Vec<usize> {
+    let p = &world.pins[first];
+    let same = near.iter().copied().filter(|&i| i != first && world.pins[i].kind != p.kind && says(world, first).is_some() && says(world, i) == says(world, first)
+        && f64::from(world.pins[i].x - p.x).hypot(f64::from(world.pins[i].y - p.y)) <= world.region.metre);
+    std::iter::once(first).chain(same).collect()
+}
+
+/// What the player at `at` is at, to mark by the shortcut: the pins `open` to it (on the map, not marked yet) within
+/// reach, the route's `target` before the others, what is on another level (`marks`, height.rs) last, else the nearest.
+/// With it what is the very same thing.
+pub fn beside(world: &crate::world::World, at: P2, target: Option<usize>, marks: &[i8], open: impl Fn(usize) -> bool) -> Vec<usize> {
+    let far = |i: usize| (f64::from(world.pins[i].x) - at.0).hypot(f64::from(world.pins[i].y) - at.1);
+    let near: Vec<usize> = (0..world.pins.len()).filter(|&i| far(i) <= REACH * world.region.metre && (world.pins[i].check.is_some() || world.pins[i].respawn.is_some()) && open(i)).collect();
+    let away = |i: usize| marks.get(i).is_some_and(|m| *m != 0);
+    let first = near.iter().copied().min_by(|&a, &b| (away(a), target != Some(a)).cmp(&(away(b), target != Some(b))).then(far(a).total_cmp(&far(b))));
+    first.map_or(vec![], |f| with(world, f, &near))
 }
 
 #[cfg(test)]
@@ -403,13 +382,32 @@ mod tests {
         assert_eq!(height(&w, &[], (2.0, 0.0)), None);
     }
 
+    /// The shortcut marks what the player is at: the route's target first, then the nearest, never what is out of reach,
+    /// marked already or can't be marked.
+    #[test]
+    fn the_shortcut_marks_what_the_player_is_at() {
+        use crate::world::{Kind, Pin, REGIONS, World};
+        let kinds = ["Coral Branch", "Chest", "Journal: Curio", "Aniimo"].map(|n| Kind { id: n.into(), name: n.into(), layer: "items".into() }).to_vec();
+        let pin = |x: f32, kind: usize, respawn: Option<u32>| Pin { x, y: 0.0, layer: "items".into(), icon: 0, kind, key: format!("{x}/{kind}"), respawn, check: None, height: None, badge: None };
+        let mut w = World::of(&REGIONS[1], vec![pin(0.0, 3, None), pin(2.0, 0, Some(900)), pin(5.0, 1, Some(1)), pin(5.0, 2, Some(1)), pin(90.0, 0, Some(900))], kinds);
+        w.said = [(2, "Gift"), (3, "Gift")].map(|(i, n)| (i, n.to_string())).into();
+        let at = (0.0, 0.0);
+        assert_eq!(beside(&w, at, None, &[], |_| true), [1], "the nearest that can be marked");
+        assert_eq!(beside(&w, at, Some(2), &[], |_| true), [2, 3], "the route's, and the page that chest gives");
+        assert_eq!(beside(&w, at, Some(4), &[], |_| true), [1], "the route's is far off");
+        assert_eq!(beside(&w, at, None, &[0, 1, 0, 0, 0], |_| true), [2, 3], "what is above comes last");
+        assert_eq!(beside(&w, at, None, &[0, 1, 0, 0, 0], |i| i == 1), [1]);
+        assert!(beside(&w, (40.0, 0.0), None, &[], |_| true).is_empty());
+    }
+
     const M: f64 = 1.5;
 
     fn said(names: &[&str]) -> Vec<String> {
         names.iter().map(|n| n.to_string()).collect()
     }
 
-    /// By hand: what the installed game's own input settings bind to picking up, and what else is on that button.
+    /// By hand: what the installed game's own input settings bind to picking up, and what else is on that button
+    /// (`OW_ALL`: everything on a controller).
     #[test]
     #[ignore]
     fn the_pick_up_button() {
@@ -422,7 +420,7 @@ mod tests {
             for map in v.get("m_ActionMaps").as_list() {
                 for b in map.get("m_Bindings").as_list() {
                     let (path, action) = (b.get("m_Path").as_str().unwrap_or(""), b.get("m_Action").as_str().unwrap_or(""));
-                    if action.contains("Interact") || path.ends_with("buttonNorth") {
+                    if action.contains("Interact") || path.ends_with("buttonNorth") || std::env::var("OW_ALL").is_ok() && path.contains("Gamepad") {
                         println!("{:?} / {:?}: {action} = {path} ({})", env.peek_name(o), map.get("m_Name").as_str(), b.get("m_Interactions").as_str().unwrap_or(""));
                     }
                 }
@@ -434,12 +432,12 @@ mod tests {
     #[test]
     #[ignore]
     fn the_controllers() {
-        println!("{:?}", (0..4).map(pad).collect::<Vec<_>>());
+        println!("{:?}", (0..4).map(|i| crate::pads::pad(i).map(|p| p.buttons)).collect::<Vec<_>>());
         let (mut b, t0) = (Button::default(), Instant::now());
         for s in 0..4 {
             b.down(t0 + Duration::from_secs(s));
         }
-        println!("found {:?}", b.pads);
+        println!("found {:?}", b.pads.there);
         let t = Instant::now();
         for _ in 0..1000 {
             b.down(t0 + Duration::from_secs(3));

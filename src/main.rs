@@ -19,6 +19,7 @@ mod mapcoord;
 mod measure;
 mod mouse;
 mod news;
+mod pads;
 mod part;
 mod pictures;
 mod place;
@@ -37,7 +38,7 @@ mod world;
 
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -178,8 +179,22 @@ fn main() {
                     crate::proof::line(&format!("marked on the map: {} {}", world.kinds[world.pins[i].kind].name, if on { "done" } else { "not done" }));
                 }
             }
+            // the shortcut: what the player is at, else what the route leads to
+            let open = |route: &route::Route, i: usize| { let p = &world.pins[i]; (file.now.shows(p) || file.now.kinds().contains(&world.kinds[p.kind].id)) && !route.is_marked(world, i) };
             if pressed.done.swap(0, Ordering::Relaxed) > 0 {
-                route.collect(world);
+                let levels = heights_of(&way, world);
+                let at = found.map_or(vec![], |at| prompt::beside(world, at, route.target(world), &levels, |i| open(&route, i)));
+                let said = at.first().or(route.target(world).as_ref()).map(|&i| world.kinds[world.pins[i].kind].name.clone());
+                if at.is_empty() {
+                    route.collect(world);
+                }
+                for &i in &at {
+                    route.mark(world, i, true);
+                }
+                proof::line(&match said {
+                    Some(name) => format!("marked by the shortcut: {name}{}", if at.is_empty() { ", what the route leads to" } else { "" }),
+                    None => "the shortcut pressed: nothing beside the player to mark".into(),
+                });
             }
             if pressed.skip.swap(0, Ordering::Relaxed) > 0 {
                 route.skip(world);
@@ -226,6 +241,18 @@ fn main() {
             if file.now.walk {
                 now.path = walker.step(world.region, found, now.stops.first().copied(), now.height).unwrap_or_default();
                 now.below = walker.below;
+            }
+            // what the shortcut would mark now, said under the map
+            let words = file.now.shortcut(pressed.pad.load(Ordering::Relaxed)).filter(|_| file.now.hint);
+            now.room = words.is_some() && !now.stops.is_empty();
+            if let (Some(words), Some(at)) = (words, found) {
+                let target = route.target(world);
+                if let Some(&i) = prompt::beside(world, at, target, &now.marks, |i| open(&route, i)).first() {
+                    let (p, name) = (&world.pins[i], &world.kinds[world.pins[i].kind].name);
+                    now.at = Some(((f64::from(p.x), f64::from(p.y)), name.clone()));
+                    // (the name is above it, unless the route leads to something else)
+                    now.hint = if target.is_none() || target == Some(i) { format!("{words} to mark as {}", p.done_word()) } else { format!("{words} to mark {name} as {}", p.done_word()) };
+                }
             }
             let mut shown = way.lock().unwrap();
             if *shown != now {
@@ -284,37 +311,47 @@ fn collecting(status: &mut Value, world: &world::World, way: &route::Shown, rout
         "undo": route.can_undo(), "error": route.error });
 }
 
-/// Presses of the two collecting keys since they were last looked at.
+/// Which pins lie on another level than the player, as last worked out for this map.
+fn heights_of(way: &Mutex<route::Shown>, world: &world::World) -> Arc<Vec<i8>> {
+    let w = way.lock().unwrap();
+    if w.map == world.region.id { w.marks.clone() } else { Arc::default() }
+}
+
+/// Presses of the two collecting shortcuts since they were last looked at, and whether a controller was used last.
 #[derive(Default)]
 struct Pressed {
     done: AtomicU32,
     skip: AtomicU32,
+    pad: AtomicBool,
 }
 
-/// Watches the two keys, only while something is being collected and the map follows the player in the game (so not in a
-/// menu, and not in another program). They are only looked at: the game gets them as ever.
+/// Watches the two keys and the controller, only while the map follows the player in the game (so not in a menu, and not
+/// in another program). They are only looked at: the game gets them as ever.
 fn keys(sh: &follow::Shared, settings: &Mutex<settings::Settings>, pressed: &Pressed) {
     use alogs_sanctum::input::key_held;
-    let mut was = [true; 2];
+    let (mut done, mut skip, mut on_pad) = (pads::Combo::default(), pads::Combo::default(), pads::Combo::default());
+    let (mut pads, mut using) = (pads::Pads::default(), pads::Using::default());
     while !sh.quit.load(Ordering::Relaxed) {
-        let (on, keys) = {
-            let s = settings.lock().unwrap();
-            (!s.kinds().is_empty(), [s.key_done, s.key_skip])
-        };
-        let on = on && { let s = sh.seen.lock().unwrap(); s.client.is_some() && s.place.is_some() };
+        let on = { let s = sh.seen.lock().unwrap(); s.client.is_some() && s.place.is_some() };
         if !on {
             // a key already down when this starts isn't a press
-            was = [true; 2];
+            for c in [&mut done, &mut skip, &mut on_pad] {
+                c.forget();
+            }
             std::thread::sleep(Duration::from_millis(150));
             continue;
         }
-        for ((was, key), count) in was.iter_mut().zip(keys).zip([&pressed.done, &pressed.skip]) {
-            let held = key != 0 && key_held(key);
-            if held && !*was {
-                count.fetch_add(1, Ordering::Relaxed);
-            }
-            *was = held;
+        let (key, hold, skips, pad_hold, pad_press) = { let s = settings.lock().unwrap(); (s.key_done, s.key_hold, s.key_skip, s.pad_hold, s.pad_press) };
+        let down = |key: i32| key != 0 && key_held(key);
+        let pad = pads.look(Instant::now());
+        let held = |button: u32| pad.buttons & button != 0;
+        if done.step(hold == 0 || down(hold), down(key)) | on_pad.step(held(pad_hold), held(pad_press)) {
+            pressed.done.fetch_add(1, Ordering::Relaxed);
         }
+        if skip.step(true, down(skips)) {
+            pressed.skip.fetch_add(1, Ordering::Relaxed);
+        }
+        pressed.pad.store(using.step(pad.used, pads::last_key()), Ordering::Relaxed);
         std::thread::sleep(Duration::from_millis(12));
     }
 }

@@ -126,6 +126,11 @@ pub struct Pin {
 }
 
 impl Pin {
+    /// How it is said to be done: a Sanctum (the game's own dungeons) or an event is completed, the rest collected.
+    pub fn done_word(&self) -> &'static str {
+        if self.layer == "teleports" || self.layer == "misc" { "completed" } else { "collected" }
+    }
+
     /// What the game's own map has a mark for: its map marks ("current-poi-<mark kind>"), its chests and its field
     /// bosses, by the site's ids for them. It may show its own icon there (fullmap.rs `shown_by_game`).
     pub fn marked(&self) -> bool {

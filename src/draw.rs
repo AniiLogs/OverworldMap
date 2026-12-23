@@ -562,9 +562,14 @@ pub(crate) fn picture(world: &World, s: &Settings, client: (i32, i32, i32, i32),
     Some(out)
 }
 
-/// Room under the map for the target's name and distance, while there is one.
+/// Room under the map for the target's name and distance (or, without a route, those of what the player is at), while
+/// there is one, and for the shortcut that marks it.
 fn strip(route: &Shown, ui: f64) -> usize {
-    if route.stops.is_empty() { 0 } else { (28.0 * ui).ceil() as usize }
+    name_room(route, ui) + if route.room || !route.hint.is_empty() { (19.0 * ui).ceil() as usize } else { 0 }
+}
+
+fn name_room(route: &Shown, ui: f64) -> usize {
+    if route.stops.is_empty() && route.at.is_none() { 0 } else { (28.0 * ui).ceil() as usize }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -601,7 +606,14 @@ fn compose(world: &World, sheet: &Sheet, look: &Look, mask: &[u8], at: P2, headi
         marks(&mut to, look, ui, turn, heading, camera);
         target(&mut to, look, ui, turn, at, route);
     }
-    if let (Some(&stop), Some(mut to)) = (route.stops.first(), PixmapMut::from_bytes(under, side, strip(route, f64::from(ui)) as u32)) {
+    let (under, below) = under.split_at_mut(name_room(route, f64::from(ui)) * look.side * 4);
+    if let (Some((p, name)), Some(mut to)) = (route.at.as_ref().filter(|_| route.stops.is_empty()), PixmapMut::from_bytes(under, side, name_room(route, f64::from(ui)) as u32)) {
+        label(&mut to, ui, 15.0, &format!("{name} · {}", distance((p.0 - at.0).hypot(p.1 - at.1) / world.region.metre)));
+    }
+    if !route.hint.is_empty() && let Some(mut to) = PixmapMut::from_bytes(below, side, (strip(route, f64::from(ui)) - name_room(route, f64::from(ui))) as u32) {
+        label(&mut to, ui, 11.5, &route.hint);
+    }
+    if let (Some(&stop), Some(mut to)) = (route.stops.first(), PixmapMut::from_bytes(under, side, name_room(route, f64::from(ui)) as u32)) {
         // along the way when there is one
         let on = if route.path.is_empty() { std::slice::from_ref(&stop) } else { &route.path[..] };
         let metres = on.iter().fold((0.0, at), |(far, from), &p| (far + (p.0 - from.0).hypot(p.1 - from.1), p)).0 / world.region.metre;
@@ -612,7 +624,7 @@ fn compose(world: &World, sheet: &Sheet, look: &Look, mask: &[u8], at: P2, headi
             None if route.below && route.me.is_none() => " · underground".to_string(),
             None => String::new(),
         };
-        label(&mut to, ui, &format!("{} · {}{level}", route.name, distance(metres)));
+        label(&mut to, ui, 15.0, &format!("{} · {}{level}", route.name, distance(metres)));
     }
 }
 
@@ -689,10 +701,10 @@ fn target(to: &mut PixmapMut, look: &Look, ui: f32, turn: f64, at: P2, route: &S
     }
 }
 
-/// One line in the middle of the room under the map, dark around the letters so it reads on any ground.
-fn label(to: &mut PixmapMut, ui: f32, words: &str) {
+/// One line, this high (1080p pixels), in the middle of the room under the map, dark around the letters so it reads on any ground.
+fn label(to: &mut PixmapMut, ui: f32, size: f64, words: &str) {
     let (w, h) = (to.width() as f32, to.height() as f32);
-    let mut size = 15.0 * f64::from(ui);
+    let mut size = size * f64::from(ui);
     let (wide, _) = text::measure(words, size);
     if wide > f64::from(w) - 8.0 {
         size *= (f64::from(w) - 8.0) / wide; // a long name is written smaller, whole
@@ -867,7 +879,7 @@ fn example(s: &Settings, side: usize, mask: &[u8], ui: f32, out: &mut [u8]) {
         if top + high < side
             && let Some(mut to) = PixmapMut::from_bytes(&mut out[top * side * 4..(top + high) * side * 4], side as u32, high as u32)
         {
-            label(&mut to, ui, words);
+            label(&mut to, ui, 15.0, words);
         }
     }
 }
@@ -1059,8 +1071,7 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
                 popup = pin_under(world, &look, &way, at, turn, (f64::from(cx - spot.0), f64::from(cy - spot.1))).map(|i| {
                     let p = &world.pins[i];
                     let done = way.done.contains(&i);
-                    // a Sanctum (the game's own dungeons) or an event is done; the rest is collected
-                    let what = if p.layer == "teleports" || p.layer == "misc" { "completed" } else { "collected" };
+                    let what = p.done_word();
                     let name = &world.kinds[p.kind].name;
                     let words = if done { format!("{name}: mark as not {what}") } else { format!("{name}: mark as {what}") };
                     Popup::new(world.region.id, p.key.clone(), !done, words, (cx - spot.0, cy - spot.1), look.side, ui)
@@ -1544,7 +1555,7 @@ impl Over {
             self.popup = at.map(|(world, done, i, _)| {
                 let p = &world.pins[i];
                 let is_done = done.contains(&i);
-                let what = if p.layer == "teleports" || p.layer == "misc" { "completed" } else { "collected" };
+                let what = p.done_word();
                 let name = &world.kinds[p.kind].name;
                 let words = if is_done { format!("{name}: mark as not {what}") } else { format!("{name}: mark as {what}") };
                 Popup::within(world.region.id, p.key.clone(), !is_done, words, (mx, my), (client.2 as usize, client.3 as usize), ui)
@@ -2259,7 +2270,9 @@ mod tests {
                     route.path = way.unwrap_or_default().into_iter().skip(1).map(|c| crate::ground::place_of(world.region, c)).collect();
                 }
             } else if i == 1 {
-                route = Shown { stops: vec![(at.0 + 300.0, at.1 - 160.0), (at.0 + 360.0, at.1 - 100.0)], name: "Lumin Amber".into(), ..Shown::default() };
+                route = Shown { stops: vec![(at.0 + 300.0, at.1 - 160.0), (at.0 + 360.0, at.1 - 100.0)], name: "Lumin Amber".into(), hint: "LB + Xbox to mark Coral Branch as collected".into(), ..Shown::default() };
+            } else if i == 2 {
+                route = Shown { at: Some(((at.0 + 2.0, at.1), "Pathfinder Challenge".into())), hint: "] to mark as completed".into(), ..Shown::default() };
             }
             let p = picture(&world, &settings, client, at, Some(60.0), Some(35.0), &route).unwrap();
             p.save_png(out.join(format!("map-{i}-{}.png", settings.turn))).unwrap();

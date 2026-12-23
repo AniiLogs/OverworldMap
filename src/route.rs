@@ -72,6 +72,11 @@ pub struct Shown {
     /// The target first, then the stops after it: places on the art.
     pub stops: Vec<P2>,
     pub name: String,
+    /// Without a route: what the player is at, for its name under the map.
+    pub at: Option<(P2, String)>,
+    /// The line under that: what marks it (Settings::hint). `room`: kept for it, so that the map stays put as it comes.
+    pub hint: String,
+    pub room: bool,
     /// How high the target lies, and whether that is below the ground there (ground.rs).
     pub height: Option<f32>,
     pub below: bool,
@@ -163,6 +168,9 @@ impl Route {
         Shown {
             map: world.region.id,
             path: vec![],
+            at: None,
+            hint: String::new(),
+            room: false,
             height: self.target.and_then(|t| world.pins[t].height),
             below: false,
             me: None,
@@ -180,6 +188,10 @@ impl Route {
     pub fn collect(&mut self, world: &World) {
         let Some(t) = self.target.filter(|_| self.world == world.region.id) else { return };
         self.mark(world, t, true);
+    }
+
+    pub fn target(&self, world: &World) -> Option<usize> {
+        self.target.filter(|_| self.world == world.region.id)
     }
 
     /// Whether a pin is marked collected (or done) and not back yet.
