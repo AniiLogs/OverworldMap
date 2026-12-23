@@ -40,6 +40,25 @@ fn buttons(before: u8, flags: u16) -> u8 {
     b
 }
 
+/// Whether these buttons drag the game's map: the left one alone does. Any button counted before: with the right or
+/// the middle one the game's map stands, and the pins went off with the mouse by 125 to 146 px, then came back (dragged
+/// so in the game, 23 Dec 2026). With the buttons swapped in Windows it is not known which of the two the game takes
+/// for the left: either counts there, and the views taken say whether the map goes (tracker.rs).
+pub fn drags(down: u8, swapped: bool) -> bool {
+    down & if swapped { 3 } else { 1 } != 0
+}
+
+/// The left and right buttons are swapped in Windows' settings.
+pub fn swapped() -> bool {
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_SWAPBUTTON};
+        return GetSystemMetrics(SM_SWAPBUTTON) != 0;
+    }
+    #[cfg(not(windows))]
+    false
+}
+
 impl Hand {
     /// Start listening. None where it can't be done (the pins then go by what is asked every frame, as before).
     pub fn start() -> Option<Hand> {
@@ -162,6 +181,13 @@ mod tests {
         assert_eq!(buttons(5, 0), 5, "only moved");
         assert_eq!(buttons(0, 0x0001 | 0x0002), 0, "down and up within one report: up");
         assert_eq!(buttons(0, 0x0400), 0, "the wheel is no button");
+    }
+
+    #[test]
+    fn only_the_left_button_drags_the_map() {
+        // left, right, middle, left with right, right with middle
+        assert_eq!([1, 2, 4, 3, 6, 0].map(|d| drags(d, false)), [true, false, false, true, false, false]);
+        assert_eq!([1, 2, 4, 3, 6, 0].map(|d| drags(d, true)), [true, true, false, true, true, false]);
     }
 
     /// By hand: listen for three seconds and say how many things the mouse did, how many with a button down, and how

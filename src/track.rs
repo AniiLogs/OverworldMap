@@ -147,9 +147,9 @@ impl Track {
     }
 
     /// The minimap read for `search`.
-    pub fn whole(&self, mm: &Mat, ui: f64, cone: Option<f64>) -> impl Fn(&World) -> Option<(Found, f64)> + Send + use<> {
+    pub fn whole(&self, mm: &Mat, ui: f64, cone: Option<f64>) -> impl Fn(&World, &dyn Fn(f64) -> bool) -> Option<(Found, f64)> + Send + Sync + use<> {
         let (mm, tone) = (mm.clone(), self.tone);
-        move |world| find(&mm, ui, cone, world, &tone)
+        move |world, better| find_unless(&mm, ui, cone, world, &tone, better)
     }
 
     /// Whether the place may be shown now: read a moment ago and sure. `arrow`: the minimap itself shows.
@@ -362,14 +362,20 @@ impl Track {
 }
 
 /// The player looked for on a whole world's map: the best place, and how the minimap is drawn there.
+#[cfg(test)]
 pub fn find(mm: &Mat, ui: f64, cone: Option<f64>, world: &World, tone: &Tone) -> Option<(Found, f64)> {
+    find_unless(mm, ui, cone, world, tone, &|_| false)
+}
+
+/// `find`, given up early where another map has a clearly better place (`place::search_unless`).
+fn find_unless(mm: &Mat, ui: f64, cone: Option<f64>, world: &World, tone: &Tone, better: &dyn Fn(f64) -> bool) -> Option<(Found, f64)> {
     let look = Look::whole(mm, ui, place::DRAWN, cone, tone);
-    let best = place::search(&look, &world.art, &world.small).map(|f| (f, place::DRAWN));
+    let best = place::search_unless(&look, &world.art, &world.small, better).map(|f| (f, place::DRAWN));
     // from further away: asked too unless this one is as good as the right place is
     if let (Some(zoom), Some((half, small))) = (world.region.far, &world.half)
-        && !best.is_some_and(|b| b.0.sure() && b.0.off < 5.0)
+        && !best.is_some_and(|b| b.0.sure() && b.0.off < 5.0 || !b.0.sure() && better(b.0.off))
     {
-        let far = place::search(&Look::whole(mm, ui, zoom * 2.0, cone, tone), half, small).map(|f| (Found { at: (f.at.0 * 2.0, f.at.1 * 2.0), ..f }, zoom));
+        let far = place::search_unless(&Look::whole(mm, ui, zoom * 2.0, cone, tone), half, small, better).map(|f| (Found { at: (f.at.0 * 2.0, f.at.1 * 2.0), ..f }, zoom));
         return [best, far].into_iter().flatten().min_by(|a, b| b.0.sure().cmp(&a.0.sure()).then(a.0.off.total_cmp(&b.0.off)));
     }
     // the close-up area is small: looked over as it is
@@ -388,6 +394,27 @@ pub fn find(mm: &Mat, ui: f64, cone: Option<f64>, world: &World, tone: &Tone) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// By hand: what a search costs on each of a world's maps (`OW_DATA`, `OW_WORLD`), of a minimap made from the first
+    /// cave's art and of one from the world's own.
+    #[test]
+    #[ignore]
+    fn what_a_search_costs() {
+        let data = std::path::PathBuf::from(std::env::var("OW_DATA").unwrap());
+        let w = crate::world::kept(&data, &REGIONS[std::env::var("OW_WORLD").map_or(1, |s| s.parse().unwrap())]).unwrap();
+        let tone = Tone::default();
+        let maps: Vec<&World> = std::iter::once(&w).chain(w.floors.iter().map(|f| &**f)).collect();
+        for of in &maps {
+            let Some(p) = of.pins.get(of.pins.len() / 2) else { continue };
+            let mm = minimap(&of.art, (f64::from(p.x), f64::from(p.y)), 2.0, &tone, 30.0);
+            println!("  a minimap of {}:", of.region.name);
+            for on in &maps {
+                let t = std::time::Instant::now();
+                let got = find(&mm, 2.0, Some(30.0), on, &tone);
+                println!("    looked for on {}: {} ms, {}", on.region.name, t.elapsed().as_millis(), got.map_or("nothing".into(), |g| format!("{} off {:.1}", if g.0.sure() { "sure" } else { "unsure" }, g.0.off)));
+            }
+        }
+    }
     use crate::place::tests::{minimap, world};
     use crate::world::REGIONS;
     use std::sync::Arc;

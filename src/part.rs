@@ -40,6 +40,10 @@ impl Part {
     /// The same as the app gives it, red first: for telling one picture from the next, which needs no turning of it
     /// (`to_bgr` when it is to be looked at after all).
     pub fn whole_rgb(&mut self, hwnd: usize, shrink: u8) -> Option<Mat> {
+        #[cfg(test)]
+        if let Some((m, _)) = PLAYED.lock().unwrap().as_ref() {
+            return Some(m.clone());
+        }
         let im = self.reader.read_area(hwnd, (0.0, 0.0, 1.0, 1.0), shrink)?;
         (im.width > 0 && im.height > 0 && im.data.len() == im.width * im.height * 3).then(|| Mat { w: im.width, h: im.height, c: 3, data: im.data })
     }
@@ -51,10 +55,18 @@ impl Part {
 
     /// How old the picture last read is: since the app copied it.
     pub fn age(&self) -> Duration {
+        #[cfg(test)]
+        if let Some((_, taken)) = PLAYED.lock().unwrap().as_ref() {
+            return taken.elapsed();
+        }
         let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
         Duration::from_secs_f64((now - self.reader.picture_time).clamp(0.0, 1.5))
     }
 }
+
+/// A test's own picture of the game (as the app gives it, and when it was taken), read instead of the game's.
+#[cfg(test)]
+pub static PLAYED: std::sync::Mutex<Option<(Mat, std::time::Instant)>> = std::sync::Mutex::new(None);
 
 /// A picture as the app gives it (RGB) made ours (BGR), or back.
 pub fn to_bgr(m: &mut Mat) {

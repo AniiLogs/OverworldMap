@@ -1007,8 +1007,12 @@ fn example(s: &Settings, side: usize, mask: &[u8], ui: f32, out: &mut [u8]) {
     }
 }
 
+/// The thread that draws: while nothing is shown it waits, and the follower wakes it with the first place (follow.rs).
+pub static DRAWING: std::sync::OnceLock<std::thread::Thread> = std::sync::OnceLock::new();
+
 pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Shown>>, drawn: Arc<Mutex<Drawn>>, save: impl Fn(&Settings)) {
     let Some(win) = Layered::new() else { return };
+    let _ = DRAWING.set(std::thread::current());
     win.click_through(true);
     let mut hand = Hand::default();
     let mut placing = false;
@@ -1034,6 +1038,10 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
     let mut over = Over::default();
     let (mut turns, mut did) = (crate::cost::Turns::default(), "drawing: nothing shown");
     let mut surface = crate::surface::Surface::new();
+    let mut shots = (last, None::<std::path::PathBuf>);
+    // (with the full map's trace: each frame of the small one, into `small-map.csv`: when, its zoom and size, the place,
+    // the way the player looks, how long it took, and whether its sheet is of this zoom)
+    let mut small: Option<std::fs::File> = None;
     while !sh.quit.load(Ordering::Relaxed) {
         turns.turn(did);
         did = "drawing: nothing shown";
@@ -1081,6 +1089,12 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
             over.step(&sh, &s, &way, window, hide, &events);
         }
         let mut moved = glide.step(&seen, now, dt);
+        if shots.0.elapsed() >= Duration::from_secs(1) {
+            shots = (now, shot_asked("shot-small-map"));
+            let file = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("trace-full-map"))).filter(|f| f.is_file());
+            small = small.take().filter(|_| file.is_some()).or_else(|| std::fs::OpenOptions::new().create(true).append(true).open(file?.with_file_name("small-map.csv")).ok());
+        }
+        moved |= shots.1.is_some();
         let (Some(client), Some(world), Some(at), true) = (seen.client, &seen.world, glide.at, s.show) else {
             if let (true, Some(client)) = (unlocked, window) {
                 let ui = ui_scale(client.2.max(1) as usize, client.3.max(1) as usize);
@@ -1131,7 +1145,8 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
                     std::thread::sleep(Duration::from_millis(2));
                 }
             } else {
-                std::thread::sleep(Duration::from_millis(60));
+                // (looked at every 60 ms, a place found was shown up to that much later)
+                std::thread::park_timeout(Duration::from_millis(60));
             }
             continue;
         };
@@ -1222,10 +1237,18 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
                 if let (Some(m), Some(mut to)) = (&popup, PixmapMut::from_bytes(&mut out, look.side as u32, high as u32)) {
                     m.draw(&mut to, ui as f32);
                 }
+                if let Some(file) = shots.1.take() {
+                    shot(&file, (&out, look.side, high), (x, y), "");
+                }
                 // through one kept bitmap (surface.rs), not a new one a frame
                 surface.show(win.hwnd, &out, look.side as i32, high as i32, x, y);
                 if parked {
                     crate::proof::line(&format!("the map is shown: {} at zoom {:.2}, {} px, at {x},{y} of the screen", world.region.name, s.zoom, look.side));
+                }
+                if let Some(file) = &mut small {
+                    use std::io::Write;
+                    let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
+                    let _ = writeln!(file, "{ms},{:.3},{},{:.2},{:.2},{:.1},{:.2},{}", s.zoom, look.side, at.0, at.1, glide.heading.unwrap_or(-1.0), t0.elapsed().as_secs_f64() * 1000.0, u8::from(h.look == look));
                 }
                 (spot, parked, drew) = ((x, y), false, Some((look.side, look.scale)));
                 (frames, spent) = (frames + 1, spent + t0.elapsed());
@@ -1279,8 +1302,8 @@ struct Over {
     /// frame, into `full-map-trace.csv` there (looked for once a second).
     trace: (Option<Instant>, Option<std::fs::File>),
     /// For measuring by hand: while a file `mark-full-map` lies there too, the pins are left in copies of the
-    /// screen and a green square is drawn in the middle of each drawing, so that a copy of the screen shows where
-    /// the pane really is on it beside where the game's map is (not what a player has: no glance is taken so).
+    /// screen with green squares on the ground, so that a copy of the screen shows where the pins really are on it
+    /// beside where the game's map is (shake.rs; not what a player has: no glance is taken so).
     marked: bool,
     /// With the trace: each view taken in, into `full-map-views.csv` (when, a look's 1 or a glance's 0, how old its
     /// picture was, the zoom, the place).
@@ -1302,6 +1325,10 @@ struct Over {
     /// Since when the map has stood (for a new drawing), and when the last drawing was asked for.
     rested: Option<Instant>,
     asked_at: Option<Instant>,
+    /// With the trace: each drawing asked for, with its pins and where, into `full-map-drawn.csv`.
+    drawn_list: Option<std::fs::File>,
+    /// Asked for once, for measuring by hand (`shot_asked`).
+    shot: Option<std::path::PathBuf>,
     /// The pane with the drawing is on the screen (not taken off while the zoom changes): for the trace.
     seen_now: bool,
     /// For the trace: why the drawings since its last line were asked for (`step`).
@@ -1324,6 +1351,19 @@ struct Job {
     places: Vec<(f32, f32)>,
 }
 
+/// Where the game's map of this world ends, past which it does not let its picture go (world.rs `map_ends`): on a map
+/// of its own, where its art does. (Astra's, dragged against each of its four sides by a program, 23 Dec 2026: the
+/// picture's edges came to lie at 0 and 5131 across and at 0 and 3418 down of its 5120 x 3413, and the pins, which
+/// were held at no end there, went on with the mouse 890 px. Should a map go on past it, the tracker sees that and
+/// holds nothing there.)
+fn ends_of(shown: &crate::fullmap::Shown) -> Option<(f64, f64, f64, f64)> {
+    // (the art's size by what the views are told from: a world looked at from another keeps no picture of its own)
+    shown.world.region.map_ends().or_else(|| shown.arts.iter().find(|a| a.1 == (0.0, 0.0)).map(|a| (0.0, 0.0, a.0.size.0 as f64, a.0.size.1 as f64)))
+}
+
+/// How far the marks for measuring by hand lie from one another (`Over::marked`, shake.rs), in the art's pixels.
+pub const MARKS: f64 = 240.0;
+
 /// All a drawing of the pins over the full map is made from, to be made on any thread: each world on the game's map
 /// with its view, how it is drawn, which of its pins, and the route's done ones and marks; the menu; the size of the
 /// game's picture.
@@ -1337,7 +1377,7 @@ struct Drawing {
     popup: Option<Popup>,
     size: (i32, i32),
     ui: f32,
-    /// A green square in its middle (`Over::marked`).
+    /// Green squares on the ground, `MARKS` apart (`Over::marked`).
     mark: bool,
 }
 
@@ -1400,12 +1440,20 @@ impl Drawing {
                 touched(f64::from(m.rect.0) - 8.0, f64::from(m.rect.1) - 8.0, f64::from(m.rect.0 + m.rect.2) + 8.0, f64::from(m.rect.1 + m.rect.3) + 8.0);
             }
         }
-        if self.mark {
-            let (cx, cy) = (w / 2, h / 2);
-            for y in cy.saturating_sub(12)..(cy + 12).min(h) {
-                out[(y * w + cx.saturating_sub(12)) * 4..(y * w + (cx + 12).min(w)) * 4].chunks_exact_mut(4).for_each(|p| p.copy_from_slice(&[0, 255, 0, 255]));
+        if let Some((_, view, ..)) = self.worlds.first().filter(|_| self.mark) {
+            let (from, to) = (view.at, view.to_art((w as f64, h as f64)));
+            let every = |a: f64, b: f64| (a / MARKS).ceil() as i64..=(b / MARKS).floor() as i64;
+            for (i, j) in every(from.1, to.1).flat_map(|j| every(from.0, to.0).map(move |i| (i, j))) {
+                let (x, y) = view.to_screen((i as f64 * MARKS, j as f64 * MARKS));
+                let (cx, cy) = (x.round() as usize, y.round() as usize);
+                if cx < 8 || cy < 8 || cx + 8 > w || cy + 8 > h {
+                    continue;
+                }
+                for y in cy - 8..cy + 8 {
+                    out[(y * w + cx - 8) * 4..(y * w + cx + 8) * 4].chunks_exact_mut(4).for_each(|p| p.copy_from_slice(&[0, 255, 0, 255]));
+                }
+                touched(x - 9.0, y - 9.0, x + 9.0, y + 9.0);
             }
-            touched(cx as f64 - 12.0, cy as f64 - 12.0, cx as f64 + 12.0, cy as f64 + 12.0);
         }
         // each run of squares in a row is one box
         let mut boxes = vec![];
@@ -1449,6 +1497,20 @@ const FULL_MAP_PINS: f64 = 1.75;
 /// beyond it come in and go out with the map as it is dragged. (Made as large as the picture, a strip along the edge
 /// had no pins until the next drawing, and they came and went there in lots, 23 Dec 2026.)
 const PAST_THE_EDGE: f64 = 128.0;
+
+/// For measuring by hand: a file of this name beside the program (`shot-full-map`, `shot-small-map`) asks once for what
+/// is drawn there, written as it is (shake.rs lays it over a copy of the game's picture, which has none of it).
+fn shot_asked(name: &str) -> Option<std::path::PathBuf> {
+    let dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
+    let file = dir.join(name);
+    (file.is_file() && std::fs::remove_file(&file).is_ok()).then_some(file)
+}
+
+/// The drawing (premultiplied RGBA, `w` x `h`) whose corner lies at `x`, `y` of the screen, and what is told of it.
+fn shot(file: &std::path::Path, (data, w, h): (&[u8], usize, usize), (x, y): (i32, i32), told: &str) {
+    let _ = std::fs::write(file.with_extension("rgba"), data);
+    let _ = std::fs::write(file.with_extension("txt"), format!("{w} {h} {x} {y}\n{told}"));
+}
 
 /// The pins drawn over the full map: where on the game's picture (px), those of its world shown with these settings,
 /// none under the game's interface, nor for a pin past the picture's edge under what is of it at the edge there.
@@ -1512,10 +1574,11 @@ impl Over {
             self.marked = beside.as_ref().is_some_and(|d| d.join("mark-full-map").is_file());
             if wanted && self.trace.1.is_none() {
                 let open = |name: &str| beside.as_ref().and_then(|d| std::fs::OpenOptions::new().create(true).append(true).open(d.join(name)).ok());
-                (self.trace.1, self.views) = (open("full-map-trace.csv"), open("full-map-views.csv"));
+                (self.trace.1, self.views, self.drawn_list) = (open("full-map-trace.csv"), open("full-map-views.csv"), open("full-map-drawn.csv"));
             } else if !wanted {
-                (self.trace.1, self.views) = (None, None);
+                (self.trace.1, self.views, self.drawn_list) = (None, None, None);
             }
+            self.shot = self.shot.take().or_else(|| shot_asked("shot-full-map").filter(|_| wanted));
         }
         self.trace.1.is_some()
     }
@@ -1538,11 +1601,14 @@ impl Over {
         let full = sh.full.lock().unwrap().clone();
         let on_interface = |pointer: Option<(i32, i32)>| window.is_some_and(|c| pointer.is_none_or(|(x, y)| x < c.0 || y < c.1 || x >= c.0 + c.2 || y >= c.1 + c.3
             || crate::fullmap::covered((f64::from(x - c.0), f64::from(y - c.1)), (c.2.max(1) as usize, c.3.max(1) as usize))));
+        // (where the game may have something of its own: the map is waited for there)
+        self.track.held_fast = window.map(|c| ((c.0, c.1), crate::fullmap::held_fast((c.2.max(1) as usize, c.3.max(1) as usize))));
         // what the mouse did since the last frame, each at its own moment (mouse.rs); then where it is now
         let did = self.hand.as_ref().map(crate::mouse::Hand::take).unwrap_or_default();
         self.heard += did.len();
+        let swapped = crate::mouse::swapped();
         for (when, p, down, wheel) in did {
-            self.track.mouse(when, Some(p), down != 0 && self.popup.is_none(), on_interface(Some(p)));
+            self.track.mouse(when, Some(p), crate::mouse::drags(down, swapped) && self.popup.is_none(), on_interface(Some(p)));
             if wheel != 0 {
                 // (over the map itself, with where on the game's picture the pointer is: the map zooms about it)
                 let on_map = window.filter(|_| !on_interface(Some(p))).map(|c| (f64::from(p.0 - c.0), f64::from(p.1 - c.1)));
@@ -1551,8 +1617,7 @@ impl Over {
             self.wheel += wheel;
         }
         let at = Instant::now();
-        // (whichever button the game drags its map with)
-        let held = button(0x01) || button(0x02) || button(0x04);
+        let held = crate::mouse::drags(u8::from(button(0x01)) | u8::from(button(0x02)) << 1, swapped);
         let pointer = cursor();
         self.track.mouse(at, pointer, held && self.popup.is_none(), on_interface(pointer));
         // the map going with the hand, at a speed of its own, or followed by glances: the watch keeps the view it has
@@ -1574,7 +1639,8 @@ impl Over {
         // Where the map is now (tracker.rs): told of the game's picture and its map's ends, of each new look, of the
         // watch seeing the picture change, and of the glances taken meanwhile.
         let ui_now = ui_scale(client.2.max(1) as usize, client.3.max(1) as usize);
-        self.track.of((client.2.max(1) as usize, client.3.max(1) as usize), ui_now, f.world.region.map_ends());
+        self.track.of((client.2.max(1) as usize, client.3.max(1) as usize), ui_now, ends_of(&f));
+        self.track.zooms(f.world.region.wheel_zooms());
         let traced = self.trace();
         let wrote = |file: &mut Option<std::fs::File>, exact: bool, v: crate::fullmap::View, taken: Instant| {
             use std::io::Write;
@@ -1597,13 +1663,17 @@ impl Over {
             (self.glanced, self.glances) = (Some(at), self.glances + 1);
         }
         // the map dragged on since: the pins with it, where the mouse had the map `PANE_AHEAD` ago
-        let view = self.track.at(at.checked_sub(PANE_AHEAD).unwrap_or(at)).unwrap_or(f.view);
+        // (counted from the screen's own frame, not from when this turn happens to begin)
+        let frame = screen_clock().and_then(|(next, each)| next.checked_sub(each)).filter(|t| *t <= at && at.duration_since(*t) < Duration::from_millis(20)).unwrap_or(at);
+        let view = self.track.at(frame.checked_sub(PANE_AHEAD).unwrap_or(at)).unwrap_or(f.view);
+        // (and on its way to the zoom the wheel has sent it to: where the pane goes; `view` is where that ends)
+        let going = self.track.on_its_way(frame.checked_sub(PANE_AHEAD).unwrap_or(at)).unwrap_or(view);
         *sh.near.lock().unwrap() = Some((view, at));
         // Glances while the map moves or may be about to, when no pin of ours is in a copy of the screen (a glance
         // leaves nothing out of its picture).
         let stirring = self.track.stirring(at);
         if self.unseen && stirring && !f.blind {
-            let ask = crate::fullmap::Ask { game: sh.game.load(Ordering::Relaxed), size: (client.2, client.3), near: view, arts: f.arts.clone(), zooming: self.track.zooming(at), fast: self.track.let_go_lately(at) };
+            let ask = crate::fullmap::Ask { game: sh.game.load(Ordering::Relaxed), size: (client.2, client.3), near: view, arts: f.arts.clone(), zooming: self.track.zooming(at), fast: self.track.let_go_lately(at) || self.track.drag_begins(at) };
             self.glancer.get_or_insert_with(crate::fullmap::Glancer::start).ask(Some(ask));
         } else if let Some(g) = &self.glancer {
             g.ask(None);
@@ -1614,10 +1684,10 @@ impl Over {
             if let Some(file) = &mut self.trace.1 {
                 let (px, py) = pointer.unwrap_or((-1, -1));
                 let lags = self.track.lags();
-                let _ = writeln!(file, "{ms},{:.6},{:.2},{:.2},{:.6},{:.2},{:.2},{},{},{},{},{},{px},{py},{},{},{},{},{},{},{},{},{:.6},{},{}", view.by, view.at.0, view.at.1, f.view.by, f.view.at.0, f.view.at.1,
+                let _ = writeln!(file, "{ms},{:.6},{:.2},{:.2},{:.6},{:.2},{:.2},{},{},{},{},{},{px},{py},{},{},{},{},{},{},{},{},{:.6},{},{},{}", going.by, going.at.0, going.at.1, f.view.by, f.view.at.0, f.view.at.1,
                     f.taken.elapsed().as_millis(), u8::from(self.track.dragging()), u8::from(held), u8::from(self.track.going()), lags.0.as_millis(),
                     self.wheel, self.redrawn, u8::from(self.job.is_some()), self.heard, self.glances, u8::from(stirring), lags.1.as_millis(),
-                    u8::from(self.seen_now), self.drawn.as_ref().map_or(0.0, |d| d.0), std::mem::take(&mut self.why), u8::from(f.blind));
+                    u8::from(self.seen_now), self.drawn.as_ref().map_or(0.0, |d| d.0), std::mem::take(&mut self.why), u8::from(f.blind), if self.parked { 0 } else { self.places.len() });
                 (self.wheel, self.redrawn, self.heard, self.glances) = (0, 0, 0, 0);
             }
         }
@@ -1730,10 +1800,11 @@ impl Over {
         // the picture's middle is the same in both. (At the same zoom that is all of it; at another, until the
         // drawing at this zoom is there, the middle is right and the edges are off by how much the zoom changed.)
         let middle = (f64::from(client.2) / 2.0, f64::from(client.3) / 2.0);
-        let gone = |from: crate::fullmap::View| {
-            let there = from.to_screen(view.to_art(middle));
+        let from_to = |from: crate::fullmap::View, to: crate::fullmap::View| {
+            let there = from.to_screen(to.to_art(middle));
             ((middle.0 - there.0).round() as i32, (middle.1 - there.1).round() as i32)
         };
+        let gone = |from| from_to(from, going);
         // The card's window shows a drawing at any zoom: at its own, whole pixels off (each pin as sharp as drawn);
         // at another, as much larger or smaller as the map is now, all of it where it belongs.
         let free = win.free();
@@ -1741,12 +1812,12 @@ impl Over {
         let past = if free { (PAST_THE_EDGE * ui).round() as i32 } else { 0 };
         let wide = |v: crate::fullmap::View| crate::fullmap::View { by: v.by, at: (v.at.0 - f64::from(past) * v.by, v.at.1 - f64::from(past) * v.by) };
         let lies = |from: crate::fullmap::View| {
-            let by = from.by / view.by;
+            let by = from.by / going.by;
             if !free || (by - 1.0).abs() < 1e-6 {
                 let m = gone(from);
                 return crate::card::Lies { by: 1.0, at: (f64::from(m.0 - past), f64::from(m.1 - past)) };
             }
-            crate::card::Lies { by, at: view.to_screen(wide(from).at) }
+            crate::card::Lies { by, at: going.to_screen(wide(from).at) }
         };
         // The map stands (for the drawing: neither dragged, nor going, nor its zoom changing), and since when.
         let moving = self.track.dragging() || self.track.going() || !self.track.zoom_stands(at);
@@ -1789,12 +1860,14 @@ impl Over {
         // nearly, and the look that then tells it exactly has the drawing made anew where it is, on a map that
         // stands, without the pins going off again.)
         let zoom_of = self.drawn.as_ref().filter(|_| !self.parked).map(|d| d.0);
-        self.seen_now = zoom_of.is_some_and(|of| free || (of / view.by - 1.0).abs() < 0.006) && self.track.zoom_stands(at);
+        self.seen_now = zoom_of.is_some_and(|of| free || (of / view.by - 1.0).abs() < 0.006) && if free { self.track.zoom_known(at) } else { self.track.zoom_stands(at) };
         if zoom_of.is_some() {
             win.show(self.seen_now);
         }
-        let gone_far = f64::from(self.moved.0.abs()) > 0.5 * f64::from(client.2) || f64::from(self.moved.1.abs()) > 0.5 * f64::from(client.3);
-        let wanted = self.parked || self.drawn.as_ref() != Some(&now) || self.moved.0.abs().max(self.moved.1.abs()) > (match (moving, free) { (false, _) => 8.0, (true, true) => 24.0, _ => 40.0 } * ui) as i32;
+        // (from where the drawing was made to where the map is going)
+        let to_go = self.drawn_at.map_or(self.moved, |was| from_to(was, view));
+        let gone_far = f64::from(to_go.0.abs()) > 0.5 * f64::from(client.2) || f64::from(to_go.1.abs()) > 0.5 * f64::from(client.3);
+        let wanted = self.shot.is_some() || self.parked || self.drawn.as_ref() != Some(&now) || to_go.0.abs().max(to_go.1.abs()) > (match (moving, free) { (false, _) => 8.0, (true, true) => 24.0, _ => 40.0 } * ui) as i32;
         // (one at once when the map comes to stand, for the ground that came into the picture; another only when it
         // has stood a third of a second: between two strokes a quarter of a second apart the second drawing came to
         // be seen as the next stroke began)
@@ -1807,7 +1880,7 @@ impl Over {
         let zoom_new = hand_off && self.drawn.as_ref().is_some_and(|d| (d.0 / now.0 - 1.0).abs() > 1e-9);
         let overtaken = zoom_new && self.job.as_ref().is_some_and(|j| (j.key.0 / now.0 - 1.0).abs() > 1e-9);
         // The card's window: whenever other pins are wanted, moving or not (none of this costs the screen anything).
-        let may = free || self.parked || first_of_rest || long_rest || gone_far && self.track.zoom_stands(at) || zoom_new;
+        let may = free || self.shot.is_some() || self.parked || first_of_rest || long_rest || gone_far && self.track.zoom_stands(at) || zoom_new;
         if self.job.is_some() && !overtaken || !wanted || !may {
             return;
         }
@@ -1849,6 +1922,26 @@ impl Over {
             ui: ui as f32,
             mark: self.marked,
         };
+        if let Some(file) = self.shot.take() {
+            // every pin these settings show whose place is in the picture, drawn or why not
+            let told: String = std::iter::once((world, view, &look, &*f.free, hidden, &drawn)).chain(beside.iter().zip(&drawn_beside).map(|(b, d)| (b.0, b.1, &b.2, &**b.3, b.4, d))).flat_map(|(w, v, look, free, hidden, drawn)| {
+                let is: HashSet<usize> = drawn.iter().map(|d| d.0).collect();
+                w.pins.iter().enumerate().filter_map(move |(i, p)| {
+                    let (x, y) = v.to_screen((f64::from(p.x), f64::from(p.y)));
+                    let inside = x >= 0.0 && y >= 0.0 && x < f64::from(client.2) && y < f64::from(client.3);
+                    let shows = look.settings.layer(&p.layer) || look.settings.kinds().contains(&w.kinds[p.kind].id);
+                    let why = if is.contains(&i) { "drawn" } else if hidden.contains(&i) { "left out by the route" } else if !free.contains(&i) { "the game shows it" } else { "under the interface" };
+                    (inside && shows).then(|| format!("{why}\t{}\t{}\t{x:.0}\t{y:.0}\n", w.region.id, w.kinds[p.kind].name))
+                }).collect::<Vec<_>>()
+            }).collect();
+            drawing.made(&mut |data, w, h, _| shot(&file, (data, w, h), (client.0 - past, client.1 - past), &told));
+        }
+        if let Some(file) = &mut self.drawn_list {
+            use std::io::Write;
+            let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
+            let ids: Vec<String> = drawn.iter().map(|d| format!("{}:{:.0}:{:.0}", d.0, d.1, d.2)).collect();
+            let _ = writeln!(file, "{ms},{:.4},{}", view.by, ids.join(" "));
+        }
         win.draw(Box::new(drawing), client);
         self.job = Some(Job { view, key: now, places });
     }
@@ -1860,7 +1953,12 @@ impl Over {
 /// them, 12 in the middle, which is 21 px in the middle of such a stroke and 30 at one copy in ten (a green mark in
 /// the pane's middle left in copies of the screen, beside the map's own way in them, 22 Dec 2026). What is left is
 /// the game's frames against the screen's, some 4 ms either way from one frame to the next.
-const PANE_AHEAD: Duration = Duration::from_millis(12);
+///
+/// Counted from the frame the screen shows now (`screen_clock`): this thread begins its turn 0 to 2 ms after it, and
+/// counted from the turn itself the pins went in uneven steps on a map that went evenly: 2.0 px of shake from frame
+/// to frame usually and 7.6 at one frame in ten, against 1.4 and 4.5 so (every frame of the screen read while the map
+/// was dragged by a program, shake.rs, 23 Dec 2026).
+const PANE_AHEAD: Duration = Duration::from_millis(13);
 
 /// The map's frames, each begun as the screen shows one of its own: every one, or every second, third... so that there
 /// are about as many a second as asked for. (Begun by the clock instead, 60 a second on a screen that draws 120, some
@@ -1917,6 +2015,35 @@ fn screen_drawn() -> bool {
     }
     #[cfg(not(windows))]
     false
+}
+
+#[cfg(not(windows))]
+fn screen_clock() -> Option<(Instant, Duration)> {
+    None
+}
+
+/// When the screen shows its next frame, and how long each takes, by the screen's own clock (Windows' own drawing of
+/// all its windows together). None where that can't be told.
+#[cfg(windows)]
+fn screen_clock() -> Option<(Instant, Duration)> {
+    use windows_sys::Win32::Graphics::Dwm::{DWM_TIMING_INFO, DwmGetCompositionTimingInfo};
+    use windows_sys::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
+    unsafe {
+        let mut info: DWM_TIMING_INFO = std::mem::zeroed();
+        info.cbSize = size_of::<DWM_TIMING_INFO>() as u32;
+        let (mut now, mut a_second) = (0i64, 0i64);
+        if DwmGetCompositionTimingInfo(std::ptr::null_mut(), &mut info) < 0 || QueryPerformanceFrequency(&mut a_second) == 0 || QueryPerformanceCounter(&mut now) == 0 || a_second <= 0 {
+            return None;
+        }
+        let at = Instant::now();
+        let (shown, each) = (info.qpcVBlank as i64, info.qpcRefreshPeriod as i64);
+        let time = |ticks: i64| Duration::from_secs_f64(ticks as f64 / a_second as f64);
+        // (a frame's time that no screen has, or a clock far from now: not to be gone by)
+        if !(a_second / 500..=a_second / 20).contains(&each) || (now - shown).abs() > a_second / 4 {
+            return None;
+        }
+        Some((if now >= shown { at.checked_sub(time(now - shown))? } else { at + time(shown - now) }, time(each)))
+    }
 }
 
 /// A mouse button held down now (Windows' virtual key: 1 left, 2 right).
@@ -1985,7 +2112,7 @@ mod tests {
             let began = Instant::now();
             game.refresh("Aniimo");
             sh.game.store(game.handle, Ordering::Relaxed);
-            watch.step(&sh.full, &sh.over, (&sh.near, &sh.stir), sh.dragging.load(Ordering::Relaxed), &data, &world, &game, true, true, true);
+            watch.step(&sh.full, &sh.over, (&sh.near, &sh.stir), sh.dragging.load(Ordering::Relaxed), &data, &world, &game, true, true, true, None);
             if stir && stirred.elapsed() > Duration::from_millis(500) {
                 sh.stir.store(true, Ordering::Relaxed);
                 stirred = Instant::now();
@@ -2072,6 +2199,33 @@ mod tests {
                 let n = (1..20).find(|n| pace.enough(f64::from(*n) / screen + off, 1.0 / f64::from(fps))).unwrap();
                 assert_eq!(n, every, "{screen} a second, {fps} asked for");
             }
+        }
+    }
+
+    /// By hand (a screen is needed; 16 s, nothing is shown): how long before the next frame by the screen's own clock each turn of the drawing
+    /// begins, at the usual priority and above it.
+    #[test]
+    #[ignore]
+    fn how_late_turns_begin() {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
+        for priority in [0, 2, 0, 2] {
+            unsafe { SetThreadPriority(GetCurrentThread(), priority) };
+            let (t, mut late, mut clock) = (Instant::now(), vec![], vec![]);
+            let mut last: Option<Instant> = None;
+            while t.elapsed() < Duration::from_secs(4) {
+                screen_drawn();
+                let now = Instant::now();
+                let Some((shown, each)) = screen_clock() else { println!("no clock"); return };
+                late.push((shown.saturating_duration_since(now).as_secs_f64() - now.saturating_duration_since(shown).as_secs_f64()) * 1000.0);
+                if let Some(l) = last { clock.push(shown.saturating_duration_since(l).as_secs_f64() / each.as_secs_f64()); }
+                last = Some(shown);
+                let w = Instant::now();
+                while w.elapsed() < Duration::from_micros(300) {}
+            }
+            late.sort_by(f64::total_cmp);
+            let at = |p: f64| late[((late.len() - 1) as f64 * p) as usize];
+            println!("LATE priority {priority}: {} turns, begun {:.2} ms before the next frame (1 in 100 before {:.2}, 5% {:.2}, 95% {:.2}, 99% {:.2}, most {:.2}); frames apart: {} not one", late.len(), at(0.5), at(0.01), at(0.05), at(0.95), at(0.99), at(1.0),
+                clock.iter().filter(|c| (**c - 1.0).abs() > 0.05).count());
         }
     }
 

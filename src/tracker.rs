@@ -72,19 +72,53 @@ const STANDS: f64 = 4.0;
 /// A notch of the wheel over the game's map makes it this many times as large (or as small), about the ground under
 /// the pointer, in under a tenth of a second: 1.086 to 1.090 in 12 turns of one to three notches, the ground under the
 /// pointer within 3 px of where it was while that in the picture's middle went 62 to 156 px (the wheel turned by a
-/// program with the pointer off the middle, 22 Dec 2026). The map is never shown smaller or larger than `ZOOMS` (how
+/// program with the pointer off the middle, 22 Dec 2026). The map is never shown smaller or larger than `Zooms` (how
 /// many picture pixels an art pixel, at 1080p: 0.888 and 3.2 at 4K in every recording), and fifteen notches take it
 /// from the one to the other: 1.08922 each. (Told by key points of the screen itself: 3.1998, fourteen notches out
 /// 0.967, one more 0.888 and no further; one notch in from there 0.967 again, four more 1.361. At 1.0887 the wheel's
 /// own count was 0.7% off after fourteen, 27 px at a 4K picture's edge.)
-const NOTCH: f64 = 1.08922;
-const ZOOMS: (f64, f64) = (0.444, 1.6);
-/// How long the game takes over a notch (56 to 86 ms as the screen showed it): a picture of the map before that is of
-/// the zoom on its way.
-const NOTCH_TAKES: Duration = Duration::from_millis(110);
+pub const IDYLL: Zooms = Zooms { notch: 1.08922, least: 0.444, most: 1.6 };
+
+/// How the wheel zooms one of the game's maps (`Region::wheel_zooms`): Astra's goes further with each notch than Idyll's. With
+/// Idyll's taken for it the pins stopped short there, and went the rest of the way, up to 900 px, half a second later.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Zooms {
+    pub notch: f64,
+    pub least: f64,
+    pub most: f64,
+}
+
+impl Default for Zooms {
+    fn default() -> Zooms {
+        IDYLL
+    }
+}
+/// How long the game takes over a notch: a picture of the map before that is of the zoom on its way (at 160 ms it is
+/// within six parts in ten thousand of where it goes; at 110, as this was, half a percent off, and the pins set by such a
+/// picture went 4 to 7 px a moment later).
+const NOTCH_TAKES: Duration = Duration::from_millis(160);
+/// How the game's map goes to the zoom the wheel sent it to: what is left of the way grows less by the same share in
+/// each time, to 0.757 of it in 8.3 ms, in and out alike, and the next notch goes on from where it is (each frame of
+/// the screen read over 14 notches, shake.rs `how_the_game_zooms`, 23 Dec 2026). It is seen to begin 25 ms after the
+/// wheel, 4 more than the mouse is behind on a dragged map (draw.rs `PANE_AHEAD` and a frame).
+const GLIDES: f64 = 0.030;
+const GLIDES_AFTER: f64 = 0.004;
 /// Two zooms within this of each other are one zoom told twice (six parts in a thousand: 13 px at a 4K picture's
 /// corner). A glance tells the zoom that nearly; the look after it, exactly.
 const ONE_ZOOM: f64 = 0.006;
+
+/// The map did not take up a drag: twice in a row (at least `TWICE` apart) a picture shows it where it was as the drag
+/// began, though the mouse had gone this far on by then (px, 1080p). The game leaves its map alone when the button
+/// went down on something of its own, and not all of that is known here: the strip of what is new at the upper left
+/// and the empty one below it, a mark of a quest at the picture's edge that goes with the map. The pins went on with
+/// the mouse 330 to 450 px for as long as the button was held (each tried by a program on the owner's game, 23 Dec
+/// 2026). Seen to move after all by `MOVES`, the map is with the mouse again.
+const LEFT_BEHIND: f64 = 12.0;
+const TWICE: Duration = Duration::from_millis(22);
+const MOVES: f64 = 10.0;
+/// The mouse this much further on than the map (px, 1080p) says it in one picture: more than a stroke goes in the
+/// one or two frames the game may miss.
+const FAR_BEHIND: f64 = 36.0;
 
 /// The mouse while the game's map is dragged with it. From the moment a button goes down on the map the pins go with
 /// the mouse; a button held while the map stands (told from two views) moves nothing more until it is let go.
@@ -294,6 +328,12 @@ impl Drag {
         (way.0 / 0.03, way.1 / 0.03)
     }
 
+    /// The game may not have taken up the drag that has just begun: a button is down and the mouse has not gone on for
+    /// long. Worth glancing at as fast as glances come.
+    fn begins(&self, now: Instant) -> bool {
+        self.down && self.on_map && self.crossed.is_none_or(|c| now.saturating_duration_since(c) < Duration::from_millis(250))
+    }
+
     /// What is held is not the map: nothing more goes with the mouse until the button is let go.
     fn not_the_map(&mut self) {
         self.not_the_map = true;
@@ -301,10 +341,19 @@ impl Drag {
     }
 }
 
+type Parts = ((i32, i32), [(f64, f64, f64, f64); 2]);
+
 /// Where the map is now (see the top of this file).
 #[derive(Default)]
 pub struct Tracker {
     drag: Drag,
+    /// Where the map was as the drag under way began, and when; and since when pictures have shown it there still
+    /// though the mouse has gone on (`LEFT_BEHIND`).
+    began: Option<(View, Instant)>,
+    /// Where on the screen a button may take hold of something else than the map: the game's picture's corner, and
+    /// the parts of it (fullmap.rs `held_fast`). A drag begun there is not the map's until the map is seen to go.
+    pub held_fast: Option<Parts>,
+    behind: Option<Instant>,
     /// The view told last, and the mouse's moment it is of: the view now is that, gone on with the mouse.
     told: Option<(View, Instant)>,
     /// How unsure that place is (px², of the game's picture).
@@ -322,6 +371,9 @@ pub struct Tracker {
     stirred: Option<Instant>,
     zoomed: Option<Instant>,
     wheeled: Option<Instant>,
+    zooms: Zooms,
+    /// On its way to the zoom the wheel sent it to: from which view, since when.
+    glide: Option<(View, Instant)>,
     /// The game's picture's size (px), how many times a 1080p picture's it is, where the game's map ends on the art
     /// (left, top, right, bottom; world.rs `map_ends`), and whether a view has shown the picture past those ends
     /// (then they are not what we think, and nothing is held at them).
@@ -329,6 +381,7 @@ pub struct Tracker {
     ui: f64,
     ends: Option<(f64, f64, f64, f64)>,
     past: bool,
+    past_once: bool,
     /// How long before the button is let go the game's map takes its last step with the mouse (seconds, less
     /// `LOST_AT_FIRST`: nothing when none has been told yet). The game takes the mouse's place once a frame of its
     /// own, and a button let go while the hand still moves leaves the map where that frame had it: the pins, gone
@@ -362,6 +415,11 @@ const STOPPED: Duration = Duration::from_millis(12);
 const KEPT: Duration = Duration::from_millis(2000);
 
 impl Tracker {
+    /// Which of the game's maps it is: how the wheel zooms it.
+    pub fn zooms(&mut self, zooms: Zooms) {
+        self.zooms = zooms;
+    }
+
     /// The game's picture and its map's ends, as they are now.
     pub fn of(&mut self, size: (usize, usize), ui: f64, ends: Option<(f64, f64, f64, f64)>) {
         if self.ends != ends {
@@ -375,7 +433,9 @@ impl Tracker {
         (self.told, self.going, self.settle, self.stirred, self.zoomed, self.may_go, self.let_go, self.zooms_until) = (None, None, None, None, None, false, None, None);
         self.seen.clear();
         self.looks.clear();
-        (self.zoom_of, self.zoom_was) = (None, None);
+        (self.zoom_of, self.zoom_was, self.began, self.behind) = (None, None, None, None);
+        // (with a panel of the game's open over it the map may go on past its end, 50 px of Astra's: for that once)
+        (self.past, self.past_once) = (false, false);
         self.unsure = 0.0;
     }
 
@@ -387,9 +447,19 @@ impl Tracker {
         let ui = self.ui.max(0.1);
         if is && !was {
             self.let_go = None;
+            (self.began, self.behind) = (None, None);
+            let on = |((l, t), parts): Parts, (x, y): (i32, i32)| {
+                let (x, y) = (f64::from(x - l), f64::from(y - t));
+                parts.iter().any(|p| (p.0..p.2).contains(&x) && (p.1..p.3).contains(&y))
+            };
+            if self.held_fast.zip(at).is_some_and(|(h, p)| on(h, p)) {
+                self.began = self.place(when).map(|v| (v, when));
+                self.drag.not_the_map = self.began.is_some();
+            }
         }
         // (the drag taken up, at a frame of the game's that is not known)
         if self.drag.taken_up && !taken {
+            (self.began, self.behind) = (self.drag.crossed.and_then(|c| Some((self.place(c)?, c))).filter(|_| self.going.is_none()), None);
             self.unsure += (PRESSED * ui).powi(2) + self.drag.doubt;
         }
         if was && !is {
@@ -414,7 +484,7 @@ impl Tracker {
     }
 
     /// The wheel was turned over the map, `notches` of it (in is positive), with the pointer at `pointer` of the
-    /// game's picture. The map goes to where that takes it (`NOTCH`) within a tenth of a second, and that is where
+    /// game's picture. The map goes to where that takes it (`Zooms`) within a tenth of a second, and that is where
     /// it is taken to be from now: the pins can be drawn for it while it is on its way, and be there when it arrives.
     /// (Told from the views alone, the pins were back a third of a second after the map had stopped.) The views
     /// after it say whether it did.
@@ -423,10 +493,11 @@ impl Tracker {
         let (Some(from), Some(p)) = (self.at(when), pointer) else { return };
         let ui = self.ui.max(0.1);
         // (art pixels a picture pixel: the least when the map is shown largest)
-        let by = (from.by / NOTCH.powf(notches)).clamp(1.0 / (ZOOMS.1 * ui), 1.0 / (ZOOMS.0 * ui));
+        let by = (from.by / self.zooms.notch.powf(notches)).clamp(1.0 / (self.zooms.most * ui), 1.0 / (self.zooms.least * ui));
         if (by / from.by - 1.0).abs() < 1e-4 {
             return;
         }
+        self.glide = self.on_its_way(when).map(|v| (v, when));
         let ground = from.to_art(p);
         let to = self.within(View { by, at: (ground.0 - by * p.0, ground.1 - by * p.1) });
         (self.told, self.unsure) = (Some((to, when)), (4.0 * ui).powi(2));
@@ -434,7 +505,7 @@ impl Tracker {
         self.seen.clear();
         self.looks.clear();
         (self.zoomed, self.stirred, self.zooms_until) = (Some(when), Some(when), Some(when + NOTCH_TAKES));
-        (self.zoom_of, self.zoom_was) = (Some(when + NOTCH_TAKES), None);
+        (self.zoom_of, self.zoom_was, self.began) = (Some(when + NOTCH_TAKES), None, None);
     }
 
     /// The picture of the map was seen to change (before any view of it is had): it may be moving.
@@ -456,13 +527,46 @@ impl Tracker {
     /// glancing at.
     pub fn stirring(&self, now: Instant) -> bool {
         let within = |t: Option<Instant>, ms: u64| t.is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(ms));
-        self.dragging() || self.going() || within(self.stirred, 350) || within(self.wheeled, 800) || within(self.drag.released, 250)
+        self.dragging() || self.drag.down && self.drag.on_map || self.going() || within(self.stirred, 350) || within(self.wheeled, 800) || within(self.drag.released, 250)
     }
 
     /// A stroke was let go on the move a moment ago: where the map stopped is only known to a frame of the game's,
     /// and the next views say. Worth glancing at as fast as glances come.
     pub fn let_go_lately(&self, now: Instant) -> bool {
         self.let_go.is_some_and(|l| now.saturating_duration_since(l.0) < Duration::from_millis(250))
+    }
+
+    /// A drag has just begun, and whether the game's map goes with it is not known yet.
+    pub fn drag_begins(&self, now: Instant) -> bool {
+        self.drag.begins(now)
+    }
+
+    /// A view of the map at `moment`, while a button is held that went down on it: whether the map stands where it was
+    /// as the drag began though the mouse has gone on, or, taken for one that stands, is seen to move after all.
+    fn left_behind(&mut self, v: View, moment: Instant) {
+        let ui = self.ui.max(0.1);
+        let Some((had, since)) = self.began.filter(|b| self.drag.down && (b.0.by / v.by - 1.0).abs() < 1e-6) else { return };
+        let went = (had.at.0 - v.at.0).hypot(had.at.1 - v.at.1) / v.by;
+        if self.drag.not_the_map {
+            if went >= MOVES * ui {
+                // (from where this view has it, with the mouse's way since)
+                (self.drag.not_the_map, self.drag.taken_up) = (false, true);
+                self.drag.trail.iter_mut().filter(|t| t.0 >= moment).for_each(|t| t.2 = true);
+                (self.told, self.going, self.began) = (None, None, None);
+                self.seen.clear();
+            }
+            return;
+        }
+        // (a picture's moment is known to a hundredth of a second or two: the mouse's way until well before it)
+        let hand = self.drag.way(since, moment.checked_sub(Duration::from_millis(15)).unwrap_or(moment));
+        // (what of it the map could go: none at its end)
+        let could = self.within(View { by: v.by, at: (had.at.0 - v.by * hand.0, had.at.1 - v.by * hand.1) });
+        let could = (could.at.0 - had.at.0).hypot(could.at.1 - had.at.1) / v.by;
+        if could < LEFT_BEHIND * ui || went > (0.2 * could).min(4.0 * ui) {
+            self.behind = None;
+        } else if could >= FAR_BEHIND * ui || *self.behind.get_or_insert(moment) + TWICE <= moment {
+            self.drag.not_the_map();
+        }
     }
 
     /// This view at another zoom, the ground in the picture's middle the same.
@@ -558,6 +662,9 @@ impl Tracker {
             }
             return;
         }
+        // where the pins are, before what this view says
+        let shown = self.at(now);
+        self.left_behind(v, moment);
         if self.seen.back().is_some_and(|l| moment <= l.1) {
             if exact && !self.going() && self.drag.way(moment.checked_sub(Duration::from_millis(60)).unwrap_or(moment), now) == (0.0, 0.0)
                 && let (Some(is), Some((told, when))) = (self.at(now), self.told)
@@ -580,8 +687,12 @@ impl Tracker {
         // (a view with the map's edge inside the picture: the ends are not what we think)
         if let Some((left, top, right, bottom)) = self.ends {
             let past = (left - v.at.0).max(top - v.at.1).max(v.at.0 + v.by * self.size.0 - right).max(v.at.1 + v.by * self.size.1 - bottom);
-            if past > 4.0 * v.by * ui && right - left >= v.by * self.size.0 && bottom - top >= v.by * self.size.1 {
-                self.past = true;
+            // (by two looks one after the other: a single one, of a picture with next to nothing on it, had Astra's map
+            // 66 px past an end it was at, and nothing was held there from then on)
+            let is = past > 4.0 * v.by * ui && right - left >= v.by * self.size.0 && bottom - top >= v.by * self.size.1;
+            if exact {
+                self.past |= is && self.past_once;
+                self.past_once = is;
             }
         }
         let by_mouse = self.drag.way(moment.checked_sub(Duration::from_millis(250)).unwrap_or(moment), now) != (0.0, 0.0);
@@ -623,7 +734,9 @@ impl Tracker {
         if exact || self.told.is_some_and(|t| !same(t.0.by, v.by)) {
             self.zoom_of = Some(moment);
         }
-        let (before, plain_before, ongoing) = (self.at(now), self.place(now), self.settle);
+        // (a drag found not to be the map's, or to be its after all: from where the pins had gone with the mouse, back to the map)
+        let stopped_short = (self.drag.not_the_map || self.told.is_none()) && shown.zip(self.at(now)).is_some_and(|(a, b)| same(a.by, b.by) && (a.at.0 - b.at.0).hypot(a.at.1 - b.at.1) / a.by > 0.5);
+        let (before, plain_before, ongoing) = if stopped_short { (shown, None, None) } else { (self.at(now), self.place(now), self.settle) };
         let moving = by_mouse || was_going.is_some() && self.going.is_some();
         let placed = (if exact { PLACED.0 } else { PLACED.1 } * ui).powi(2);
         self.told = Some(match self.told.filter(|t| same(t.0.by, v.by)) {
@@ -696,7 +809,7 @@ impl Tracker {
             let off = (b.at.0 - a.at.0, b.at.1 - a.at.1);
             if unmoved {
                 self.settle = ongoing;
-            } else if (0.5..=FAR.0 * ui).contains(&(off.0.hypot(off.1) / a.by)) {
+            } else if (0.5..=FAR.0 * ui * if stopped_short { 5.0 } else { 1.0 }).contains(&(off.0.hypot(off.1) / a.by)) {
                 self.settle = Some((off, now));
             }
         }
@@ -739,6 +852,26 @@ impl Tracker {
 
     /// Where the pins are put at `now`: where the map is taken to be (`place`), with what the last view set right
     /// still being let in.
+    /// Where the map is on its way to the zoom the wheel sent it to: `at` is where it is going.
+    pub fn on_its_way(&self, now: Instant) -> Option<View> {
+        let to = self.at(now)?;
+        let Some((from, since)) = self.glide else { return Some(to) };
+        let left = (-(now.saturating_duration_since(since).as_secs_f64() - GLIDES_AFTER).max(0.0) / GLIDES).exp();
+        if left < 0.002 || (from.by / to.by - 1.0).abs() < 1e-6 {
+            return Some(to);
+        }
+        let by = to.by * (from.by / to.by).powf(left);
+        // (the ground under one spot of the picture stays under it: the corner goes evenly with the zoom)
+        let gone = (from.by - by) / (from.by - to.by);
+        Some(View { by, at: (from.at.0 + (to.at.0 - from.at.0) * gone, from.at.1 + (to.at.1 - from.at.1) * gone) })
+    }
+
+    /// The zoom is known at every moment: it stands, or the wheel is what changes it (`on_its_way`). Not so when a view
+    /// showed another than was thought (a controller's zoom, the map's own buttons).
+    pub fn zoom_known(&self, now: Instant) -> bool {
+        self.zoom_stands(now) || self.glide.is_some_and(|g| self.zoomed == Some(g.1))
+    }
+
     pub fn at(&self, now: Instant) -> Option<View> {
         let mut v = self.place(now)?;
         if let Some((off, since)) = self.settle {
@@ -1056,6 +1189,44 @@ mod tests {
         }
     }
 
+    /// A drag the game's map does not take up (the button went down on something of the game's that is not known here):
+    /// the pins go with the mouse for a tenth of a second or two and are back on the map, which never moved, while the
+    /// button is still held; a map that is slow to take it up is gone on with once it is seen to move.
+    #[test]
+    fn a_map_that_does_not_go_is_left_where_it_is() {
+        let t0 = Instant::now() + Duration::from_secs(5);
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        // (the mouse sets off as a hand does, 900 px to the right in 600 ms from 100 ms on, the button down until 1200)
+        let hand = |ms: f64| { let u = ((ms - 100.0) / 600.0).clamp(0.0, 1.0); 900.0 * u * u * (3.0 - 2.0 * u) };
+        // (and where the game is known to have something of its own at times: the pins never go off a map that stands)
+        for (late, known) in [(None, false), (Some(420.0), false), (None, true), (Some(80.0), true)] {
+            // the map stands, or stands until 420 ms and goes with the mouse from there
+            let map = |ms: f64| 2000.0 - 2.0 * late.map_or(0.0, |l| hand(ms.max(l)) - hand(l));
+            let mut tracker = Tracker::default();
+            tracker.of(SIZE, 1.0, None);
+            tracker.held_fast = known.then_some(((0, 0), [(400.0, 400.0, 600.0, 600.0), (0.0, 0.0, 1.0, 1.0)]));
+            let v = |ms: f64| View { by: 2.0, at: (map(ms), 3000.0) };
+            tracker.view(v(0.0), at(0), at(0), true);
+            let (mut most, mut out) = (0.0f64, vec![]);
+            for ms in 1..1200u64 {
+                if ms % 2 == 0 {
+                    tracker.mouse(at(ms), Some((500 + hand(ms as f64) as i32, 500)), ms >= 80, false);
+                }
+                // (a glance every 25 ms, had 40 after it was taken, of the map 40 before that)
+                if ms > 80 && ms % 25 == 0 {
+                    tracker.view(v(ms as f64 - 80.0), at(ms - 40), at(ms), false);
+                }
+                if ms % 8 == 0 {
+                    let off = (tracker.at(at(ms)).unwrap().at.0 - map(ms as f64)).abs() / 2.0;
+                    (most, _) = (most.max(off), out.push((ms, off)));
+                }
+            }
+            let shown = out.iter().map(|o| format!("{}: {:.0}", o.0, o.1)).collect::<Vec<_>>().join(" ");
+            assert!(most < if known && late.is_none() { 0.5 } else { 260.0 }, "{late:?}: {shown}");
+            assert!(out.iter().filter(|o| o.0 >= if late.is_some() { 900 } else { 400 }).all(|o| o.1 < 3.0), "{late:?}: {shown}");
+        }
+    }
+
     /// A slow drag (150 px a second, held two seconds): the pins stay within a few pixels of the map all the way.
     #[test]
     fn a_slow_drag() {
@@ -1104,6 +1275,9 @@ mod tests {
         let mut t = Tracker::default();
         t.of(SIZE, 1.0, Some((1800.0, 0.0, 9000.0, 9000.0)));
         let now = Instant::now() + Duration::from_secs(5);
+        t.view(View { by: 0.8, at: (1700.0, 500.0) }, now, now, true);
+        let (now, before) = (now + Duration::from_millis(110), now);
+        assert_eq!(t.at(before).map(|v| v.at), Some((1800.0, 500.0)), "one alone is not believed");
         t.view(View { by: 0.8, at: (1700.0, 500.0) }, now, now, true);
         assert_eq!(t.at(now + Duration::from_millis(100)).map(|v| v.at), Some((1700.0, 500.0)));
     }
@@ -1254,10 +1428,25 @@ mod tests {
         let p = (600.0, 300.0);
         t.wheel(at(1000), 2.0, Some(p));
         let to = t.at(at(1001)).unwrap();
-        assert!((to.by * NOTCH * NOTCH - 1.0).abs() < 1e-9, "{to:?}");
+        assert!((to.by * IDYLL.notch * IDYLL.notch - 1.0).abs() < 1e-9, "{to:?}");
         let (a, b) = (v.to_art(p), to.to_art(p));
         assert!((a.0 - b.0).abs() < 1e-6 && (a.1 - b.1).abs() < 1e-6, "the ground under the pointer: {a:?} then {b:?}");
         assert!(!t.zoom_stands(at(1050)) && t.zoom_stands(at(1130)) && t.zooming(at(1500)));
+        // on its way there: as large as the game had it at each frame of the screen, the ground under the pointer the same
+        assert_eq!(t.on_its_way(at(1003)), Some(v));
+        for (ms, large) in [(4 + 8, 1.0415), (4 + 25, 1.1010), (4 + 58, 1.1580), (4 + 200, 1.1864)] {
+            let on = t.on_its_way(at(1000 + ms)).unwrap();
+            assert!((1.0 / on.by - large).abs() < 0.004, "{ms}: {}", 1.0 / on.by);
+            assert!((on.to_art(p).0 - a.0).abs() < 1e-6 && (on.to_art(p).1 - a.1).abs() < 1e-6);
+        }
+        assert!(t.zoom_known(at(1050)));
+        // (at the largest a notch in changes nothing, and nothing is less known for it)
+        let mut far = Tracker::default();
+        far.of(SIZE, 1.0, None);
+        far.view(View { by: 1.0 / IDYLL.most * IDYLL.notch, at: (1000.0, 800.0) }, at(0), at(100), true);
+        far.wheel(at(1000), 1.0, Some(p));
+        far.wheel(at(1060), 1.0, Some(p));
+        assert!(!far.zoom_stands(at(1070)) && far.zoom_known(at(1070)));
         // a picture taken 60 ms after the wheel: the map on its way
         t.view(View { by: 0.93, at: (1020.0, 810.0) }, at(1100), at(1150), false);
         assert_eq!(t.at(at(1160)), Some(to));
@@ -1278,10 +1467,20 @@ mod tests {
         // at its largest a notch in is nothing
         let mut t = Tracker::default();
         t.of(SIZE, 1.0, None);
-        let largest = View { by: 1.0 / ZOOMS.1, at: (1000.0, 800.0) };
+        let largest = View { by: 1.0 / IDYLL.most, at: (1000.0, 800.0) };
         t.view(largest, at(0), at(100), true);
         t.wheel(at(1000), 1.0, Some(p));
         assert_eq!(t.at(at(1001)), Some(largest));
         assert!(t.zoom_stands(at(1001)));
+        // Astra's map goes further with each notch, and there is more to come: as its pictures had it, four notches in
+        let mut t = Tracker::default();
+        t.of(SIZE, 2.0, None);
+        t.zooms(crate::world::REGIONS[2].wheel_zooms());
+        t.view(View { by: 0.595782, at: (1056.54, 1935.94) }, at(0), at(100), true);
+        for n in 0..4 {
+            t.wheel(at(1000 + n * 60), 1.0, Some((2000.0, 1000.0)));
+        }
+        let to = t.at(at(1400)).unwrap();
+        assert!((to.by / 0.380108 - 1.0).abs() < 0.001 && (to.at.0 - 1488.39).abs() < 2.0 && (to.at.1 - 2151.19).abs() < 2.0, "{to:?}");
     }
 }

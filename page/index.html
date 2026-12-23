@@ -39,7 +39,7 @@
     <h3>How it works</h3>
     <p class="note">Idyll Helper finds your position from the game's minimap and full map, using the picture aLogs already takes of the game. It reads the game's log to know which world you're in, and the game's installed files to plan routes. It never reads the game's memory or presses keys for you.</p>
     <h3>Your data</h3>
-    <p class="note">Maps and pins are downloaded from aniilogs.app the first time you visit each world, then kept on this PC. If checklist sync is on, aLogs sends the pins you mark as collected to your own AniiLogs account. Nothing else about you is sent.</p>
+    <p class="note">Maps and pins are downloaded from aniilogs.app the first time you use Idyll Helper, then kept on this PC. If checklist sync is on, aLogs sends the pins you mark as collected to your own AniiLogs account. Nothing else about you is sent.</p>
   </div>
   </section>
   <section data-panel="collecting" hidden>
@@ -160,6 +160,13 @@
     <p class="note">Keys and buttons the game already uses can't be chosen. If you've changed the game's controls, check that they don't use your shortcut. <span data-button="256">LB</span> + <span data-button="1024">Xbox</span> can't be used: it opens Steam's menu.</p>
   </div>
   <div class="card">
+    <h2>Download and prepare maps</h2>
+    <p class="note">Gets every area's map and caves ready now, so nothing has to load the first time you go there. It's optional: Idyll Helper also does this by itself, one area at a time. Use it after a game update, or if a map looks wrong.</p>
+    <p class="buttons"><button type="button" id="build">Build Maps</button></p>
+    <p class="note" id="built" role="status"></p>
+    <p class="note">This uses most of your PC's power until it's done, so the game may stutter for a moment. Your settings and checklist aren't changed.</p>
+  </div>
+  <div class="card">
     <h2>Performance and recording</h2>
     <label class="row">Frame rate <select data-key="fps" data-number><option value="60">60 FPS (smoother)</option><option value="30">30 FPS (uses less power)</option></select></label>
     <label class="check"><input type="checkbox" data-key="recordable"> Show the map in screenshots and recordings</label>
@@ -250,6 +257,19 @@
       if (Date.now() - sure > 4000) { sure = Date.now(); $("over").textContent = "Sure? Click again"; setTimeout(() => { $("over").textContent = "Start over"; }, 4000); return; }
       sure = 0; $("over").textContent = "Start over"; alogs.command("start-over").catch(() => {});
     });
+    // every map fetched and made ready (build.rs); asked for, until the plug-in says it began
+    let building = 0;
+    $("build").addEventListener("click", async () => {
+      building = Date.now(); $("build").disabled = true; $("built").textContent = "Starting…";
+      try { await alogs.command("build-maps"); } catch (e) { building = 0; $("build").disabled = false; $("built").textContent = String(e.message || e); }
+    });
+    function build_of(s) {
+      if (Date.now() - building < 2500) return;
+      const b = s.status?.build;
+      $("build").disabled = !s.status || b?.running === true;
+      $("build").textContent = b?.running ? (b.built ? "Rebuilding…" : "Building…") : b?.built ? "Rebuild Maps" : "Build Maps";
+      $("built").textContent = !s.status ? "Available while Idyll Helper is running." : b?.text ? b.text + (b.running ? "…" : "") : "";
+    }
     // the whole checklist: only once RESET is typed
     function wiping(open) {
       $("wiping").hidden = !open; $("wipe").hidden = open;
@@ -283,6 +303,7 @@
       $("keys").replaceChildren(...(r?.error ? [r.error] : skip.length ? ["In the game, skip to the next one with ", ...skip, "."] : []));
       $("marking").replaceChildren("What you pick up in the game is marked by itself.", ...(mark.length ? [" To mark something yourself, stand next to it and use ", ...mark, "."] : []), " You can change the shortcuts under Settings › Shortcuts.");
       list();
+      build_of(s);
     }
     // what updates of the game brought (news.rs)
     let newsAs = "";

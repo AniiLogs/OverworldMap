@@ -13,7 +13,7 @@ use alogs_sanctum::engine::heading::{AngleFilter, HeadingSmoother, corner_rect, 
 use alogs_sanctum::shared_capture;
 use alogs_sanctum::vision::{self, HeadingDetector, P2};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -85,6 +85,8 @@ pub struct Shared {
     pub report: Mutex<Report>,
     /// The world whose map is loaded (the player found on it or not yet).
     pub world: Mutex<Option<Arc<World>>>,
+    /// The world with what the site and the game have brought since it was loaded as it was kept (`start`).
+    pub renewed: Mutex<Option<World>>,
     /// Pins the player marked on the map (its right-click menu): the map's id, the pin's key, collected or not.
     pub marking: Mutex<Vec<(&'static str, String, bool)>>,
     /// Picked up by the game's prompt (prompt.rs): the map's id, and what.
@@ -459,7 +461,60 @@ impl LoadIn {
     }
 }
 
+/// The world the player was in last, its map begun with as the plug-in starts: which world it is now is known 0.15 to
+/// 0.2 s later, and is that one nearly always.
+static AHEAD: Mutex<Option<(&'static str, JoinHandle<Option<World>>)>> = Mutex::new(None);
+
+/// The file that says which; and on a second line the map and the place on it shown last (`Place`).
+fn last_world(data: &Path) -> PathBuf {
+    data.join("last-world.txt")
+}
+
+/// Where the player was shown last: which map (a world's or a floor's id), and the place on its art. Kept every few
+/// seconds, so that the first look after a start asks there first (as after a menu): the whole map looked through said
+/// it before, 0.18 to 0.33 s later (23 Dec 2026).
+#[derive(Default)]
+struct Place {
+    file: PathBuf,
+    kept: Option<(String, P2, Instant)>,
+}
+
+impl Place {
+    /// The one kept before this start.
+    fn before(data: &Path) -> Option<(String, P2)> {
+        let text = std::fs::read_to_string(last_world(data)).ok()?;
+        let mut line = text.lines().nth(1)?.split_whitespace();
+        let (id, x, y): (_, f64, f64) = (line.next()?, line.next()?.parse().ok()?, line.next()?.parse().ok()?);
+        (x.is_finite() && y.is_finite()).then(|| (id.to_string(), (x, y)))
+    }
+
+    fn keep(&mut self, top: &World, on: &World, p: P2, now: Instant) {
+        let same = self.kept.as_ref().is_some_and(|(id, at, when)| {
+            let still = id == on.region.id && (at.0 - p.0).hypot(at.1 - p.1) < 3.0;
+            still || id == on.region.id && now.saturating_duration_since(*when) < Duration::from_secs(4)
+        });
+        if !same {
+            let _ = std::fs::write(&self.file, format!("{}\n{} {:.1} {:.1}\n", top.region.id, on.region.id, p.0, p.1));
+            self.kept = Some((on.region.id.to_string(), p, now));
+        }
+    }
+}
+
+fn load_ahead(data: &Path) {
+    let Some(r) = std::fs::read_to_string(last_world(data)).ok().and_then(|text| world::REGIONS.iter().find(|r| Some(r.id) == text.lines().next().map(str::trim))) else { return };
+    let data = data.to_path_buf();
+    *AHEAD.lock().unwrap() = Some((r.id, std::thread::spawn(move || world::kept(&data, r))));
+}
+
 pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
+    load_ahead(&data);
+    // side by side with the map's loading: the arrows to look for take 60 ms to make, the game's folder 30 ms to find
+    let mut arrows = Some({
+        let assets = assets.clone();
+        std::thread::spawn(move || Facing::new(&assets))
+    });
+    let game_data = std::thread::spawn(|| alogs_gamedata::gamedata::find_game_data(Some(&player_log())).and_then(|pm| crate::scenes::Bundles::game_data(&pm)));
+    let (mut before, mut last_place) = (Place::before(&data), Place { file: last_world(&data), kept: None });
     let mut log = LogWatcher::new(player_log(), Box::new(SystemClock));
     let mut egg = alogs_sanctum::game_log::GameLog::new(Some(player_log()));
     let (mut log_at, mut log_pos, mut space) = (None::<Instant>, None, None::<String>);
@@ -470,13 +525,16 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
     let mut spaces = Spaces::open(&data);
     {
         let data = data.clone();
-        std::thread::spawn(move || crate::cost::spent("maps made ready", || world::warm(&data)));
+        std::thread::spawn(move || {
+            std::thread::sleep(AFTER_FIRST * 2);
+            crate::cost::spent("maps made ready", || world::warm(&data))
+        });
     }
     let mut found_here = false;
     let mut watch = crate::fullmap::Maps::default();
     // the world of the space entered, as the game's bundles say it (scenes.rs)
     let mut named = crate::scenes::Named::new(player_log());
-    let mut bundles = crate::scenes::Bundles::new(alogs_gamedata::gamedata::find_game_data(Some(&player_log())).and_then(|pm| crate::scenes::Bundles::game_data(&pm)));
+    let mut bundles = crate::scenes::Bundles::new(game_data.join().ok().flatten()).kept_in(data.join("bundles.txt"));
     let mut told: Option<&'static Region> = None;
     let mut load_in = LoadIn::default();
     let mut game = GameWindow::default();
@@ -503,7 +561,7 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
     let mut words_last: Option<(Vec<u8>, Option<P2>)> = None;
     let mut read_at = Instant::now();
     let (mut next_search, mut misses) = (Instant::now(), 0u32);
-    let mut facing = Facing::new(&assets);
+    let mut facing: Option<Facing> = None;
     let mut pace = Pace::default();
     let mut ticks = crate::ticks::Ticks::default();
     // what the player picks up (prompt.rs): its prompts read on a thread of their own, one picture at a time
@@ -576,6 +634,13 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
                     next_search = Instant::now();
                     load_in.ready = Some(next_search);
                     let w = Arc::new(w);
+                    // the first map of this start: where the player was shown last, looked at first
+                    if let Some((id, p)) = before.take()
+                        && let Some(on) = std::iter::once(&w).chain(&w.floors).find(|f| f.region.id == id)
+                    {
+                        inside = (!Arc::ptr_eq(on, &w)).then(|| on.clone());
+                        last_shown = Some((p, next_search, on.clone()));
+                    }
                     *sh.world.lock().unwrap() = Some(w.clone());
                     Map::Ready(w)
                 }
@@ -587,6 +652,23 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
             Map::Failed(r, at) if at.elapsed() > Duration::from_secs(60) => start(&sh, &data, r, "tried again a minute after it could not be loaded"),
             m => m,
         };
+        // what the site or the game brought since: taken up while the full map is closed, where the player is stays
+        if sh.full.lock().unwrap().is_none() && search.is_none()
+            && let Some(new) = sh.renewed.lock().unwrap().take_if(|_| !map.busy())
+            && let Map::Ready(old) = &map
+            && old.region.id == new.region.id
+        {
+            let new = Arc::new(new);
+            crate::proof::line(&format!("map loaded: {}, with what is new in it: {}", new.region.name, world::summed(&new)));
+            if (old.art.w, old.art.h) != (new.art.w, new.art.h) {
+                track.forget();
+            }
+            let on = |w: &Arc<World>| if w.region.id == new.region.id { Some(new.clone()) } else { new.floors.iter().find(|f| f.region.id == w.region.id).cloned() };
+            inside = inside.as_ref().and_then(on).filter(|w| !Arc::ptr_eq(w, &new));
+            last_shown = last_shown.take().and_then(|(p, t, w)| Some((p, t, on(&w)?)));
+            *sh.world.lock().unwrap() = Some(new.clone());
+            map = Map::Ready(new);
+        }
         // the map's own window in front (right-clicked, its menu open) is the game in front too
         let front = game.is_valid() && (game.is_foreground() || ours_in_front() || sh.behind.load(Ordering::Relaxed));
         sh.game.store(game.handle, Ordering::Relaxed);
@@ -612,7 +694,14 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
                 _ => "loading",
             };
             note(&sh, |r| r.state = state);
-            wait(&sh, 150);
+            // (A world loads in a tenth of a second: taken up as soon as it is there, with the game's pictures asked for
+            // meanwhile, the first of which takes a while to come. Looked for every 150 ms, that was most of a load.)
+            if front && map.busy() {
+                let _ = minimap(&game);
+                wait(&sh, 10);
+            } else {
+                wait(&sh, 150);
+            }
             continue;
         };
         let top = world.clone();
@@ -634,12 +723,15 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
             continue;
         };
         crate::cost::count("minimaps");
+        let facing = facing.get_or_insert_with(|| arrows.take().and_then(|h| h.join().ok()).unwrap_or_else(|| Facing::new(&assets)));
         facing.read(&mm, ui);
         // the player's arrow is on the minimap and on no menu that covers it
         let arrow = facing.arrow();
         // the game's full map open: what part of the world it shows (its own map's, a cave's or a floor's or not)
         let map_said = said.is_some_and(|s| s.1.elapsed() < Duration::from_secs(3));
-        watch.step(&sh.full, &sh.over, (&sh.near, &sh.stir), sh.dragging.load(Ordering::Relaxed), &data, &top, &game, sh.full_map.load(Ordering::Relaxed), !arrow, map_said);
+        // (where the player was last, on the world's own art: the game opens its map there)
+        let at_last = last_shown.as_ref().filter(|l| Arc::ptr_eq(&l.2, &top) || top.floors.iter().any(|f| Arc::ptr_eq(f, &l.2))).map(|l| top.region.to_art(l.2.region.to_game(l.0)));
+        watch.step(&sh.full, &sh.over, (&sh.near, &sh.stir), sh.dragging.load(Ordering::Relaxed), &data, &top, &game, sh.full_map.load(Ordering::Relaxed), !arrow, map_said, at_last);
         // (what the game writes on another world's map is no place of the player's)
         if watch.away() {
             said = None;
@@ -808,6 +900,12 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
                     below_normal();
                     let before = crate::cost::thread_time();
                     let _counted = Counted(kind, before);
+                    // lost, with floors to look at: every map at once, six at a time (one after the other the first
+                    // place in a cave took 0.8 s, 23 Dec 2026); sure on the map followed, the others are not waited for
+                    if !going && maps.len() > 1 {
+                        return each_map(look, maps);
+                    }
+                    let look = |w: &World| look(w, &|_| false);
                     let sure = |i: usize| look(&maps[i]).filter(|f| f.0.sure()).map(|f| (i, f));
                     let best = |a: &(usize, (Found, f64)), b: &(usize, (Found, f64))| a.1.0.off.total_cmp(&b.1.0.off);
                     // the map followed when it is sure there (or a floor above or below it that fits better); else the
@@ -831,6 +929,7 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
             load_in.shown(&world, t1);
             if let Some(p) = track.at {
                 last_shown = Some((p, t1, world.clone()));
+                last_place.keep(&top, &world, p, t1);
             }
         }
         // a pickup: F (Y on a controller) on a prompt, the prompt gone: the nearest pin of its name
@@ -893,6 +992,7 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
         trace.hides(&world, shown, why, &track, t1, Some(&mm));
         {
             let mut s = sh.seen.lock().unwrap();
+            let first = s.place.is_none() && place.is_some();
             (s.client, s.screen_copy) = (Some(game.client), shared_capture::screen_copy());
             s.heading = facing.heading.filter(|h| h.1.elapsed() < Duration::from_secs(3)).map(|h| h.0);
             s.camera = facing.camera.filter(|c| c.1.elapsed() < Duration::from_millis(1500)).map(|c| c.0);
@@ -900,6 +1000,11 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
                 (s.world, s.place, s.speed, s.at) = (Some(world.clone()), place, track.speed, Some(at));
             } else if !shown {
                 s.place = None;
+            }
+            drop(s);
+            // the drawing waits while there is nothing to show: on at once
+            if first && let Some(t) = crate::draw::DRAWING.get() {
+                t.unpark();
             }
         }
         if let (true, Some(at)) = (arrow && shown, place) {
@@ -916,10 +1021,15 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
         did = if shown { "follower: following" } else if blind { "follower: open ground" } else if arrow { "follower: lost" } else { "follower: covered" };
         // the minimap gone (a menu, the full map, a loading screen): a look only when the arrow is looked for again,
         // which is what tells of its return (the same 60 ms; every other picture is not even copied)
-        let pause = if arrow || shown { LOOK } else { Duration::from_millis(60) };
+        // (a world being loaded, or the player looked for with no place to show: taken up as soon as it is there)
+        let pause = if map.busy() || !shown && search.is_some() { LOOK / 3 } else if arrow || shown { LOOK } else { Duration::from_millis(60) };
         std::thread::sleep(pause.saturating_sub(t0.elapsed()).max(Duration::from_millis(1)));
     }
 }
+
+/// What need not be there for the map to show waits this long: begun with it, it took a quarter of a second more from
+/// the start to the map (0.71 s, 23 Dec 2026).
+const AFTER_FIRST: Duration = Duration::from_millis(1000);
 
 /// A world's map loaded on a thread of its own. `why` this world, for the log.
 fn start(sh: &Arc<Shared>, data: &Path, r: &'static Region, why: &str) -> Map {
@@ -928,13 +1038,47 @@ fn start(sh: &Arc<Shared>, data: &Path, r: &'static Region, why: &str) -> Map {
     Map::Loading(r, std::thread::spawn(move || {
         below_normal();
         let t = Instant::now();
-        let got = crate::cost::spent("map load", || world::load(&data, r, &|said| note(&sh, |r| r.loading = Some(said.clone()))));
+        // As it was kept, at once; then the site is asked and the game's data read, and what they changed comes after.
+        let before = world::state(&data, r);
+        // (begun with already as the plug-in started, or not: the one of another world is let go)
+        let ahead = AHEAD.lock().unwrap().take().filter(|a| a.0 == r.id).and_then(|a| a.1.join().ok().flatten());
+        // (its place is written once it is shown)
+        if std::fs::read_to_string(last_world(&data)).ok().is_none_or(|t| t.lines().next() != Some(r.id)) {
+            let _ = std::fs::write(last_world(&data), r.id);
+        }
+        if let Some(w) = ahead.or_else(|| crate::cost::spent("map load", || world::kept(&data, r))) {
+            crate::proof::line(&format!("map loaded: {} in {} ms, as kept: {}", r.name, t.elapsed().as_millis(), world::summed(&w)));
+            look_after(&sh, data, r, before, AFTER_FIRST);
+            return Ok(w);
+        }
+        // the first visit: its map as soon as it is here, its caves after
+        let got = crate::cost::spent("map load", || world::load_first(&data, r, &|said| note(&sh, |r| r.loading = Some(said.clone()))));
         match &got {
-            Ok(w) => crate::proof::line(&format!("map loaded: {} in {} ms: {}", r.name, t.elapsed().as_millis(), world::summed(w))),
+            Ok(w) => {
+                crate::proof::line(&format!("map loaded: {} in {} ms, for the first time: {}", r.name, t.elapsed().as_millis(), world::summed(w)));
+                let before = world::state(&data, r);
+                look_after(&sh, data, r, before, Duration::ZERO);
+            }
             Err(why) => crate::proof::line(&format!("map not loaded: {}: {why}", r.name)),
         }
         got
     }))
+}
+
+/// What the site and the game have of a world since it was as it is shown (`before`, `world::state`), had on a thread
+/// of its own; handed over when it is another.
+fn look_after(sh: &Arc<Shared>, data: PathBuf, r: &'static Region, before: String, wait: Duration) {
+    let sh = sh.clone();
+    std::thread::spawn(move || {
+        below_normal();
+        std::thread::sleep(wait);
+        let t = Instant::now();
+        let new = crate::cost::spent("map load: anything new", || world::renewed(&data, r) || world::state(&data, r) != before);
+        crate::proof::line(&format!("map looked after: {}, {} ({} ms)", r.name, if new { "something new" } else { "nothing new" }, t.elapsed().as_millis()));
+        if new && let Some(w) = world::kept(&data, r) {
+            *sh.renewed.lock().unwrap() = Some(w);
+        }
+    });
 }
 
 /// The minimap as the game draws it now: the picture, the interface's scale, and when it was taken.
@@ -1080,6 +1224,48 @@ mod live {
             }
             std::thread::sleep(Duration::from_millis(1500));
         }
+    }
+
+    /// By hand: what each thing the follower does before its first look costs, on this PC's own game and its log.
+    #[test]
+    #[ignore]
+    fn what_a_start_costs() {
+        let mut t = Instant::now();
+        let mut say = |what: &str| { println!("COST {what}: {:.1} ms", t.elapsed().as_secs_f64() * 1000.0); t = Instant::now(); };
+        let mut log = LogWatcher::new(player_log(), Box::new(SystemClock));
+        say("log watcher made");
+        let mut egg = alogs_sanctum::game_log::GameLog::new(Some(player_log()));
+        say("egg log made");
+        let pm = alogs_gamedata::gamedata::find_game_data(Some(&player_log()));
+        say("the game's data found");
+        let _b = crate::scenes::Bundles::new(pm.and_then(|pm| crate::scenes::Bundles::game_data(&pm))).kept_in(std::env::temp_dir().join("ow-bundles-cost.txt"));
+        say("bundles");
+        let _f = Facing::new(Path::new("assets"));
+        say("arrows");
+        log.poll(None);
+        say("log watcher's first read");
+        egg.poll();
+        say("egg log's first read");
+        crate::scenes::Named::new(player_log()).poll();
+        say("spaces' first read");
+        let mut game = GameWindow::default();
+        game.refresh("Aniimo");
+        say("the game's window");
+    }
+
+    #[test]
+    fn the_place_shown_last_is_kept_for_the_next_start() {
+        let home = std::env::temp_dir().join(format!("ow-last-{}", std::process::id()));
+        std::fs::create_dir_all(&home).unwrap();
+        assert_eq!(Place::before(&home), None);
+        // (as versions before wrote it: the world alone)
+        std::fs::write(last_world(&home), "astra").unwrap();
+        assert_eq!(Place::before(&home), None);
+        std::fs::write(last_world(&home), "whisperwake-isles\nwhisperwake-isles 5864.5 NaN\n").unwrap();
+        assert_eq!(Place::before(&home), None);
+        std::fs::write(last_world(&home), "whisperwake-isles\nwhisperwake-isles 5864.5 7239.0\n").unwrap();
+        assert_eq!(Place::before(&home), Some(("whisperwake-isles".into(), (5864.5, 7239.0))));
+        std::fs::remove_dir_all(home).unwrap();
     }
 
     #[test]
@@ -1304,8 +1490,61 @@ mod live {
     }
 }
 
+/// The player looked for on every one of these maps at once: the first when it is sure there (the others are then left),
+/// else the surest of the others, else what the first said. (A cave's own map says so in 10 to 30 ms, the world's
+/// after its slower half in 400: that is left out once another map's place fits better by a quarter than any here.)
+fn each_map(look: impl Fn(&World, &dyn Fn(f64) -> bool) -> Option<(Found, f64)> + Send + Sync + 'static, maps: Vec<Arc<World>>) -> Option<(usize, (Found, f64))> {
+    let (look, maps, next, over) = (Arc::new(look), Arc::new(maps), Arc::new(AtomicUsize::new(1)), Arc::new(AtomicBool::new(false)));
+    let (tell, told) = std::sync::mpsc::channel();
+    let best = Arc::new(Mutex::new(f64::MAX));
+    for _ in 1..maps.len().min(6) {
+        let (look, maps, next, over, tell, best) = (look.clone(), maps.clone(), next.clone(), over.clone(), tell.clone(), best.clone());
+        std::thread::spawn(move || {
+            below_normal();
+            let _counted = Counted("search: lost, the other maps", crate::cost::thread_time());
+            while !over.load(Ordering::Relaxed) {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                let Some(w) = maps.get(i) else { return };
+                let better = |off: f64| *best.lock().unwrap() < 0.75 * off;
+                if let Some(f) = look(w, &better).filter(|f| f.0.sure()) {
+                    let mut b = best.lock().unwrap();
+                    *b = b.min(f.0.off);
+                    let _ = tell.send((i, f));
+                }
+            }
+        });
+    }
+    drop(tell);
+    let mine = look(&maps[0], &|off| *best.lock().unwrap() < 0.75 * off);
+    if mine.is_some_and(|f| f.0.sure()) {
+        over.store(true, Ordering::Relaxed);
+        return mine.map(|f| (0, f));
+    }
+    told.iter().min_by(|a: &(usize, (Found, f64)), b| a.1.0.off.total_cmp(&b.1.0.off)).or(mine.map(|f| (0, f)))
+}
+
 #[cfg(test)]
 mod tests {
+    /// By hand: how soon the player is found when a world begins with them lost, on each of its maps (`OW_DATA`,
+    /// `OW_WORLD`): minimaps made from their arts, at six pins' places each.
+    #[test]
+    #[ignore]
+    fn how_soon_a_cave_is_found() {
+        let w = Arc::new(crate::world::kept(std::path::Path::new(&std::env::var("OW_DATA").unwrap()), &crate::world::REGIONS[std::env::var("OW_WORLD").map_or(1, |s| s.parse().unwrap())]).unwrap());
+        let maps: Vec<Arc<super::World>> = std::iter::once(w.clone()).chain(w.floors.iter().cloned()).collect();
+        for (i, of) in maps.iter().enumerate() {
+            for n in 1..7 {
+                let Some(p) = of.pins.get(of.pins.len() * n / 7) else { continue };
+                let mm = crate::place::tests::minimap(&of.art, (f64::from(p.x), f64::from(p.y)), 2.0, &Default::default(), 30.0);
+                let t = std::time::Instant::now();
+                let got = super::each_map(crate::track::Track::default().whole(&mm, 2.0, Some(30.0)), maps.clone());
+                let took = t.elapsed().as_millis();
+                println!("  {}: {took} ms, {}", of.region.name, got.map_or("nothing".into(), |(on, f)| format!("{} on {} off {:.1}{}", if f.0.sure() { "sure" } else { "unsure" }, maps[on].region.name, f.0.off, if on == i && (f.0.at.0 - f64::from(p.x)).hypot(f.0.at.1 - f64::from(p.y)) < 6.0 { ", right" } else { ", OTHER" })));
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        }
+    }
+
     use super::*;
 
     /// The log compares the game's own map with the place had in the game's metres: there and back they are the same, in
@@ -1718,11 +1957,13 @@ fn prompt_reader() -> (std::sync::mpsc::Sender<Prompts>, std::sync::mpsc::Receiv
     let (tell, told) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         below_normal();
+        // (not beside the map's own loading: read once that is up, or when there is something to read)
+        let first = asks.recv_timeout(AFTER_FIRST / 2).ok();
         let font = alogs_gamedata::gamedata::find_game_data(Some(&player_log())).and_then(|pm| crate::scenes::Bundles::game_data(&pm)).and_then(|d| crate::words::Font::load(&d));
         crate::proof::line(if font.is_some() { "prompts are told by the game's own font" } else { "the game's font could not be read: prompts are read by Windows" });
         let mut ocr = None;
         // each picture's names go back with when it was taken
-        while let Ok(p) = asks.recv() {
+        for p in first.into_iter().chain(asks.iter()) {
             let names = crate::cost::spent("prompts", || font.as_ref().and_then(|f| crate::prompt::shown(f, &p.picture, p.ui, &p.names)).unwrap_or_else(|| {
                 crate::prompt::names(&ocr.get_or_insert_with(|| alogs_sanctum::ocr::OcrService::new(Some("en-US"))).read(&p.picture))
             }));
