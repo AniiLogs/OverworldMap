@@ -2712,7 +2712,12 @@ impl Watch {
                 let menus_now = menus(&pic, &over);
                 let menus = Some(calm(&menus_now, &menus_last, &menus_had, moving)).map(|m| if m == *menus_had { menus_had.clone() } else { Arc::new(m) }).unwrap();
                 let arts = Arc::new(std::iter::once((keys.clone(), (0.0, 0.0))).chain(beside.iter().map(|b| (b.1.clone(), b.2))).collect::<Vec<_>>());
+                let first = full.lock().unwrap().is_none();
                 *full.lock().unwrap() = Some(Shown { world, view: s.view, size: pic.size, taken, alive: Instant::now(), free: free.clone(), also, menus: menus.clone(), arts, blind: false });
+                // (the drawing looks for something to show every 60 ms while there is nothing: now there is)
+                if first && let Some(t) = crate::draw::DRAWING.get() {
+                    t.unpark();
+                }
                 told = Some((icons, free, others, menus, menus_now));
             }
             #[cfg(test)]

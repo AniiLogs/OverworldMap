@@ -13,7 +13,8 @@ first; group under **New**, **Improved** and **Fixed**. The build fails when plu
 ### Improved
 - **Clearer menus:** the long Settings tab is now four short ones: Map, Pins, Shortcuts and More. What a kind of pin does is in one table, *Show* and *Keep when collected* side by side, and the texts are shorter.
 - **The page uses the whole window:** cards sit side by side when there's room, and what the map is doing stays in sight on every tab.
-- **Alphas look as they do on the game's own map:** the Aniimo in a red-edged diamond, instead of a plain portrait with a badge.
+- **Alphas and Omegas look as they do on the game's own map:** the Aniimo in a diamond with horns, red for an Alpha and pale for an Omega, instead of a plain portrait with a badge.
+- **Dragging the full map from ground without pins to ground with them no longer makes the pins come in late and jump.**
 - **Maps load about 40% faster again,** most of all Breezy Plains with its thousands of pins.
 
 ## 0.5.11

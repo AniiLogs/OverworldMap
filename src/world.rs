@@ -566,7 +566,7 @@ fn assemble(data: &Path, region: &'static Region, game: impl FnOnce() -> Value, 
             spots(&mut world, &game, region.scene, &|_, _, _| true);
             journal_pins(&mut world, &game, region.scene, &pictures);
             shop_pictures(&mut world, &game, region.scene, &pictures);
-            alpha_icons(&mut world);
+            boss_icons(&mut world);
             pair_pages(&mut world);
             name_things(&mut world, &game, region.scene);
             if let Some(h) = picture {
@@ -1412,19 +1412,19 @@ mod tests {
         println!("{} that stay", w.pins.iter().filter(|p| p.stays()).count());
     }
 
-    /// By hand (`OW_DATA`, `OW_OUT`: a picture's path): every Alpha's pin, in rows of ten.
+    /// By hand (`OW_DATA`, `OW_OUT`: a picture's path): every Alpha's and every Omega's pin, in rows of ten.
     #[test]
     #[ignore]
-    fn the_alphas_icons() {
+    fn the_alphas_and_omegas_icons() {
         let data = PathBuf::from(std::env::var("OW_DATA").unwrap());
         let mut sheet = tiny_skia::Pixmap::new(1000, 400).unwrap();
         sheet.fill(tiny_skia::Color::from_rgba8(150, 140, 110, 255));
         let mut n = 0;
         for r in &REGIONS {
             let w = load(&data, r, &|_| {}).unwrap();
-            let (alphas, omegas): (Vec<&Pin>, Vec<&Pin>) = w.pins.iter().filter(|p| p.boss() || p.field_boss()).partition(|p| w.icons[p.badge.unwrap()].is_none());
-            println!("{}: {} pins of Alphas, {} of Omegas", r.name, alphas.len(), omegas.len());
-            for p in alphas.iter().filter(|p| p.boss()) {
+            let (alphas, omegas): (Vec<&Pin>, Vec<&Pin>) = w.pins.iter().filter(|p| p.boss() || p.field_boss()).partition(|p| !p.key.contains(":special:omega@") && !w.pins.iter().any(|q| q.key.starts_with("current-poi-10304@") && q.icon == p.icon));
+            println!("{}: {} pins of Alphas, {} of Omegas, their rewards too", r.name, alphas.len(), omegas.len());
+            for p in alphas.iter().filter(|p| p.boss()).chain(&omegas) {
                 sheet.draw_pixmap(n % 10 * 100, n / 10 * 100, w.icons[p.icon].as_ref().unwrap().as_ref(), &Default::default(), Default::default(), None);
                 n += 1;
             }
@@ -1433,15 +1433,17 @@ mod tests {
     }
 
     #[test]
-    fn an_alphas_pins_look_as_on_the_games_map_and_an_omegas_keep_their_badge() {
+    fn an_alphas_and_an_omegas_pins_look_as_on_the_games_map() {
         let pin = |layer: &str, icon: usize, key: &str, badge| Pin { x: 1.0, y: 1.0, layer: layer.into(), icon, kind: 0, key: key.into(), respawn: None, check: None, height: None, badge };
         let mut w = World::of(&REGIONS[0], vec![pin("aniimo", 0, "aniimo:1:special:alpha@A", Some(1)), pin("ambers", 0, "current-field-boss-lumin-rewards@A", Some(1)),
-            pin("aniimo", 0, "aniimo:1:base@B", None), pin("aniimo", 0, "aniimo:1:special:omega@C", Some(2))],
+            pin("aniimo", 0, "aniimo:1:base@B", None), pin("ambers", 0, "current-field-boss-lumin-rewards@C", Some(2)),
+            Pin { x: 30.0, y: 1.0, ..pin("misc", 1, "current-poi-10304@D", None) }, Pin { x: 90.0, y: 1.0, ..pin("misc", 1, "current-poi-10304@E", None) }],
             vec![Kind { id: "aniimo|A".into(), name: "A".into(), layer: "aniimo".into() }]);
         w.icons = (0..3).map(|_| tiny_skia::Pixmap::new(64, 64)).collect();
-        alpha_icons(&mut w);
-        assert_eq!(w.pins.iter().map(|p| p.icon).collect::<Vec<_>>(), [3, 3, 0, 0], "the same Aniimo in the wild, and an Omega, keep theirs");
-        assert!(w.pins[0].boss() && w.icons[w.pins[0].badge.unwrap()].is_none() && w.pins[3].badge == Some(2));
+        w.pins[3].x = 30.0;
+        boss_icons(&mut w);
+        assert_eq!(w.pins.iter().map(|p| p.icon).collect::<Vec<_>>(), [3, 3, 0, 5, 5, 1], "the same Aniimo in the wild, and a mark at no boss's place, keep their own");
+        assert!(w.pins[0].boss() && [0, 1, 3].iter().all(|i| w.icons[w.pins[*i].badge.unwrap()].is_none()), "told by a badge that is not drawn");
     }
 
     #[test]
@@ -1810,21 +1812,24 @@ pub fn pair_pages(world: &mut World) {
     }).collect();
 }
 
-/// An Alpha (and its reward) as the game's own map shows it: the Aniimo's portrait in a red-edged diamond with two horns,
-/// and no badge (seen on Whisperwake Isles' map, 23 Dec 2026). Its badge stays with the pin, which tells an Alpha by it,
-/// as one without a picture. An Omega keeps the site's badge: how the game shows one was not seen.
-fn alpha_icons(world: &mut World) {
-    let Some(alpha) = world.pins.iter().find(|p| p.key.contains(":special:alpha@")).and_then(|p| p.badge) else { return };
-    let mut framed: HashMap<usize, Option<usize>> = HashMap::new();
+/// An Alpha or an Omega (and its reward) as the game's own map shows it, without a badge: the Aniimo's portrait in a
+/// diamond, an Alpha's red-edged with two horns, an Omega's pale with four and the portrait smaller (both seen on
+/// Whisperwake Isles' map, 23 Dec 2026; the Omega one beaten already). The badge stays with the pin, which tells an Alpha
+/// or an Omega by it, as one without a picture. (There are the two badges, and Whisperwake Isles' list has its Omegas'
+/// rewards alone, not the Omegas: a badge that is not the Alphas' is an Omega's.)
+fn boss_icons(world: &mut World) {
+    let of = |kind: &str| world.pins.iter().find(|p| p.key.contains(kind)).and_then(|p| p.badge);
+    let (alpha, omega) = (of(":special:alpha@"), of(":special:omega@"));
+    let mut framed: HashMap<(usize, bool), Option<usize>> = HashMap::new();
     let mut bare = None;
     for i in 0..world.pins.len() {
         let p = &world.pins[i];
-        if p.badge != Some(alpha) || !(p.boss() || p.field_boss()) {
+        if p.badge.is_none() || alpha.or(omega).is_none() || !(p.boss() || p.field_boss()) {
             continue;
         }
-        let face = p.icon;
-        let icon = *framed.entry(face).or_insert_with(|| {
-            let made = in_diamond(world.icons.get(face)?.as_ref()?)?;
+        let (face, is_omega) = (p.icon, p.badge == omega || alpha.is_some() && p.badge != alpha);
+        let icon = *framed.entry((face, is_omega)).or_insert_with(|| {
+            let made = in_diamond(world.icons.get(face)?.as_ref()?, is_omega)?;
             world.icons.push(Some(made));
             Some(world.icons.len() - 1)
         });
@@ -1832,10 +1837,20 @@ fn alpha_icons(world: &mut World) {
         let none = *bare.get_or_insert_with(|| { world.icons.push(None); world.icons.len() - 1 });
         (world.pins[i].icon, world.pins[i].badge) = (icon, Some(none));
     }
+    // (the site's list has the game's own mark of one as a pin too, at the very place of its reward: the same picture,
+    // or it looks out from behind the other's)
+    let Some(none) = bare else { return };
+    let framed: Vec<(f32, f32, usize)> = world.pins.iter().filter(|p| p.badge == Some(none)).map(|p| (p.x, p.y, p.icon)).collect();
+    for p in world.pins.iter_mut().filter(|p| p.key.starts_with("current-poi-10304@") || p.key.starts_with("current-poi-10404@")) {
+        if let Some(there) = framed.iter().find(|f| (f.0 - p.x).hypot(f.1 - p.y) < 2.0) {
+            p.icon = there.2;
+        }
+    }
 }
 
-/// A portrait cut to a dark diamond with a red edge, a red glow and two horns.
-fn in_diamond(face: &tiny_skia::Pixmap) -> Option<tiny_skia::Pixmap> {
+/// A portrait cut to a diamond: an Alpha's dark, with a red edge, a red glow and two horns; an Omega's grey, with a pale
+/// edge and four horns.
+fn in_diamond(face: &tiny_skia::Pixmap, omega: bool) -> Option<tiny_skia::Pixmap> {
     use tiny_skia::{Color, FillRule, FilterQuality, Mask, PathBuilder, Pixmap, PixmapPaint, Stroke, Transform};
     const SIDE: f32 = 96.0;
     let (mid, half, id) = (SIDE / 2.0, 38.0, Transform::identity());
@@ -1851,20 +1866,22 @@ fn in_diamond(face: &tiny_skia::Pixmap) -> Option<tiny_skia::Pixmap> {
     let diamond = shape(&[(mid, mid - half), (mid + half, mid), (mid, mid + half), (mid - half, mid)])?;
     let mut p = Pixmap::new(SIDE as u32, SIDE as u32)?;
     for (width, a) in [(15.0, 40), (10.0, 70)] {
-        p.stroke_path(&diamond, &paint(Color::from_rgba8(235, 70, 80, a)), &Stroke { width, ..Stroke::default() }, id, None);
+        let glow = if omega { Color::from_rgba8(40, 40, 46, a) } else { Color::from_rgba8(235, 70, 80, a) };
+        p.stroke_path(&diamond, &paint(glow), &Stroke { width, ..Stroke::default() }, id, None);
     }
-    let red = Color::from_rgba8(255, 120, 120, 255);
-    for side in [-1.0, 1.0] {
-        let horn = shape(&[(mid + side * 29.0, mid - 31.0), (mid + side * 28.0, mid - 12.0), (mid + side * 14.0, mid - 26.0)])?;
-        p.fill_path(&horn, &paint(red), FillRule::Winding, id, None);
+    let edge = if omega { Color::from_rgba8(222, 222, 222, 255) } else { Color::from_rgba8(255, 120, 120, 255) };
+    for (side, up) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)].into_iter().take(if omega { 4 } else { 2 }) {
+        let horn = shape(&[(mid + side * 29.0, mid + up * 31.0), (mid + side * 28.0, mid + up * 12.0), (mid + side * 14.0, mid + up * 26.0)])?;
+        p.fill_path(&horn, &paint(edge), FillRule::Winding, id, None);
     }
-    p.fill_path(&diamond, &paint(Color::from_rgba8(52, 46, 58, 255)), FillRule::Winding, id, None);
+    let ground = if omega { Color::from_rgba8(112, 112, 114, 255) } else { Color::from_rgba8(52, 46, 58, 255) };
+    p.fill_path(&diamond, &paint(ground), FillRule::Winding, id, None);
     let mut mask = Mask::new(SIDE as u32, SIDE as u32)?;
     mask.fill_path(&diamond, FillRule::Winding, true, id);
-    let k = SIDE * 0.8 / face.width().max(face.height()) as f32;
+    let k = SIDE * if omega { 0.62 } else { 0.8 } / face.width().max(face.height()) as f32;
     let at = Transform::from_row(k, 0.0, 0.0, k, mid - face.width() as f32 * k / 2.0, mid - face.height() as f32 * k / 2.0);
     p.draw_pixmap(0, 0, face.as_ref(), &PixmapPaint { quality: FilterQuality::Bicubic, ..PixmapPaint::default() }, at, Some(&mask));
-    p.stroke_path(&diamond, &paint(red), &Stroke { width: 4.5, ..Stroke::default() }, id, None);
+    p.stroke_path(&diamond, &paint(edge), &Stroke { width: 4.5, ..Stroke::default() }, id, None);
     Some(p)
 }
 

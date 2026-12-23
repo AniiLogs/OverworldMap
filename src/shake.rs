@@ -383,3 +383,32 @@ fn how_the_pins_go_with_the_map() {
     println!("SHAKE {} frames, {missed} with no mark, {} moving; marks {spacing:.1} px apart; pins off the map {:.1} px usually, {:.1} for 1 in 10, {:.1} at most; changes from frame to frame {:.1} usually, {:.1} for 1 in 10, {:.1} at most; ahead by {:.1} ms ({:.1} to {:.1})",
         frames.len(), off.len(), at(&mut off, 0.5), at(&mut off, 0.9), at(&mut off, 1.0), at(&mut shake, 0.5), at(&mut shake, 0.9), at(&mut shake, 1.0), at(&mut late, 0.5), at(&mut late, 0.1), at(&mut late, 0.9));
 }
+
+/// By hand, and with nothing drawn that a player would not see: the game's map dragged as in `how_the_pins_go_with_the_map`,
+/// and where it was at each frame of the screen (into `OW_CSV`: ms by the clock, px gone), to be laid beside the pins'
+/// own trace (`Over::trace`), which says where they were put.
+#[test]
+#[ignore]
+fn where_the_map_goes() {
+    crate::true_pixels();
+    let clock = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64() * 1000.0;
+    let run = std::thread::spawn(|| { std::thread::sleep(Duration::from_millis(400)); drag() });
+    let began = clock();
+    let frames = frames(&|| run.is_finished()).unwrap();
+    run.join().unwrap();
+    let smalls: Vec<Vec<u8>> = frames.iter().map(|f| small(&f.map)).collect();
+    let (mut key, mut base, mut rel, mut step) = (0usize, (0i32, 0i32), (0i32, 0i32), (0i32, 0i32));
+    let mut out = String::new();
+    for (i, f) in frames.iter().enumerate() {
+        if i > 0 {
+            let now = gone((&frames[key].map, &smalls[key]), (&f.map, &smalls[i]), (rel.0 + step.0, rel.1 + step.1));
+            (step, rel) = ((now.0 - rel.0, now.1 - rel.1), now);
+            if rel.0.abs() > 300 || rel.1.abs() > 100 {
+                (base, rel, key) = ((base.0 + rel.0, base.1 + rel.1), (0, 0), i);
+            }
+        }
+        out += &format!("{:.2},{},{}\n", began + f.at * 1000.0, base.0 + rel.0, base.1 + rel.1);
+    }
+    std::fs::write(std::env::var("OW_CSV").unwrap(), out).unwrap();
+    println!("PATH {} frames", frames.len());
+}

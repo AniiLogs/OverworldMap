@@ -8,6 +8,7 @@
   font: 14px/1.5 "Segoe UI", system-ui, sans-serif;
   color: var(--text);
   background: transparent;
+  scrollbar-color: var(--line) transparent;
 }
 * { box-sizing: border-box; }
 body { margin: 0; padding: 12px 4px 24px 0; }

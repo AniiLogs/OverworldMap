@@ -1560,9 +1560,12 @@ impl Over {
         Over::tell(sh, vec![], 0.0);
     }
 
-    /// Pins are over the full map now.
+    /// Pins are over the full map now, or may be at the next frame: a turn for each of the screen's frames. A map
+    /// dragged on over ground without a pin of ours (`rest`) counts too: looked at every 60 ms then, as a map that
+    /// shows nothing, the pins of the ground after it came in late and 130 px off, and the mouse's way was let go by
+    /// in steps as long (the map dragged by a program with the pins' trace beside it, 23 Dec 2026).
     fn shown(&self) -> bool {
-        self.drawn.is_some()
+        self.drawn.is_some() || self.empty.is_some() && self.track.stirring(Instant::now())
     }
 
     /// Whether the pins' places are being written down (see `trace`).
@@ -2080,6 +2083,21 @@ mod tests {
         sh.over.lock().unwrap().iter_mut().for_each(|t| t.0 = long_ago);
         Over::tell(&sh, vec![(1.0, 1.0)], 25.0);
         assert_eq!(sh.over.lock().unwrap().iter().map(|t| t.1.len()).collect::<Vec<_>>(), [0, 1]);
+    }
+
+    /// The pins' place is looked at with each of the screen's frames for as long as the map is dragged, over ground without
+    /// a pin of ours too; a map that stands there is left alone.
+    #[test]
+    fn a_map_dragged_over_ground_without_pins_is_followed_at_every_frame() {
+        let view = crate::fullmap::View { by: 0.36, at: (1000.0, 1000.0) };
+        let (sh, mut over) = (Shared::default(), Over::default());
+        assert!(!over.shown(), "no map");
+        over.rest(&sh, view);
+        assert!(!over.shown(), "none of ours in it, and it stands");
+        over.track.mouse(Instant::now(), Some((1900, 1000)), true, false);
+        assert!(over.shown(), "dragged: the next pins may come in at any frame");
+        over.park(&sh);
+        assert!(!over.shown(), "the map closed, the button still down");
     }
 
     /// By hand, with the game's full map open on the screen (`OW_DATA`, `OW_WORLD`; `OW_SECONDS`, 8 if not given): the
