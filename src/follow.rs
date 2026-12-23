@@ -1275,9 +1275,9 @@ mod live {
         let mut spaces = Spaces::open(&home);
         // 21 Dec: from Breezy Plains (found there last) into an Astra room seen before
         spaces.found(Some("axpLq9JlWLF0nbJR"), 501);
-        spaces.found(Some("100-302000105986-3000"), 3000);
+        spaces.found(Some("100-302000000001-3000"), 3000);
         let spaces = Spaces::open(&home);
-        assert_eq!((spaces.world(Some("axpLq9JlWLF0nbJR")), spaces.world(Some("100-302000105986-3000"))), (Some(501), None));
+        assert_eq!((spaces.world(Some("axpLq9JlWLF0nbJR")), spaces.world(Some("100-302000000001-3000"))), (Some(501), None));
         let wanted = candidates(Some("axpLq9JlWLF0nbJR"), false, world::region(3000), spaces.world(Some("axpLq9JlWLF0nbJR")), None);
         assert_eq!(wanted.iter().map(|r| r.scene).collect::<Vec<_>>(), [501, 3000, 3003]);
         assert!(!map_fits(Some(3000), &wanted, true));
@@ -1289,7 +1289,7 @@ mod live {
         assert_eq!(new.iter().map(|r| r.scene).collect::<Vec<_>>(), [3000, 3003, 501]);
         assert!(map_fits(Some(3000), &new, true));
         // a numbered space names its world
-        assert!(!map_fits(Some(3000), &candidates(Some("100-302000105986-3003"), false, None, None, None), true));
+        assert!(!map_fits(Some(3000), &candidates(Some("100-302000000001-3003"), false, None, None, None), true));
         assert!(!map_fits(None, &wanted, false));
         let _ = std::fs::remove_dir_all(home);
     }
@@ -1307,9 +1307,9 @@ mod live {
         // what the room was found in before gives way to what the game says
         assert_eq!(scenes(candidates(room, false, None, Some(501), world::region(3003))), [3003]);
         // a numbered space is its number's, and an instance none of ours
-        assert_eq!(scenes(candidates(Some("100-302000105986-3000"), false, None, None, world::region(501))), [3000]);
+        assert_eq!(scenes(candidates(Some("100-302000000001-3000"), false, None, None, world::region(501))), [3000]);
         assert!(candidates(room, true, None, None, world::region(3003)).is_empty());
-        assert!(candidates(Some("100-302000105986-550"), false, None, None, None).is_empty());
+        assert!(candidates(Some("100-302000000001-550"), false, None, None, None).is_empty());
     }
 
     #[test]
