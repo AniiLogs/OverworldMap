@@ -17,6 +17,9 @@ first; group under **New**, **Improved** and **Fixed**. The build fails when plu
 - **Dragging the full map from ground without pins to ground with them no longer makes the pins come in late and jump.**
 - **Maps load about 40% faster again,** most of all Breezy Plains with its thousands of pins.
 
+### Fixed
+- **Pins no longer snap away and back when you drag the full map fast past its edge:** the game's map waits there until the mouse has come all the way back, and now the pins do too.
+
 ## 0.5.11
 
 ### New

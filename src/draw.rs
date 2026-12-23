@@ -1563,9 +1563,10 @@ impl Over {
     /// Pins are over the full map now, or may be at the next frame: a turn for each of the screen's frames. A map
     /// dragged on over ground without a pin of ours (`rest`) counts too: looked at every 60 ms then, as a map that
     /// shows nothing, the pins of the ground after it came in late and 130 px off, and the mouse's way was let go by
-    /// in steps as long (the map dragged by a program with the pins' trace beside it, 23 Dec 2026).
+    /// in steps as long (the map dragged by a program with the pins' trace beside it, 23 Dec 2026). And so does a first
+    /// drawing on its way, which is there within a frame or two and was only seen at the next look.
     fn shown(&self) -> bool {
-        self.drawn.is_some() || self.empty.is_some() && self.track.stirring(Instant::now())
+        self.drawn.is_some() || self.job.is_some() || self.empty.is_some() && self.track.stirring(Instant::now())
     }
 
     /// Whether the pins' places are being written down (see `trace`).
@@ -2096,8 +2097,12 @@ mod tests {
         assert!(!over.shown(), "none of ours in it, and it stands");
         over.track.mouse(Instant::now(), Some((1900, 1000)), true, false);
         assert!(over.shown(), "dragged: the next pins may come in at any frame");
+        over.track = Default::default();
+        over.empty = None;
+        over.job = Some(Job { view, key: (0.36, 0, 0, Settings::default(), (0, 0, 1920, 1080), None, 0), places: vec![] });
+        assert!(over.shown(), "its first drawing is on its way");
         over.park(&sh);
-        assert!(!over.shown(), "the map closed, the button still down");
+        assert!(!over.shown(), "the map closed");
     }
 
     /// By hand, with the game's full map open on the screen (`OW_DATA`, `OW_WORLD`; `OW_SECONDS`, 8 if not given): the
