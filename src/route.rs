@@ -53,6 +53,13 @@ impl Done {
         world.pins.iter().filter(|p| of.is_some_and(|w| w.contains_key(&p.key))).filter_map(|p| p.check.clone()).collect()
     }
 
+    /// The pins marked on this PC, for good, that the synced checklist doesn't have: their keys here and ids there.
+    pub fn only_here(&self, world: &World) -> Vec<(String, String)> {
+        let of = self.worlds.get(world.region.id);
+        world.pins.iter().filter(|p| !p.stays() && !p.respawns() && of.is_some_and(|w| w.contains_key(&p.key)))
+            .filter_map(|p| Some((p.key.clone(), p.check.clone().filter(|id| self.site.marked(id) == Some(false))?))).collect()
+    }
+
     /// Whether this pin is collected and not back yet.
     pub fn is(&self, world: &str, pin: &Pin, now: u64) -> bool {
         // (one marked before 0.5.10 isn't any more)
@@ -278,10 +285,23 @@ impl Route {
             return;
         }
         self.done.worlds.clear();
-        self.done.site.change(&ids, false);
+        self.done.site.reset();
         self.marked.clear();
         self.error = self.done.save().err();
         self.skipped.clear();
+        self.again();
+    }
+
+    /// What only this PC has marked in this world (`Done::only_here`): put on the checklist too, or let go here.
+    pub fn settle(&mut self, world: &World, add: bool) {
+        let (keys, ids): (Vec<String>, Vec<String>) = self.done.only_here(world).into_iter().unzip();
+        if add {
+            self.done.site.change(&ids, true);
+        } else if let Some(of) = self.done.worlds.get_mut(world.region.id) {
+            of.retain(|k, _| !keys.contains(k));
+            self.error = self.done.save().err();
+        }
+        self.marked.clear();
         self.again();
     }
 

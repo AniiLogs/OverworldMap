@@ -138,6 +138,10 @@
     <label class="check"><input type="checkbox" data-key="menu"> Right-click a pin to mark it <span class="note">(hold Alt for the cursor)</span></label>
     <label class="check"><input type="checkbox" id="sync"> Sync with my checklist on aniilogs.app</label>
     <p class="note" id="synced"></p>
+    <div id="missing" hidden>
+      <p id="missed"></p>
+      <p class="buttons"><button type="button" class="primary" data-settle="add-missing">Add to my checklist</button><button type="button" data-settle="drop-missing">Forget them</button></p>
+    </div>
     <p class="buttons"><button type="button" id="wipe">Reset checklist…</button></p>
     <div id="wiping" hidden>
       <p><strong>This clears your whole checklist, in every world.</strong> <span id="wipes"></span></p>
@@ -290,12 +294,13 @@
     $("none").addEventListener("click", () => { chosen.clear(); keep({ collect: [] }); list(); });
     $("collecting").addEventListener("change", () => { const collecting = $("collecting").checked; keep({ collecting }); });
     for (const b of document.querySelectorAll("[data-do]")) b.addEventListener("click", () => alogs.command(b.dataset.do).catch((e) => { $("more").textContent = String(e.message || e); }));
+    for (const b of document.querySelectorAll("[data-settle]")) b.addEventListener("click", () => { settled = Date.now(); $("missing").hidden = true; alogs.command(b.dataset.settle).catch((e) => { $("more").textContent = String(e.message || e); }); });
     $("sync").addEventListener("change", () => { const sync = $("sync").checked; keep({ sync }); });
     const SYNC = {
       ok: "Synced. Changes you make here or on the site show up in both places for the character you're playing.", off: "Sync is off. What you mark is saved only on this PC.",
       none: "Waiting for aLogs. Sync needs aLogs 0.1.42 or newer. Until then, what you mark is saved on this PC.", signed_out: "Sign in to your AniiLogs account in aLogs to sync. Until then, what you mark is saved on this PC.",
-      no_character: "Sync starts once aLogs detects which character you're playing.", not_linked: "This character isn't linked to your AniiLogs account yet, so nothing is being synced.",
-      offline: "Can't reach the site. What you mark is saved here and will sync later.", dev: "Sync is unavailable in aLogs' developer mode.",
+      no_character: "Sync starts once aLogs detects which character you're playing. What you mark until then is added.", not_linked: "This character isn't linked to your AniiLogs account yet, so nothing is being synced.",
+      offline: "Can't reach the site. What you mark is saved here and will sync later.", dev: "Sync is unavailable in aLogs' developer mode. What you mark is added later.",
     };
     // the shortcuts as they are set, on the keyboard and on a controller: "] on the keyboard or RB + Xbox on a controller",
     // the controller's buttons as their icons (buttons.js); [] when there is none
@@ -307,7 +312,7 @@
       const keyed = (hold, key) => key && ({ 16: "Shift + ", 17: "Ctrl + ", 18: "Alt + " }[hold] || "") + key;
       return [say(keyed(s.key_hold, KEY(s.key_done ?? 221)), s.pad_hold ?? 512, s.pad_press ?? 1024), say(keyed(s.key_skip_hold, KEY(s.key_skip ?? 219)), s.pad_skip_hold ?? 131072, s.pad_skip ?? 1024)];
     }
-    let sure = 0, synced = false;
+    let sure = 0, synced = false, settled = 0;
     $("over").addEventListener("click", () => {
       if (Date.now() - sure > 4000) { sure = Date.now(); $("over").textContent = "Sure? Click again"; setTimeout(() => { $("over").textContent = "Start over"; }, 4000); return; }
       sure = 0; $("over").textContent = "Start over"; alogs.command("start-over").catch(() => {});
@@ -347,6 +352,9 @@
         + (s.settings?.ticks !== false ? " What the game's minimap shows as collected is marked again when you pass it, unless you turn off reading its check marks first." : "");
       if (Date.now() - saving > 2500) $("sync").checked = s.settings?.sync !== false;
       $("synced").textContent = s.settings?.sync === false ? SYNC.off : s.status ? SYNC[s.status.sync] || "" : "";
+      const lost = s.status?.only_here || 0;
+      if (Date.now() - settled > 2500) $("missing").hidden = !lost;
+      $("missed").textContent = `${lost} ${lost === 1 ? "thing is" : "things are"} marked on this PC in ${s.status?.world || "this world"}, but not on your checklist.`;
       const r = s.status?.route, on = s.settings?.collecting === true;
       if (Date.now() - saving > 2500) { $("collecting").checked = on; chosen = new Set(Array.isArray(s.settings?.collect) ? s.settings.collect : []); }
       kinds = s.status?.kinds || [];

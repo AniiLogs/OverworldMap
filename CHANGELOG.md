@@ -4,6 +4,18 @@ Each `## x.y.z` section is that version's patch notes: aLogs shows them (General
 the build puts them on the GitHub release. Write for players: what is different for them, not how it was done. Newest
 first; group under **New**, **Improved** and **Fixed**. The build fails when plugin.json's version has no section.
 
+## 0.5.13
+
+### New
+- **Get lost marks back:** if something is marked on your PC but missing from your checklist, the Collection tab says so. One click adds it.
+
+### Improved
+- **Less work for your PC while a menu is open:** Idyll Helper no longer keeps searching a menu for the full map.
+
+### Fixed
+- **What you mark while sync is off or you're signed out is no longer forgotten:** it's added to your checklist once sync is back.
+- **The small map no longer blinks as you open the full map:** it went off, came back and went off again.
+
 ## 0.5.12
 
 ### New

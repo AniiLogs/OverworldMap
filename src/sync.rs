@@ -3,11 +3,12 @@
 //! `checklist\change-*.json`, and aLogs sends it with the player's own sign-in. No sign-in or UID is ever seen here.
 //!
 //! While it is synced the site is what counts for the pins on the checklist, with what isn't there yet on top. What was
-//! marked here before the first sync goes up once, to the character then played.
+//! marked here before the first sync goes up once, to the character then played. What is marked while it isn't synced
+//! (signed out, no character known yet, switched off) waits in `checklist\later.json` for the character played last.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -20,9 +21,25 @@ pub struct Site {
     waiting: HashMap<String, bool>,
     /// Made here since they were last written for aLogs.
     out: Vec<(Vec<String>, bool)>,
+    /// Made here while it isn't synced: they go up once it is. (Until 0.5.12 they never did, and as the site is what
+    /// counts then, they looked forgotten: 7 marks of the owner's, 23 Dec 2026.)
+    later: Vec<(Vec<String>, bool)>,
+    /// The checklist was reset while it isn't synced: what waits is dropped, the site's stays.
+    dropped: bool,
 }
 
 impl Site {
+    /// The whole checklist was reset here (`Route::reset_all`).
+    pub fn reset(&mut self) {
+        let ids = self.all();
+        self.later.clear();
+        self.dropped = !self.on;
+        if self.on {
+            self.change(&ids, false);
+        }
+    }
+
+
     /// Whether the checklist has this pin marked; None while it isn't synced (what is kept here counts then).
     pub fn marked(&self, id: &str) -> Option<bool> {
         self.on.then(|| self.waiting.get(id).copied().unwrap_or_else(|| self.marked.contains(id)))
@@ -37,9 +54,14 @@ impl Site {
     }
 
     pub fn change(&mut self, ids: &[String], on: bool) {
-        if self.on && !ids.is_empty() {
+        if ids.is_empty() {
+            return;
+        }
+        if self.on {
             self.waiting.extend(ids.iter().map(|id| (id.clone(), on)));
             self.out.push((ids.to_vec(), on));
+        } else {
+            self.later.push((ids.to_vec(), on));
         }
     }
 
@@ -58,7 +80,13 @@ impl Site {
 struct First {
     character: Option<String>,
     worlds: BTreeSet<String>,
+    /// The character synced last.
+    #[serde(default)]
+    last: Option<String>,
 }
+
+/// What waits for each character: its pins, marked or not.
+type Later = BTreeMap<String, BTreeMap<String, bool>>;
 
 pub struct Sync {
     dir: PathBuf,
@@ -107,6 +135,52 @@ impl Sync {
         out
     }
 
+    fn later(&self) -> Later {
+        std::fs::read_to_string(self.dir.join("later.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+    }
+
+    /// What was marked while nothing is synced: kept for the character played last. (Before the first sync of all there
+    /// is none, and `raise` takes everything up.)
+    fn keep(&mut self, site: &mut Site) {
+        if !site.dropped && site.later.is_empty() {
+            return;
+        }
+        let Some(of) = self.first.last.clone().or_else(|| self.first.character.clone()) else {
+            (site.dropped, site.later) = (false, vec![]);
+            return;
+        };
+        let mut all = self.later();
+        let mine = all.entry(of).or_default();
+        if site.dropped {
+            mine.clear();
+        }
+        mine.extend(site.later.iter().flat_map(|(ids, on)| ids.iter().map(|id| (id.clone(), *on))));
+        if self.write("later.json", &json!(all)) {
+            (site.dropped, site.later) = (false, vec![]);
+        }
+    }
+
+    /// The character is known again: what waited for it goes up.
+    fn catch_up(&mut self, character: &str, site: &mut Site) {
+        if self.first.last.as_deref() != Some(character) {
+            self.first.last = Some(character.to_string());
+            self.write("synced.json", &json!(self.first));
+        }
+        let mut all = self.later();
+        let Some(mine) = all.remove(character).filter(|m| !m.is_empty()) else { return };
+        let of = |on: bool| mine.iter().filter(|m| *m.1 == on).map(|m| m.0.clone()).collect::<Vec<_>>();
+        // (written for aLogs first: only then not kept here any more)
+        if self.send(character, &[(of(true), true), (of(false), false)]) {
+            self.write("later.json", &json!(all));
+            site.waiting.extend(mine);
+        }
+    }
+
+    /// Whether the marks kept on this PC are the synced character's own: those of the first one synced here.
+    pub fn own(&self) -> bool {
+        self.character.is_some() && self.character == self.first.character
+    }
+
     /// Whether what was marked in this world before it was ever synced is still to go up (`raise`).
     pub fn wants(&self, world: &str) -> bool {
         self.character.is_some() && self.first.character.as_ref().is_none_or(|c| Some(c) == self.character.as_ref()) && !self.first.worlds.contains(world)
@@ -125,9 +199,11 @@ impl Sync {
     /// One look: what aLogs wrote is taken in and what was marked here is handed over.
     pub fn step(&mut self, on: bool, site: &mut Site) {
         if !on {
+            let out = std::mem::take(&mut site.out);
+            site.later.splice(0..0, out);
             (site.on, self.seen, self.character) = (false, None, None);
-            site.out.clear();
             site.waiting.clear();
+            self.keep(site);
             return;
         }
         // one change a file: the newest word on a pin is the last file's
@@ -136,6 +212,7 @@ impl Sync {
                 self.send(&c, &[change]);
             }
         }
+        self.keep(site);
         let file = self.dir.join("state.json");
         let modified = std::fs::metadata(&file).and_then(|m| m.modified()).ok();
         if modified == self.seen && modified.is_some() {
@@ -154,6 +231,7 @@ impl Sync {
             site.waiting = self.unsent(character);
             self.character = Some(character.to_string());
             site.on = true;
+            self.catch_up(character, site);
         } else {
             // there now as they were marked here: nothing to wait for any more
             let marked = &site.marked;
@@ -232,5 +310,58 @@ mod tests {
         site.change(&["b".into()], true);
         sync.step(false, &mut site);
         assert!(site.marked("a").is_none() && changes(&dir).is_empty());
+        // on again: what was marked meanwhile goes up
+        sync.raise("w", vec![], &mut site);
+        sync.step(true, &mut site);
+        sync.raise("w", vec![], &mut site);
+        assert_eq!(site.marked("b"), Some(true));
+    }
+
+    #[test]
+    fn what_is_marked_while_nobody_is_known_goes_up_later() {
+        let (mut sync, mut site, dir) = setup("later");
+        let ok = |has: Value, who: &str| json!({ "state": "ok", "character": who, "completed": has });
+        alogs_says(&mut sync, &dir, ok(json!(["x"]), "c1"));
+        sync.step(true, &mut site);
+        sync.raise("w", vec![], &mut site);
+        // signed out (or aLogs' developer mode): marked, one taken back, one that was marked before
+        alogs_says(&mut sync, &dir, json!({ "state": "signed_out", "character": null }));
+        sync.step(true, &mut site);
+        for (id, on) in [("a", true), ("b", true), ("b", false), ("x", false)] {
+            site.change(&[id.into()], on);
+        }
+        sync.step(true, &mut site);
+        assert!(changes(&dir).is_empty() && site.marked("a").is_none());
+        // started again, and another character first: nothing of it is theirs
+        let (mut sync, mut site) = (Sync::new(dir.parent().unwrap()), Site::default());
+        alogs_says(&mut sync, &dir, ok(json!([]), "c2"));
+        sync.step(true, &mut site);
+        assert!(changes(&dir).is_empty() && site.marked("a") == Some(false) && !sync.own());
+        // then the one it was marked for: there at once, and handed to aLogs, once
+        alogs_says(&mut sync, &dir, ok(json!(["x"]), "c1"));
+        sync.step(true, &mut site);
+        assert_eq!(["a", "b", "x"].map(|id| site.marked(id)), [Some(true), Some(false), Some(false)]);
+        assert!(sync.own());
+        assert_eq!(changes(&dir), [json!({ "character": "c1", "set": ["a"], "clear": ["b", "x"] })]);
+        let (mut again, mut fresh) = (Sync::new(dir.parent().unwrap()), Site::default());
+        again.step(true, &mut fresh);
+        assert!(changes(&dir).is_empty());
+    }
+
+    #[test]
+    fn a_reset_while_signed_out_leaves_nothing_to_go_up() {
+        let (mut sync, mut site, dir) = setup("reset");
+        let ok = json!({ "state": "ok", "character": "c", "completed": ["x"] });
+        alogs_says(&mut sync, &dir, ok.clone());
+        sync.step(true, &mut site);
+        alogs_says(&mut sync, &dir, json!({ "state": "signed_out" }));
+        sync.step(true, &mut site);
+        site.change(&["a".into()], true);
+        sync.step(true, &mut site);
+        site.reset();
+        sync.step(true, &mut site);
+        alogs_says(&mut sync, &dir, ok);
+        sync.step(true, &mut site);
+        assert!(changes(&dir).is_empty() && site.marked("a") == Some(false) && site.marked("x") == Some(true));
     }
 }

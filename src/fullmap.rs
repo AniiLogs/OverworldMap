@@ -2104,6 +2104,30 @@ pub struct Watch {
 struct Deep {
     busy: AtomicBool,
     got: Mutex<Option<(&'static str, View)>>,
+    failed: Mutex<Option<Failed>>,
+}
+
+/// The last picture the key points told nothing of: this world's, how many arts were asked, when, and how many in a row.
+struct Failed {
+    pic: Mat,
+    world: &'static str,
+    arts: usize,
+    when: Instant,
+    times: u32,
+}
+
+impl Failed {
+    /// Whether they are worth asking of `pic`. Not of the same picture again, which tells the same. And of a screen not
+    /// known to be the game's map less and less often: with one of its other menus open they were asked every 2.7 s,
+    /// a second of a processor core each time (22 times in a minute, 23 Dec 2026).
+    fn again(&self, pic: &Mat, world: &'static str, arts: usize, sure: bool, now: Instant) -> bool {
+        if self.world != world || self.arts != arts {
+            return true;
+        }
+        let squares = changed(&self.pic, pic);
+        let same = squares.iter().filter(|c| **c).count() * 20 < squares.len();
+        !same && (sure || now.saturating_duration_since(self.when) >= Duration::from_millis(1500) * 2u32.pow(self.times.min(3)))
+    }
 }
 
 /// The zooms (picture pixels an art pixel, 1080p) the game opens its map at, but for one it was left at.
@@ -2277,6 +2301,7 @@ impl Watch {
         (self.icons, self.free) = Default::default();
         (self.icons_beside, self.free_beside, self.by_world, self.menus, self.menus_told) = Default::default();
         (self.sure, self.next, self.turned, self.dragged) = (false, None, None, None);
+        *self.deep.failed.lock().unwrap() = None;
     }
 
     /// The game's map is open and this world is not on it, as far as can be told (one look without a view is common
@@ -2599,6 +2624,9 @@ impl Watch {
             tries.extend(std::iter::once(id).filter(|_| own.is_none()).chain(others.iter().map(|o| o.0.region.id)).filter_map(|i| Some((i, *last.get(i)?))));
         }
         let deep = self.deep.clone();
+        // (the picture as it was read, kept if the key points tell nothing of it)
+        let arts_there = 1 + beside.len() + others.len();
+        let to_ask = (thorough && !quick && deep.failed.lock().unwrap().as_ref().is_none_or(|f| f.again(&m, id, arts_there, self.sure, Instant::now()))).then(|| m.clone());
         self.looking = Some(std::thread::spawn(move || {
             #[cfg(test)]
             let began = Instant::now();
@@ -2698,16 +2726,24 @@ impl Watch {
                 }
             }
             // the key points, beside the looks: of a picture that stayed, and none of it told
-            if got.is_err() && there.is_none() && !quick && thorough && !deep.busy.swap(true, Ordering::Relaxed) {
+            if got.is_err() && there.is_none()
+                && let Some(asked) = to_ask
+                && !deep.busy.swap(true, Ordering::Relaxed)
+            {
                 let (pic, deep) = (pic.clone(), deep.clone());
                 let arts: Vec<(&'static str, Arc<Keys>, Option<View>)> = std::iter::once((world.region.id, keys.clone(), near)).chain(beside.iter().map(|b| (b.0.region.id, b.1.clone(), near.map(|v| on(v, b.2)))))
                     .chain(others.iter().map(|o| (o.0.region.id, o.1.clone(), None))).collect();
                 std::thread::spawn(move || {
                     crate::follow::below_normal();
                     let found = crate::cost::spent("full map: key points", || arts.iter().find_map(|(id, art, from)| Some((*id, by_points(&pic, art, *from).ok()?.view))));
+                    let mut failed = deep.failed.lock().unwrap();
                     if found.is_some() {
-                        *deep.got.lock().unwrap() = found;
+                        (*deep.got.lock().unwrap(), *failed) = (found, None);
+                    } else {
+                        let times = failed.as_ref().map_or(0, |f| f.times) + 1;
+                        *failed = Some(Failed { pic: asked, world: id, arts: arts_there, when: Instant::now(), times });
                     }
+                    drop(failed);
                     deep.busy.store(false, Ordering::Relaxed);
                 });
             }
@@ -2776,6 +2812,21 @@ mod tests {
         was.push_back((at(5000.0, 0.9), ms(330)));
         assert_eq!(near_at(&was, ms(200)).map(|v| v.at.0), Some(5000.0));
         assert_eq!(near_at(&Near::new(), t), None);
+    }
+
+    /// The dearest search is not asked of the same picture twice, and of a screen that may be another menu ever less.
+    #[test]
+    fn key_points_are_not_asked_the_same_again() {
+        let pic = |v: u8| Mat { w: 160, h: 90, c: 3, data: vec![v; 160 * 90 * 3] };
+        let t = Instant::now();
+        let s = |n: u64| t + Duration::from_secs(n);
+        let failed = |times| Failed { pic: pic(10), world: "a", arts: 2, when: t, times };
+        assert!(!failed(1).again(&pic(12), "a", 2, true, s(60)), "the same picture");
+        assert!(failed(1).again(&pic(12), "a", 3, true, s(0)), "another art to ask");
+        assert!(failed(1).again(&pic(12), "b", 2, true, s(0)), "another world");
+        assert!(failed(5).again(&pic(90), "a", 2, true, s(0)), "another picture of the game's map: at once");
+        assert!(!failed(1).again(&pic(90), "a", 2, false, s(2)) && failed(1).again(&pic(90), "a", 2, false, s(3)));
+        assert!(!failed(9).again(&pic(90), "a", 2, false, s(11)) && failed(9).again(&pic(90), "a", 2, false, s(12)));
     }
 
     /// A made-up art: blobs of light and dark at every size, like a map's.
@@ -3676,6 +3727,8 @@ mod measure_by_hand {
     /// By hand: a recording of the game's map opened and turned from world to world (`record_switches`; `OW_PICS` its
     /// folder, `OW_DATA`, `OW_WORLD` the player's, `OW_AT` where they are in the game's metres) played to the watch as
     /// it was, in its own time: when each map had its pins, against the first picture that shows it at its place.
+    /// (Not to be believed on its own: looking every 60 to 240 ms while the map fades in halved the time here and won
+    /// nothing in the game, 474 and 525 ms after the map began to show against 438 and 469, five openings each, 23 Dec 2026.)
     #[test]
     #[ignore]
     fn how_soon_the_pins_are_there() {
@@ -3696,7 +3749,14 @@ mod measure_by_hand {
         // what each picture shows, by a look at it alone (no hurry): the truth
         let arts: Vec<(&'static str, Keys)> = world::REGIONS.iter().map(|r| (r.name, Keys::load_or_make(&data.join("maps").join(r.id), None).unwrap())).collect();
         let truth: Vec<Option<(&'static str, View)>> = {
-            let one = |m: &Mat| { let pic = Picture::sized(m, (3840, 2160)); arts.iter().find_map(|(n, k)| Some((*n, by_sweep(&pic, k, &AtomicBool::new(false))?.view))) };
+            // (the sweep alone knows no map as near as Astra's opens: followed on from the player there too)
+            let opened = at.zip(OPENS_AT.iter().find(|o| o.0 == region.id)).map(|(p, o)| { let by = 1.0 / (o.1 * 2.0); View { by, at: (p.0 - by * 1920.0, p.1 - by * 1080.0) } });
+            let home = world::REGIONS.iter().position(|r| r.id == region.id).unwrap();
+            let one = |m: &Mat| {
+                let pic = Picture::sized(m, (3840, 2160));
+                let there = opened.and_then(|v| Some((arts[home].0, follow(&pic, &arts[home].1, held(region, v, (3840, 2160)), false)?.view)));
+                there.or_else(|| arts.iter().find_map(|(n, k)| Some((*n, by_sweep(&pic, k, &AtomicBool::new(false))?.view))))
+            };
             let of = |which: &[usize]| -> Vec<Option<(&'static str, View)>> { std::thread::scope(|s| {
                 let runs: Vec<_> = which.chunks(which.len().div_ceil(6).max(1)).map(|c| { let (one, pics) = (&one, &pics); s.spawn(move || c.iter().map(|i| one(&pics[*i].1)).collect::<Vec<_>>()) }).collect();
                 runs.into_iter().flat_map(|h| h.join().unwrap()).collect()

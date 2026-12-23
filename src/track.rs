@@ -22,6 +22,10 @@ const BLIND: Duration = Duration::from_secs(1);
 const SHOWN: Duration = Duration::from_millis(200);
 const COVERED: Duration = Duration::from_millis(1500);
 const STILL: f64 = 1.5;
+/// The same with the arrow still seen: as the game's map opens, the minimap shows next to nothing under its arrow for
+/// 0.2 to 0.5 s. Not kept through it, our map went, came back and went again, each time the game's was opened (some 110
+/// times in two days of the owner's log, 22 and 23 Dec 2026).
+const BLANK: Duration = Duration::from_millis(800);
 /// Back from such a stretch, the place near by may be a look-alike: the whole map has this long to agree.
 const DOUBT: Duration = Duration::from_millis(1500);
 /// Between two ways the minimap is drawn the game glides for about 0.3 s: while it does, every size between them is tried,
@@ -110,6 +114,8 @@ pub struct Track {
     pub why: &'static str,
     /// When the game's picture was last seen standing still with the place shown (`near`).
     still: Option<Instant>,
+    /// The last look found nothing like the minimap where the player was, or next to nothing on it (BLANK).
+    blank: bool,
 }
 
 /// What a search of the whole map came to.
@@ -157,7 +163,8 @@ impl Track {
         // or seen standing still since (`near`)
         self.shown.max(self.still).is_some_and(|t| {
             let age = now.saturating_duration_since(t);
-            age <= SHOWN || (!arrow && age <= COVERED && self.speed.0.hypot(self.speed.1) < STILL)
+            let still = self.speed.0.hypot(self.speed.1) < STILL;
+            age <= SHOWN || still && (!arrow && age <= COVERED || self.blank && age <= BLANK)
         })
     }
 
@@ -229,7 +236,8 @@ impl Track {
     /// whole map has yet to agree after such a stretch.
     pub fn step(&mut self, mm: &Mat, ui: f64, cone: Option<f64>, world: &World, when: Instant, now: Instant) -> Option<P2> {
         let mut view = View::new(mm, ui, self.zoom, cone, &self.tone, world);
-        if !view.look.useful() {
+        self.blank = !view.look.useful();
+        if self.blank {
             self.why = "the minimap shows too little";
             return None;
         }
@@ -301,7 +309,7 @@ impl Track {
         let ((expected, _), fit) = (self.ahead(when)?, fit?);
         (self.off, self.held) = (fit.off, fit.held);
         if !fit.followed() {
-            self.why = "nothing like the minimap near the place";
+            (self.why, self.blank) = ("nothing like the minimap near the place", true);
             return None;
         }
         // pinned down: worse a few pixels away whichever way, and no stretch of road or coast further on fits as well
@@ -483,6 +491,37 @@ mod tests {
         assert!(stood.shows(false, now) && !stood.shows(true, now));
         stood.speed = (30.0, 0.0);
         assert!(!stood.shows(false, now));
+    }
+
+    /// The game's map opening: nothing on the minimap for half a second, its arrow still there. A player who stood keeps
+    /// the map through it, one who rode doesn't; and nobody for longer.
+    #[test]
+    fn shown_while_the_minimap_is_blank_for_a_moment() {
+        let world = coast();
+        let tone = Tone::default();
+        let nothing = Mat { data: vec![0; 0], ..minimap(&world.art, (380.0, 300.0), 2.0, &tone, 30.0) };
+        let nothing = Mat { data: vec![0; nothing.w * nothing.h * nothing.c], ..nothing };
+        for speed in [0.0, 2.0] {
+            let t0 = Instant::now();
+            let mut track = Track::default();
+            let mut at = (380.0, 300.0);
+            track.set(at, t0, t0, place::DRAWN);
+            let mut when = t0;
+            for k in 1..=30u64 {
+                when = t0 + Duration::from_millis(33 * k);
+                at.0 += speed;
+                let mm = minimap(&world.art, at, 2.0, &tone, 30.0);
+                track.step(&mm, 2.0, place::camera(&mm, None), &world, when, when);
+            }
+            let had = track.at.unwrap();
+            assert!(track.shows(true, when));
+            for k in 1..=40u64 {
+                let now = when + Duration::from_millis(33 * k);
+                assert_eq!(track.step(&nothing, 2.0, None, &world, now, now), None);
+                assert_eq!(track.shows(true, now), 33 * k <= if speed == 0.0 { 800 } else { 200 }, "{speed} {k}");
+                assert_eq!(track.at, Some(had));
+            }
+        }
     }
 
     /// Stopping: the game draws no new picture for a while, so the same one comes again. The place stays shown where it
