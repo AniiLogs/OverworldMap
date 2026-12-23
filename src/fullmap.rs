@@ -2194,7 +2194,10 @@ fn wait_after(misses: usize) -> Duration {
 /// Dec 2026).
 fn unsure_wait(early: u32, coming: bool) -> Duration {
     // (a dozen looks, some three seconds: a picture that never stands is a menu that moves)
-    if coming && early <= 12 { SOON * 2u32.pow(early.saturating_sub(1).min(2)) } else { Duration::from_millis(1500) }
+    // (and never longer than 120 ms: at 240 the pins were there later than with no such looks at all, 597 ms after the
+    // map began to show against 469, five openings each in the game; played back, 318 ms against 217 at 120, and no
+    // sooner at 60, 23 Dec 2026)
+    if coming && early <= 12 { SOON * early.clamp(1, 2) } else { Duration::from_millis(1500) }
 }
 
 /// How often the picture is read before a look's time on such a screen: another one is looked at at once. Ever seldomer on
@@ -2841,9 +2844,9 @@ mod tests {
     #[test]
     fn a_map_on_its_way_is_looked_at_again_soon() {
         let ms = |d: Duration| d.as_millis();
-        assert_eq!([1, 2, 3, 4, 12, 13, 40].map(|n| ms(unsure_wait(n, true))), [60, 120, 240, 240, 240, 1500, 1500]);
+        assert_eq!([1, 2, 3, 4, 12, 13, 40].map(|n| ms(unsure_wait(n, true))), [60, 120, 120, 120, 120, 1500, 1500]);
         assert_eq!([1, 40].map(|n| ms(unsure_wait(n, false))), [1500; 2]);
-        assert_eq!([0, 1, 5, 40].map(|n| ms(unsure_rest(n, false))), [200, 200, 240, 1500]);
+        assert_eq!([0, 1, 5, 40].map(|n| ms(unsure_rest(n, false))), [200, 200, 120, 1500]);
         assert_eq!(ms(unsure_rest(0, true)), 60);
     }
 
@@ -3780,7 +3783,14 @@ mod measure_by_hand {
         // what each picture shows, by a look at it alone (no hurry): the truth
         let arts: Vec<(&'static str, Keys)> = world::REGIONS.iter().map(|r| (r.name, Keys::load_or_make(&data.join("maps").join(r.id), None).unwrap())).collect();
         let truth: Vec<Option<(&'static str, View)>> = {
-            let one = |m: &Mat| { let pic = Picture::sized(m, (3840, 2160)); arts.iter().find_map(|(n, k)| Some((*n, by_sweep(&pic, k, &AtomicBool::new(false))?.view))) };
+            // (the sweep alone knows no map as near as Astra's opens: followed on from the player there too)
+            let opened = at.zip(OPENS_AT.iter().find(|o| o.0 == region.id)).map(|(p, o)| { let by = 1.0 / (o.1 * 2.0); View { by, at: (p.0 - by * 1920.0, p.1 - by * 1080.0) } });
+            let home = world::REGIONS.iter().position(|r| r.id == region.id).unwrap();
+            let one = |m: &Mat| {
+                let pic = Picture::sized(m, (3840, 2160));
+                let there = opened.and_then(|v| Some((arts[home].0, follow(&pic, &arts[home].1, held(region, v, (3840, 2160)), false)?.view)));
+                there.or_else(|| arts.iter().find_map(|(n, k)| Some((*n, by_sweep(&pic, k, &AtomicBool::new(false))?.view))))
+            };
             let of = |which: &[usize]| -> Vec<Option<(&'static str, View)>> { std::thread::scope(|s| {
                 let runs: Vec<_> = which.chunks(which.len().div_ceil(6).max(1)).map(|c| { let (one, pics) = (&one, &pics); s.spawn(move || c.iter().map(|i| one(&pics[*i].1)).collect::<Vec<_>>()) }).collect();
                 runs.into_iter().flat_map(|h| h.join().unwrap()).collect()

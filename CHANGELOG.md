@@ -10,7 +10,7 @@ first; group under **New**, **Improved** and **Fixed**. The build fails when plu
 - **Get lost marks back:** if something is marked on your PC but missing from your checklist, the Collection tab says so. One click adds it.
 
 ### Improved
-- **Pins come up sooner when you open the full map:** about half the wait.
+- **Pins come up sooner when you open the full map.**
 - **Less work for your PC while a menu is open:** Idyll Helper no longer keeps searching a menu for the full map.
 
 ### Fixed
