@@ -1513,6 +1513,94 @@ impl Drop for Glancer {
 /// What a look told of the game's own icons: this world's, and those of the worlds beside it.
 type Told = (Icons, Arc<HashSet<usize>>, Vec<(Icons, Arc<HashSet<usize>>)>, Arc<(usize, Vec<bool>)>);
 
+/// A world with the key points of its art, and where its art lies on another's.
+type Other = (Arc<World>, Arc<Keys>, (f64, f64));
+
+/// The full map whichever world's it shows: the player can look at any world's from any other (Breezy Plains' while
+/// in Astra; no pin was drawn there, as only the player's own world was looked for, 23 Dec 2026).
+#[derive(Default)]
+pub struct Maps {
+    /// The watch of the map with the world the player is in.
+    home: Watch,
+    /// The world of another map while the game shows that, and its watch.
+    away: Option<(Arc<World>, Watch)>,
+    /// The worlds on other maps than the player's, for which world, once a map was seen that isn't its own.
+    others: Option<(&'static str, Vec<Other>)>,
+    loading: Option<(&'static str, JoinHandle<Vec<(World, Keys)>>)>,
+}
+
+impl Maps {
+    /// Another world's map is open than the player's.
+    pub fn away(&self) -> bool {
+        self.away.is_some()
+    }
+
+    /// As `Watch::step`, `world` being the one the player is in.
+    #[allow(clippy::too_many_arguments)]
+    pub fn step(&mut self, full: &Arc<Mutex<Option<Shown>>>, over: &Mutex<Vec<(Instant, Arc<Vec<(f32, f32)>>, f32)>>, hints: (&Mutex<Option<(View, Instant)>>, &std::sync::atomic::AtomicBool), dragging: bool, data: &Path, world: &Arc<World>, game: &GameWindow, on: bool, open: bool, map_said: bool) {
+        let id = world.region.id;
+        if self.others.as_ref().is_some_and(|o| o.0 != id) {
+            (self.others, self.away) = (None, None);
+            self.home.others.clear();
+        }
+        if !(on && open) {
+            self.away = None;
+        }
+        if let Some((there, watch)) = &mut self.away {
+            let there = there.clone();
+            watch.step(full, over, hints, dragging, data, &there, game, on, open, map_said);
+            if let Some((_, view)) = watch.turned.take() {
+                Trace::write(format!("full map: back on the map with {}", world.region.name));
+                self.away = None;
+                self.home.start(view);
+                *full.lock().unwrap() = None;
+            }
+            return;
+        }
+        self.home.step(full, over, hints, dragging, data, world, game, on, open, map_said);
+        // the map open and not this world's: the others, fetched if the player hasn't been there yet
+        if self.home.lost() && self.others.is_none() && self.loading.as_ref().is_none_or(|l| l.0 != id) {
+            let (data, from) = (data.to_path_buf(), world.region);
+            self.loading = Some((id, std::thread::spawn(move || {
+                crate::follow::below_normal();
+                crate::world::REGIONS.iter().filter(|r| r.id != from.id && from.beside(r).is_none()).filter_map(|r| other(&data, r)).collect()
+            })));
+        }
+        if let Some((of, h)) = self.loading.take_if(|l| l.1.is_finished()) {
+            let loaded: Vec<Other> = h.join().unwrap_or_default().into_iter().map(|(w, k)| (Arc::new(w), Arc::new(k), (0.0, 0.0))).collect();
+            if of == id {
+                Trace::write(format!("full map: not the one with {}: looked for on those with {}", world.region.name, loaded.iter().map(|l| l.0.region.name).collect::<Vec<_>>().join(", ")));
+                self.home.others = loaded.clone();
+                (self.home.next, self.home.misses, self.home.missed) = (None, 0, None);
+                self.others = Some((of, loaded));
+            }
+        }
+        let Some((i, view)) = self.home.turned.take() else { return };
+        let (Some((_, others)), Some(keys)) = (&self.others, &self.home.keys) else { return };
+        let (there, art, _) = others[i].clone();
+        Trace::write(format!("full map: the one with {}, looked at from {}", there.region.name, world.region.name));
+        let mut watch = Watch { keys: Some((there.region.id, art)), ..Default::default() };
+        // the worlds beside that one are here already; and the way back: the player's world, and those beside it
+        watch.beside = Some((there.region.id, others.iter().filter_map(|o| Some((o.0.clone(), o.1.clone(), there.region.beside(o.0.region)?))).collect()));
+        watch.others = vec![(world.clone(), keys.1.clone(), (0.0, 0.0))];
+        watch.others.extend(self.home.beside.iter().filter(|b| b.0 == id).flat_map(|b| b.1.iter().cloned()));
+        watch.start(view);
+        self.home.stop();
+        *full.lock().unwrap() = None;
+        self.away = Some((there, watch));
+    }
+}
+
+/// A world the player isn't in, for its pins and its map's key points.
+fn other(data: &Path, r: &'static crate::world::Region) -> Option<(World, Keys)> {
+    let mut w = crate::world::load(data, r, &|_| {}).ok()?;
+    let k = Keys::load_or_make(&data.join("maps").join(r.id), &w.art);
+    // (its art is only for its key points and the small arts kept with them: 110 MB for Breezy Plains', held for as
+    // long as the map had been opened once)
+    w.art = Arc::new(Mat { w: 0, h: 0, c: 3, data: vec![] });
+    Some((w, k))
+}
+
 /// The full map's side of the follower: the key points of the world's art, and looks at the game's picture on a thread
 /// of their own, one at a time.
 #[derive(Default)]
@@ -1561,6 +1649,14 @@ pub struct Watch {
     /// The zoom of the view had is known to be right: the picture's parts said so (`Seen::parted`), or were asked
     /// three times at this zoom and could not say.
     settled: (bool, u8),
+    /// Worlds on other maps of the game's, looked for when this one's isn't in the picture; and which was found there,
+    /// with the view of the art it lies on.
+    others: Vec<Other>,
+    found: Arc<Mutex<Option<(usize, View)>>>,
+    turned: Option<(usize, View)>,
+    /// The game's map is open for sure: seen, or its words read, since the minimap went. (With another world's map
+    /// shown the game does not write the player's place on it.)
+    sure: bool,
 }
 
 /// How long after our pins over the map were drawn anew or taken off a picture may still show them as they were: the
@@ -1693,6 +1789,25 @@ fn whole((gw, gh): (usize, usize), (w, h): (usize, usize)) -> bool {
 }
 
 impl Watch {
+    /// Begins at a view found by another watch.
+    fn start(&mut self, view: View) {
+        (self.had, self.sure, self.next, self.misses, self.missed) = (Some(view), true, None, 0, None);
+    }
+
+    /// Forgets the map it had, as when it is closed.
+    fn stop(&mut self) {
+        (self.had, self.steady, self.stood, self.missed, self.misses, self.looked) = (None, None, None, None, 0, None);
+        (self.icons, self.free) = Default::default();
+        (self.icons_beside, self.free_beside, self.by_world, self.menus) = Default::default();
+        (self.sure, self.next, self.turned) = (false, None, None);
+    }
+
+    /// The game's map is open and this world is not on it, as far as can be told (one look without a view is common
+    /// as the map opens).
+    fn lost(&self) -> bool {
+        self.sure && self.misses > 1
+    }
+
     /// Each turn of the follower's loop, with the world (its own map, not a cave's or a floor's: the full map shows the
     /// world). `open`: the minimap is gone, so the full map may be open; `map_said`: the game's map wrote the player's
     /// place a moment ago (only it does), so it is open for sure.
@@ -1713,7 +1828,9 @@ impl Watch {
         {
             self.keys = Some((made, Arc::new(k)));
         }
+        self.sure |= map_said && open;
         if let Some(h) = self.looking.take_if(|h| h.is_finished()) {
+            self.turned = self.found.lock().unwrap().take().filter(|_| on && open);
             let joined = h.join().map(|(got, told, by_world)| {
                 if let Some((icons, free, beside, menus)) = told {
                     (self.icons, self.free, self.menus) = (icons, free, menus);
@@ -1724,6 +1841,7 @@ impl Watch {
             });
             match joined {
                 Ok(Ok(seen)) => {
+                    self.sure = open;
                     self.settled = match (seen.parted, self.had) {
                         (true, _) => (true, 0),
                         (false, Some(h)) if (h.by / seen.view.by - 1.0).abs() < 1e-6 => (self.settled.0 || self.settled.1 >= 2, self.settled.1.saturating_add(1)),
@@ -1777,7 +1895,9 @@ impl Watch {
                     self.misses += 1;
                     // on the game's map, soon again, then less and less often; elsewhere (another menu) seldom: a look
                     // there costs most of a second
-                    self.next = Some(Instant::now() + if map_said { wait_after(self.misses) } else { Duration::from_millis(1500) });
+                    // (many looks in a row without a view or the map's words: another of the game's screens by now)
+                    self.sure &= map_said || self.misses < 12;
+                    self.next = Some(Instant::now() + if self.sure { wait_after(self.misses) } else { Duration::from_millis(1500) });
                     self.missed = looked_at.as_ref().map(|l| l.1.clone());
                     if map_said && self.misses % 20 == 1 {
                         Trace::write(format!("full map: not lined up ({why:?}, {} times)", self.misses));
@@ -1793,9 +1913,7 @@ impl Watch {
             }
         }
         if !(on && open) {
-            (self.had, self.steady, self.stood, self.missed, self.misses, self.looked) = (None, None, None, None, 0, None);
-            (self.icons, self.free) = Default::default();
-            (self.icons_beside, self.free_beside, self.by_world, self.menus) = Default::default();
+            self.stop();
             if full.lock().unwrap().take().is_some() {
                 Trace::write("full map: closed".into());
             }
@@ -1814,14 +1932,7 @@ impl Watch {
             self.loading = Some((id, std::thread::spawn(move || {
                 crate::follow::below_normal();
                 crate::world::REGIONS.iter().filter_map(|r| Some((r, from.beside(r)?))).filter(|(r, _)| data.join("maps").join(r.id).join("version.txt").is_file())
-                    .filter_map(|(r, lies)| {
-                        let mut w = crate::world::load(&data, r, &|_| {}).ok()?;
-                        let k = Keys::load_or_make(&data.join("maps").join(r.id), &w.art);
-                        // (its art is only for its key points and the small arts kept with them: 110 MB for Breezy
-                        // Plains', held for as long as the map had been opened once)
-                        w.art = Arc::new(Mat { w: 0, h: 0, c: 3, data: vec![] });
-                        Some((w, k, lies))
-                    }).collect()
+                    .filter_map(|(r, lies)| other(&data, r).map(|(w, k)| (w, k, lies))).collect()
             })));
         }
         if let Some((of, h)) = self.loading.take_if(|l| l.1.is_finished()) {
@@ -1851,7 +1962,7 @@ impl Watch {
         if waiting && blind && !due {
             return;
         }
-        if waiting && (!map_said || self.read.is_some_and(|t| t.elapsed() < REST)) {
+        if waiting && (!self.sure || self.read.is_some_and(|t| t.elapsed() < REST)) {
             return;
         }
         let (_, _, w, h) = game.client;
@@ -1951,6 +2062,7 @@ impl Watch {
             let o = over.lock().unwrap();
             o.iter().enumerate().filter(|(i, p)| p.0 <= taken + AFTER && o.get(i + 1).is_none_or(|n| n.0 + BEFORE >= taken)).map(|(_, p)| (p.1.clone(), p.2)).collect()
         };
+        let (others, turned) = (if self.sure && !quick { self.others.clone() } else { vec![] }, self.found.clone());
         self.looking = Some(std::thread::spawn(move || {
             crate::follow::below_normal();
             let mut m = m;
@@ -2002,6 +2114,12 @@ impl Watch {
                         got = Ok((first, s));
                     }
                 }
+            }
+            // or it is another map of the game's (Astra's from Breezy Plains, and the other way)
+            if got.is_err() && !(few && near.is_some())
+                && let Some(f) = others.iter().enumerate().find_map(|(i, (_, art, lies))| Some((i, on(find(&pic, art, None).ok()?.view, (-lies.0, -lies.1)))))
+            {
+                *turned.lock().unwrap() = Some(f);
             }
             // as a view of this world's art, whichever it was lined up by
             let by_world = got.as_ref().map_or(first, |g| g.0);
@@ -2472,6 +2590,38 @@ mod record_by_hand {
     use alogs_sanctum::cv::{self, Interp, Mat};
     use std::path::PathBuf;
     use std::time::{Duration, Instant};
+
+    /// By hand, with the game's full map open on any world's (`OW_DATA`): the watch run for a player in each of the
+    /// worlds, nothing drawn: whose map it says is open, and after how long.
+    #[test]
+    #[ignore]
+    fn whichever_map_is_open() {
+        use super::{Maps, Shown};
+        use std::sync::{Arc, Mutex};
+        crate::true_pixels();
+        let data = PathBuf::from(std::env::var("OW_DATA").unwrap());
+        let mut game = GameWindow::default();
+        game.refresh("Aniimo");
+        for region in &world::REGIONS {
+            let here = Arc::new(world::load(&data, region, &|_| {}).unwrap());
+            let (full, mut maps, t) = (Arc::new(Mutex::new(None::<Shown>)), Maps::default(), Instant::now());
+            let (mut last, mut first) = (String::new(), None);
+            while t.elapsed() < Duration::from_secs(12) {
+                // (its words are read at first only, as when the player turns to another world's map)
+                maps.step(&full, &Mutex::default(), (&Mutex::default(), &Default::default()), false, &data, &here, &game, true, true, t.elapsed() < Duration::from_secs(1));
+                let now = full.lock().unwrap().as_ref().map_or("nothing".to_string(), |f| {
+                    first.get_or_insert(t.elapsed());
+                    format!("{} x{:.2} at {:.0},{:.0}, {} pins, beside it {:?}", f.world.region.name, 1.0 / f.view.by, f.view.at.0, f.view.at.1, f.free.len(), f.also.iter().map(|a| (a.0.region.name, a.2.len())).collect::<Vec<_>>())
+                });
+                if now != last {
+                    println!("in {}, {:.1} s: {now}", region.name, t.elapsed().as_secs_f64());
+                    last = now;
+                }
+                std::thread::sleep(Duration::from_millis(16));
+            }
+            println!("in {}: first after {first:?}", region.name);
+        }
+    }
 
     /// By hand, with the game's full map open and standing (`OW_DATA`, `OW_WORLD`): the view found from the whole
     /// picture as the watch reads it, then forty glances at its middle as the glancer takes them, each from that view

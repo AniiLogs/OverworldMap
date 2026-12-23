@@ -1962,7 +1962,7 @@ mod tests {
         let world = Arc::new(crate::world::load(&data, region, &|_| {}).unwrap());
         let sh = Shared::default();
         sh.full_map.store(true, Ordering::Relaxed);
-        let (mut game, mut watch, mut over, way) = (GameWindow::default(), crate::fullmap::Watch::default(), Over::default(), Shown::default());
+        let (mut game, mut watch, mut over, way) = (GameWindow::default(), crate::fullmap::Maps::default(), Over::default(), Shown::default());
         let (hide, stir) = (var("OW_HIDE").is_some(), var("OW_STIR").is_some());
         let secs = var("OW_SECONDS").and_then(|v| v.parse().ok()).unwrap_or(8u64);
         let t0 = Instant::now();

@@ -178,6 +178,8 @@ fn main() {
         // the game's full map open with our pins on it: its world's (the world's own map, never a cave's or a floor's)
         let full = shared.full.lock().unwrap().as_ref().map(|f| f.world.clone());
         let found = found.filter(|_| full.as_ref().is_none_or(|f| followed.as_ref().is_some_and(|w| Arc::ptr_eq(f, w))));
+        // (another world's map looked at: its pins and its list, but the shortcuts are about where the player is)
+        let away = full.as_ref().is_some_and(|f| shared.world.lock().unwrap().as_ref().is_some_and(|w| w.region.id != f.region.id));
         let world = full.or(followed).or_else(|| shared.world.lock().unwrap().clone());
         if let Some(world) = &world {
             for c in &asked {
@@ -214,6 +216,9 @@ fn main() {
             }
             // the shortcut: what the player is at, else what the route leads to
             let open = |route: &route::Route, i: usize| { let p = &world.pins[i]; (file.now.shows(p) || file.now.kinds().contains(&world.kinds[p.kind].id)) && !route.is_marked(world, i) };
+            if away && pressed.done.swap(0, Ordering::Relaxed) + pressed.skip.swap(0, Ordering::Relaxed) > 0 {
+                proof::line("a shortcut pressed with another world's map open: nothing done");
+            }
             if pressed.done.swap(0, Ordering::Relaxed) > 0 {
                 let levels = heights_of(&way, world);
                 let at = found.map_or(vec![], |at| prompt::beside(world, at, route.target(world), &levels, |i| open(&route, i)));

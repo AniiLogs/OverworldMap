@@ -473,7 +473,7 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
         std::thread::spawn(move || crate::cost::spent("maps made ready", || world::warm(&data)));
     }
     let mut found_here = false;
-    let mut watch = crate::fullmap::Watch::default();
+    let mut watch = crate::fullmap::Maps::default();
     // the world of the space entered, as the game's bundles say it (scenes.rs)
     let mut named = crate::scenes::Named::new(player_log());
     let mut bundles = crate::scenes::Bundles::new(alogs_gamedata::gamedata::find_game_data(Some(&player_log())).and_then(|pm| crate::scenes::Bundles::game_data(&pm)));
@@ -640,6 +640,10 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
         // the game's full map open: what part of the world it shows (its own map's, a cave's or a floor's or not)
         let map_said = said.is_some_and(|s| s.1.elapsed() < Duration::from_secs(3));
         watch.step(&sh.full, &sh.over, (&sh.near, &sh.stir), sh.dragging.load(Ordering::Relaxed), &data, &top, &game, sh.full_map.load(Ordering::Relaxed), !arrow, map_said);
+        // (what the game writes on another world's map is no place of the player's)
+        if watch.away() {
+            said = None;
+        }
         load_in.minimap(arrow, facing.missed, Instant::now());
         // the game's map open: its coordinates, about once a second, read on a thread of their own
         let mut heard = None;
@@ -668,7 +672,7 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
                 }
             }
         }
-        if let Some(at) = heard {
+        if let Some(at) = heard.filter(|_| !watch.away()) {
             said = Some((at, Instant::now()));
             note(&sh, |r| r.said = Some(at));
             trace.map_said(&world, at, track.at, track.shown_ago(Instant::now()));
