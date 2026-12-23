@@ -7,8 +7,8 @@ first; group under **New**, **Improved** and **Fixed**. The build fails when plu
 ## 0.5.10
 
 ### New
-- **Mark what you're at with a shortcut,** with or without a collecting route: ] on the keyboard, or hold LB and press the Xbox button on a controller. Change both under *Settings › Collecting*; the keyboard one can now have Shift, Ctrl or Alt held too.
-- **The shortcut shows under the map when you're at something you can mark,** for the controller or the keyboard, whichever you used last. You can turn it off.
+- **Mark what you're at with a shortcut,** with or without a collecting route: ] on the keyboard, or hold RB and press the Xbox button on a controller. Change both under *Settings › Collecting*; the keyboard one can now have Shift, Ctrl or Alt held too.
+- **The shortcut shows under the map when you're at something you can mark,** for the controller or the keyboard, whichever you used last, with the controller's buttons as icons. You can turn it off.
 - **See what a game update added,** even when it wasn't announced: after an update, a *New in the game* list on the Map tab shows new kinds of things, more of what was already there, and what was removed.
 
 ### Improved

@@ -85,7 +85,7 @@ impl Default for Settings {
         Settings {
             show: true, shape: "square".into(), size: 320.0, x: 3.0, y: 67.0, zoom: 0.5, opacity: 0.95, turn: false, cone: true, fps: 60,
             recordable: true, travel: true, lumin: true, eggs: true, explore: true, items: false, aniimo: false, alphas: true, pin_size: 16.0,
-            collecting: false, collect: vec![], way: true, walk: true, sync: true, key_done: 0xDD, key_skip: 0xDB, key_hold: 0, pad_hold: crate::pads::LB, pad_press: crate::pads::XBOX, hint: true, locked: false, menu: true, ticks: true, keep_travel: true, keep_lumin: true, keep_alphas: true, keep_eggs: true, keep_explore: true, keep_items: true,
+            collecting: false, collect: vec![], way: true, walk: true, sync: true, key_done: 0xDD, key_skip: 0xDB, key_hold: 0, pad_hold: crate::pads::RB, pad_press: crate::pads::XBOX, hint: true, locked: false, menu: true, ticks: true, keep_travel: true, keep_lumin: true, keep_alphas: true, keep_eggs: true, keep_explore: true, keep_items: true,
             full_map: true,
         }
     }
@@ -123,9 +123,9 @@ impl Settings {
     }
 
     /// What marks a thing, as it is told to the player: on the controller or the keyboard, by what they use, and the other
-    /// where that has none.
+    /// where that has none. A controller's buttons are the letters that stand for their icons (icons.rs).
     pub fn shortcut(&self, pad: bool) -> Option<String> {
-        let on_pad = crate::pads::name(self.pad_press).zip(crate::pads::name(self.pad_hold)).map(|(press, hold)| format!("{hold} + {press}"));
+        let on_pad = crate::icons::letter(self.pad_press).zip(crate::icons::letter(self.pad_hold)).map(|(press, hold)| format!("{hold} + {press}"));
         let on_keys = (self.key_done != 0).then(|| {
             let key = crate::pads::key_name(self.key_done);
             if self.key_hold == 0 { key } else { format!("{} + {key}", crate::pads::key_name(self.key_hold)) }
@@ -306,7 +306,7 @@ mod tests {
     #[test]
     fn the_shortcut_as_it_is_told() {
         let s = Settings::default();
-        assert_eq!((s.shortcut(true).unwrap(), s.shortcut(false).unwrap()), ("LB + Xbox".to_string(), "]".to_string()));
+        assert_eq!((s.shortcut(true).unwrap(), s.shortcut(false).unwrap()), ("\u{E009} + \u{E00A}".to_string(), "]".to_string()));
         let s = Settings { key_hold: 17, key_done: 0x4B, pad_press: 0, ..Settings::default() };
         assert_eq!((s.shortcut(true).unwrap(), s.shortcut(false).unwrap()), ("Ctrl + K".to_string(), "Ctrl + K".to_string()));
         assert!(Settings { key_done: 0, pad_press: 0, ..Settings::default() }.shortcut(false).is_none());

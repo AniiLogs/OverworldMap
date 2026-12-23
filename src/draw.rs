@@ -565,7 +565,7 @@ pub(crate) fn picture(world: &World, s: &Settings, client: (i32, i32, i32, i32),
 /// Room under the map for the target's name and distance (or, without a route, those of what the player is at), while
 /// there is one, and for the shortcut that marks it.
 fn strip(route: &Shown, ui: f64) -> usize {
-    name_room(route, ui) + if route.room || !route.hint.is_empty() { (19.0 * ui).ceil() as usize } else { 0 }
+    name_room(route, ui) + if route.room || !route.hint.is_empty() { (24.0 * ui).ceil() as usize } else { 0 }
 }
 
 fn name_room(route: &Shown, ui: f64) -> usize {
@@ -611,7 +611,7 @@ fn compose(world: &World, sheet: &Sheet, look: &Look, mask: &[u8], at: P2, headi
         label(&mut to, ui, 15.0, &format!("{name} · {}", distance((p.0 - at.0).hypot(p.1 - at.1) / world.region.metre)));
     }
     if !route.hint.is_empty() && let Some(mut to) = PixmapMut::from_bytes(below, side, (strip(route, f64::from(ui)) - name_room(route, f64::from(ui))) as u32) {
-        label(&mut to, ui, 11.5, &route.hint);
+        hint(&mut to, ui, &route.hint);
     }
     if let (Some(&stop), Some(mut to)) = (route.stops.first(), PixmapMut::from_bytes(under, side, name_room(route, f64::from(ui)) as u32)) {
         // along the way when there is one
@@ -703,17 +703,59 @@ fn target(to: &mut PixmapMut, look: &Look, ui: f32, turn: f64, at: P2, route: &S
 
 /// One line, this high (1080p pixels), in the middle of the room under the map, dark around the letters so it reads on any ground.
 fn label(to: &mut PixmapMut, ui: f32, size: f64, words: &str) {
-    let (w, h) = (to.width() as f32, to.height() as f32);
+    let w = to.width() as f32;
     let mut size = size * f64::from(ui);
     let (wide, _) = text::measure(words, size);
     if wide > f64::from(w) - 8.0 {
         size *= (f64::from(w) - 8.0) / wide; // a long name is written smaller, whole
     }
+    written(to, ui, size, words, w / 2.0);
+}
+
+/// Words with a dark line around them, their middle this far from the left.
+fn written(to: &mut PixmapMut, ui: f32, size: f64, words: &str, middle: f32) {
     let Some((path, _, high)) = text::label_path(words, size, false) else { return };
-    let t = Transform::from_translate(w / 2.0, (h - high as f32) / 2.0);
+    let t = Transform::from_translate(middle, (to.height() as f32 - high as f32) / 2.0);
     let around = Stroke { width: 4.0 * ui, line_join: tiny_skia::LineJoin::Round, ..Stroke::default() };
     to.stroke_path(&path, &paint(Color::from_rgba8(16, 14, 20, 220)), &around, t, None);
     to.fill_path(&path, &paint(Color::from_rgba8(255, 244, 214, 255)), FillRule::Winding, t, None);
+}
+
+/// The line that says what marks the thing the player is at: words, and a controller's buttons as their icons (icons.rs).
+fn hint(to: &mut PixmapMut, ui: f32, line: &str) {
+    let mut parts: Vec<(Option<u32>, String)> = Vec::new();
+    for c in line.chars() {
+        match (crate::icons::button(c), parts.last_mut()) {
+            (Some(b), _) => parts.push((Some(b), String::new())),
+            (None, Some((None, words))) => words.push(c),
+            (None, _) => parts.push((None, c.to_string())),
+        }
+    }
+    parts.iter_mut().for_each(|p| p.1 = p.1.trim().to_string());
+    let room = f64::from(to.width()) - 8.0;
+    let wide = |by: f64| {
+        let (size, side, gap) = (11.5 * by, (19.0 * by).round(), 4.0 * by);
+        let each: Vec<f64> = parts.iter().map(|p| if p.0.is_some() { side } else { text::measure(&p.1, size).0 }).collect();
+        let all = each.iter().sum::<f64>() + gap * each.len().saturating_sub(1) as f64;
+        (each, all, gap, size, side)
+    };
+    let mut found = wide(f64::from(ui));
+    if found.1 > room {
+        found = wide(f64::from(ui) * room / found.1); // a long line is written smaller, whole
+    }
+    let (each, all, gap, size, side) = found;
+    let mut x = (f64::from(to.width()) - all) / 2.0;
+    for ((button, words), wide) in parts.iter().zip(each) {
+        if let Some(b) = button {
+            let rim = (1.5 * ui).round().max(1.0) as u32;
+            let icon = crate::icons::icon(*b, (side as u32).max(1), rim);
+            let y = (to.height() as i32 - icon.height() as i32) / 2;
+            to.draw_pixmap(x.round() as i32 - rim as i32, y, (*icon).as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+        } else {
+            written(to, ui, size, words, (x + wide / 2.0) as f32);
+        }
+        x += wide + gap;
+    }
 }
 
 /// For the page: frames drawn in the last second, and what one costs.
@@ -2270,7 +2312,7 @@ mod tests {
                     route.path = way.unwrap_or_default().into_iter().skip(1).map(|c| crate::ground::place_of(world.region, c)).collect();
                 }
             } else if i == 1 {
-                route = Shown { stops: vec![(at.0 + 300.0, at.1 - 160.0), (at.0 + 360.0, at.1 - 100.0)], name: "Lumin Amber".into(), hint: "LB + Xbox to mark Coral Branch as collected".into(), ..Shown::default() };
+                route = Shown { stops: vec![(at.0 + 300.0, at.1 - 160.0), (at.0 + 360.0, at.1 - 100.0)], name: "Lumin Amber".into(), hint: "\u{E009} + \u{E00A} to mark Coral Branch as collected".into(), ..Shown::default() };
             } else if i == 2 {
                 route = Shown { at: Some(((at.0 + 2.0, at.1), "Pathfinder Challenge".into())), hint: "] to mark as completed".into(), ..Shown::default() };
             }

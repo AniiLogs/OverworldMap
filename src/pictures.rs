@@ -217,4 +217,32 @@ mod tests {
         left.sort();
         println!("{got} of {} taken in {:.1} s, every bundle looked through: {all}; not there: {left:?}", want.len(), t.elapsed().as_secs_f64());
     }
+
+    /// By hand: the names and sizes of the game's sprites that have one of `OW_NAMES` (a|b|c, small letters) in them,
+    /// looked for in every bundle by `OW_THREADS` threads (4).
+    #[test]
+    #[ignore]
+    fn the_sprites_named() {
+        let words: Vec<String> = std::env::var("OW_NAMES").unwrap().split('|').map(str::to_string).collect();
+        let threads = std::env::var("OW_THREADS").ok().and_then(|n| n.parse().ok()).unwrap_or(4);
+        let pm = alogs_gamedata::gamedata::find_game_data(Some(&crate::follow::player_log())).unwrap();
+        let (mut files, downloaded) = bundles(&crate::scenes::Bundles::game_data(&pm).unwrap());
+        files.extend(downloaded);
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..threads {
+                s.spawn(|| {
+                    while let Some(f) = files.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                        let Ok(env) = Env::load(&[f]) else { continue };
+                        for o in env.objects().filter(|&o| env.class_id(o) == CLASS_SPRITE).collect::<Vec<_>>() {
+                            let name = env.peek_name(o).unwrap_or_default();
+                            if words.iter().any(|w| name.to_lowercase().contains(w)) {
+                                println!("{name} in {}", f.file_name().unwrap().to_string_lossy());
+                            }
+                        }
+                    }
+                });
+            }
+        });
+    }
 }

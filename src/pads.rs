@@ -4,14 +4,14 @@
 use std::time::{Duration, Instant};
 
 /// XInput's bits; the triggers, pulled past half way, as aLogs numbers them (its gamepad.rs).
-pub const LB: u32 = 0x100;
+pub const RB: u32 = 0x200;
 pub const XBOX: u32 = 0x400;
 pub const Y: u32 = 0x8000;
 const LT: u32 = 0x1_0000;
 const RT: u32 = 0x2_0000;
 
 /// The buttons by the names the game shows them under.
-pub const NAMES: [(u32, &str); 17] = [(LB, "LB"), (0x200, "RB"), (LT, "LT"), (RT, "RT"), (0x40, "LS"), (0x80, "RS"), (XBOX, "Xbox"), (0x20, "View"), (0x10, "Menu"),
+pub const NAMES: [(u32, &str); 17] = [(0x100, "LB"), (RB, "RB"), (LT, "LT"), (RT, "RT"), (0x40, "LS"), (0x80, "RS"), (XBOX, "Xbox"), (0x20, "View"), (0x10, "Menu"),
     (0x1000, "A"), (0x2000, "B"), (0x4000, "X"), (Y, "Y"), (0x1, "D-pad up"), (0x2, "D-pad down"), (0x4, "D-pad left"), (0x8, "D-pad right")];
 
 pub fn name(button: u32) -> Option<&'static str> {

@@ -13,6 +13,7 @@ mod journal;
 mod keyed;
 mod live;
 mod height;
+mod icons;
 mod fullmap;
 mod mapcoord;
 #[cfg(test)]
