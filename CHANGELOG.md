@@ -7,12 +7,13 @@ first; group under **New**, **Improved** and **Fixed**. The build fails when plu
 ## 0.5.10
 
 ### New
-- **Mark what you're at with a shortcut,** with or without a collecting route: ] on the keyboard, or hold RB and press the Xbox button on a controller. The keyboard one can have Shift, Ctrl or Alt held too.
+- **Mark what you're at with a shortcut,** with or without a route: ] on the keyboard, or hold RB and press the Xbox button on a controller. The keyboard one can have Shift, Ctrl or Alt held too.
 - **Shortcuts have their own place in the settings:** set *Mark as collected or completed* and *Skip for now* for the keyboard, a controller or both. Skipping is now RT and the Xbox button on a controller. LB + Xbox can't be chosen, because it opens Steam's menu.
 - **The shortcut shows under the map when you're at something you can mark,** for the controller or the keyboard, whichever you used last, with the controller's buttons as icons. You can turn it off.
 - **See what a game update added,** even when it wasn't announced: after an update, a *New in the game* list on the Map tab shows new kinds of things, more of what was already there, and what was removed.
 
 ### Improved
+- **The *Collecting* tab is now *Collection*, and says what it's for:** add what you're looking for to your route, then follow it on the map to each one. It's optional, and the map works without it.
 - **Pins for new ground show while you drag the full map,** instead of only after you let go.
 - **Pins on the full map have smooth edges.**
 - **Your arrow and view cone turn evenly on the small map.**

@@ -8,7 +8,7 @@
 <body>
   <div class="tabs" role="tablist">
     <button type="button" role="tab" data-tab="map" aria-selected="true">Map</button>
-    <button type="button" role="tab" data-tab="collecting" aria-selected="false">Collecting</button>
+    <button type="button" role="tab" data-tab="collecting" aria-selected="false">Collection</button>
     <button type="button" role="tab" data-tab="settings" aria-selected="false">Settings</button>
   </div>
   <section data-panel="map">
@@ -44,23 +44,30 @@
   </section>
   <section data-panel="collecting" hidden>
   <div class="card">
-    <h2>Collecting route</h2>
-    <label class="check"><input type="checkbox" id="collecting"> Guide me to each item</label>
+    <h2>Your route</h2>
+    <p>Want every chest, or a certain plant? Add it to your route, and a line on the map leads you to the nearest one, then on to the next as you collect them.</p>
+    <p class="note">This is optional. The map, its pins and marking things as collected all work without it.</p>
+    <h3>1. Add to your route</h3>
+    <p class="note">Check something to have the route lead you to every one of them. Its pins show on the map too, even if you've turned them off in Settings. Checking it doesn't mark it as collected. The number is how many there are in the world you're in, and how many you have left.</p>
+    <input type="text" id="find" placeholder="Search: chest, amber, egg…" aria-label="Search what to add to your route">
+    <div id="kinds"></div>
+    <h3>2. Follow it</h3>
+    <label class="check"><input type="checkbox" id="collecting"> Guide me along my route <span class="note">(turns on when you add something)</span></label>
     <p id="route" class="state"></p>
+    <p class="note" id="keys"></p>
     <p class="buttons">
       <button type="button" class="primary" data-do="collected">Mark as collected</button>
       <button type="button" data-do="skip">Skip for now</button>
       <button type="button" data-do="undo">Undo</button>
       <button type="button" id="over">Start over</button>
     </p>
-    <p class="note" id="keys"></p>
+    <p class="note">Most things are marked by themselves when you pick them up. Start over marks everything on your route as not collected.</p>
+    <p class="note">Plants and other items that respawn return to your route when they're due back. Routes prefer easy walking, and only swim or climb when that's much shorter. They don't account for caves, doors or paths under bridges.</p>
+  </div>
+  <div class="card">
+    <h2>Your checklist</h2>
     <label class="check"><input type="checkbox" id="sync"> Sync with my checklist on aniilogs.app</label>
     <p class="note" id="synced"></p>
-    <h3>What to collect</h3>
-    <input type="text" id="find" placeholder="Search: chest, amber, egg…" aria-label="Search what to collect">
-    <div id="kinds"></div>
-    <p class="note">Plants and other items that respawn return to your route when they're due back. Everything else stays collected until you choose Start over.</p>
-    <p class="note">Routes prefer easy walking, and only swim or climb when that's much shorter. They don't account for caves, doors or paths under bridges.</p>
   </div>
   </section>
   <section data-panel="settings" hidden>
@@ -103,7 +110,7 @@
     <label class="check"><input type="checkbox" data-key="full_map"> Show pins on the game's full map too <span class="note">(M)</span></label>
   </div>
   <div class="card">
-    <h2>Collecting</h2>
+    <h2>Collection</h2>
     <label class="check"><input type="checkbox" data-key="way"> Draw the route on the map</label>
     <label class="check"><input type="checkbox" data-key="walk"> Route around cliffs and water <span class="note">(when off, the route is a straight line)</span></label>
     <label class="check"><input type="checkbox" data-key="menu"> Right-click a pin to mark it as collected or completed <span class="note">(hold Alt to show the cursor)</span></label>
@@ -113,12 +120,12 @@
     <h2>Shortcuts</h2>
     <p class="note">Set each one for the keyboard, a controller or both. They work in the game while the map is following you.</p>
     <h3>Mark as collected or completed</h3>
-    <p class="note">Marks what you're at. If nothing is close by, it marks the item your collecting route is leading to.</p>
+    <p class="note">Marks what you're at. If nothing is close by, it marks the item your route is leading to.</p>
     <div class="row two"><span>Keyboard</span><span>Hold <select data-key="key_hold" data-number aria-label="Mark, keyboard: key to hold"><option value="0">Nothing</option><option value="16">Shift</option><option value="17">Ctrl</option><option value="18">Alt</option></select> and press <button type="button" class="key" data-key="key_done" aria-label="Mark, keyboard: key to press"></button></span></div>
     <div class="row two"><span>Controller</span><span>Hold <select data-key="pad_hold" data-number data-pad="pad_press" aria-label="Mark, controller: button to hold"><option value="256">LB</option><option value="512">RB</option><option value="65536">LT</option><option value="131072">RT</option><option value="64">LS (press)</option><option value="128">RS (press)</option><option value="1024">Xbox</option><option value="32">View</option><option value="16">Menu</option><option value="4096">A</option><option value="8192">B</option><option value="16384">X</option><option value="32768">Y</option><option value="1">D-pad up</option><option value="2">D-pad down</option><option value="4">D-pad left</option><option value="8">D-pad right</option></select> and press <select data-key="pad_press" data-number data-pad="pad_hold" aria-label="Mark, controller: button to press"><option value="0">Off</option><option value="256">LB</option><option value="512">RB</option><option value="65536">LT</option><option value="131072">RT</option><option value="64">LS (press)</option><option value="128">RS (press)</option><option value="1024">Xbox</option><option value="32">View</option><option value="16">Menu</option><option value="4096">A</option><option value="8192">B</option><option value="16384">X</option><option value="32768">Y</option><option value="1">D-pad up</option><option value="2">D-pad down</option><option value="4">D-pad left</option><option value="8">D-pad right</option></select></span></div>
     <label class="check"><input type="checkbox" data-key="hint"> Show this shortcut under the map when you're at something you can mark</label>
     <h3>Skip for now</h3>
-    <p class="note">On a collecting route, guides you to the next item instead. The skipped one returns to your route within 10 minutes.</p>
+    <p class="note">When you follow a route, guides you to the next item instead. The skipped one returns to your route within 10 minutes.</p>
     <div class="row two"><span>Keyboard</span><span>Press <button type="button" class="key" data-key="key_skip" aria-label="Skip, keyboard: key to press"></button></span></div>
     <div class="row two"><span>Controller</span><span>Hold <select data-key="pad_skip_hold" data-number data-pad="pad_skip" aria-label="Skip, controller: button to hold"><option value="256">LB</option><option value="512">RB</option><option value="65536">LT</option><option value="131072">RT</option><option value="64">LS (press)</option><option value="128">RS (press)</option><option value="1024">Xbox</option><option value="32">View</option><option value="16">Menu</option><option value="4096">A</option><option value="8192">B</option><option value="16384">X</option><option value="32768">Y</option><option value="1">D-pad up</option><option value="2">D-pad down</option><option value="4">D-pad left</option><option value="8">D-pad right</option></select> and press <select data-key="pad_skip" data-number data-pad="pad_skip_hold" aria-label="Skip, controller: button to press"><option value="0">Off</option><option value="256">LB</option><option value="512">RB</option><option value="65536">LT</option><option value="131072">RT</option><option value="64">LS (press)</option><option value="128">RS (press)</option><option value="1024">Xbox</option><option value="32">View</option><option value="16">Menu</option><option value="4096">A</option><option value="8192">B</option><option value="16384">X</option><option value="32768">Y</option><option value="1">D-pad up</option><option value="2">D-pad down</option><option value="4">D-pad left</option><option value="8">D-pad right</option></select></span></div>
     <p class="note">To change a key, click its button and press a new one. Press Esc to remove it.</p>
@@ -160,7 +167,7 @@
       const box = $("kinds");
       const at = box.scrollTop;
       box.replaceChildren();
-      if (!all.length) { const p = document.createElement("p"); p.className = "note"; p.textContent = "Start Aniimo to see what you can collect in your current world."; box.append(p); return; }
+      if (!all.length) { const p = document.createElement("p"); p.className = "note"; p.textContent = "Start Aniimo to see what there is in the world you're in."; box.append(p); return; }
       for (const [layer, title] of Object.entries(LAYERS)) {
         const rows = all.filter((k) => k[2] === layer && k[1].toLowerCase().includes(find)).sort((a, b) => chosen.has(b[0]) - chosen.has(a[0]) || a[1].localeCompare(b[1]));
         if (!rows.length) continue;
@@ -209,7 +216,7 @@
       const r = s.status?.route, on = s.settings?.collecting === true;
       if (Date.now() - saving > 2500) { $("collecting").checked = on; chosen = new Set(Array.isArray(s.settings?.collect) ? s.settings.collect : []); }
       kinds = s.status?.kinds || [];
-      $("route").textContent = !on ? "" : !chosen.size ? "Choose what to collect from the list below." : !r ? "Your route starts when you're in the game." : r.target ? `Next: ${r.target} · ${r.left} of ${r.all} left in ${s.status.world}`
+      $("route").textContent = !on ? "" : !chosen.size ? "Add something above to get a route." : !r ? "Your route starts when you're in the game." : r.target ? `Next: ${r.target} · ${r.left} of ${r.all} left in ${s.status.world}`
         : !r.all ? `There are none of these in ${s.status.world}` : !r.left ? `All ${r.all} collected in ${s.status.world}` : "Finding your position";
       for (const b of document.querySelectorAll("[data-do]")) b.disabled = b.dataset.do === "undo" ? !r?.undo : !r?.target;
       $("over").disabled = !r || !chosen.size || r.left === r.all;
