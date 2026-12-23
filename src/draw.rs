@@ -1321,6 +1321,8 @@ struct Over {
     job: Option<Job>,
     /// Whether the game's map is still there under them.
     gone: crate::fullmap::Gone,
+    /// The mouse had the map (its left button down) at the last event heard.
+    pressed: bool,
     /// The mouse, event by event (mouse.rs), while the pins are shown; and whether listening was tried.
     hand: Option<crate::mouse::Hand>,
     hand_tried: bool,
@@ -1619,7 +1621,14 @@ impl Over {
         let did = self.hand.as_ref().map(crate::mouse::Hand::take).unwrap_or_default();
         self.heard += did.len();
         let swapped = crate::mouse::swapped();
+        // (where the button went down since the last frame: a quick tap is over before the next one looks)
+        let mut tap = None;
         for (when, p, down, wheel) in did {
+            let pressed = crate::mouse::drags(down, swapped);
+            if pressed && !self.pressed {
+                tap = Some(p);
+            }
+            self.pressed = pressed;
             self.track.mouse(when, Some(p), crate::mouse::drags(down, swapped) && self.popup.is_none(), on_interface(Some(p)));
             if wheel != 0 {
                 // (over the map itself, with where on the game's picture the pointer is: the map zooms about it)
@@ -1790,9 +1799,7 @@ impl Over {
             changed = true;
         }
         // a place to teleport to, clicked: likely where the player is next (arrive.rs)
-        if left && !self.left
-            && let Some((mx, my)) = mouse
-        {
+        if let Some((mx, my)) = tap.map(|(x, y)| (x - client.0, y - client.1)).or(mouse.filter(|_| left && !self.left)) {
             let near = std::iter::once((world, view)).chain(beside.iter().map(|b| (b.0, b.1)))
                 .flat_map(|(w, view)| crate::arrive::teleports(w).map(move |p| { let q = view.to_screen(p); (w.region.id, p, (q.0 - f64::from(mx)).hypot(q.1 - f64::from(my))) }))
                 .filter(|n| n.2 < 30.0 * ui).min_by(|a, b| a.2.total_cmp(&b.2));
