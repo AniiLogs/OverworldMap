@@ -1325,7 +1325,14 @@ pub fn menus(pic: &Picture, arts: &[(&Keys, View)]) -> (usize, Vec<bool>) {
                     (pa, pp, aa) = (pa + (p - mp) * (a - ma), pp + (p - mp) * (p - mp), aa + (a - ma) * (a - ma));
                 }
                 let shapes_gone = aa / n as f64 > 36.0 && (pp <= 0.0 || pa / (pp * aa).sqrt() < 0.25);
-                under[cy * across + cx] = off > 70.0 || off > 25.0 && shapes_gone;
+                // The game darkens its map along the picture's edges, most at the bottom (to a third and less): that is
+                // the art's own colour, dimmer, and no menu. (Told by how far off alone, the strip above the area's name
+                // was under a menu in half to nine in ten of the looks at a dragged map and not in the rest, and the
+                // pins there went and came: 300 pictures of a drag, 23 Dec 2026.)
+                let (seen, drawn) = (seen.map(|v| v / n as f64), drawn.map(|v| v / n as f64));
+                let dimmed = (0..3).map(|c| seen[c] * drawn[c]).sum::<f64>() / drawn.iter().map(|v| v * v).sum::<f64>().max(1.0);
+                let shade = (0.12..=1.0).contains(&dimmed) && (0..3).all(|c| (seen[c] - dimmed * drawn[c]).abs() <= 20.0);
+                under[cy * across + cx] = off > 70.0 && !shade || off > 25.0 && shapes_gone;
                 break;
             }
         }
@@ -1386,6 +1393,8 @@ fn calm(now: &(usize, Vec<bool>), last: &(usize, Vec<bool>), had: &(usize, Vec<b
 /// one world's map: at another the game shows others.
 #[derive(Clone, Default)]
 pub struct Icons {
+    /// Told otherwise than in `shown`, once.
+    other: HashSet<usize>,
     world: &'static str,
     by: f64,
     /// Told: the game shows its own there, or not.
@@ -1425,9 +1434,13 @@ impl Icons {
         }).collect();
         for (i, said) in shown_by_game(pic, keys, view, &in_view) {
             match said {
+                // (told otherwise than before: once more, before a pin goes or comes for it. Some pins were told one
+                // way and the other in turn, 1170 times in 300 pictures of a drag.)
+                Some(shown) if self.shown.get(&i).is_some_and(|was| *was != shown) && self.other.insert(i) => {}
                 Some(shown) => {
                     self.shown.insert(i, shown);
                     self.asked.remove(&i);
+                    self.other.remove(&i);
                 }
                 None if !self.shown.contains_key(&i) => {
                     let n = self.asked.entry(i).or_default();
@@ -2540,7 +2553,9 @@ mod tests {
         assert_eq!(*free, HashSet::from([1, 2]), "the chest under the game's icon is left to it");
         // we draw the two: they cannot be told any more, and stay; the icon goes: the chest is ours too
         let ours = [(1500.0, 700.0), (700.0, 800.0)];
-        let (icons, free) = icons.after("a", &world, &Picture::of(&picture(view, (1920, 1080))).without(&ours, 26.0), &k, view, &free, false, false);
+        let (icons, once) = icons.after("a", &world, &Picture::of(&picture(view, (1920, 1080))).without(&ours, 26.0), &k, view, &free, false, false);
+        assert_eq!(*once, HashSet::from([1, 2]), "one picture that says otherwise is not enough");
+        let (icons, free) = icons.after("a", &world, &Picture::of(&picture(view, (1920, 1080))).without(&ours, 26.0), &k, view, &once, false, false);
         assert_eq!(*free, HashSet::from([0, 1, 2]));
         // another zoom: all asked anew, those under our pins not told until three pictures could not
         let zoomed = View { by: 1.0, at: (view.at.0 + 0.2 * 960.0, view.at.1 + 0.2 * 540.0) };
@@ -2991,8 +3006,7 @@ mod measure_by_hand {
             if !game.is_foreground() {
                 continue;
             }
-            let Some(mut m) = reader.whole(game.handle, shrink(game.client.2.max(0) as usize)) else { continue };
-            crate::part::to_bgr(&mut m);
+            let Some(m) = reader.whole(game.handle, shrink(game.client.2.max(0) as usize)) else { continue };
             if last.as_ref().is_some_and(|l| (l.w, l.h) == (m.w, m.h) && changed(l, &m).iter().filter(|c| **c).count() * 4 < changed(l, &m).len()) {
                 continue;
             }
@@ -3065,10 +3079,32 @@ mod measure_by_hand {
             let got = followed.or_else(|| worlds.iter().enumerate().find_map(|(i, w)| Some((i, find(&pic, &w.1, None).ok()?))));
             let Some((w, s)) = got else { (had, missed) = (None, missed + 1); was.clear(); continue };
             let moving = had.is_some_and(|(o, v)| o == w && (v.by / s.view.by - 1.0).abs() < 1e-6 && !stands(v, s.view, size));
+            let had_before = had;
+            let zooms = had.is_some_and(|(_, v)| (v.by / s.view.by - 1.0).abs() > 1e-6);
             had = Some((w, s.view));
             let shown: Vec<(usize, View)> = worlds.iter().enumerate().filter_map(|(i, o)| Some((i, on(s.view, if i == w { (0.0, 0.0) } else { worlds[w].0.region.beside(o.0.region)? })))).collect();
             let menus_now = menus(&pic, &shown.iter().map(|(i, v)| (&worlds[*i].1, *v)).collect::<Vec<_>>());
             menus_had = calm(&menus_now, &menus_last, &menus_had, moving);
+            if var("OW_SHOW").is_some() {
+                // the glances' word on the same picture: from the view itself, and from where the look before had it
+                let m = bgr(file);
+                let shrunk = size.0 as f64 / m.w as f64;
+                let side = ((size.1 as f64 * GLANCED / 4.0).round() * 4.0) as usize;
+                let (x0, y0) = ((size.0 - side) / 2, (size.1 - side) / 2);
+                let (px, py, n) = ((x0 as f64 / shrunk) as usize, (y0 as f64 / shrunk) as usize, (side as f64 / shrunk) as usize);
+                let part = Mat { w: n, h: n, c: 3, data: (0..n).flat_map(|y| m.data[((py + y) * m.w + px) * 3..((py + y) * m.w + px + n) * 3].to_vec()).collect() };
+                let arts: Vec<(&Keys, (f64, f64))> = vec![(&worlds[w].1, (0.0, 0.0))];
+                let off = |a: View| {
+                    let at = |q: (f64, f64)| { let p = a.to_screen(s.view.to_art(q)); (p.0 - q.0).hypot(p.1 - q.1) };
+                    format!("{:.1} px middle {:.1} corner", at((size.0 as f64 / 2.0, size.1 as f64 / 2.0)), at((0.0, 0.0)).max(at((size.0 as f64, size.1 as f64))))
+                };
+                let glanced = |from: View, zooming| glance(&part, (x0 as f64, y0 as f64), (side, side), &arts, from, zooming).map_or("nothing".to_string(), |g| off(g.view));
+                let before = had_before.filter(|b: &(usize, View)| b.0 == w).map_or(s.view, |b| b.1);
+                println!("{} zoom {:.5} at {:.1},{:.1} {} parted {} | glance here {} | from before {} | zooming {}", file.file_name().unwrap().display(), 1.0 / s.view.by, s.view.at.0, s.view.at.1, if moving { "moving" } else { "standing" }, s.parted,
+                    glanced(s.view, false), glanced(before, false), glanced(before, true));
+                println!("{} {} x{:.2} {} alike {:.2}: {}", file.file_name().unwrap().display(), worlds[w].0.region.name, 1.0 / s.view.by, if moving { "moving" } else { "standing" }, s.alike,
+                    menus_now.1.chunks(menus_now.0.max(1)).map(|row| row.iter().map(|u| if *u { '#' } else { '.' }).collect::<String>()).collect::<Vec<_>>().join(" "));
+            }
             menus_last = menus_now;
             let mut now = HashMap::new();
             for (i, v) in shown {
@@ -3086,7 +3122,7 @@ mod measure_by_hand {
                     {
                         let comes = if state.0 && !state.2 { "came" } else { "went" };
                         let because = if old.2 != state.2 { "a menu was told there or not any more" } else if !old.1 && told { "told for the first time" } else if old.1 && told { "told otherwise than before" } else { "not told any more" };
-                        *why.entry(format!("{comes}: {because} ({}, {})", if p.marked() { "marked" } else { "not marked" }, if moving { "moving" } else { "standing" })).or_default() += 1;
+                        *why.entry(format!("{comes}: {because} ({}, {})", if p.marked() { "marked" } else { "not marked" }, if moving { "moving" } else if zooms { "zooming" } else { "standing" })).or_default() += 1;
                     }
                     now.insert((i, k), state);
                 }

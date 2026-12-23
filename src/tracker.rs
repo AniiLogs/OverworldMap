@@ -344,6 +344,10 @@ pub struct Tracker {
     zooms_until: Option<Instant>,
     /// The last looks' views: each with the moment it shows the map of and when it was had (`doubted`).
     looks: VecDeque<(View, Instant, Instant)>,
+    /// The moment the zoom had was told of (by a view that told another, or the wheel); and the zoom a look has just
+    /// put right, with when: a glance already on its way still has it (`rezoom`).
+    zoom_of: Option<Instant>,
+    zoom_was: Option<(f64, Instant)>,
 }
 
 /// How long before the button is let go the game's last frame may have been at the latest, until the views have
@@ -371,6 +375,7 @@ impl Tracker {
         (self.told, self.going, self.settle, self.stirred, self.zoomed, self.may_go, self.let_go, self.zooms_until) = (None, None, None, None, None, false, None, None);
         self.seen.clear();
         self.looks.clear();
+        (self.zoom_of, self.zoom_was) = (None, None);
         self.unsure = 0.0;
     }
 
@@ -429,6 +434,7 @@ impl Tracker {
         self.seen.clear();
         self.looks.clear();
         (self.zoomed, self.stirred, self.zooms_until) = (Some(when), Some(when), Some(when + NOTCH_TAKES));
+        (self.zoom_of, self.zoom_was) = (Some(when + NOTCH_TAKES), None);
     }
 
     /// The picture of the map was seen to change (before any view of it is had): it may be moving.
@@ -457,6 +463,13 @@ impl Tracker {
     /// and the next views say. Worth glancing at as fast as glances come.
     pub fn let_go_lately(&self, now: Instant) -> bool {
         self.let_go.is_some_and(|l| now.saturating_duration_since(l.0) < Duration::from_millis(250))
+    }
+
+    /// This view at another zoom, the ground in the picture's middle the same.
+    fn at_zoom(&self, v: View, by: f64) -> View {
+        let middle = (self.size.0 / 2.0, self.size.1 / 2.0);
+        let c = v.to_art(middle);
+        View { by, at: (c.0 - by * middle.0, c.1 - by * middle.1) }
     }
 
     /// The zoom may be changing: the wheel turned or the zoom was seen to change a moment ago.
@@ -503,7 +516,7 @@ impl Tracker {
 
     /// A view read from a picture taken at `taken` (`exact`: by a look at the whole picture; else by a glance at its
     /// middle), had at `now`.
-    pub fn view(&mut self, v: View, taken: Instant, now: Instant, exact: bool) {
+    pub fn view(&mut self, mut v: View, taken: Instant, now: Instant, exact: bool) {
         let ui = self.ui.max(0.1);
         let same = |a: f64, b: f64| (a / b - 1.0).abs() < 1e-6;
         // One that shows the map no later than the last taken in tells nothing new of a map that moves. Of one that
@@ -519,7 +532,30 @@ impl Tracker {
             while self.looks.len() > 3 {
                 self.looks.pop_front();
             }
-        } else if self.doubted(v, now) {
+        } else {
+            if let (Some((was, when)), Some((told, _))) = (self.zoom_was, self.told)
+                && same(was, v.by) && now.saturating_duration_since(when) < Duration::from_millis(100)
+            {
+                v = self.at_zoom(v, told.by);
+            }
+            if self.doubted(v, now) {
+                return;
+            }
+        }
+        // A look tells the zoom; a glance has the zoom it was given. While the map moves there is always a glance later
+        // than the look: a map zoomed without the wheel (a controller, the map's own buttons) and dragged at once kept
+        // the old zoom, the pins hundreds of pixels off at the corners, for as long as the hand moved (23 Dec 2026).
+        // So where nothing has told the zoom since, the look's is taken, about the picture's middle, which the
+        // glances have right.
+        if exact && self.seen.back().is_some_and(|l| moment <= l.1) && self.zoom_of.is_none_or(|t| t < moment)
+            && let Some((told, when)) = self.told.filter(|t| !same(t.0.by, v.by))
+        {
+            self.told = Some((self.at_zoom(told, v.by), when));
+            let seen: VecDeque<_> = self.seen.iter().map(|h| (if same(h.0.by, told.by) { self.at_zoom(h.0, v.by) } else { h.0 }, h.1)).collect();
+            (self.seen, self.settle, self.zoom_of, self.zoom_was, self.stirred) = (seen, None, Some(moment), Some((told.by, now)), Some(now));
+            if (told.by / v.by - 1.0).abs() > ONE_ZOOM {
+                self.zoomed = Some(now);
+            }
             return;
         }
         if self.seen.back().is_some_and(|l| moment <= l.1) {
@@ -583,6 +619,9 @@ impl Tracker {
             } else if same(had.by, v.by) && self.seen.back().is_some() && (v.at.0 - had.at.0).hypot(v.at.1 - had.at.1) / v.by > 1.5 * ui {
                 self.stirred = Some(now);
             }
+        }
+        if exact || self.told.is_some_and(|t| !same(t.0.by, v.by)) {
+            self.zoom_of = Some(moment);
         }
         let (before, plain_before, ongoing) = (self.at(now), self.place(now), self.settle);
         let moving = by_mouse || was_going.is_some() && self.going.is_some();
@@ -1149,6 +1188,55 @@ mod tests {
         t.view(View { by: 0.5, at: (1060.0, 800.0) }, at(650), at(680), false);
         let is = t.at(at(900)).unwrap().at;
         assert!(is.0 >= 1059.0, "the looks show it moving: the glance is believed (and the map taken to go on): {is:?}");
+    }
+
+    /// The map zoomed without the wheel (a controller, the map's own buttons), then dragged at once: the glances keep the
+    /// zoom they are given, and every look is older than the last glance. The look's zoom is taken all the same, and
+    /// the pins have the map to a few pixels at the corners while it is dragged and once it stands.
+    #[test]
+    fn a_zoom_not_by_the_wheel_is_set_right_while_the_map_is_dragged() {
+        let t0 = Instant::now() + Duration::from_secs(5);
+        let at = |n: u64| t0 + Duration::from_millis(n);
+        let middle = (960.0, 540.0);
+        let hand = |n: u64| if n < 1400 { 0.0 } else { 0.4 * (n.min(2400) - 1400) as f64 };
+        // 2.808 to 2.424 times the art, about the picture's middle, in 200 ms; the map goes with the hand
+        let truth = |n: u64| {
+            let by = 1.0 / 2.808 + (1.0 / 2.424 - 1.0 / 2.808) * (n.clamp(1000, 1200) - 1000) as f64 / 200.0;
+            View { by, at: (1000.0 - by * (middle.0 + hand(n)), 800.0 - by * middle.1) }
+        };
+        let mut t = Tracker::default();
+        t.of(SIZE, 1.0, None);
+        t.view(truth(0), at(0), at(60), true);
+        let (mut looks, mut glances): (Vec<(u64, u64)>, Vec<(u64, u64, View)>) = (vec![], vec![]);
+        let mut worst = (0.0f64, 0);
+        for n in (100..3000).step_by(4) {
+            t.mouse(at(n), Some((500 + hand(n) as i32, 400)), (1390..2420).contains(&n), false);
+            if (1000..1204).contains(&n) {
+                t.stir(at(n));
+            }
+            if n % 120 == 0 {
+                looks.push((n + 100, n));
+            }
+            if n % 40 == 0 && t.stirring(at(n)) {
+                // (as `glance` tells it: the middle of the picture where it is, at the zoom given unless it may be changing)
+                let (is, near) = (truth(n), t.at(at(n)).unwrap());
+                let by = if t.zooming(at(n)) { is.by } else { near.by };
+                let mid = is.to_art(middle);
+                glances.push((n + 12, n, View { by, at: (mid.0 - by * middle.0, mid.1 - by * middle.1) }));
+            }
+            for (_, of, v) in glances.extract_if(.., |g| g.0 <= n) {
+                t.view(v, at(of), at(n), false);
+            }
+            for (_, of) in looks.extract_if(.., |l| l.0 <= n) {
+                t.view(truth(of), at(of), at(n), true);
+            }
+            let (is, v) = (truth(n), t.at(at(n)).unwrap());
+            let off = [(0.0, 0.0), (1920.0, 1080.0)].map(|q| { let p = v.to_screen(is.to_art(q)); (p.0 - q.0).hypot(p.1 - q.1) }).into_iter().fold(0.0, f64::max);
+            if n > 1460 && off > worst.0 {
+                worst = (off, n);
+            }
+        }
+        assert!(worst.0 < 40.0, "{:.1} px off at the corners, {} ms in", worst.0, worst.1);
     }
 
     /// A notch of the wheel: the map is taken to be where it sends it, at once, the ground under the pointer where it
