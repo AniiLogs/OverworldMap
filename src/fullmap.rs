@@ -1640,10 +1640,11 @@ const TICK: f64 = 6.0;
 const TICK_R: f64 = 5.0;
 const TICK_OFF: f64 = 1.2;
 
-/// The green of the tick's badge on the full map: RGB about 107, 245, 184.
-fn mint(p: &[u8]) -> bool {
+/// The green of the tick's badge on the full map: RGB about 184, 245, 107, in Astra and Idyll alike (4K, 23 Dec 2026; a
+/// recording saved with red and blue the other way round had it as a mint).
+fn green(p: &[u8]) -> bool {
     let (b, g, r) = (i32::from(p[0]), i32::from(p[1]), i32::from(p[2]));
-    g > 170 && g - r > 75 && g - b > 35
+    g > 170 && g - b > 75 && g - r > 35
 }
 
 /// Whether the game's icon at a place of the picture (`fine` pixels) has its tick: how much of the badge there is its
@@ -1658,7 +1659,7 @@ fn tick_at(fine: &Mat, (x, y): (f64, f64)) -> (f64, f64, f64) {
     for py in (cy - reach) as usize..=(cy + reach) as usize {
         for px in (cx - reach) as usize..=(cx + reach) as usize {
             let (dx, dy) = (px as f64 + 0.5 - cx, py as f64 + 0.5 - cy);
-            let (d, is) = (dx.hypot(dy), mint(&fine.data[(py * fine.w + px) * fine.c..]));
+            let (d, is) = (dx.hypot(dy), green(&fine.data[(py * fine.w + px) * fine.c..]));
             if d <= TICK_R {
                 (disc, in_disc) = (disc + 1, in_disc + u32::from(is));
             } else if d > TICK_R + 1.5 && d <= reach {
@@ -2904,7 +2905,7 @@ mod tests {
                     // (the tick across it is dark, as the game draws it)
                     let dark = d < 3.0 && (py as f64 - y - (px as f64 - x)).abs() < 1.5;
                     let i = (py * size.0 + px) * 3;
-                    m.data[i..i + 3].copy_from_slice(if dark { &[73, 80, 73] } else { &[184, 245, 107] });
+                    m.data[i..i + 3].copy_from_slice(if dark { &[73, 80, 73] } else { &[107, 245, 184] });
                 }
             } }
         };
@@ -4601,6 +4602,10 @@ mod measure_by_hand {
             let f: Vec<&str> = line.split(';').collect();
             let truth = (f.len() >= 4).then(|| { let s: f64 = f[1].parse().unwrap(); View { by: 1.0 / s, at: (-f[2].parse::<f64>().unwrap() / s, -f[3].parse::<f64>().unwrap() / s) } });
             let mut m = bgr(Path::new(f[0]));
+            // (OW_SWAP: recorded with red and blue the other way round)
+            if var("OW_SWAP").is_some() {
+                m.data.chunks_exact_mut(3).for_each(|p| p.swap(0, 2));
+            }
             // OW_PINS: our own pins as they would be over the map now (those of the view the last look gave), drawn
             // into the picture as a copy of the screen has them, and told to the look as the watch is told
             let ours: Vec<(f32, f32)> = match (var("OW_PINS"), had) {
@@ -4674,11 +4679,11 @@ mod measure_by_hand {
                         // each pin the game shows: where the mint near it lies (`fine` pixels), and how much
                         for (i, p) in w.pins.iter().enumerate().filter(|(i, p)| p.marked() && icons.shown.get(i) == Some(&true)) {
                             let q = s.view.to_screen((f64::from(p.x), f64::from(p.y)));
-if q.0 < 0.0 || q.1 < 0.0 || q.0 >= size.0 as f64 || q.1 >= size.1 as f64 || covered(q, size) || covered((q.0 + TICK / pic.f, q.1 + TICK / pic.f), size) {
+                            if q.0 < 0.0 || q.1 < 0.0 || q.0 >= size.0 as f64 || q.1 >= size.1 as f64 || covered(q, size) || covered((q.0 + TICK / pic.f, q.1 + TICK / pic.f), size) {
                                 continue;
                             }
                             let got = tick_at(&pic.fine, (q.0 * pic.f, q.1 * pic.f));
-                            println!("MINT {zoom} {} {:.2} {:.2} {:.1} {i} {} {}", u8::from(is_tick(got)), got.0, got.1, got.2, w.kinds[p.kind].name.replace(' ', "_"), Path::new(f[0]).file_name().unwrap().to_string_lossy());
+                            println!("MINT {zoom} {} {:.2} {:.2} {:.1} {i} {} {} {:.0},{:.0}", u8::from(is_tick(got)), got.0, got.1, got.2, w.kinds[p.kind].name.replace(' ', "_"), Path::new(f[0]).file_name().unwrap().to_string_lossy(), q.0 * pic.f, q.1 * pic.f);
                         }
                     }
                     let tally = shares.entry(zoom).or_default();
