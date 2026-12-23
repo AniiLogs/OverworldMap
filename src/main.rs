@@ -32,6 +32,8 @@ mod proof;
 mod route;
 mod scenes;
 mod settings;
+#[cfg(all(test, windows))]
+mod shake;
 mod surface;
 mod sync;
 mod ticks;

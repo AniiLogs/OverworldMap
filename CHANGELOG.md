@@ -13,6 +13,11 @@ first; group under **New**, **Improved** and **Fixed**. The build fails when plu
 - **Everything loads in under half a second:** opening the full map, switching it to another area and back, teleporting, entering a cave and turning Idyll Helper on. Pins used to take up to 2.5 seconds to show on Astra's map. The very first map to load, and the first one after a game update, can still take a few seconds.
 - **Areas you haven't been to yet are downloaded ahead of time,** so their maps are ready when you get there. The first download is also much faster: a few seconds instead of up to a minute for Breezy Plains and its caves.
 - **Pins find the full map even when another window covers part of it.**
+- **Pins follow the full map more steadily while you drag it.**
+- **The map comes up in about a third of a second when you turn Idyll Helper on,** if you're still where it last saw you.
+
+### Fixed
+- **Pins stay put when the full map doesn't move:** dragging across the game's buttons and lists, or against the edge of an area's map, no longer slides them off their places.
 
 ## 0.5.10
 

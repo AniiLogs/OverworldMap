@@ -80,13 +80,45 @@ pub struct Bundles {
     dirs: Vec<PathBuf>,
     /// By the name the log gives: the scenes of ours in it; None when its file can't be found or read.
     known: HashMap<String, Option<Vec<i64>>>,
+    /// The file they are kept in from one start to the next (`kept_in`), and what the folders were like then.
+    kept: Option<(PathBuf, String)>,
 }
 
 impl Bundles {
     /// `game_data`: the game's `Aniimo_Data` folder.
     pub fn new(game_data: Option<PathBuf>) -> Bundles {
         let dirs = game_data.into_iter().flat_map(|d| [d.join(r"cvs\res\uab\win\DefaultPackage"), d.join(r"StreamingAssets\cvs\res\uab\win\DefaultPackage")]).collect();
-        Bundles { dirs, known: HashMap::new() }
+        Bundles { dirs, known: HashMap::new(), kept: None }
+    }
+
+    /// What was read before is taken from this file, and kept there: the game's folders of some thousands of files gone
+    /// through and a bundle taken apart was 0.1 s and more of each start (23 Dec 2026). Only while the folders are as
+    /// they were (when a file last came into them or went): the game brought up to date is read anew.
+    pub fn kept_in(mut self, file: PathBuf) -> Bundles {
+        let times: Vec<String> = self.dirs.iter().map(|d| {
+            let t = std::fs::metadata(d).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
+            format!("{}|{}", d.display(), t.map_or(0, |t| t.as_nanos()))
+        }).collect();
+        let of = times.join("|");
+        if let Ok(text) = std::fs::read_to_string(&file) {
+            let mut lines = text.lines();
+            if lines.next() == Some(&of) {
+                self.known = lines.filter_map(|l| {
+                    let (name, scenes) = l.split_once('\t')?;
+                    Some((name.to_string(), Some(scenes.split_whitespace().map(str::parse).collect::<Result<Vec<i64>, _>>().ok()?)))
+                }).collect();
+            }
+        }
+        self.kept = Some((file, of));
+        self
+    }
+
+    fn keep(&self) {
+        let Some((file, of)) = &self.kept else { return };
+        // (one that could not be read may be there the next time)
+        let mut lines: Vec<String> = self.known.iter().filter_map(|(n, s)| Some(format!("{n}\t{}", s.as_ref()?.iter().map(i64::to_string).collect::<Vec<_>>().join(" ")))).collect();
+        lines.sort();
+        let _ = std::fs::write(file, format!("{of}\n{}\n", lines.join("\n")));
     }
 
     /// The game's `Aniimo_Data` folder, from where its data tables are (the path may come in small letters).
@@ -120,6 +152,7 @@ impl Bundles {
     /// The one world of ours the bundles named for a space hold, when they hold exactly one.
     pub fn world(&mut self, names: &[String]) -> Option<&'static Region> {
         let mut scenes: Vec<i64> = vec![];
+        let had = self.known.len();
         for name in names {
             if !self.known.contains_key(name) {
                 let read = self.read(name);
@@ -130,6 +163,9 @@ impl Bundles {
                     scenes.push(*s);
                 }
             }
+        }
+        if self.known.len() != had {
+            self.keep();
         }
         match scenes[..] {
             [one] => world::region(one),
@@ -199,6 +235,16 @@ mod tests {
         assert_eq!(scene(&mut b, &["xpt99_mres_exunity_0.uab"]), None, "no such file");
         assert_eq!(scene(&mut b, &["xpt25_mres_exunity_0.uab", "xpt26_mres_exunity_0.uab"]), None, "two worlds: not told");
         assert_eq!(scene(&mut b, &[]), None);
+        // kept from one start to the next: told without the file, until the game's folders change
+        let made = || Bundles::new(Bundles::game_data(&dir.join(r"aniimo_data\cvs\res\lua\luascripts\common\data\pmdata.bin"))).kept_in(dir.join("bundles.txt"));
+        assert_eq!(scene(&mut made(), &["xpt21_mres_exunity_0.uab", "xpt25_mres_exunity_0.uab"]), Some(501));
+        let mut again = made();
+        again.dirs.clear();
+        assert_eq!(scene(&mut again, &["xpt21_mres_exunity_0.uab", "xpt25_mres_exunity_0.uab"]), Some(501), "as kept");
+        assert_eq!(scene(&mut again, &["xpt26_mres_exunity_0.uab"]), None, "not one that was not read");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        make("xpt99_mres_exunity_0_c2fd8fd37cae94d72abe1f6dfc6d5614.uab", &["RuntimeLevel_BW_Ark"]);
+        assert!(made().known.is_empty(), "the folders changed: read anew");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

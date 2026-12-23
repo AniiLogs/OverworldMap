@@ -1007,8 +1007,12 @@ fn example(s: &Settings, side: usize, mask: &[u8], ui: f32, out: &mut [u8]) {
     }
 }
 
+/// The thread that draws: while nothing is shown it waits, and the follower wakes it with the first place (follow.rs).
+pub static DRAWING: std::sync::OnceLock<std::thread::Thread> = std::sync::OnceLock::new();
+
 pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Shown>>, drawn: Arc<Mutex<Drawn>>, save: impl Fn(&Settings)) {
     let Some(win) = Layered::new() else { return };
+    let _ = DRAWING.set(std::thread::current());
     win.click_through(true);
     let mut hand = Hand::default();
     let mut placing = false;
@@ -1131,7 +1135,8 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
                     std::thread::sleep(Duration::from_millis(2));
                 }
             } else {
-                std::thread::sleep(Duration::from_millis(60));
+                // (looked at every 60 ms, a place found was shown up to that much later)
+                std::thread::park_timeout(Duration::from_millis(60));
             }
             continue;
         };
@@ -1279,8 +1284,8 @@ struct Over {
     /// frame, into `full-map-trace.csv` there (looked for once a second).
     trace: (Option<Instant>, Option<std::fs::File>),
     /// For measuring by hand: while a file `mark-full-map` lies there too, the pins are left in copies of the
-    /// screen and a green square is drawn in the middle of each drawing, so that a copy of the screen shows where
-    /// the pane really is on it beside where the game's map is (not what a player has: no glance is taken so).
+    /// screen with green squares on the ground, so that a copy of the screen shows where the pins really are on it
+    /// beside where the game's map is (shake.rs; not what a player has: no glance is taken so).
     marked: bool,
     /// With the trace: each view taken in, into `full-map-views.csv` (when, a look's 1 or a glance's 0, how old its
     /// picture was, the zoom, the place).
@@ -1324,6 +1329,19 @@ struct Job {
     places: Vec<(f32, f32)>,
 }
 
+/// Where the game's map of this world ends, past which it does not let its picture go (world.rs `map_ends`): on a map
+/// of its own, where its art does. (Astra's, dragged against each of its four sides by a program, 23 Dec 2026: the
+/// picture's edges came to lie at 0 and 5131 across and at 0 and 3418 down of its 5120 x 3413, and the pins, which
+/// were held at no end there, went on with the mouse 890 px. Should a map go on past it, the tracker sees that and
+/// holds nothing there.)
+fn ends_of(shown: &crate::fullmap::Shown) -> Option<(f64, f64, f64, f64)> {
+    // (the art's size by what the views are told from: a world looked at from another keeps no picture of its own)
+    shown.world.region.map_ends().or_else(|| shown.arts.iter().find(|a| a.1 == (0.0, 0.0)).map(|a| (0.0, 0.0, a.0.size.0 as f64, a.0.size.1 as f64)))
+}
+
+/// How far the marks for measuring by hand lie from one another (`Over::marked`, shake.rs), in the art's pixels.
+pub const MARKS: f64 = 240.0;
+
 /// All a drawing of the pins over the full map is made from, to be made on any thread: each world on the game's map
 /// with its view, how it is drawn, which of its pins, and the route's done ones and marks; the menu; the size of the
 /// game's picture.
@@ -1337,7 +1355,7 @@ struct Drawing {
     popup: Option<Popup>,
     size: (i32, i32),
     ui: f32,
-    /// A green square in its middle (`Over::marked`).
+    /// Green squares on the ground, `MARKS` apart (`Over::marked`).
     mark: bool,
 }
 
@@ -1400,12 +1418,20 @@ impl Drawing {
                 touched(f64::from(m.rect.0) - 8.0, f64::from(m.rect.1) - 8.0, f64::from(m.rect.0 + m.rect.2) + 8.0, f64::from(m.rect.1 + m.rect.3) + 8.0);
             }
         }
-        if self.mark {
-            let (cx, cy) = (w / 2, h / 2);
-            for y in cy.saturating_sub(12)..(cy + 12).min(h) {
-                out[(y * w + cx.saturating_sub(12)) * 4..(y * w + (cx + 12).min(w)) * 4].chunks_exact_mut(4).for_each(|p| p.copy_from_slice(&[0, 255, 0, 255]));
+        if let Some((_, view, ..)) = self.worlds.first().filter(|_| self.mark) {
+            let (from, to) = (view.at, view.to_art((w as f64, h as f64)));
+            let every = |a: f64, b: f64| (a / MARKS).ceil() as i64..=(b / MARKS).floor() as i64;
+            for (i, j) in every(from.1, to.1).flat_map(|j| every(from.0, to.0).map(move |i| (i, j))) {
+                let (x, y) = view.to_screen((i as f64 * MARKS, j as f64 * MARKS));
+                let (cx, cy) = (x.round() as usize, y.round() as usize);
+                if cx < 8 || cy < 8 || cx + 8 > w || cy + 8 > h {
+                    continue;
+                }
+                for y in cy - 8..cy + 8 {
+                    out[(y * w + cx - 8) * 4..(y * w + cx + 8) * 4].chunks_exact_mut(4).for_each(|p| p.copy_from_slice(&[0, 255, 0, 255]));
+                }
+                touched(x - 9.0, y - 9.0, x + 9.0, y + 9.0);
             }
-            touched(cx as f64 - 12.0, cy as f64 - 12.0, cx as f64 + 12.0, cy as f64 + 12.0);
         }
         // each run of squares in a row is one box
         let mut boxes = vec![];
@@ -1538,6 +1564,8 @@ impl Over {
         let full = sh.full.lock().unwrap().clone();
         let on_interface = |pointer: Option<(i32, i32)>| window.is_some_and(|c| pointer.is_none_or(|(x, y)| x < c.0 || y < c.1 || x >= c.0 + c.2 || y >= c.1 + c.3
             || crate::fullmap::covered((f64::from(x - c.0), f64::from(y - c.1)), (c.2.max(1) as usize, c.3.max(1) as usize))));
+        // (where the game may have something of its own: the map is waited for there)
+        self.track.held_fast = window.map(|c| ((c.0, c.1), crate::fullmap::held_fast((c.2.max(1) as usize, c.3.max(1) as usize))));
         // what the mouse did since the last frame, each at its own moment (mouse.rs); then where it is now
         let did = self.hand.as_ref().map(crate::mouse::Hand::take).unwrap_or_default();
         self.heard += did.len();
@@ -1574,7 +1602,7 @@ impl Over {
         // Where the map is now (tracker.rs): told of the game's picture and its map's ends, of each new look, of the
         // watch seeing the picture change, and of the glances taken meanwhile.
         let ui_now = ui_scale(client.2.max(1) as usize, client.3.max(1) as usize);
-        self.track.of((client.2.max(1) as usize, client.3.max(1) as usize), ui_now, f.world.region.map_ends());
+        self.track.of((client.2.max(1) as usize, client.3.max(1) as usize), ui_now, ends_of(&f));
         let traced = self.trace();
         let wrote = |file: &mut Option<std::fs::File>, exact: bool, v: crate::fullmap::View, taken: Instant| {
             use std::io::Write;
@@ -1597,13 +1625,15 @@ impl Over {
             (self.glanced, self.glances) = (Some(at), self.glances + 1);
         }
         // the map dragged on since: the pins with it, where the mouse had the map `PANE_AHEAD` ago
-        let view = self.track.at(at.checked_sub(PANE_AHEAD).unwrap_or(at)).unwrap_or(f.view);
+        // (counted from the screen's own frame, not from when this turn happens to begin)
+        let frame = screen_clock().and_then(|(next, each)| next.checked_sub(each)).filter(|t| *t <= at && at.duration_since(*t) < Duration::from_millis(20)).unwrap_or(at);
+        let view = self.track.at(frame.checked_sub(PANE_AHEAD).unwrap_or(at)).unwrap_or(f.view);
         *sh.near.lock().unwrap() = Some((view, at));
         // Glances while the map moves or may be about to, when no pin of ours is in a copy of the screen (a glance
         // leaves nothing out of its picture).
         let stirring = self.track.stirring(at);
         if self.unseen && stirring && !f.blind {
-            let ask = crate::fullmap::Ask { game: sh.game.load(Ordering::Relaxed), size: (client.2, client.3), near: view, arts: f.arts.clone(), zooming: self.track.zooming(at), fast: self.track.let_go_lately(at) };
+            let ask = crate::fullmap::Ask { game: sh.game.load(Ordering::Relaxed), size: (client.2, client.3), near: view, arts: f.arts.clone(), zooming: self.track.zooming(at), fast: self.track.let_go_lately(at) || self.track.drag_begins(at) };
             self.glancer.get_or_insert_with(crate::fullmap::Glancer::start).ask(Some(ask));
         } else if let Some(g) = &self.glancer {
             g.ask(None);
@@ -1860,7 +1890,12 @@ impl Over {
 /// them, 12 in the middle, which is 21 px in the middle of such a stroke and 30 at one copy in ten (a green mark in
 /// the pane's middle left in copies of the screen, beside the map's own way in them, 22 Dec 2026). What is left is
 /// the game's frames against the screen's, some 4 ms either way from one frame to the next.
-const PANE_AHEAD: Duration = Duration::from_millis(12);
+///
+/// Counted from the frame the screen shows now (`screen_clock`): this thread begins its turn 0 to 2 ms after it, and
+/// counted from the turn itself the pins went in uneven steps on a map that went evenly: 2.0 px of shake from frame
+/// to frame usually and 7.6 at one frame in ten, against 1.4 and 4.5 so (every frame of the screen read while the map
+/// was dragged by a program, shake.rs, 23 Dec 2026).
+const PANE_AHEAD: Duration = Duration::from_millis(13);
 
 /// The map's frames, each begun as the screen shows one of its own: every one, or every second, third... so that there
 /// are about as many a second as asked for. (Begun by the clock instead, 60 a second on a screen that draws 120, some
@@ -1917,6 +1952,35 @@ fn screen_drawn() -> bool {
     }
     #[cfg(not(windows))]
     false
+}
+
+#[cfg(not(windows))]
+fn screen_clock() -> Option<(Instant, Duration)> {
+    None
+}
+
+/// When the screen shows its next frame, and how long each takes, by the screen's own clock (Windows' own drawing of
+/// all its windows together). None where that can't be told.
+#[cfg(windows)]
+fn screen_clock() -> Option<(Instant, Duration)> {
+    use windows_sys::Win32::Graphics::Dwm::{DWM_TIMING_INFO, DwmGetCompositionTimingInfo};
+    use windows_sys::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
+    unsafe {
+        let mut info: DWM_TIMING_INFO = std::mem::zeroed();
+        info.cbSize = size_of::<DWM_TIMING_INFO>() as u32;
+        let (mut now, mut a_second) = (0i64, 0i64);
+        if DwmGetCompositionTimingInfo(std::ptr::null_mut(), &mut info) < 0 || QueryPerformanceFrequency(&mut a_second) == 0 || QueryPerformanceCounter(&mut now) == 0 || a_second <= 0 {
+            return None;
+        }
+        let at = Instant::now();
+        let (shown, each) = (info.qpcVBlank as i64, info.qpcRefreshPeriod as i64);
+        let time = |ticks: i64| Duration::from_secs_f64(ticks as f64 / a_second as f64);
+        // (a frame's time that no screen has, or a clock far from now: not to be gone by)
+        if !(a_second / 500..=a_second / 20).contains(&each) || (now - shown).abs() > a_second / 4 {
+            return None;
+        }
+        Some((if now >= shown { at.checked_sub(time(now - shown))? } else { at + time(shown - now) }, time(each)))
+    }
 }
 
 /// A mouse button held down now (Windows' virtual key: 1 left, 2 right).
@@ -2072,6 +2136,33 @@ mod tests {
                 let n = (1..20).find(|n| pace.enough(f64::from(*n) / screen + off, 1.0 / f64::from(fps))).unwrap();
                 assert_eq!(n, every, "{screen} a second, {fps} asked for");
             }
+        }
+    }
+
+    /// By hand (a screen is needed; 16 s, nothing is shown): how long before the next frame by the screen's own clock each turn of the drawing
+    /// begins, at the usual priority and above it.
+    #[test]
+    #[ignore]
+    fn how_late_turns_begin() {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
+        for priority in [0, 2, 0, 2] {
+            unsafe { SetThreadPriority(GetCurrentThread(), priority) };
+            let (t, mut late, mut clock) = (Instant::now(), vec![], vec![]);
+            let mut last: Option<Instant> = None;
+            while t.elapsed() < Duration::from_secs(4) {
+                screen_drawn();
+                let now = Instant::now();
+                let Some((shown, each)) = screen_clock() else { println!("no clock"); return };
+                late.push((shown.saturating_duration_since(now).as_secs_f64() - now.saturating_duration_since(shown).as_secs_f64()) * 1000.0);
+                if let Some(l) = last { clock.push(shown.saturating_duration_since(l).as_secs_f64() / each.as_secs_f64()); }
+                last = Some(shown);
+                let w = Instant::now();
+                while w.elapsed() < Duration::from_micros(300) {}
+            }
+            late.sort_by(f64::total_cmp);
+            let at = |p: f64| late[((late.len() - 1) as f64 * p) as usize];
+            println!("LATE priority {priority}: {} turns, begun {:.2} ms before the next frame (1 in 100 before {:.2}, 5% {:.2}, 95% {:.2}, 99% {:.2}, most {:.2}); frames apart: {} not one", late.len(), at(0.5), at(0.01), at(0.05), at(0.95), at(0.99), at(1.0),
+                clock.iter().filter(|c| (**c - 1.0).abs() > 0.05).count());
         }
     }
 

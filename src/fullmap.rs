@@ -286,6 +286,22 @@ pub fn covered((x, y): (f64, f64), (w, h): (usize, usize)) -> bool {
     })
 }
 
+/// Where a button that goes down on the map may not take hold of it, told as `COVERED`: the row of the button above the
+/// other world's (Idyll's map has one, Astra's none), and the list of what is new at the upper left, all of its room
+/// though nothing may be seen in it (told by short drags begun at 60 places of the owner's game, 23 Dec 2026). The
+/// pins wait there until the map is seen to go. What comes and goes elsewhere, or moves about, they find out about
+/// (tracker.rs `LEFT_BEHIND`).
+const HELD_FAST: [(f64, f64, f64, f64); 2] = [(-390.0, -272.0, 390.0, 62.0), (72.0, 110.0, 338.0, 174.0)];
+
+/// Those parts of a game's picture of this size (left, top, right, bottom, px).
+pub fn held_fast((w, h): (usize, usize)) -> [(f64, f64, f64, f64); 2] {
+    let ui = h as f64 / 1080.0;
+    HELD_FAST.map(|(l, t, zw, zh)| {
+        let (l, t) = (if l < 0.0 { w as f64 + l * ui } else { l * ui }, if t < 0.0 { h as f64 + t * ui } else { t * ui });
+        (l, t, l + zw * ui, t + zh * ui)
+    })
+}
+
 /// Why no view was taken from a picture, for the measures and the log.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Miss {
