@@ -32,7 +32,7 @@ first; group under **New**, **Improved** and **Fixed**. The build fails when plu
 - **Pins for things a game update added no longer disappear** when the map on aniilogs.app is updated before it has them.
 - **What you pick up is marked as collected by itself again,** with the game in English and on keyboard or controller: Coral Branch and other gatherables, chests, eggs, Lumin Ambers, dig spots and Journal finds. The route no longer sends you back to one you just took, and what grows back returns to the map when it's due.
 - **A plant beside you under a rock or an arch is no longer called "15 m below":** it only says so when it's sure, and a pick-up prompt beside you now tells it how high you are.
-- **Pins on the full map stay put.** They could be out of place after zooming with a controller or the map's own buttons, for as long as you kept dragging. They also flickered along the bottom of the screen, where the game darkens its map. And they no longer blink off for a second when you let go of the map.
+- **Pins on the full map stay put.** They could be out of place after zooming with a controller or the map's own buttons, for as long as you kept dragging. They also flickered along the bottom of the screen, where the game darkens its map. And they no longer blink off for a second when you let go of the map. After a question from the game over its map, such as "Teleport?", they're back right away.
 - **The game no longer hitches for a moment when pins on the full map are redrawn,** for example after a drag or a zoom.
 - **The small map no longer stutters now and then while you move:** its frames now follow your screen's.
 

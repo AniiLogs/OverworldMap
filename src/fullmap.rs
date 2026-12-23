@@ -1745,6 +1745,14 @@ pub struct Watch {
 /// three such times with the map dragged by the game's shores, 23 Dec 2026).
 const LET_GO: Duration = Duration::from_secs(1);
 
+/// Whether a look only follows on from where the pins have the map: while it goes with the hand (`held`), and before its
+/// time while nothing tells the view (`early`), unless with no hand on it the picture is another altogether. A box of
+/// the game's over its map had taken the view, and when it had gone, or the map had been turned to another world's,
+/// nothing was looked for until the wait was over: 5 s and more without pins (23 Dec 2026).
+fn only_follow(held: bool, dragging: bool, early: bool, another: bool) -> bool {
+    held || early && (dragging || !another)
+}
+
 /// Whether the mouse's word for the map's place still holds with no look to say so: while it is dragged, and
 /// `LET_GO` after.
 fn by_hand(dragging: bool, dragged: Option<Instant>, now: Instant) -> bool {
@@ -2071,9 +2079,7 @@ impl Watch {
         let ui = game.client.3.max(1) as f64 / 1080.0;
         let elsewhere = |had: View, h: View| (h.by / had.by - 1.0).abs() > 1e-6 || (h.at.0 - had.at.0).hypot(h.at.1 - had.at.1) / had.by > 8.0 * ui;
         let due = blind && pins.is_some_and(|h| self.looked.is_none_or(|(v, t, moving)| t.elapsed() >= QUICK && (elsewhere(v, h) || moving && t.elapsed() >= Duration::from_millis(250))));
-        if waiting && blind && !due {
-            return;
-        }
+        // (Not due, the picture is read all the same: another map's in it is looked at at once, below.)
         if waiting && (!self.sure || self.read.is_some_and(|t| t.elapsed() < REST)) {
             return;
         }
@@ -2091,7 +2097,8 @@ impl Watch {
         self.read = Some(Instant::now());
         let taken = Instant::now() - reader.age();
         // (the very picture that told nothing is not looked at again, wherever the pins have the map)
-        if waiting && self.missed.as_ref().is_some_and(|l| { let c = changed(l, &m); let n = c.iter().filter(|c| **c).count(); if due { n == 0 } else { n * 4 < c.len() } }) {
+        let (new, of) = self.missed.as_ref().map_or((1, 1), |l| { let c = changed(l, &m); (c.iter().filter(|c| **c).count(), c.len()) });
+        if waiting && if due { new == 0 } else { new * 4 < of } {
             crate::cost::count("full map pictures: no view, waiting");
             if due {
                 self.looked = pins.map(|h| (h, Instant::now(), false));
@@ -2112,7 +2119,7 @@ impl Watch {
         // its time while nothing tells the view.
         // (But with no view for a while nothing is followed on from, dragged or not.)
         let gone = full.lock().unwrap().as_ref().is_none_or(|f| f.blind || f.alive.elapsed() > Duration::from_millis(700));
-        let quick = dragging && !gone || blind && waiting;
+        let quick = only_follow(dragging && !gone, dragging, blind && waiting, new * 4 >= of);
         self.hurried = quick;
         crate::cost::count("full map pictures");
         let hint = pins;
@@ -2347,6 +2354,15 @@ mod tests {
         assert!(by_hand(true, Some(now), now));
         assert!(by_hand(false, Some(now), now + Duration::from_millis(600)), "just let go");
         assert!(!by_hand(false, Some(now), now + LET_GO), "no look has said so for too long");
+    }
+
+    #[test]
+    fn another_picture_is_looked_for_everywhere_before_its_time() {
+        assert!(only_follow(true, true, false, true), "goes with the hand");
+        assert!(only_follow(false, false, true, false), "before its time, much the same picture");
+        assert!(!only_follow(false, false, true, true), "another map, or the box over it gone");
+        assert!(only_follow(false, true, true, true), "dragged over open water");
+        assert!(!only_follow(false, false, false, false), "its time has come");
     }
 
     #[test]
