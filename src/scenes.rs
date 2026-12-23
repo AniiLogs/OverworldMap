@@ -187,9 +187,9 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("ow-scenes-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let log = dir.join("Player.log");
-        let mut text = line("createVoxelScene new>>>id:100-302000105986-3000 0x1df9d382e30\tref:1");
+        let mut text = line("createVoxelScene new>>>id:100-302000000001-3000 0x1df9d382e30\tref:1");
         text += "[ABDIAG] cached scene paths name='xpt21_mres_exunity_0.uab' count=1\n[ABDIAG] cached scene paths name='mres_level_runtime_exunity_2.uab' count=29\n";
-        text += &line("clearSpace is_destroy:true id:100-302000105986-3000 actor count:0");
+        text += &line("clearSpace is_destroy:true id:100-302000000001-3000 actor count:0");
         text += &line("createVoxelScene new>>>id:axpLq9JlWLF0nbJR 0x1dee7809340\tref:1");
         text += "[ABDIAG] cached scene paths name='xpt21_mres_exunity_0.uab' count=1\n[ABDIAG] cached scene";
         std::fs::write(&log, &text).unwrap();

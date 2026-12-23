@@ -350,12 +350,14 @@ fn status(sh: &follow::Shared, d: &draw::Drawn, s: &settings::Settings) -> Value
 /// What the page's collecting part shows: the kinds of this world with how many are left, and the route.
 fn collecting(status: &mut Value, world: &world::World, way: &route::Shown, route: &route::Route) {
     let mut count = vec![(0u32, 0u32); world.kinds.len()];
+    let mut once = vec![true; world.kinds.len()];       // collected once and for all: what the page's progress counts
     for (i, p) in world.pins.iter().enumerate() {
         count[p.kind].0 += 1;
+        once[p.kind] &= p.check.is_some() && !p.respawns();
         count[p.kind].1 += u32::from(!way.hidden.contains(&i));
     }
     status["world"] = world.region.name.into();
-    status["kinds"] = world.kinds.iter().zip(&count).enumerate().filter(|(n, _)| !world.pins.iter().filter(|p| p.kind == *n).all(world::Pin::stays)).map(|(_, (k, (all, left)))| json!([k.id, k.name, k.layer, all, left])).collect();
+    status["kinds"] = world.kinds.iter().zip(&count).enumerate().filter(|(n, _)| !world.pins.iter().filter(|p| p.kind == *n).all(world::Pin::stays)).map(|(n, (k, (all, left)))| json!([k.id, k.name, k.layer, all, left, once[n]])).collect();
     status["route"] = json!({ "target": if way.stops.is_empty() { None } else { Some(&way.name) }, "left": way.left, "all": way.all,
         "away": route.away(world), "undo": route.can_undo(), "error": route.error });
 }

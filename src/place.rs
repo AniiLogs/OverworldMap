@@ -650,7 +650,11 @@ impl Small {
                 rs[y * grid.w + x] = Complex32::new(v[2], v.iter().map(|v| v * v).sum());
             }
         }
-        Small { w: s.w, h: s.h, bg: grid.forward(bg), rs: grid.forward(rs), grid }
+        let (bg, rs) = std::thread::scope(|t| {
+            let rs = t.spawn(|| grid.forward(rs));
+            (grid.forward(bg), rs.join().unwrap())
+        });
+        Small { w: s.w, h: s.h, bg, rs, grid }
     }
 }
 

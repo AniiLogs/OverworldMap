@@ -10,7 +10,7 @@ use crate::world::{Pin, World};
 use alogs_sanctum::capture::GameWindow;
 use alogs_sanctum::features::{self, Desc};
 use crate::part::Part;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -1763,11 +1763,28 @@ pub struct Shown {
 pub struct Ask {
     pub game: usize,
     pub size: (i32, i32),
+    /// Where the pins have the map, and had it of late.
     pub near: View,
+    pub was: Near,
     pub arts: Arc<Vec<(Arc<Keys>, (f64, f64))>>,
     pub zooming: bool,
     /// As fast as they come, not one every 40 ms: for the quarter of a second after a stroke let go on the move.
     pub fast: bool,
+}
+
+/// Where the pins had the map of late (tracker.rs), each with when: the oldest first, `WAS` long.
+pub type Near = VecDeque<(View, Instant)>;
+pub const WAS: Duration = Duration::from_millis(400);
+
+/// Where the pins had the map when a picture was taken, to look for it from there: a look's picture is 100 to 250 ms old
+/// when it is looked at and a glance's 20 to 60, in which a map flung at 10,000 px a second goes 1,000 px and more, or
+/// 400 of the 1,024 a glance sees. A map flung to and fro at up to 30,000 px a second by a program, twice each: 311 and
+/// 328 glances and 150 and 187 looks had a view so, 172 and 174, 75 and 82 when looked for from where the pins had it
+/// by then; at 10,000 it was all one (23 Dec 2026). (At another zoom since: where they have it now.)
+pub fn near_at(was: &Near, taken: Instant) -> Option<View> {
+    let now = was.back()?.0;
+    let then = was.iter().rev().find(|w| w.1 <= taken).or(was.front())?.0;
+    Some(if (then.by / now.by - 1.0).abs() < 1e-6 { then } else { now })
 }
 
 /// The share of the picture's height a glance reads, across and down, about its middle.
@@ -1808,7 +1825,7 @@ impl Glancer {
                     last = reader.stamp();
                     let taken = Instant::now() - reader.age();
                     let arts: Vec<(&Keys, (f64, f64))> = ask.arts.iter().map(|(k, lies)| (&**k, *lies)).collect();
-                    match crate::cost::spent("full map glances", || glance(&m, (f64::from(sub.0), f64::from(sub.1)), (side as usize, side as usize), &arts, ask.near, ask.zooming)) {
+                    match crate::cost::spent("full map glances", || glance(&m, (f64::from(sub.0), f64::from(sub.1)), (side as usize, side as usize), &arts, near_at(&ask.was, taken).filter(|_| !ask.zooming).unwrap_or(ask.near), ask.zooming)) {
                         Some(seen) => g.lock().unwrap().push((seen.view, taken)),
                         None => crate::cost::count("full map glances: no view"),
                     }
@@ -1875,7 +1892,7 @@ impl Maps {
 
     /// As `Watch::step`, `world` being the one the player is in.
     #[allow(clippy::too_many_arguments)]
-    pub fn step(&mut self, full: &Arc<Mutex<Option<Shown>>>, over: &Mutex<Vec<(Instant, Arc<Vec<(f32, f32)>>, f32)>>, hints: (&Mutex<Option<(View, Instant)>>, &AtomicBool), dragging: bool, data: &Path, world: &Arc<World>, game: &GameWindow, on: bool, open: bool, map_said: bool, at: Option<(f64, f64)>) {
+    pub fn step(&mut self, full: &Arc<Mutex<Option<Shown>>>, over: &Mutex<Vec<(Instant, Arc<Vec<(f32, f32)>>, f32)>>, hints: (&Mutex<Near>, &AtomicBool), dragging: bool, data: &Path, world: &Arc<World>, game: &GameWindow, on: bool, open: bool, map_said: bool, at: Option<(f64, f64)>) {
         let id = world.region.id;
         if self.of.as_ref().is_none_or(|w| !std::ptr::eq(w.as_ptr(), Arc::as_ptr(world))) {
             // (another copy of the same world: only what was told of its pins goes)
@@ -1898,7 +1915,7 @@ impl Maps {
                 self.away = None;
                 self.home.start(view);
                 // (nor is the new one followed on from where the pins had the old)
-                (*full.lock().unwrap(), *hints.0.lock().unwrap()) = (None, None);
+                (*full.lock().unwrap(), *hints.0.lock().unwrap()) = (None, Near::new());
             }
             return;
         }
@@ -1974,7 +1991,7 @@ impl Maps {
         watch.others.extend(self.home.beside.iter().filter(|b| b.0 == id).flat_map(|b| b.1.iter().cloned()));
         watch.start(view);
         self.home.stop();
-        (*full.lock().unwrap(), *hints.0.lock().unwrap()) = (None, None);
+        (*full.lock().unwrap(), *hints.0.lock().unwrap()) = (None, Near::new());
         self.away = Some((there, watch));
     }
 }
@@ -2279,14 +2296,15 @@ impl Watch {
     /// world). `open`: the minimap is gone, so the full map may be open; `map_said`: the game's map wrote the player's
     /// place a moment ago (only it does), so it is open for sure.
     #[allow(clippy::too_many_arguments)]
-    pub fn step(&mut self, full: &Arc<Mutex<Option<Shown>>>, over: &Mutex<Vec<(Instant, Arc<Vec<(f32, f32)>>, f32)>>, (hint, stir): (&Mutex<Option<(View, Instant)>>, &AtomicBool), dragging: bool, data: &Path, world: &Arc<World>, game: &GameWindow, on: bool, open: bool, map_said: bool) {
+    pub fn step(&mut self, full: &Arc<Mutex<Option<Shown>>>, over: &Mutex<Vec<(Instant, Arc<Vec<(f32, f32)>>, f32)>>, (hint, stir): (&Mutex<Near>, &AtomicBool), dragging: bool, data: &Path, world: &Arc<World>, game: &GameWindow, on: bool, open: bool, map_said: bool) {
         if dragging {
             self.dragged = Some(Instant::now());
         }
         let by_hand = by_hand(dragging, self.dragged, Instant::now());
         let id = world.region.id;
         // where the pins have the map now (tracker.rs: the views, gone on with the mouse)
-        let pins = hint.lock().unwrap().filter(|h| h.1.elapsed() < Duration::from_millis(250)).map(|h| h.0);
+        let was = hint.lock().unwrap().clone();
+        let pins = was.back().filter(|h| h.1.elapsed() < Duration::from_millis(250)).map(|h| h.0);
         if self.keys.as_ref().is_none_or(|k| k.0 != id) && self.making.as_ref().is_none_or(|m| m.0 != id) && on {
             let (home, w, size) = (data.join("maps").join(id), world.clone(), (game.client.2.max(0) as usize, game.client.3.max(0) as usize));
             self.making = Some((id, std::thread::spawn(move || {
@@ -2496,7 +2514,8 @@ impl Watch {
         let quick = only_follow(dragging && !gone, dragging, blind && waiting, new * 4 >= of);
         self.hurried = quick;
         crate::cost::count("full map pictures");
-        let hint = pins;
+        // (where they had it when this picture was taken)
+        let hint = pins.and_then(|_| near_at(&was, taken));
         // a picture changed nowhere but where the map's icons move shows the view it showed: no look (Steady)
         let mut unchanged = false;
         let touched = match self.steady.as_ref().map(|st| (st.view, st.asks(kid, &m, Instant::now()), st.lively.len())) {
@@ -2712,7 +2731,12 @@ impl Watch {
                 let menus_now = menus(&pic, &over);
                 let menus = Some(calm(&menus_now, &menus_last, &menus_had, moving)).map(|m| if m == *menus_had { menus_had.clone() } else { Arc::new(m) }).unwrap();
                 let arts = Arc::new(std::iter::once((keys.clone(), (0.0, 0.0))).chain(beside.iter().map(|b| (b.1.clone(), b.2))).collect::<Vec<_>>());
+                let first = full.lock().unwrap().is_none();
                 *full.lock().unwrap() = Some(Shown { world, view: s.view, size: pic.size, taken, alive: Instant::now(), free: free.clone(), also, menus: menus.clone(), arts, blind: false });
+                // (the drawing looks for something to show every 60 ms while there is nothing: now there is)
+                if first && let Some(t) = crate::draw::DRAWING.get() {
+                    t.unpark();
+                }
                 told = Some((icons, free, others, menus, menus_now));
             }
             #[cfg(test)]
@@ -2736,6 +2760,23 @@ fn watch_look(pic: &Picture, keys: &Keys, near: Option<View>, settled: bool, siz
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A picture is looked at from where the pins had the map when it was taken, not where they have it by then; at
+    /// another zoom since, from where they have it now.
+    #[test]
+    fn a_picture_is_looked_at_from_where_the_map_was() {
+        let t = Instant::now() + Duration::from_secs(5);
+        let ms = |n: u64| t + Duration::from_millis(n);
+        let at = |x: f64, by: f64| View { by, at: (x, 0.0) };
+        // flung: 80 art px every 8 ms
+        let mut was: Near = (0..=40).map(|n| (at(80.0 * n as f64, 1.0), ms(8 * n))).collect();
+        assert_eq!(near_at(&was, ms(200)).map(|v| v.at.0), Some(2000.0));
+        assert_eq!(near_at(&was, ms(900)).map(|v| v.at.0), Some(3200.0), "none later: the last");
+        assert_eq!(near_at(&was, t - Duration::from_millis(50)).map(|v| v.at.0), Some(0.0), "none before: the first");
+        was.push_back((at(5000.0, 0.9), ms(330)));
+        assert_eq!(near_at(&was, ms(200)).map(|v| v.at.0), Some(5000.0));
+        assert_eq!(near_at(&Near::new(), t), None);
+    }
 
     /// A made-up art: blobs of light and dark at every size, like a map's.
     fn ground(x: f64, y: f64) -> f64 {
@@ -3385,14 +3426,14 @@ mod record_by_hand {
             let (full, t) = (Arc::new(Mutex::new(Some(shown))), Instant::now());
             maps.away = None;
             maps.home.start(old);
-            let (mut last, near) = (String::new(), Mutex::new(None));
+            let (mut last, near) = (String::new(), Mutex::new(super::Near::new()));
             while t.elapsed() < Duration::from_secs(12) {
                 // as the drawing does: where the pins have the map, while there is a view
                 let v = full.lock().unwrap().as_ref().filter(|f| f.alive.elapsed() < Duration::from_secs(2)).map(|f| f.view);
                 let secs = t.elapsed().as_secs_f64();
                 if let Some(v) = v {
                     let astray = if (v.by - old.by).abs() < 1e-9 { secs * 300.0 * v.by } else { 0.0 };
-                    *near.lock().unwrap() = Some((View { by: v.by, at: (v.at.0 + astray, v.at.1) }, Instant::now()));
+                    *near.lock().unwrap() = super::Near::from([(View { by: v.by, at: (v.at.0 + astray, v.at.1) }, Instant::now())]);
                 }
                 // strokes of 400 ms, 200 ms apart
                 let dragging = hand && secs % 0.6 < 0.4;
@@ -3672,7 +3713,7 @@ mod measure_by_hand {
         };
         let here = Arc::new(world::kept(&data, region).unwrap());
         let (full, mut maps) = (Arc::new(Mutex::new(None::<Shown>)), Maps::default());
-        let near = Mutex::new(None);
+        let near = Mutex::new(Near::new());
         // (everything loaded, as it is once the player has been in the world a moment)
         let t = Instant::now();
         while maps.others.is_none() || maps.home.beside.is_none() {
@@ -3700,7 +3741,7 @@ mod measure_by_hand {
             let open = truth[k].is_some() || truth[k.saturating_sub(40)..(k + 40).min(truth.len())].iter().any(Option::is_some);
             maps.step(&full, &Mutex::default(), (&near, &Default::default()), false, &data, &here, &game, true, open, false, at);
             let has = full.lock().unwrap().as_ref().filter(|f| !f.blind).map(|f| (f.world.region.name, f.view));
-            *near.lock().unwrap() = full.lock().unwrap().as_ref().map(|f| (f.view, Instant::now()));
+            *near.lock().unwrap() = full.lock().unwrap().as_ref().map(|f| (f.view, Instant::now())).into_iter().collect();
             let text = has.map_or("no pins".to_string(), |h| format!("pins of {} x{:.2}", h.0, 1.0 / h.1.by));
             if text != said {
                 println!("{now:6} ms: {text}{}", if has.is_some_and(|h| h.0 == want) { format!(", {} ms after the map", now - since) } else { String::new() });

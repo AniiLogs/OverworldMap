@@ -251,13 +251,20 @@ pub fn half(region: &Region, art: &Mat) -> Option<(Mat, crate::place::Small)> {
 fn halved(a: &Mat) -> Mat {
     let (w, h) = (a.w / 2, a.h / 2);
     let mut out = Mat::new(w, h, 3);
-    for (y, line) in out.data.chunks_exact_mut(w * 3).enumerate() {
-        let (above, below) = (&a.data[y * 2 * a.w * 3..], &a.data[(y * 2 + 1) * a.w * 3..]);
-        for (i, v) in line.iter_mut().enumerate() {
-            let o = i / 3 * 6 + i % 3;
-            *v = ((u16::from(above[o]) + u16::from(above[o + 3]) + u16::from(below[o]) + u16::from(below[o + 3]) + 2) / 4) as u8;
+    let band = h.div_ceil(4).max(1);
+    std::thread::scope(|s| {
+        for (n, part) in out.data.chunks_mut((band * w * 3).max(1)).enumerate() {
+            s.spawn(move || for (y, line) in part.chunks_exact_mut(w * 3).enumerate() {
+                let y = n * band + y;
+                let (above, below) = (&a.data[y * 2 * a.w * 3..][..w * 6], &a.data[(y * 2 + 1) * a.w * 3..][..w * 6]);
+                for ((v, above), below) in line.chunks_exact_mut(3).zip(above.chunks_exact(6)).zip(below.chunks_exact(6)) {
+                    for i in 0..3 {
+                        v[i] = ((u16::from(above[i]) + u16::from(above[i + 3]) + u16::from(below[i]) + u16::from(below[i + 3]) + 2) / 4) as u8;
+                    }
+                }
+            });
         }
-    }
+    });
     out
 }
 
@@ -385,7 +392,7 @@ fn name_things(world: &mut World, game: &Value, scene: i64) {
 #[cfg(test)]
 pub fn load(data: &Path, region: &'static Region, said: &dyn Fn(String)) -> Result<World, String> {
     let (game, list, _) = renew(data, region, true, false, said)?;
-    let world = assemble(data, region, &game, &list, true)?;
+    let world = assemble(data, region, || game, &list, true)?;
     tell(data, &world);
     Ok(world)
 }
@@ -394,7 +401,7 @@ pub fn load(data: &Path, region: &'static Region, said: &dyn Fn(String)) -> Resu
 /// by `renewed` after (they were two thirds of the wait).
 pub fn load_first(data: &Path, region: &'static Region, said: &dyn Fn(String)) -> Result<World, String> {
     let (game, list, _) = renew(data, region, false, false, said)?;
-    let world = assemble(data, region, &game, &list, true)?;
+    let world = assemble(data, region, || game, &list, true)?;
     tell(data, &world);
     Ok(world)
 }
@@ -417,9 +424,12 @@ fn kept_as(data: &Path, region: &'static Region, whole: bool) -> Option<World> {
     if !home.join("version.txt").is_file() || !home.join("pins.json").is_file() {
         return None;
     }
-    let game = game_kept(data).and_then(|f| std::fs::read(f).ok()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_else(|| serde_json::from_str(SPOTS).unwrap_or_default());
     let list = std::fs::read(home.join("floors.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-    let world = assemble(data, region, &game, &list, whole).ok()?;
+    // (the game's data read while the files are: it took a fifth of the wait by itself)
+    let world = std::thread::scope(|s| {
+        let game = s.spawn(|| game_kept(data).and_then(|f| std::fs::read(f).ok()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_else(|| serde_json::from_str(SPOTS).unwrap_or_default()));
+        assemble(data, region, || game.join().unwrap_or_default(), &list, whole)
+    }).ok()?;
     if whole {
         tell(data, &world);
     }
@@ -538,27 +548,36 @@ fn renew(data: &Path, region: &'static Region, floors: bool, anew: bool, said: &
 
 /// A world made from what is kept of it. `all`: with its picture, what finds the player on it, and its floors; else its
 /// pins alone.
-fn assemble(data: &Path, region: &'static Region, game: &Value, list: &Value, all: bool) -> Result<World, String> {
+/// `game`: the game's own data, asked for once the files are being read.
+fn assemble(data: &Path, region: &'static Region, game: impl FnOnce() -> Value, list: &Value, all: bool) -> Result<World, String> {
     let home = data.join("maps").join(region.id);
     let pictures = crate::pictures::home(data);
     // (its own pins, its picture and each floor side by side: one after the other they took two thirds of a second)
-    let (own, floors) = std::thread::scope(|s| {
+    let (own, floors, game) = std::thread::scope(|s| {
         let runs: Vec<_> = list.as_array().filter(|_| all).into_iter().flatten().enumerate().filter_map(|(n, f)| {
             let r = floor_region(region, n, f)?;
             let fhome = home.join("floors").join(r.id);
-            fhome.join("version.txt").is_file().then(|| (f, s.spawn(move || open(&fhome, r, true))))
+            fhome.join("version.txt").is_file().then(|| (f, s.spawn(move || open(&fhome, r))))
         }).collect();
-        let own = open(&home, region, all).map(|mut world| {
-            spots(&mut world, game, region.scene, &|_, _, _| true);
-            journal_pins(&mut world, game, region.scene, &pictures);
-            shop_pictures(&mut world, game, region.scene, &pictures);
+        let picture = all.then(|| s.spawn(|| picture_of(&home, region)));
+        let own = pins_of(&home, region);
+        let game = game();
+        let own = own.and_then(|mut world| {
+            spots(&mut world, &game, region.scene, &|_, _, _| true);
+            journal_pins(&mut world, &game, region.scene, &pictures);
+            shop_pictures(&mut world, &game, region.scene, &pictures);
+            boss_icons(&mut world);
             pair_pages(&mut world);
-            name_things(&mut world, game, region.scene);
-            world
+            name_things(&mut world, &game, region.scene);
+            if let Some(h) = picture {
+                (world.art, world.small, world.half) = h.join().map_err(|_| "the kept map can't be read")??;
+            }
+            Ok(world)
         });
-        (own, runs.into_iter().filter_map(|(f, h)| Some((f, h.join().ok()?.ok()?))).collect::<Vec<_>>())
+        (own, runs.into_iter().filter_map(|(f, h)| Some((f, h.join().ok()?.ok()?))).collect::<Vec<_>>(), game)
     });
     let mut world = own?;
+    let game = &game;
     let made: Vec<Arc<World>> = std::thread::scope(|s| {
         let world = &world;
         let runs: Vec<_> = floors.into_iter().map(|(f, mut w)| s.spawn(move || {
@@ -1018,19 +1037,37 @@ fn pixmap(path: &Path) -> Option<tiny_skia::Pixmap> {
     tiny_skia::Pixmap::load_png(path).ok()
 }
 
-/// A world or a floor from its folder. `all`: with its picture and what finds the player on it.
-fn open(home: &Path, region: &'static Region, all: bool) -> Result<World, String> {
+/// A floor from its folder, with its picture and what finds the player on it.
+fn open(home: &Path, region: &'static Region) -> Result<World, String> {
     std::thread::scope(|s| {
-        let seen = all.then(|| s.spawn(|| -> Result<_, String> {
-            let size = image::image_dimensions(home.join("art.png")).map_err(|e| format!("the kept map can't be read: {e}"))?;
-            let art = art_of(home, region.scene, size)?;
-            Ok(finders(home, region, &art)).map(|(small, half)| (art, small, half))
-        }));
+        let seen = s.spawn(|| picture_of(home, region));
         let mut world = pins_of(home, region)?;
-        if let Some(h) = seen {
-            (world.art, world.small, world.half) = h.join().map_err(|_| "the kept map can't be read")??;
-        }
+        (world.art, world.small, world.half) = seen.join().map_err(|_| "the kept map can't be read")??;
         Ok(world)
+    })
+}
+
+type Picture = (Arc<Mat>, crate::place::Small, Option<(Mat, crate::place::Small)>);
+
+/// A map's picture and what finds the player on it.
+fn picture_of(home: &Path, region: &Region) -> Result<Picture, String> {
+    let size = image::image_dimensions(home.join("art.png")).map_err(|e| format!("the kept map can't be read: {e}"))?;
+    // (what was kept shrunk needs nothing of the picture itself: made ready while that is read)
+    let kept = |name: &str, (w, h): (u32, u32)| read_bgr(&home.join(name), ((w / 4).max(1), (h / 4).max(1)), png_stamp(home)?).map(|s| crate::place::Small::of(&s));
+    std::thread::scope(|s| {
+        let near = s.spawn(|| kept("small.bgr", size));
+        let far = region.far.map(|_| s.spawn(|| kept("small-far.bgr", (size.0 / 2, size.1 / 2))));
+        let art = art_of(home, region.scene, size)?;
+        let half = far.is_some().then(|| halved(&art));
+        let (near, far) = (near.join().ok().flatten(), far.and_then(|f| f.join().ok().flatten()));
+        Ok(match (near, half, far) {
+            (Some(near), Some(half), Some(far)) => (art, near, Some((half, far))),
+            (Some(near), None, _) => (art, near, None),
+            _ => {
+                let (small, half) = finders(home, region, &art);
+                (art, small, half)
+            }
+        })
     })
 }
 
@@ -1073,10 +1110,10 @@ fn pins_of(home: &Path, region: &'static Region) -> Result<World, String> {
             kind: p[4].as_u64().map(|k| k as usize).filter(|k| *k < kinds.len())?, key: text(&p[5])?, respawn: p[6].as_u64().map(|s| s as u32), check: text(&p[7]), height: p[8].as_f64().map(|h| h as f32), badge: p[9].as_u64().map(|b| b as usize) })
     }).collect();
     let links = serde_json::from_value(kept["links"].clone()).unwrap_or_default();
-    // (four at a time: Breezy Plains has 256)
+    // (eight at a time: Breezy Plains has 256)
     let names: Vec<Option<&str>> = kept["icons"].as_array().into_iter().flatten().map(Value::as_str).collect();
     let icons = std::thread::scope(|s| {
-        let runs: Vec<_> = names.chunks(names.len().div_ceil(4).max(1)).map(|part| s.spawn(move || part.iter().map(|i| pixmap(&home.join("icons").join(format!("{}.png", (*i)?)))).collect::<Vec<_>>())).collect();
+        let runs: Vec<_> = names.chunks(names.len().div_ceil(8).max(1)).map(|part| s.spawn(move || part.iter().map(|i| pixmap(&home.join("icons").join(format!("{}.png", (*i)?)))).collect::<Vec<_>>())).collect();
         runs.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
     });
     let art = Arc::new(Mat { w: 0, h: 0, c: 3, data: vec![] });
@@ -1181,18 +1218,24 @@ fn bgr_bytes(art: &Mat, (len, ms): (u64, u64)) -> Vec<u8> {
 }
 
 fn read_bgr(file: &Path, (w, h): (u32, u32), from: (u64, u64)) -> Option<Mat> {
-    let mut bytes = std::fs::read(file).ok()?;
+    use std::io::Read;
+    let mut open = std::fs::File::open(file).ok()?;
+    let long = open.metadata().ok()?.len();
+    let mut bytes = [0u8; 34];
+    open.read_exact(&mut bytes).ok()?;
     let u32_at = |i: usize| bytes.get(i..i + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
     let u64_at = |i: usize| bytes.get(i..i + 8).map(|b| u64::from_le_bytes(b.try_into().unwrap()));
     if bytes.get(..6)? != BGR_MAGIC || (u32_at(6)?, u32_at(10)?) != (w, h) || (u64_at(18)?, u64_at(26)?) != from {
         return None;
     }
     let c = u32_at(14)? as usize;
-    if bytes.len() != 34 + w as usize * h as usize * c {
+    let much = w as usize * h as usize * c;
+    if long != 34 + much as u64 {
         return None;
     }
-    bytes.drain(..34);
-    Some(Mat { w: w as usize, h: h as usize, c, data: bytes })
+    let mut data = Vec::with_capacity(much);
+    open.read_to_end(&mut data).ok()?;
+    (data.len() == much).then_some(Mat { w: w as usize, h: h as usize, c, data })
 }
 
 #[cfg(test)]
@@ -1367,6 +1410,40 @@ mod tests {
             println!("{} -> pin {:?}", r[2], w.pins.iter().find(|p| p.stays() && (f64::from(p.x) - x).hypot(f64::from(p.y) - y) < w.region.metre).map(|p| (p.icon, p.x, p.y)));
         }
         println!("{} that stay", w.pins.iter().filter(|p| p.stays()).count());
+    }
+
+    /// By hand (`OW_DATA`, `OW_OUT`: a picture's path): every Alpha's and every Omega's pin, in rows of ten.
+    #[test]
+    #[ignore]
+    fn the_alphas_and_omegas_icons() {
+        let data = PathBuf::from(std::env::var("OW_DATA").unwrap());
+        let mut sheet = tiny_skia::Pixmap::new(1000, 400).unwrap();
+        sheet.fill(tiny_skia::Color::from_rgba8(150, 140, 110, 255));
+        let mut n = 0;
+        for r in &REGIONS {
+            let w = load(&data, r, &|_| {}).unwrap();
+            let (alphas, omegas): (Vec<&Pin>, Vec<&Pin>) = w.pins.iter().filter(|p| p.boss() || p.field_boss()).partition(|p| !p.key.contains(":special:omega@") && !w.pins.iter().any(|q| q.key.starts_with("current-poi-10304@") && q.icon == p.icon));
+            println!("{}: {} pins of Alphas, {} of Omegas, their rewards too", r.name, alphas.len(), omegas.len());
+            for p in alphas.iter().filter(|p| p.boss()).chain(&omegas) {
+                sheet.draw_pixmap(n % 10 * 100, n / 10 * 100, w.icons[p.icon].as_ref().unwrap().as_ref(), &Default::default(), Default::default(), None);
+                n += 1;
+            }
+        }
+        sheet.save_png(std::env::var("OW_OUT").unwrap()).unwrap();
+    }
+
+    #[test]
+    fn an_alphas_and_an_omegas_pins_look_as_on_the_games_map() {
+        let pin = |layer: &str, icon: usize, key: &str, badge| Pin { x: 1.0, y: 1.0, layer: layer.into(), icon, kind: 0, key: key.into(), respawn: None, check: None, height: None, badge };
+        let mut w = World::of(&REGIONS[0], vec![pin("aniimo", 0, "aniimo:1:special:alpha@A", Some(1)), pin("ambers", 0, "current-field-boss-lumin-rewards@A", Some(1)),
+            pin("aniimo", 0, "aniimo:1:base@B", None), pin("ambers", 0, "current-field-boss-lumin-rewards@C", Some(2)),
+            Pin { x: 30.0, y: 1.0, ..pin("misc", 1, "current-poi-10304@D", None) }, Pin { x: 90.0, y: 1.0, ..pin("misc", 1, "current-poi-10304@E", None) }],
+            vec![Kind { id: "aniimo|A".into(), name: "A".into(), layer: "aniimo".into() }]);
+        w.icons = (0..3).map(|_| tiny_skia::Pixmap::new(64, 64)).collect();
+        w.pins[3].x = 30.0;
+        boss_icons(&mut w);
+        assert_eq!(w.pins.iter().map(|p| p.icon).collect::<Vec<_>>(), [3, 3, 0, 5, 5, 1], "the same Aniimo in the wild, and a mark at no boss's place, keep their own");
+        assert!(w.pins[0].boss() && [0, 1, 3].iter().all(|i| w.icons[w.pins[*i].badge.unwrap()].is_none()), "told by a badge that is not drawn");
     }
 
     #[test]
@@ -1551,20 +1628,32 @@ const SPOTS: &str = include_str!("../assets/spots.json");
 pub const NEVER: u32 = u32::MAX / 2;
 pub const DIG: &str = "Dig Spot";
 
+/// Where each pin is by its id on the site's checklist (the first, where two have the same).
+fn by_check(world: &World) -> HashMap<String, usize> {
+    world.pins.iter().enumerate().rev().filter_map(|(i, p)| Some((p.check.clone()?, i))).collect()
+}
+
 /// Puts the game's dig spots and respawn times on a world's (or a floor's) pins: `scene` the game's scene, `inside`
 /// which places count (a floor: its outline and heights).
 fn spots(world: &mut World, all: &Value, scene: i64, inside: &dyn Fn(&World, (f64, f64), f64) -> bool) {
     let here = &all["scenes"][scene.to_string()];
     let metre = world.region.metre;
     // the respawn times: onto the site's pin of that item in that place (within 1.5 m)
+    let mut of_item: HashMap<i64, Vec<usize>> = HashMap::new();
+    for (i, p) in world.pins.iter().enumerate() {
+        if let Some(id) = p.key.split_once('@').and_then(|(id, _)| id.parse().ok()) {
+            of_item.entry(id).or_default().push(i);
+        }
+    }
     for c in here["collect"].as_array().into_iter().flatten() {
         let (Some(x), Some(z), Some(id)) = (c[0].as_f64(), c[1].as_f64(), c[3].as_i64()) else { continue };
         let at = world.region.to_art((x, z));
-        let item = format!("{id}@");
         let seconds = c[4].as_u64().and_then(|s| u32::try_from(s).ok()).filter(|s| *s > 0);
-        if let Some(p) = world.pins.iter_mut().filter(|p| p.key.starts_with(&item)).min_by(|a, b| (f64::from(a.x) - at.0).hypot(f64::from(a.y) - at.1).total_cmp(&(f64::from(b.x) - at.0).hypot(f64::from(b.y) - at.1)))
-            && (f64::from(p.x) - at.0).hypot(f64::from(p.y) - at.1) <= 1.5 * metre
+        let off = |i: usize| (f64::from(world.pins[i].x) - at.0).hypot(f64::from(world.pins[i].y) - at.1);
+        if let Some(i) = of_item.get(&id).into_iter().flatten().copied().min_by(|a, b| off(*a).total_cmp(&off(*b)))
+            && off(i) <= 1.5 * metre
         {
+            let p = &mut world.pins[i];
             if seconds.is_some() {
                 // it comes back: not a one-time find, so not on the checklist
                 p.check = None;
@@ -1578,6 +1667,7 @@ fn spots(world: &mut World, all: &Value, scene: i64, inside: &dyn Fn(&World, (f6
         return;
     }
     let mut own: Option<(usize, usize)> = None;
+    let mut listed = by_check(world);
     for (x, z, h) in digs {
         let (ax, ay) = world.region.to_art((x, z));
         // its id on the site's checklist: `pin:<map>:dig_spot:<key>:collected`, the key as the site's chests' (its own
@@ -1586,7 +1676,7 @@ fn spots(world: &mut World, all: &Value, scene: i64, inside: &dyn Fn(&World, (f6
         let check = format!("pin:{}:dig_spot:CURRENT_{}_{}:collected", world.region.id, crate::live::current(sx), crate::live::current(sz));
         let key = format!("dig@{x:.1}_{z:.1}");
         // the site lists it (its dig spots, 21 Dec 2026): that pin is it, dug once, under the key marks here were kept by
-        if let Some(p) = world.pins.iter_mut().find(|p| p.check.as_deref() == Some(check.as_str())) {
+        if let Some(p) = listed.get(&check).map(|i| &mut world.pins[*i]) {
             p.key = key;
             p.respawn = Some(NEVER);
             continue;
@@ -1599,6 +1689,7 @@ fn spots(world: &mut World, all: &Value, scene: i64, inside: &dyn Fn(&World, (f6
             world.icons.push(dig_icon());
             (kind, world.icons.len() - 1)
         });
+        listed.insert(check.clone(), world.pins.len());
         world.pins.push(Pin { x: ax as f32, y: ay as f32, layer: "items".into(), icon, kind, key, respawn: Some(NEVER), check: Some(check), height: Some(h as f32), badge: None });
     }
 }
@@ -1615,6 +1706,7 @@ fn spots(world: &mut World, all: &Value, scene: i64, inside: &dyn Fn(&World, (f6
 /// the folder they are kept in); until that is there, this plug-in's drawing of its part.
 fn journal_pins(world: &mut World, all: &Value, scene: i64, pictures: &Path) {
     let mut icon_of: HashMap<String, usize> = HashMap::new();
+    let mut listed = by_check(world);
     for r in all["journal"].as_array().into_iter().flatten() {
         let (Some(part), Some(how), Some(id), Some(x), Some(z), Some(h)) = (r[0].as_str(), r[1].as_str(), r[3].as_i64(), r[4].as_f64(), r[5].as_f64(), r[6].as_f64()) else { continue };
         let Some(page) = r[7].as_array().and_then(|p| p.first()).and_then(Value::as_i64) else { continue };
@@ -1624,7 +1716,7 @@ fn journal_pins(world: &mut World, all: &Value, scene: i64, pictures: &Path) {
         let (sx, sz) = crate::live::site_frame(scene, (x, z));
         let check = format!("pin:{}:journal_{}:CURRENT_{}_{}:collected", world.region.id, part.to_lowercase(), crate::live::current(sx), crate::live::current(sz));
         let key = format!("journal@{page}@{scene}_{id}");
-        if let Some(p) = world.pins.iter_mut().find(|p| p.check.as_deref() == Some(check.as_str())) {
+        if let Some(p) = listed.get(&check).map(|i| &mut world.pins[*i]) {
             // the site's pin, or the one made for another row at this very place (the site has one pin for both)
             if !p.page() {
                 (p.key, p.respawn) = (key, Some(NEVER));
@@ -1648,6 +1740,7 @@ fn journal_pins(world: &mut World, all: &Value, scene: i64, pictures: &Path) {
             }),
         };
         let (ax, ay) = world.region.to_art((x, z));
+        listed.insert(check.clone(), world.pins.len());
         world.pins.push(Pin { x: ax as f32, y: ay as f32, layer: "misc".into(), icon, kind, key, respawn: Some(NEVER), check: Some(check), height: Some(h as f32), badge: None });
     }
 }
@@ -1717,6 +1810,79 @@ pub fn pair_pages(world: &mut World) {
             .map(|(j, _)| j).collect();
         (!there.is_empty()).then_some((i, there))
     }).collect();
+}
+
+/// An Alpha or an Omega (and its reward) as the game's own map shows it, without a badge: the Aniimo's portrait in a
+/// diamond, an Alpha's red-edged with two horns, an Omega's pale with four and the portrait smaller (both seen on
+/// Whisperwake Isles' map, 23 Dec 2026; the Omega one beaten already). The badge stays with the pin, which tells an Alpha
+/// or an Omega by it, as one without a picture. (There are the two badges, and Whisperwake Isles' list has its Omegas'
+/// rewards alone, not the Omegas: a badge that is not the Alphas' is an Omega's.)
+fn boss_icons(world: &mut World) {
+    let of = |kind: &str| world.pins.iter().find(|p| p.key.contains(kind)).and_then(|p| p.badge);
+    let (alpha, omega) = (of(":special:alpha@"), of(":special:omega@"));
+    let mut framed: HashMap<(usize, bool), Option<usize>> = HashMap::new();
+    let mut bare = None;
+    for i in 0..world.pins.len() {
+        let p = &world.pins[i];
+        if p.badge.is_none() || alpha.or(omega).is_none() || !(p.boss() || p.field_boss()) {
+            continue;
+        }
+        let (face, is_omega) = (p.icon, p.badge == omega || alpha.is_some() && p.badge != alpha);
+        let icon = *framed.entry((face, is_omega)).or_insert_with(|| {
+            let made = in_diamond(world.icons.get(face)?.as_ref()?, is_omega)?;
+            world.icons.push(Some(made));
+            Some(world.icons.len() - 1)
+        });
+        let Some(icon) = icon else { continue };
+        let none = *bare.get_or_insert_with(|| { world.icons.push(None); world.icons.len() - 1 });
+        (world.pins[i].icon, world.pins[i].badge) = (icon, Some(none));
+    }
+    // (the site's list has the game's own mark of one as a pin too, at the very place of its reward: the same picture,
+    // or it looks out from behind the other's)
+    let Some(none) = bare else { return };
+    let framed: Vec<(f32, f32, usize)> = world.pins.iter().filter(|p| p.badge == Some(none)).map(|p| (p.x, p.y, p.icon)).collect();
+    for p in world.pins.iter_mut().filter(|p| p.key.starts_with("current-poi-10304@") || p.key.starts_with("current-poi-10404@")) {
+        if let Some(there) = framed.iter().find(|f| (f.0 - p.x).hypot(f.1 - p.y) < 2.0) {
+            p.icon = there.2;
+        }
+    }
+}
+
+/// A portrait cut to a diamond: an Alpha's dark, with a red edge, a red glow and two horns; an Omega's grey, with a pale
+/// edge and four horns.
+fn in_diamond(face: &tiny_skia::Pixmap, omega: bool) -> Option<tiny_skia::Pixmap> {
+    use tiny_skia::{Color, FillRule, FilterQuality, Mask, PathBuilder, Pixmap, PixmapPaint, Stroke, Transform};
+    const SIDE: f32 = 96.0;
+    let (mid, half, id) = (SIDE / 2.0, 38.0, Transform::identity());
+    let shape = |pts: &[(f32, f32)]| {
+        let mut b = PathBuilder::new();
+        b.move_to(pts[0].0, pts[0].1);
+        for &(x, y) in &pts[1..] {
+            b.line_to(x, y);
+        }
+        b.close();
+        b.finish()
+    };
+    let diamond = shape(&[(mid, mid - half), (mid + half, mid), (mid, mid + half), (mid - half, mid)])?;
+    let mut p = Pixmap::new(SIDE as u32, SIDE as u32)?;
+    for (width, a) in [(15.0, 40), (10.0, 70)] {
+        let glow = if omega { Color::from_rgba8(40, 40, 46, a) } else { Color::from_rgba8(235, 70, 80, a) };
+        p.stroke_path(&diamond, &paint(glow), &Stroke { width, ..Stroke::default() }, id, None);
+    }
+    let edge = if omega { Color::from_rgba8(222, 222, 222, 255) } else { Color::from_rgba8(255, 120, 120, 255) };
+    for (side, up) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)].into_iter().take(if omega { 4 } else { 2 }) {
+        let horn = shape(&[(mid + side * 29.0, mid + up * 31.0), (mid + side * 28.0, mid + up * 12.0), (mid + side * 14.0, mid + up * 26.0)])?;
+        p.fill_path(&horn, &paint(edge), FillRule::Winding, id, None);
+    }
+    let ground = if omega { Color::from_rgba8(112, 112, 114, 255) } else { Color::from_rgba8(52, 46, 58, 255) };
+    p.fill_path(&diamond, &paint(ground), FillRule::Winding, id, None);
+    let mut mask = Mask::new(SIDE as u32, SIDE as u32)?;
+    mask.fill_path(&diamond, FillRule::Winding, true, id);
+    let k = SIDE * if omega { 0.62 } else { 0.8 } / face.width().max(face.height()) as f32;
+    let at = Transform::from_row(k, 0.0, 0.0, k, mid - face.width() as f32 * k / 2.0, mid - face.height() as f32 * k / 2.0);
+    p.draw_pixmap(0, 0, face.as_ref(), &PixmapPaint { quality: FilterQuality::Bicubic, ..PixmapPaint::default() }, at, Some(&mask));
+    p.stroke_path(&diamond, &paint(edge), &Stroke { width: 4.5, ..Stroke::default() }, id, None);
+    Some(p)
 }
 
 /// A journal page's pin while its own picture is not there (pictures.rs): a book (Writings), a framed picture
@@ -2280,5 +2446,47 @@ mod site_update {
                 println!("    its {} floors ({again} not looked at yet) asked about in {of_floors:?}; its own {there} icons looked for in {:?}", floors.len(), t.elapsed());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod kept_times {
+    use super::*;
+    /// By hand (`OW_DATA`): how long a map as it is kept takes, and its parts: the best of five rounds.
+    #[test]
+    #[ignore]
+    fn what_a_kept_map_costs() {
+        let data = PathBuf::from(std::env::var("OW_DATA").unwrap());
+        for r in &REGIONS {
+            let home = data.join("maps").join(r.id);
+            let Ok(size) = image::image_dimensions(home.join("art.png")) else { continue };
+            let best = |f: &dyn Fn()| (0..5).map(|_| { let t = std::time::Instant::now(); f(); t.elapsed().as_secs_f64() * 1000.0 }).fold(f64::MAX, f64::min);
+            let art = art_of(&home, r.scene, size).unwrap();
+            let w = kept(&data, r).unwrap();
+            println!("{}: fingerprint {:016x}", r.name, all_of(&w));
+            println!("{}: whole {:.0} ms | art {:.0} | finders {:.0} | halved {:.0} | pins and icons {:.0} | game's json {:.0} | pins only {:.0}", r.name,
+                best(&|| drop(kept(&data, r).unwrap())), best(&|| drop(art_of(&home, r.scene, size).unwrap())), best(&|| drop(finders(&home, r, &art))), best(&|| drop(halved(&art))),
+                best(&|| drop(pins_of(&home, r).unwrap())), best(&|| drop(serde_json::from_slice::<Value>(&std::fs::read(game_kept(&data).unwrap()).unwrap()).unwrap())), best(&|| drop(kept_pins(&data, r).unwrap())));
+        }
+    }
+
+    /// Everything a loaded map holds, as one number: the same before and after a change that only makes it faster.
+    fn all_of(w: &World) -> u64 {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut h = DefaultHasher::new();
+        for p in &w.pins {
+            (p.x.to_bits(), p.y.to_bits(), &p.layer, p.icon, p.kind, &p.key, p.respawn, &p.check, p.height.map(f32::to_bits), p.badge).hash(&mut h);
+        }
+        for k in &w.kinds {
+            (&k.id, &k.name, &k.layer).hash(&mut h);
+        }
+        for i in &w.icons {
+            i.as_ref().map(|i| i.data()).hash(&mut h);
+        }
+        let mut said: Vec<_> = w.said.iter().collect();
+        said.sort();
+        (said, &w.art.data, w.half.as_ref().map(|(m, _)| &m.data), &w.beside).hash(&mut h);
+        w.floors.iter().for_each(|f| all_of(f).hash(&mut h));
+        h.finish()
     }
 }
