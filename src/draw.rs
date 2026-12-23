@@ -366,6 +366,87 @@ fn pins_as(to: &mut PixmapMut, world: &World, look: &Look, hidden: &HashSet<usiz
     }
 }
 
+/// A pin for the page's own picture of the map (preview.rs), in the order they are drawn.
+#[derive(Clone, PartialEq)]
+pub struct Placed {
+    pub x: f64,
+    pub y: f64,
+    pub icon: usize,
+    pub badge: Option<usize>,
+    /// 1 above the player, -1 below.
+    pub level: i8,
+    pub done: bool,
+    /// A Journal's page given where another pin is: its small mark on that pin, which is the one at (x, y).
+    pub on_pin: bool,
+}
+
+/// How big the page's picture is, in the game's pixels at a scale of 1.
+const PREVIEW: (f64, f64) = (330.0, 210.0);
+
+fn preview_size(ui: f64) -> (usize, usize) {
+    ((PREVIEW.0 * ui).round() as usize, (PREVIEW.1 * ui).round() as usize)
+}
+
+/// The pins around a place as `pins_as` draws them, from the picture's top left. (page/preview.js draws them alike.)
+pub fn placed(world: &World, s: &Settings, client: (i32, i32, i32, i32), at: P2, route: &Shown) -> Vec<Placed> {
+    let (ui, look) = (ui_scale(client.2.max(1) as usize, client.3.max(1) as usize), Look::new(s, world, client, 0, 0));
+    let (w, h) = preview_size(ui);
+    let place = |p: &Pin| ((f64::from(p.x) - at.0) * look.scale + w as f64 / 2.0, (f64::from(p.y) - at.1) * look.scale + h as f64 / 2.0);
+    // (the biggest pin there is, half of it in)
+    let near = |(x, y): P2| { let r = 24.0 * ui; x >= -r && y >= -r && x <= w as f64 + r && y <= h as f64 + r };
+    let level = |i: usize| route.marks.get(i).copied().unwrap_or(0);
+    let shows = |i: usize| !route.hidden.contains(&i) && (s.shows(&world.pins[i]) || s.kinds().contains(&world.kinds[world.pins[i].kind].id));
+    let on = pages_on(world, shows);
+    let mut out = vec![];
+    for pages in [true, false] {
+        for (i, p) in world.pins.iter().enumerate() {
+            let (x, y) = place(p);
+            if p.page() == pages && near((x, y)) && shows(i) && !(pages && on.iter().any(|(page, _)| *page == i)) {
+                out.push(Placed { x, y, icon: p.icon, badge: p.badge, level: level(i), done: route.done.contains(&i), on_pin: false });
+            }
+        }
+    }
+    for &(page, pin) in &on {
+        let (x, y) = place(&world.pins[pin]);
+        if near((x, y)) {
+            out.push(Placed { x, y, icon: world.pins[page].icon, badge: None, level: level(pin), done: route.done.contains(&page), on_pin: true });
+        }
+    }
+    // none about here: the nearest one in the middle, for its size
+    if out.is_empty()
+        && let Some((_, p)) = world.pins.iter().enumerate().filter(|(i, _)| shows(*i)).min_by(|a, b| {
+            let far = |p: &Pin| (f64::from(p.x) - at.0).hypot(f64::from(p.y) - at.1);
+            far(a.1).total_cmp(&far(b.1))
+        })
+    {
+        out.push(Placed { x: w as f64 / 2.0, y: h as f64 / 2.0, icon: p.icon, badge: p.badge, level: 0, done: false, on_pin: false });
+    }
+    out
+}
+
+/// The art under them: its width, its height, the game's scale, and it as RGB.
+pub fn ground(world: &World, s: &Settings, client: (i32, i32, i32, i32), at: P2) -> (usize, usize, f64, Vec<u8>) {
+    let (ui, look) = (ui_scale(client.2.max(1) as usize, client.3.max(1) as usize), Look::new(s, world, client, 0, 0));
+    let (w, h) = preview_size(ui);
+    let side = w.max(h);
+    let mut all = vec![0u8; side * side * 4];
+    art_into(&world.art, at, look.scale, side, &mut all);
+    let (left, top) = ((side - w) / 2, (side - h) / 2);
+    let rgb = (top..top + h).flat_map(|y| all[(y * side + left) * 4..][..w * 4].chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]])).collect();
+    (w, h, ui, rgb)
+}
+
+/// A pin's picture as a PNG with its width and height, its longer side `across` at most.
+pub fn icon_png(world: &World, icon: usize, across: f64) -> Option<(Vec<u8>, u32, u32)> {
+    let from = world.icons.get(icon).and_then(Option::as_ref)?;
+    let k = (across / f64::from(from.width().max(from.height()))).min(1.0);
+    let (w, h) = ((f64::from(from.width()) * k).ceil().max(1.0) as u32, (f64::from(from.height()) * k).ceil().max(1.0) as u32);
+    let mut to = Pixmap::new(w, h)?;
+    let paint = PixmapPaint { quality: FilterQuality::Bilinear, ..PixmapPaint::default() };
+    to.draw_pixmap(0, 0, from.as_ref(), &paint, Transform::from_scale(k as f32, k as f32), None);
+    Some((to.encode_png().ok()?, w, h))
+}
+
 /// A green disc with a tick, like the game's on what was collected.
 fn tick(to: &mut PixmapMut, x: f64, y: f64, r: f64) {
     let (x, y, r) = (x as f32, y as f32, r as f32);

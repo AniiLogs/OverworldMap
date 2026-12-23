@@ -17,7 +17,7 @@ alogs-pyval = { git = "https://github.com/AniiLogs/aLogs", rev = "45debc03ef98b5
 alogs-unity = { git = "https://github.com/AniiLogs/aLogs", rev = "45debc03ef98b52b579b94c91548e4d2467f3d1f" }   # the game's bundles of scenes: which world a space is (scenes.rs)
 alogs-gamelog = { git = "https://github.com/AniiLogs/aLogs", rev = "087a6ddb8a321507cfe55fd3efa6fcb6b0af61cc" }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }   # the day and time of a log line (Sanctum Helper has it too)
-image = { version = "0.25", default-features = false, features = ["png", "webp"] }
+image = { version = "0.25", default-features = false, features = ["png", "webp", "jpeg"] }
 rustfft = "6"
 ruzstd = "0.8"
 serde = { version = "1", features = ["derive"] }

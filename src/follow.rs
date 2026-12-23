@@ -39,6 +39,17 @@ pub struct Seen {
     pub screen_copy: bool,
 }
 
+/// The player last followed: where, and the game's minimap there as it was on the screen. Kept while the game is behind
+/// another window, such as aLogs with the page that shows it (preview.rs).
+#[derive(Clone)]
+pub struct Last {
+    pub world: Arc<World>,
+    pub at: P2,
+    pub client: (i32, i32, i32, i32),
+    pub minimap: Mat,
+    pub when: Instant,
+}
+
 /// For the page.
 #[derive(Clone, Default)]
 pub struct Report {
@@ -70,6 +81,7 @@ pub struct Shared {
     /// The game's picture on the screen, in front or not (the follower keeps it).
     pub window: Mutex<Option<(i32, i32, i32, i32)>>,
     pub seen: Mutex<Seen>,
+    pub last: Mutex<Option<Last>>,
     pub report: Mutex<Report>,
     /// The world whose map is loaded (the player found on it or not yet).
     pub world: Mutex<Option<Arc<World>>>,
@@ -884,6 +896,12 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
                 (s.world, s.place, s.speed, s.at) = (Some(world.clone()), place, track.speed, Some(at));
             } else if !shown {
                 s.place = None;
+            }
+        }
+        if let (true, Some(at)) = (arrow && shown, place) {
+            let mut last = sh.last.lock().unwrap();
+            if last.as_ref().is_none_or(|l| l.when.elapsed() >= Duration::from_secs(1)) {
+                *last = Some(Last { world: world.clone(), at, client: game.client, minimap: mm.clone(), when: Instant::now() });
             }
         }
         pace.look(t0.elapsed());

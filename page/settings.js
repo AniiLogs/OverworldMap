@@ -2,7 +2,7 @@
 "use strict";
 (() => {
 // the same as Settings::default() in src/settings.rs (a test there compares them)
-const DEFAULTS = { "show": true, "shape": "square", "size": 320, "x": 3, "y": 67, "zoom": 0.5, "opacity": 0.95, "turn": false, "cone": true, "fps": 60, "recordable": true, "travel": true, "lumin": true, "eggs": true, "explore": true, "items": false, "aniimo": false, "alphas": true, "pin_size": 16, "collecting": false, "collect": [], "way": true, "walk": true, "sync": true, "key_done": 221, "key_skip": 219, "key_hold": 0, "pad_hold": 512, "pad_press": 1024, "pad_skip_hold": 131072, "pad_skip": 1024, "hint": true, "locked": false, "menu": true, "ticks": true, "keep_travel": true, "keep_lumin": true, "keep_alphas": true, "keep_eggs": true, "keep_explore": true, "keep_items": true, "full_map": true };
+const DEFAULTS = { "show": true, "shape": "square", "size": 320, "x": 3, "y": 67, "zoom": 0.5, "opacity": 0.95, "turn": false, "cone": true, "fps": 60, "recordable": true, "travel": true, "lumin": true, "eggs": true, "explore": true, "items": false, "aniimo": false, "alphas": true, "pin_size": 16, "collecting": false, "collect": [], "way": true, "walk": true, "sync": true, "key_done": 221, "key_skip": 219, "key_hold": 0, "key_skip_hold": 0, "pad_hold": 512, "pad_press": 1024, "pad_skip_hold": 131072, "pad_skip": 1024, "hint": true, "locked": false, "menu": true, "ticks": true, "keep_travel": true, "keep_lumin": true, "keep_alphas": true, "keep_eggs": true, "keep_explore": true, "keep_items": true, "full_map": true };
 const fields = [...document.querySelectorAll("[data-key]:not(.key)")];
 const keys = [...document.querySelectorAll(".key")];
 let picking = null, touched = 0;
@@ -19,10 +19,13 @@ addEventListener("keydown", (e) => {
   picking = null;
   const other = keys.find((o) => o !== k);
   const changes = { [k.dataset.key]: code };
-  if (code && Number(other.value) === code) { changes[other.dataset.key] = 0; keyShown(other, 0); }
+  // one key can't be both, unless they differ in what is held
+  if (code && Number(other.value) === code && holdOf(k).value === holdOf(other).value) { changes[other.dataset.key] = 0; keyShown(other, 0); }
   keyShown(k, code);
+  pairs();
   save(changes);
 });
+const holdOf = (k) => fields.find((f) => f.dataset.with === k.dataset.key);
 function shown(f) {
   const out = f.parentElement.querySelector("output");
   if (out) out.textContent = "percent" in f.dataset ? `${Math.round(f.value * 100)}%` : `${f.value}${f.dataset.unit || ""}`;
@@ -45,8 +48,15 @@ function pairs() {
     const [a, b] = (skip ? ["pad_hold", "pad_press"] : ["pad_skip_hold", "pad_skip"]).map((k) => Number(of(k).value));
     for (const o of f.options) {
       const v = Number(o.value), both = v | partner;
-      o.disabled = v !== 0 && partner !== 0 && (v === partner || both === (256 | 1024) || (a !== 0 && b !== 0 && both === (a | b)));
+      const press = f.dataset.key === "pad_press" || f.dataset.key === "pad_skip";
+      const off = press ? v === 0 : partner === 0;      // no button to press: any will do
+      o.disabled = !off && (v === partner || both === (256 | 1024) || (b !== 0 && both === (a | b)));
     }
+  }
+  // the keyboard's: the same key for both only with something else held
+  for (const k of keys) {
+    const other = keys.find((o) => o !== k), same = Number(k.value) !== 0 && k.value === other.value;
+    for (const o of holdOf(k).options) o.disabled = same && o.value === holdOf(other).value;
   }
 }
 const NAMES = { 0: "None", 8: "Backspace", 9: "Tab", 13: "Enter", 19: "Pause", 20: "Caps Lock", 32: "Space", 33: "Page Up", 34: "Page Down", 35: "End", 36: "Home", 37: "Left", 38: "Up", 39: "Right", 40: "Down", 45: "Insert", 46: "Delete", 106: "Num *", 107: "Num +", 109: "Num -", 110: "Num .", 111: "Num /", 144: "Num Lock", 145: "Scroll Lock", 186: ";", 187: "=", 188: ",", 189: "-", 190: ".", 191: "/", 192: "`", 219: "[", 220: "\\", 221: "]", 222: "'", 226: "<" };

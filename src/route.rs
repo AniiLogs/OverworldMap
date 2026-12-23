@@ -247,14 +247,37 @@ impl Route {
         self.again();
     }
 
-    /// Starts over with what is being collected in this world: none of it counts as collected any more.
+    /// Pins on the route that were picked up and will be there again: what `reset` brings back now.
+    pub fn away(&self, world: &World) -> usize {
+        world.pins.iter().filter(|p| p.respawns() && self.kinds.contains(&world.kinds[p.kind].id) && self.done.is(world.region.id, p, now())).count()
+    }
+
+    /// Starts over with what respawns of what is on the route in this world: none of it counts as collected any more.
+    /// What is found once stays done.
     pub fn reset(&mut self, world: &World) {
         let of = self.done.worlds.entry(world.region.id.into()).or_default();
         let mut ids = vec![];
-        for p in world.pins.iter().filter(|p| self.kinds.contains(&world.kinds[p.kind].id)) {
+        for p in world.pins.iter().filter(|p| p.respawns() && self.kinds.contains(&world.kinds[p.kind].id)) {
             of.remove(&p.key);
             ids.extend(p.check.iter().filter(|id| self.done.site.marked(id) == Some(true)).cloned());
         }
+        self.done.site.change(&ids, false);
+        self.marked.clear();
+        self.error = self.done.save().err();
+        self.skipped.clear();
+        self.again();
+    }
+
+    /// The whole checklist cleared, in every world, and on the site for the character played while it is synced. What
+    /// it was is kept beside it (`.before-reset.json`), should it have been a mistake; without that nothing is cleared.
+    pub fn reset_all(&mut self) {
+        let ids = self.done.site.all();
+        let was = serde_json::json!({ "worlds": self.done.worlds, "site": ids }).to_string();
+        if let Err(e) = std::fs::write(self.done.file.with_extension("before-reset.json"), was) {
+            self.error = Some(format!("the checklist couldn't be reset: {e}"));
+            return;
+        }
+        self.done.worlds.clear();
         self.done.site.change(&ids, false);
         self.marked.clear();
         self.error = self.done.save().err();
@@ -384,8 +407,17 @@ mod tests {
         // kept for the next start
         let again = Done::open(file.clone());
         assert!(again.is(w.region.id, &w.pins[0], now()));
+        // only what respawns starts over
+        assert_eq!(r.away(&w), 1);
         r.reset(&w);
+        let s = r.step(&w, Some((0.0, 0.0)), &kinds, &Default::default());
+        assert_eq!((s.left, s.stops[0], r.away(&w)), (1, (20.0, 0.0), 0));
+        // everything, with what it was kept beside it
+        r.reset_all();
         assert_eq!(r.step(&w, Some((0.0, 0.0)), &kinds, &Default::default()).left, 3);
+        let kept = file.with_extension("before-reset.json");
+        assert!(std::fs::read_to_string(&kept).unwrap().contains("k10") && !Done::open(file.clone()).is(w.region.id, &w.pins[0], now()));
+        let _ = std::fs::remove_file(kept);
         let _ = std::fs::remove_file(file);
     }
 
@@ -444,6 +476,12 @@ mod tests {
         r.undo();
         assert_eq!(r.done.site.test_changes().len(), 1);
         assert_eq!(r.step(&w, Some((0.0, 0.0)), &kinds, &Default::default()).left, 2);
+        // starting over leaves the checklist alone; a full reset clears it
+        r.reset(&w);
+        assert!(r.done.site.test_changes().is_empty());
+        r.reset_all();
+        assert_eq!(r.done.site.test_changes(), [(vec!["pin:w:-15:collected".to_string()], false)]);
+        let _ = std::fs::remove_file(file.with_extension("before-reset.json"));
         let _ = std::fs::remove_file(file);
     }
 }

@@ -19,10 +19,10 @@ pub fn name(button: u32) -> Option<&'static str> {
     NAMES.iter().find(|n| n.0 == button).map(|n| n.1)
 }
 
-/// Whether these two can be a shortcut, one held and one pressed: two different buttons, and not LB and Xbox, which opens
+/// Whether these two can be a shortcut, one held (0: nothing) and one pressed: two different buttons, and not LB and Xbox, which opens
 /// Steam's menu (seen 23 Dec 2026; Steam leaves RB and Xbox alone).
 pub fn pair(hold: u32, press: u32) -> bool {
-    name(hold).is_some() && name(press).is_some() && hold != press && hold | press != LB | XBOX
+    (hold == 0 || name(hold).is_some()) && name(press).is_some() && hold != press && hold | press != LB | XBOX
 }
 
 /// One look at the controllers: the buttons held on any of them, and whether one is in use (a button or a stick).
@@ -92,6 +92,19 @@ pub fn pad(i: u32) -> Option<Held> {
 #[cfg(not(windows))]
 pub fn pad(_: u32) -> Option<Held> {
     None
+}
+
+/// Whether what `mine` (to hold, to press) wants held is: the one it names; or, where it names none, not the one that
+/// makes the same press the `other` shortcut's.
+pub fn ready<T: Copy + Default + PartialEq>(mine: (T, T), other: (T, T), down: impl Fn(T) -> bool) -> bool {
+    let none = T::default();
+    if mine.0 != none { down(mine.0) } else { !(other.1 == mine.1 && other.0 != none && down(other.0)) }
+}
+
+/// The same for a controller's buttons `held`: a button alone isn't one pressed with a shoulder button or a trigger held
+/// (LB and Xbox is Steam's, and aLogs' own hotkey is told apart the same way).
+pub fn pad_ready(mine: (u32, u32), other: (u32, u32), held: u32) -> bool {
+    ready(mine, other, |b| held & b != 0) && (mine.0 != 0 || held & (LB | RB | LT | RT) & !mine.1 == 0)
 }
 
 /// A press of one button (or key) while another is held: once for each press.
@@ -227,6 +240,21 @@ mod tests {
     #[test]
     fn steams_own_pair_is_no_shortcut() {
         assert!(pair(RB, XBOX) && pair(LB, Y) && pair(XBOX, RB));
-        assert!(!pair(LB, XBOX) && !pair(XBOX, LB) && !pair(RB, RB) && !pair(RB, 0) && !pair(3, XBOX));
+        assert!(!pair(LB, XBOX) && !pair(XBOX, LB) && !pair(RB, RB) && !pair(RB, 0) && !pair(3, XBOX) && !pair(0, 0));
+        assert!(pair(0, XBOX) && pair(0, LB), "nothing held");
+    }
+
+    #[test]
+    fn a_press_is_one_shortcuts_only() {
+        // Xbox alone, and Xbox with View held
+        let (alone, with) = ((0, XBOX), (0x20, XBOX));
+        assert!(pad_ready(alone, with, XBOX) && !pad_ready(with, alone, XBOX));
+        assert!(!pad_ready(alone, with, XBOX | 0x20) && pad_ready(with, alone, XBOX | 0x20));
+        assert!(!pad_ready(alone, with, XBOX | LB) && !pad_ready(alone, with, XBOX | RT), "with a shoulder button held it is another's");
+        assert!(pad_ready((0, LB), with, LB), "but its own");
+        // ] alone, and with Ctrl held; Shift held (running) doesn't matter
+        let down = |keys: &'static [i32]| move |k: i32| keys.contains(&k);
+        assert!(ready((0, 221), (17, 221), down(&[221, 16])) && !ready((0, 221), (17, 221), down(&[221, 17])) && ready((17, 221), (0, 221), down(&[221, 17])));
+        assert!(ready((0, 221), (17, 219), down(&[221, 17])), "another key's");
     }
 }

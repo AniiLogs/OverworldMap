@@ -21,6 +21,7 @@ mod measure;
 mod mouse;
 mod news;
 mod pads;
+mod preview;
 mod part;
 mod pictures;
 mod place;
@@ -73,6 +74,7 @@ fn main() {
     proof::line(&format!("settings: {}", settings::told(&file.now)));
     let settings = Arc::new(Mutex::new(file.now.clone()));
     let shared = Arc::new(follow::Shared::default());
+    let mut preview = preview::Preview::default();
     shared.behind.store(try_for.is_some(), Ordering::Relaxed);
     let drawn = Arc::new(Mutex::new(draw::Drawn::default()));
     let way = Arc::new(Mutex::new(route::Shown::default()));
@@ -127,8 +129,14 @@ fn main() {
                 // unlocked for a while only: the page says so again while it is open
                 Some("place") => placing = Some(Instant::now()),
                 Some("place-done") => placing = None,
+                Some("preview") => preview.asked(c["have"].as_u64()),
                 _ => {}
             }
+        }
+        // the whole checklist, with the word the player typed: whatever world they are in, or none
+        if asked.iter().any(|c| c["command"] == "reset-checklist" && c["typed"] == "RESET") {
+            route.reset_all();
+            proof::line("the whole checklist was reset from the page");
         }
         placing = placing.filter(|t| t.elapsed() < Duration::from_secs(8));
         shared.placing.store(placing.is_some(), Ordering::Relaxed);
@@ -268,6 +276,7 @@ fn main() {
                 collecting(&mut status, world, &way.lock().unwrap(), &route);
                 status["sync"] = if !file.now.sync { "off" } else if sync.state.is_empty() { "none" } else { sync.state.as_str() }.into();
             }
+            preview.tell(&mut status, &file.now, &shared.last, &way.lock().unwrap());
             if try_for.is_some() {
                 println!("{status}");
             }
@@ -309,7 +318,7 @@ fn collecting(status: &mut Value, world: &world::World, way: &route::Shown, rout
     status["world"] = world.region.name.into();
     status["kinds"] = world.kinds.iter().zip(&count).enumerate().filter(|(n, _)| !world.pins.iter().filter(|p| p.kind == *n).all(world::Pin::stays)).map(|(_, (k, (all, left)))| json!([k.id, k.name, k.layer, all, left])).collect();
     status["route"] = json!({ "target": if way.stops.is_empty() { None } else { Some(&way.name) }, "left": way.left, "all": way.all,
-        "undo": route.can_undo(), "error": route.error });
+        "away": route.away(world), "undo": route.can_undo(), "error": route.error });
 }
 
 /// Which pins lie on another level than the player, as last worked out for this map.
@@ -342,14 +351,14 @@ fn keys(sh: &follow::Shared, settings: &Mutex<settings::Settings>, pressed: &Pre
             std::thread::sleep(Duration::from_millis(150));
             continue;
         }
-        let (key, hold, skips, mark, not_now) = { let s = settings.lock().unwrap(); (s.key_done, s.key_hold, s.key_skip, (s.pad_hold, s.pad_press), (s.pad_skip_hold, s.pad_skip)) };
+        let (key, key_skip, mark, not_now) = { let s = settings.lock().unwrap(); ((s.key_hold, s.key_done), (s.key_skip_hold, s.key_skip), (s.pad_hold, s.pad_press), (s.pad_skip_hold, s.pad_skip)) };
         let down = |key: i32| key != 0 && key_held(key);
         let pad = pads.look(Instant::now());
         let held = |button: u32| pad.buttons & button != 0;
-        if done.step(hold == 0 || down(hold), down(key)) | on_pad.step(held(mark.0), held(mark.1)) {
+        if done.step(pads::ready(key, key_skip, down), down(key.1)) | on_pad.step(pads::pad_ready(mark, not_now, pad.buttons), held(mark.1)) {
             pressed.done.fetch_add(1, Ordering::Relaxed);
         }
-        if skip.step(true, down(skips)) | skip_pad.step(held(not_now.0), held(not_now.1)) {
+        if skip.step(pads::ready(key_skip, key, down), down(key_skip.1)) | skip_pad.step(pads::pad_ready(not_now, mark, pad.buttons), held(not_now.1)) {
             pressed.skip.fetch_add(1, Ordering::Relaxed);
         }
         pressed.pad.store(using.step(pad.used, pads::keys_now(), Instant::now()), Ordering::Relaxed);

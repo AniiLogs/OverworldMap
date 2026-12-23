@@ -126,6 +126,11 @@ pub struct Pin {
 }
 
 impl Pin {
+    /// Whether it is there again some time after it was picked up.
+    pub fn respawns(&self) -> bool {
+        self.respawn.is_some_and(|s| s < NEVER)
+    }
+
     /// How it is said to be done: a Sanctum (the game's own dungeons) or an event is completed, the rest collected.
     pub fn done_word(&self) -> &'static str {
         if self.layer == "teleports" || self.layer == "misc" { "completed" } else { "collected" }
