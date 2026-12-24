@@ -58,9 +58,10 @@ impl Done {
 
     /// The pins marked on this PC, for good, that the synced checklist doesn't have: their keys here and ids there.
     pub fn only_here(&self, world: &World) -> Vec<(String, String)> {
-        let of = self.worlds.get(world.region.id);
-        world.pins.iter().filter(|p| !p.stays() && !p.respawns() && of.is_some_and(|w| w.contains_key(&p.key)))
-            .filter_map(|p| Some((p.key.clone(), p.check.clone().filter(|id| self.site.marked(id) == Some(false))?))).collect()
+        // (the checklist first: it is the cheaper to ask, once a second for every pin; none while it isn't synced)
+        let Some(of) = self.worlds.get(world.region.id).filter(|_| self.site.marked("").is_some()) else { return vec![] };
+        world.pins.iter().filter_map(|p| Some((p, p.check.as_ref()?))).filter(|(p, id)| self.site.marked(id) == Some(false) && !p.stays() && !p.respawns() && of.contains_key(&p.key))
+            .map(|(p, id)| (p.key.clone(), id.clone())).collect()
     }
 
     /// Whether this pin can be done at all.
@@ -182,8 +183,10 @@ impl Route {
                 self.target = None;
             }
         }
-        let wanted = |i: &usize| self.kinds.contains(&world.kinds[world.pins[*i].kind].id);
-        let all: Vec<usize> = (0..world.pins.len()).filter(wanted).filter(|i| self.done.rematches_from > world.pins[*i].rematch).collect();
+        // (asked of the kinds, not of each of ten thousand pins: this runs ten times a second)
+        let wanted: Vec<bool> = world.kinds.iter().map(|k| self.kinds.contains(&k.id)).collect();
+        let any = wanted.contains(&true);
+        let all: Vec<usize> = (0..if any { world.pins.len() } else { 0 }).filter(|i| wanted[world.pins[*i].kind]).filter(|i| self.done.rematches_from > world.pins[*i].rematch).collect();
         let left: Vec<usize> = all.iter().copied().filter(|i| !self.hidden.contains(i)).collect();
         if self.target.is_none()
             && let Some(at) = at

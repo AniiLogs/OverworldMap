@@ -120,6 +120,13 @@ pub struct Shared {
     pub stir: AtomicBool,
 }
 
+impl Shared {
+    /// Something the player did in the game or on the map waits for the main loop.
+    pub fn done_something(&self) -> bool {
+        !self.picked.lock().unwrap().is_empty() || !self.marking.lock().unwrap().is_empty() || !self.ticked.lock().unwrap().is_empty()
+    }
+}
+
 pub fn player_log() -> PathBuf {
     PathBuf::from(std::env::var_os("USERPROFILE").unwrap_or_default()).join(r"AppData\LocalLow\Aniimo\Aniimo\Player.log")
 }
@@ -678,6 +685,10 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
         if let Map::Ready(w) = &map && w.turns != event_seen && w.turns.is_some_and(|t| t <= chrono::Utc::now().timestamp()) {
             event_seen = w.turns;
             crate::proof::line(&format!("an event began or ended: the map of {} is read anew", w.region.name));
+            look_after(&sh, data.clone(), w.region, String::new(), Duration::ZERO);
+        }
+        // the installed game's pictures were taken after the map was read (pictures.rs): the pins get them now
+        if let Map::Ready(w) = &map && crate::pictures::TAKEN.swap(false, Ordering::Relaxed) {
             look_after(&sh, data.clone(), w.region, String::new(), Duration::ZERO);
         }
         // what the site or the game brought since: taken up while the full map is closed, where the player is stays

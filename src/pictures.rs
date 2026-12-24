@@ -58,6 +58,9 @@ pub fn kept(home: &Path, name: &str) -> Option<tiny_skia::Pixmap> {
     tiny_skia::Pixmap::load_png(home.join(format!("{name}.png"))).ok()
 }
 
+/// Pictures were taken since the map was read: it is read anew for them (follow.rs).
+pub static TAKEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Sees to it that the pictures the Journal's rows name are kept: nothing to do when they are, or when this build of
 /// the game was looked through already; else they are taken on a thread of its own, below the game, once while the
 /// plug-in runs. The pins made before it is done have the plug-in's own drawings, and the pictures from the next
@@ -87,6 +90,7 @@ pub fn ensure(data: &Path, game: &Value) {
             if all { ", every bundle looked through" } else { "" }, if left.is_empty() { String::new() } else { format!("; not in it: {}", left.iter().map(|n| n.as_str()).collect::<Vec<_>>().join(", ")) }));
         // this build is done with: what it doesn't have is not looked for again
         let _ = std::fs::write(home.join(LOOKED), build);
+        TAKEN.store(got > 0, std::sync::atomic::Ordering::Relaxed);
     });
 }
 

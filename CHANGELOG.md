@@ -4,6 +4,13 @@ Each `## x.y.z` section is that version's patch notes: aLogs shows them (General
 the build puts them on the GitHub release. Write for players: what is different for them, not how it was done. Newest
 first; group under **New**, **Improved** and **Fixed**. The build fails when plugin.json's version has no section.
 
+## 0.5.17
+
+### Improved
+- **Less work for your PC when nothing is going on:** keeping track of your marks, your route and this page takes about two thirds less work while nothing changes, such as when the game is closed or you're in a menu.
+- **Marking is quicker:** a shortcut, a pickup or a right-click on a pin now counts right away, instead of up to a tenth of a second later.
+- **New icons after a game update show by themselves:** pins get them as soon as they're read from your game, without loading the map again.
+
 ## 0.5.16
 
 ### Improved
