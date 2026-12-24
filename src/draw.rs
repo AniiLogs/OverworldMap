@@ -1144,7 +1144,7 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
                 did = "drawing: pins over the full map";
                 let waited = Instant::now();
                 if !screen_drawn() {
-                    let each = Duration::from_secs_f64(1.0 / f64::from(s.fps.max(1)));
+                    let each = Duration::from_secs_f64(1.0 / f64::from(crate::perf::frames(s.fps).max(1)));
                     std::thread::sleep(each.saturating_sub(now.elapsed()));
                 } else if waited.elapsed() < Duration::from_millis(1) {
                     // (it came back at once: not a turn after the other without a breath)
@@ -1268,7 +1268,7 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
                 alpha = a;
             }
         }
-        pace.wait(s.fps);
+        pace.wait(crate::perf::frames(s.fps));
     }
     win.park();
     if let Some(w) = &over.win {

@@ -72,8 +72,34 @@ pub fn process() -> (Duration, u64, u64) {
     (Duration::ZERO, 0, 0)
 }
 
+/// A thread that works beside the others: what it did that nothing named is counted under `what` as it ends.
+struct Worker {
+    what: std::cell::Cell<&'static str>,
+    named: std::cell::Cell<u64>,
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        if !self.what.get().is_empty() {
+            let (cycles, mut s) = (thread_time().saturating_sub(self.named.get()), SPENT.lock().unwrap());
+            let e = s.entry(self.what.get()).or_default();
+            (e.0, e.1) = (e.0 + cycles, e.1 + 1);
+        }
+    }
+}
+
+thread_local! {
+    static WORKER: Worker = const { Worker { what: std::cell::Cell::new(""), named: std::cell::Cell::new(0) } };
+}
+
+/// This thread is a worker at `what` (`Worker`).
+pub fn worker(what: &'static str) {
+    WORKER.with(|w| w.what.set(what));
+}
+
 /// `cycles` more of this kind of work, `times` more times.
 pub fn add(what: &'static str, cycles: u64, times: u64) {
+    let _ = WORKER.try_with(|w| w.named.set(w.named.get() + cycles));
     let mut s = SPENT.lock().unwrap();
     let e = s.entry(what).or_default();
     (e.0, e.1) = (e.0 + cycles, e.1 + times);

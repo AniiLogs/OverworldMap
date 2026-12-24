@@ -206,6 +206,8 @@
   </div>
   <div class="card">
     <h2>Performance and recording</h2>
+    <label class="row">Performance <select data-key="performance"><option value="auto">Automatic</option><option value="lighter">Lighter (least work)</option><option value="balanced">Balanced</option><option value="faster">Faster (pins soonest)</option></select></label>
+    <p class="note">Automatic picks what suits your PC, and does less while your PC is busy<span id="level"></span>. Lighter shows pins a little later and draws the small map at 30 FPS.</p>
     <label class="row">Frame rate <select data-key="fps" data-number><option value="60">60 FPS (smoother)</option><option value="30">30 FPS (less power)</option></select></label>
     <label class="check"><input type="checkbox" data-key="recordable"> Show the map in screenshots and recordings</label>
     <p class="note">On some PCs, mostly with Windows 10, it stays out of them either way.</p>

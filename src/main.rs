@@ -27,6 +27,7 @@ mod controls;
 mod pads;
 mod preview;
 mod part;
+mod perf;
 mod pictures;
 mod place;
 mod prompt;
@@ -127,6 +128,7 @@ fn main() {
     // what all this costs, written once a minute (cost.rs)
     let mut turns = cost::Turns::default();
     let mut costed = { let p = cost::process(); (Instant::now(), p.0, p.1) };
+    let mut governor = perf::Governor::new();
     let mut placing: Option<Instant> = None;
     let mut said = Instant::now() - Duration::from_secs(1);
     // the worlds beside this one on the full map: when their done pins were worked out, those, and `Route::changes` then
@@ -141,6 +143,10 @@ fn main() {
             break;
         }
         turns.turn("marks, route, page");
+        let choice = settings.lock().unwrap().performance.clone();
+        if let Some(l) = governor.turn(&choice) {
+            proof::line(&format!("performance: {l:?} (set to {choice})"));
+        }
         if costed.0.elapsed() >= Duration::from_secs(60) {
             let (all, cycles, held) = cost::process();
             let over = costed.0.elapsed();
@@ -419,6 +425,7 @@ fn status(sh: &follow::Shared, d: &draw::Drawn, s: &settings::Settings) -> Value
         "looks": r.looks, "places": r.places, "look_ms": r.look_ms, "place_ms": r.place_ms,
         "said": r.said, "at": r.at,
         "shown": d.shown, "fps": d.fps, "frame_ms": d.ms, "on": s.show,
+        "performance": format!("{:?}", perf::level()),
     })
 }
 

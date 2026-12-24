@@ -1124,7 +1124,8 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
         // the minimap gone (a menu, the full map, a loading screen): a look only when the arrow is looked for again,
         // which is what tells of its return (the same 60 ms; every other picture is not even copied)
         // (a world being loaded, or the player looked for with no place to show: taken up as soon as it is there)
-        let pause = if map.busy() || !shown && search.is_some() { LOOK / 3 } else if arrow || shown || sh.full.lock().unwrap().as_ref().is_some_and(|f| !f.blind) || watch.opening() { LOOK } else { Duration::from_millis(60) };
+        let look = crate::perf::turn();
+        let pause = if map.busy() || !shown && search.is_some() { LOOK / 3 } else if arrow || shown || sh.full.lock().unwrap().as_ref().is_some_and(|f| !f.blind) || watch.opening() { look } else { Duration::from_millis(60) };
         std::thread::sleep(pause.saturating_sub(t0.elapsed()).max(Duration::from_millis(1)));
     }
 }
@@ -1225,7 +1226,19 @@ fn wait(sh: &Shared, ms: u64) {
 }
 
 /// The long work (a whole-map search, unpacking a map) gives way to the game.
+#[track_caller]
 pub fn below_normal() {
+    // (which worker, by where in the source it begins: "other" had two thirds of what the full map cost, 24 Dec 2026)
+    let at = std::panic::Location::caller();
+    static SEEN: Mutex<Vec<((&'static str, u32), &'static str)>> = Mutex::new(vec![]);
+    let mut seen = SEEN.lock().unwrap();
+    let what = seen.iter().find(|s| s.0 == (at.file(), at.line())).map(|s| s.1).unwrap_or_else(|| {
+        let name: &'static str = Box::leak(format!("worker {}:{}", at.file().trim_start_matches("src\\").trim_start_matches("src/"), at.line()).into_boxed_str());
+        seen.push(((at.file(), at.line()), name));
+        name
+    });
+    drop(seen);
+    crate::cost::worker(what);
     #[cfg(windows)]
     unsafe {
         use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};

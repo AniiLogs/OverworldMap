@@ -2,7 +2,7 @@
 "use strict";
 (() => {
 // the same as Settings::default() in src/settings.rs (a test there compares them)
-const DEFAULTS = { "show": true, "shape": "square", "size": 320, "x": 3, "y": 67, "zoom": 0.5, "opacity": 0.95, "turn": false, "cone": true, "fps": 60, "recordable": true, "travel": true, "lumin": true, "eggs": true, "explore": true, "items": false, "aniimo": false, "alphas": true, "rematches": "none", "pin_size": 16, "collecting": false, "collect": [], "lists_open": [], "way": true, "walk": true, "sync": true, "key_done": 221, "key_skip": 219, "key_hold": 0, "key_skip_hold": 0, "pad_hold": 0, "pad_press": 64, "pad_skip_hold": 0, "pad_skip": 128, "key_how": "press", "key_skip_how": "press", "pad_how": "double_hold", "pad_skip_how": "double_hold", "pad_icons": "auto", "hint": true, "locked": false, "menu": true, "ticks": true, "keep_travel": true, "keep_lumin": true, "keep_alphas": true, "keep_eggs": true, "keep_explore": true, "keep_items": true, "full_map": true };
+const DEFAULTS = { "show": true, "shape": "square", "size": 320, "x": 3, "y": 67, "zoom": 0.5, "opacity": 0.95, "turn": false, "cone": true, "fps": 60, "performance": "auto", "recordable": true, "travel": true, "lumin": true, "eggs": true, "explore": true, "items": false, "aniimo": false, "alphas": true, "rematches": "none", "pin_size": 16, "collecting": false, "collect": [], "lists_open": [], "way": true, "walk": true, "sync": true, "key_done": 221, "key_skip": 219, "key_hold": 0, "key_skip_hold": 0, "pad_hold": 0, "pad_press": 64, "pad_skip_hold": 0, "pad_skip": 128, "key_how": "press", "key_skip_how": "press", "pad_how": "double_hold", "pad_skip_how": "double_hold", "pad_icons": "auto", "hint": true, "locked": false, "menu": true, "ticks": true, "keep_travel": true, "keep_lumin": true, "keep_alphas": true, "keep_eggs": true, "keep_explore": true, "keep_items": true, "full_map": true };
 const fields = [...document.querySelectorAll("[data-key]:not(.key)")];
 const keys = [...document.querySelectorAll(".key")];
 let picking = null, touched = 0;
@@ -107,6 +107,9 @@ for (const f of fields) f.addEventListener("input", () => { shown(f); pairs(); s
 document.getElementById("reset").addEventListener("click", () => { const { collect, collecting, ...look } = DEFAULTS; fill({}); save(look); });      // what is being collected stays
 fill({});
 // with each look of the page, unless something was changed here a moment ago
-window.controls_of = (s) => { const c = s.status?.controls; if (c?.keys) game = c; };
+window.controls_of = (s) => {
+  const c = s.status?.controls; if (c?.keys) game = c;
+  const p = s.status?.performance; document.getElementById("level").textContent = p && value(document.querySelector('[data-key="performance"]')) === "auto" ? ` (now: ${p})` : "";
+};
 window.settings_of = (s) => { if (Date.now() - touched > 2500) fill(s); };
 })();
