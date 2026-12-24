@@ -69,6 +69,14 @@ impl Done {
         !pin.stays() && pin.rematch < self.rematches_from
     }
 
+    /// The pins of a world that are collected and not back yet, or whose twin is (World::twins).
+    pub fn all_in(&self, world: &World, now: u64) -> HashSet<usize> {
+        let mut all: HashSet<usize> = (0..world.pins.len()).filter(|&i| self.is(world.region.id, &world.pins[i], now)).collect();
+        let too: Vec<usize> = world.twins.iter().filter(|(a, _)| all.contains(a)).map(|(_, b)| *b).collect();
+        all.extend(too);
+        all
+    }
+
     /// Whether this pin is collected and not back yet.
     pub fn is(&self, world: &str, pin: &Pin, now: u64) -> bool {
         // (one marked before 0.5.10 isn't any more)
@@ -173,7 +181,7 @@ impl Route {
         if self.looked.is_none_or(|t| t.elapsed() > Duration::from_secs(2)) {
             self.looked = Some(Instant::now());
             let now = now();
-            let hidden: HashSet<usize> = world.pins.iter().enumerate().filter(|(_, p)| self.done.is(self.world, p, now)).map(|(i, _)| i).collect();
+            let hidden = self.done.all_in(world, now);
             if hidden != *self.hidden {
                 self.hidden = std::sync::Arc::new(hidden);
                 self.version += 1;
@@ -238,13 +246,13 @@ impl Route {
 
     /// The pins done in any world.
     pub fn done_in(&self, world: &World) -> HashSet<usize> {
-        let now = now();
-        (0..world.pins.len()).filter(|&i| self.done.is(world.region.id, &world.pins[i], now)).collect()
+        self.done.all_in(world, now())
     }
 
     /// Whether a pin is marked collected (or done) and not back yet.
     pub fn is_marked(&self, world: &World, i: usize) -> bool {
-        world.pins.get(i).is_some_and(|p| self.done.is(world.region.id, p, now()))
+        let is = |i: &usize| world.pins.get(*i).is_some_and(|p| self.done.is(world.region.id, p, now()));
+        is(&i) || world.twins.get(&i).is_some_and(is)
     }
 
     /// A pin marked collected (or done), or not any more, by the player's own word (the map's right-click menu, a
@@ -261,7 +269,9 @@ impl Route {
         }
         let here = world.region.id;
         // a Lumin puzzle and its Amber are one find
-        let ids: Vec<String> = these.iter().filter_map(|t| world.pins[*t].check.as_ref()).flat_map(|id| std::iter::once(id).chain(world.links.get(id).into_iter().flatten())).cloned().collect();
+        let mut ids: Vec<String> = these.iter().filter_map(|t| world.pins[*t].check.as_ref()).flat_map(|id| std::iter::once(id).chain(world.links.get(id).into_iter().flatten())).cloned().collect();
+        let mut had = HashSet::new();
+        ids.retain(|id| had.insert(id.clone()));
         let keys: Vec<String> = world.pins.iter().enumerate().filter(|(i, p)| these.contains(i) || p.check.as_ref().is_some_and(|c| ids.contains(c))).map(|(_, p)| p.key.clone()).collect();
         let of = self.done.worlds.entry(here.into()).or_default();
         let before = keys.into_iter().map(|k| { let was = if on { of.insert(k.clone(), now()) } else { of.remove(&k) }; (k, was) }).collect();

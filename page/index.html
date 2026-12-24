@@ -240,17 +240,18 @@
     const KEY = (c) => ({ 0: "", 186: ";", 187: "=", 188: ",", 189: "-", 190: ".", 191: "/", 192: "`", 219: "[", 220: "\\", 221: "]", 222: "'", 32: "Space", 13: "Enter", 35: "End", 36: "Home", 45: "Insert", 46: "Delete" }[c] ?? (c >= 112 && c <= 135 ? `F${c - 111}` : c >= 96 && c <= 105 ? `Num ${c - 96}` : c >= 48 && c <= 90 ? String.fromCharCode(c) : `key ${c}`));
     let chosen = new Set(), kinds = [], saving = 0, drawnAs = "";
     const listsOpen = new Set();      // the lists that are open, by layer; kept in the settings
+    const formsOpen = new Set();      // the Aniimo whose forms are shown, while the page is open
     function list() {
       const find = $("find").value.trim().toLowerCase();
       $("none").hidden = !chosen.size;
       const all = [...kinds];
       // chosen ones this world doesn't have stay listed, so they can be taken off
       for (const id of chosen) if (!all.some((k) => k[0] === id)) all.push([id, id.split("|")[1] || id, id.split("|")[0], 0, 0]);
-      const as = JSON.stringify([all, [...chosen], find, [...listsOpen]]);
+      const as = JSON.stringify([all, [...chosen], find, [...listsOpen], [...formsOpen]]);
       if (as === drawnAs) return;
       drawnAs = as;
       const box = $("kinds");
-      const at = box.scrollTop, on = document.activeElement, had = box.contains(on) ? on.dataset.id || on.parentElement.dataset.layer : "";
+      const at = box.scrollTop, on = document.activeElement, had = box.contains(on) ? on.dataset.id || on.dataset.all || on.parentElement.dataset.list : "";
       box.replaceChildren();
       if (!all.length) { const p = document.createElement("p"); p.className = "note"; p.textContent = "Start Aniimo to see what there is in the world you're in."; box.append(p); return; }
       for (const [layer, title] of Object.entries(LAYERS)) {
@@ -259,20 +260,35 @@
         // a list each, closed until it is opened; a search opens those that have something
         const group = document.createElement("details"), head = document.createElement("summary"), many = document.createElement("span");
         const picked = rows.filter((k) => chosen.has(k[0])).length;
-        group.dataset.layer = layer; group.open = !!find || listsOpen.has(layer);
+        group.dataset.layer = group.dataset.list = layer; group.open = !!find || listsOpen.has(layer);
         many.className = "note count"; many.textContent = find ? `${rows.length} found` : picked ? `${picked} of ${rows.length} picked` : String(rows.length);
         head.append(title, many); group.append(head); box.append(group);
-        for (const [id, name, , count, left] of rows) {
+        // an Aniimo's forms under its name, picked together or each by itself
+        const kin = new Map(), species = (k) => k[1].replace(/ \(.*| Prismana Spawn Point$/, "");
+        if (layer === "aniimo") for (const k of rows) kin.set(species(k), [...(kin.get(species(k)) || []), k]);
+        const ordered = layer !== "aniimo" ? rows : [...kin.values()].flat();
+        let under = group;
+        for (const row of ordered) {
+          const [id, name, , count, left] = row, of = kin.get(species(row));
+          if (of?.length > 1 && of[0] === row) {
+            const all = species(row), have = of.filter((k) => chosen.has(k[0])).length;
+            under = document.createElement("details"); under.dataset.list = `aniimo|${all}`; under.open = !!find || formsOpen.has(under.dataset.list);
+            const s = document.createElement("summary"), c = document.createElement("input"), m = document.createElement("span");
+            c.type = "checkbox"; c.checked = have === of.length; c.indeterminate = have > 0 && have < of.length; c.dataset.all = all; c.setAttribute("aria-label", `All of ${all}`);
+            c.ids = of.map((k) => k[0]);
+            m.className = "note count"; m.textContent = have ? `${have} of ${of.length} picked` : `${of.length} kinds`;
+            s.append(c, all, m); under.append(s); group.append(under);
+          } else if (!of || of.length === 1) under = group;
           const l = document.createElement("label"); l.className = "check";
           const c = document.createElement("input"); c.type = "checkbox"; c.checked = chosen.has(id); c.dataset.id = id;
-          const n = document.createElement("span"); n.textContent = name;
+          const said = document.createElement("span"); said.textContent = name;
           const m = document.createElement("span"); m.className = "note count"; m.textContent = !count ? "not in this world" : left === count ? String(count) : `${left} of ${count} left`;
-          l.append(c, n, m); group.append(l);
+          l.append(c, said, m); under.append(l);
         }
       }
       if (![...box.children].some((e) => e.dataset.layer)) { const p = document.createElement("p"); p.className = "note"; p.textContent = "Nothing by that name in this world."; box.append(p); }
       box.scrollTop = at;
-      if (had) [...box.querySelectorAll("[data-id], summary")].find((e) => (e.dataset.id || e.parentElement.dataset.layer) === had)?.focus({ preventScroll: true });
+      if (had) [...box.querySelectorAll("[data-id], [data-all], summary")].find((e) => (e.dataset.id || e.dataset.all || e.parentElement.dataset.list) === had)?.focus({ preventScroll: true });
     }
     // how far the player is with what can be collected only once, per layer of this world
     let progressAs = "";
@@ -301,8 +317,9 @@
       try { await alogs.save(changes); } catch (e) { $("more").textContent = String(e.message || e); }
     }
     $("kinds").addEventListener("change", (e) => {
-      if (!e.target.dataset.id) return;
-      if (e.target.checked) chosen.add(e.target.dataset.id); else chosen.delete(e.target.dataset.id);
+      const ids = e.target.dataset.id ? [e.target.dataset.id] : e.target.ids;
+      if (!ids) return;
+      for (const id of ids) if (e.target.checked) chosen.add(id); else chosen.delete(id);
       const collect = [...chosen];
       keep({ collect });
       if (e.target.checked && !$("collecting").checked) { $("collecting").checked = true; keep({ collecting: true }); }
@@ -311,7 +328,9 @@
     $("kinds").addEventListener("click", (e) => {
       const head = e.target.closest("summary");
       if (!head || $("find").value.trim()) return;      // (while searching, a list closes for now only)
-      const { layer } = head.parentElement.dataset;
+      if (e.target.dataset.all) return;      // (its box picks, it doesn't open)
+      const { layer, list: forms } = head.parentElement.dataset;
+      if (!layer) { if (head.parentElement.open) formsOpen.delete(forms); else formsOpen.add(forms); return setTimeout(list); }
       if (head.parentElement.open) listsOpen.delete(layer); else listsOpen.add(layer);
       const lists_open = [...listsOpen];
       keep({ lists_open });

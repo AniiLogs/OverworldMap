@@ -1487,7 +1487,7 @@ mod live {
         std::fs::create_dir_all(&home).unwrap();
         art.save(home.join("art.png")).unwrap();
         let art = world::art_of(&home, 3000, (part.width(), part.height())).unwrap();
-        let world = World { region: &world::REGIONS[0], small: place::Small::new(&art), half: None, art, pins: vec![], icons: vec![], kinds: vec![], links: Default::default(), floors: vec![], outline: vec![], within: None, beside: vec![], said: Default::default(), turns: None };
+        let world = World { region: &world::REGIONS[0], small: place::Small::new(&art), half: None, art, pins: vec![], icons: vec![], kinds: vec![], links: Default::default(), floors: vec![], outline: vec![], within: None, beside: vec![], said: Default::default(), twins: Default::default(), turns: None };
         let mut game = GameWindow::default();
         game.refresh("Aniimo");
         for k in 0..6 {

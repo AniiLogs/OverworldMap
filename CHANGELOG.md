@@ -7,6 +7,8 @@ first; group under **New**, **Improved** and **Fixed**. The build fails when plu
 ## 0.5.17
 
 ### Improved
+- **A shorter Aniimo list:** on the Collection tab, an Aniimo's forms are now together under its name. Tick the name to pick them all, or open it to pick one form. Alphas and Omegas are marked as such, where some only had the Aniimo's name before.
+- **A Wild Hiding Spot and its Dig Spot count as one:** they're the same spot, so marking one marks the other, on your checklist too. If you had only one of them marked, both now show as collected.
 - **Less work for your PC when nothing is going on:** keeping track of your marks, your route and this page takes about two thirds less work while nothing changes, such as when the game is closed or you're in a menu.
 - **Marking is quicker:** a shortcut, a pickup or a right-click on a pin now counts right away, instead of up to a tenth of a second later.
 - **New icons after a game update show by themselves:** pins get them as soon as they're read from your game, without loading the map again.

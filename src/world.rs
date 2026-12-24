@@ -228,6 +228,8 @@ pub struct World {
     /// The game's own name of what lies at a pin, where it is another than the pin's kind (`name_things`): what its
     /// prompt says there (prompt.rs).
     pub said: HashMap<usize, String>,
+    /// Pins that are one find, each the other's (`pair_digs`): one done, the other is.
+    pub twins: HashMap<usize, usize>,
     /// When the next event's pins come or go (UTC seconds): what is kept is read anew then (follow.rs).
     pub turns: Option<i64>,
 }
@@ -287,7 +289,7 @@ fn halved(a: &Mat) -> Mat {
 impl World {
     pub fn of(region: &'static Region, pins: Vec<Pin>, kinds: Vec<Kind>) -> World {
         let art = Arc::new(Mat::filled(64, 64, 3, 90));
-        let mut world = World { region, small: crate::place::Small::new(&art), half: half(region, &art), art, pins, icons: vec![], kinds, links: HashMap::new(), floors: vec![], outline: vec![], within: None, beside: vec![], said: HashMap::new(), turns: None };
+        let mut world = World { region, small: crate::place::Small::new(&art), half: half(region, &art), art, pins, icons: vec![], kinds, links: HashMap::new(), floors: vec![], outline: vec![], within: None, beside: vec![], said: HashMap::new(), twins: HashMap::new(), turns: None };
         pair_pages(&mut world);
         world
     }
@@ -584,6 +586,7 @@ fn assemble(data: &Path, region: &'static Region, game: impl FnOnce() -> Value, 
             shop_pictures(&mut world, &game, region.scene, &pictures);
             boss_icons(&mut world);
             pair_pages(&mut world);
+            pair_digs(&mut world);
             name_things(&mut world, &game, region.scene);
             if let Some(h) = picture {
                 (world.art, world.small, world.half) = h.join().map_err(|_| "the kept map can't be read")??;
@@ -604,6 +607,7 @@ fn assemble(data: &Path, region: &'static Region, game: impl FnOnce() -> Value, 
             take_in(world, &mut w);
             game_icons(&mut w, game, pictures, Some(world));
             pair_pages(&mut w);
+            pair_digs(&mut w);
             name_things(&mut w, game, region.scene);
             Arc::new(w)
         })).collect();
@@ -1170,7 +1174,7 @@ fn pins_of(home: &Path, region: &'static Region) -> Result<World, String> {
         runs.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
     });
     let art = Arc::new(Mat { w: 0, h: 0, c: 3, data: vec![] });
-    Ok(World { region, half: None, art, small: crate::place::Small::of(&Mat { w: 4, h: 4, c: 3, data: vec![0; 48] }), pins, icons, kinds, links, floors: vec![], outline: vec![], within: None, beside: vec![], said: HashMap::new(), turns })
+    Ok(World { region, half: None, art, small: crate::place::Small::of(&Mat { w: 4, h: 4, c: 3, data: vec![0; 48] }), pins, icons, kinds, links, floors: vec![], outline: vec![], within: None, beside: vec![], said: HashMap::new(), twins: HashMap::new(), turns })
 }
 
 /// The `art.png` kept in `home`, `size` big, as place.rs reads art. Decoding the PNG takes seconds (Whisperwake's about
@@ -1384,6 +1388,33 @@ mod tests {
         game_icons(&mut floor, &game, &home, Some(&w));
         assert_eq!(sizes(&floor), [7]);
         std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    /// A hiding spot and its dig spot: one find, whichever of the two was marked, and by whom.
+    #[test]
+    fn a_hiding_spot_and_its_dig_spot_are_one_find() {
+        let m = REGIONS[0].metre as f32;
+        let pin = |x: f32, key: &str| Pin { x, y: 1.0, layer: "items".into(), icon: 0, kind: 0, key: key.into(), respawn: Some(NEVER), check: Some(format!("pin:{key}")), height: None, badge: None, rematch: 0, when: vec![] };
+        let mut w = World::of(&REGIONS[0], vec![pin(10.0, "source:wild_hiding_spot@A"), pin(10.0 + 0.4 * m, "dig@A"), pin(90.0, "dig@B"), pin(200.0, "source:wild_hiding_spot@C")],
+            vec![Kind { id: "items|A".into(), name: "A".into(), layer: "items".into() }]);
+        pair_digs(&mut w);
+        assert_eq!(w.twins, HashMap::from([(0, 1), (1, 0)]));
+        let file = std::env::temp_dir().join(format!("ow-twins-{}.json", std::process::id()));
+        let mut route = crate::route::Route::new(crate::route::Done::open(file.clone()));
+        let marked = |r: &crate::route::Route| (0..4).map(|i| r.is_marked(&w, i)).collect::<Vec<_>>();
+        route.mark(&w, 0, true);
+        assert_eq!(marked(&route), [true, true, false, false]);
+        assert_eq!(route.done_in(&w).len(), 2);
+        route.mark(&w, 1, false);
+        assert_eq!(marked(&route), [false; 4]);
+        // the checklist has one of the two only: both are done; a pickup names both, each goes there once
+        route.done.site.test_state("me", &["pin:dig@A"]);
+        assert_eq!(marked(&route), [true, true, false, false]);
+        route.done.site.test_state("me", &[]);
+        route.done.site.test_changes();
+        route.mark_all(&w, &[1, 0], true);
+        assert_eq!(route.done.site.test_changes()[0].0.len(), 2);
+        let _ = std::fs::remove_file(file);
     }
 
     #[test]
@@ -2009,6 +2040,27 @@ pub fn pair_pages(world: &mut World) {
             .map(|(j, _)| j).collect();
         (!there.is_empty()).then_some((i, there))
     }).collect();
+}
+
+/// A Wild Hiding Spot is what a dig spot gives: the site lists both, each hiding spot (all 223, 24 Dec 2026) within a metre
+/// of a dig spot of its own. They are one find: marking one marks the other, and one done, the other is.
+pub fn pair_digs(world: &mut World) {
+    let digs: Vec<usize> = (0..world.pins.len()).filter(|i| world.pins[*i].key.starts_with("dig@") || world.pins[*i].key.starts_with("dig_spot@")).collect();
+    let mut twins = HashMap::new();
+    for i in (0..world.pins.len()).filter(|i| world.pins[*i].key.starts_with("source:wild_hiding_spot@")) {
+        let far = |j: usize| f64::from(world.pins[i].x - world.pins[j].x).hypot(f64::from(world.pins[i].y - world.pins[j].y));
+        let Some(j) = digs.iter().copied().filter(|j| !twins.contains_key(j)).min_by(|a, b| far(*a).total_cmp(&far(*b))).filter(|j| far(*j) <= world.region.metre) else { continue };
+        twins.extend([(i, j), (j, i)]);
+        if let (Some(a), Some(b)) = (world.pins[i].check.clone(), world.pins[j].check.clone()) {
+            for (a, b) in [(a.clone(), b.clone()), (b, a)] {
+                let to = world.links.entry(a).or_default();
+                if !to.contains(&b) {
+                    to.push(b);
+                }
+            }
+        }
+    }
+    world.twins = twins;
 }
 
 /// An Alpha or an Omega (and its reward) as the game's own map shows it, without a badge: the Aniimo's portrait in a

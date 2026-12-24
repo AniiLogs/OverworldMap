@@ -441,13 +441,20 @@ type Counted = (Arc<world::World>, Arc<std::collections::HashSet<usize>>, u8, Va
 /// found once and for all.
 fn kinds_left(world: &world::World, way: &route::Shown, route: &route::Route) -> Value {
     let mut count = vec![(0u32, 0u32); world.kinds.len()];
+    let mut rank: Vec<Option<&str>> = vec![None; world.kinds.len()];      // an Aniimo's kind that is Alphas alone, or Omegas
     let mut once = vec![true; world.kinds.len()];       // collected once and for all: what the page's progress counts
     for (i, p) in world.pins.iter().enumerate().filter(|(_, p)| route.done.can(p)) {
+        let is = if p.key.contains(":special:alpha@") { "Alpha" } else if p.key.contains(":special:omega@") { "Omega" } else { "" };
+        rank[p.kind] = Some(if count[p.kind].0 == 0 || rank[p.kind] == Some(is) { is } else { "" });
         count[p.kind].0 += 1;
         once[p.kind] &= p.check.is_some() && !p.respawns();
         count[p.kind].1 += u32::from(!way.hidden.contains(&i));
     }
-    world.kinds.iter().zip(&count).enumerate().filter(|(_, (_, count))| count.0 > 0).map(|(n, (k, (all, left)))| json!([k.id, k.name, k.layer, all, left, once[n]])).collect()
+    world.kinds.iter().zip(&count).enumerate().filter(|(_, (_, count))| count.0 > 0).map(|(n, (k, (all, left)))| {
+        // (the site calls it by its bare name, beside "Blazen (Basic Form)")
+        let name = match rank[n] { Some(r) if !r.is_empty() && k.layer == "aniimo" && !k.name.contains(r) => format!("{} ({r})", k.name), _ => k.name.clone() };
+        json!([k.id, name, k.layer, all, left, once[n]])
+    }).collect()
 }
 
 /// The pins the game's minimap shows as on another level (ticks.rs `other`) that aren't known to be (`marks`): up or down
@@ -576,6 +583,17 @@ mod tests {
     }
 
     #[test]
+    fn the_page_tells_an_alpha_from_its_kin() {
+        let kind = |name: &str| world::Kind { id: format!("aniimo|{name}"), name: name.into(), layer: "aniimo".into() };
+        let of = |key: &str, kind: usize| world::Pin { layer: "aniimo".into(), kind, respawn: Some(60), ..pin(key, 1.0) };
+        let w = world::World::of(&world::REGIONS[0], vec![of("aniimo:1:special:alpha@A", 0), of("aniimo:1:form@B", 1), of("aniimo:2:special:omega@C", 2), of("aniimo:2:form@D", 2)], vec![kind("Blazen"), kind("Blazen (Basic Form)"), kind("Tuckin")]);
+        let route = route::Route::new(route::Done::open(std::env::temp_dir().join("ow-no-such-list.json")));
+        let told = kinds_left(&w, &route::Shown::default(), &route);
+        assert_eq!(told.as_array().unwrap().iter().map(|k| (k[0].as_str().unwrap(), k[1].as_str().unwrap())).collect::<Vec<_>>(),
+            [("aniimo|Blazen", "Blazen (Alpha)"), ("aniimo|Blazen (Basic Form)", "Blazen (Basic Form)"), ("aniimo|Tuckin", "Tuckin")]);
+    }
+
+    #[test]
     fn pins_the_game_has_on_another_level_are_up_or_down() {
         let kinds = vec![world::Kind { id: "items|A".into(), name: "A".into(), layer: "items".into() }];
         let w = world::World::of(&world::REGIONS[0], vec![pin("a", 10.0), pin("b", 90.0), pin("c", 10.0), pin("d", 10.0)], kinds);
@@ -607,7 +625,7 @@ mod tests {
                 (0..100).for_each(|_| f());
                 println!("  {what}: {:.3} ms", t.elapsed().as_secs_f64() * 10.0);
             };
-            println!("{}, {} pins:", r.name, w.pins.len());
+            println!("{}, {} pins, {} of them twins, {} on its floors:", r.name, w.pins.len(), w.twins.len(), w.floors.iter().map(|f| f.twins.len()).sum::<usize>());
             let now = route.step(&w, None, &[], &marks);
             let picked: HashSet<String> = HashSet::new();
             time("the kinds picked, before", &mut || { std::hint::black_box((0..w.pins.len()).filter(|i| picked.contains(&w.kinds[w.pins[*i].kind].id)).collect::<Vec<_>>()); });
