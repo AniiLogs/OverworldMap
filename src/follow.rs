@@ -1097,6 +1097,9 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
             s.camera = facing.camera.filter(|c| c.1.elapsed() < Duration::from_millis(1500)).map(|c| c.0);
             if place.is_some() {
                 (s.world, s.place, s.speed, s.at) = (Some(world.clone()), place, track.speed, Some(at));
+            } else if shown && track.followed(at) {
+                // (not told by the ground just now: shown on where the way they had takes them)
+                (s.world, s.place, s.speed, s.at) = (Some(world.clone()), track.at, track.speed, Some(at));
             } else if !shown {
                 s.place = None;
             }
@@ -1121,7 +1124,7 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
         // the minimap gone (a menu, the full map, a loading screen): a look only when the arrow is looked for again,
         // which is what tells of its return (the same 60 ms; every other picture is not even copied)
         // (a world being loaded, or the player looked for with no place to show: taken up as soon as it is there)
-        let pause = if map.busy() || !shown && search.is_some() { LOOK / 3 } else if arrow || shown || sh.full.lock().unwrap().as_ref().is_some_and(|f| !f.blind) { LOOK } else { Duration::from_millis(60) };
+        let pause = if map.busy() || !shown && search.is_some() { LOOK / 3 } else if arrow || shown || sh.full.lock().unwrap().as_ref().is_some_and(|f| !f.blind) || watch.opening() { LOOK } else { Duration::from_millis(60) };
         std::thread::sleep(pause.saturating_sub(t0.elapsed()).max(Duration::from_millis(1)));
     }
 }

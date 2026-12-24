@@ -7,6 +7,7 @@ first; group under **New**, **Improved** and **Fixed**. The build fails when plu
 ## 0.5.17
 
 ### Improved
+- **Pins are there as the full map opens:** they now come up while the map is still fading in, about half a second sooner than before. The plug-in remembers the zoom you left the map at, also after a restart.
 - **A shorter Aniimo list:** on the Collection tab, an Aniimo's forms are now together under its name. Tick the name to pick them all, or open it to pick one form. Alphas and Omegas are marked as such, where some only had the Aniimo's name before.
 - **A Wild Hiding Spot and its Dig Spot count as one:** they're the same spot, so marking one marks the other, on your checklist too. If you had only one of them marked, both now show as collected.
 - **Less work for your PC when nothing is going on:** keeping track of your marks, your route and this page takes about two thirds less work while nothing changes, such as when the game is closed or you're in a menu.
@@ -16,6 +17,8 @@ first; group under **New**, **Improved** and **Fixed**. The build fails when plu
 
 ### Fixed
 - **Pins stay when you click an icon on the full map:** the game slides its map to that icon, and over plain ground with many icons on it our pins could disappear for several seconds. They're now back in about half a second.
+- **The small map stays while you move:** where the game's minimap shows too little for a moment, our map could blink off and on as you walked or rode. It now stays, unless a menu or a loading screen comes up.
+- **Pins go when you switch to another world's map:** now and then they stayed for up to a second after the old map had faded out.
 - **Pins stay with another window over the map:** a chat or meter window covering part of the full map could make our pins blink.
 - **Quick taps count:** picking something up with a very short tap of F could go unnoticed, so its pin stayed on the map.
 - **Much less reading from your disk after a game update:** to find a few map icons, 0.5.16 read through every file of the game in the background, and started over if you closed it too soon. It now looks only where the game keeps its icons, which takes about a second.

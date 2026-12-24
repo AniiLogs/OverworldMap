@@ -166,7 +166,9 @@ mod tests {
                 (ui, m.roi(x as usize, y as usize, w as usize, h as usize))
             };
             let big = bigger(&words, 3.0 / ui);
-            println!("{}: {:?} | {:?}, each on its own {:?}", p.file_name().unwrap().to_string_lossy(), read(&ocr, &words, ui), ocr.read(&big), apart(&ocr, &big));
+            let t = std::time::Instant::now();
+            let got = read(&ocr, &words, ui);
+            println!("{}: {got:?} in {} ms | {:?}, each on its own {:?}", p.file_name().unwrap().to_string_lossy(), t.elapsed().as_millis(), ocr.read(&big), apart(&ocr, &big));
         }
     }
 
