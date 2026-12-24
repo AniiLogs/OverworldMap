@@ -96,6 +96,8 @@ pub struct Settings {
     pub rematches: String,
     /// Our pins over the game's own full map (M), where it shows them (fullmap.rs).
     pub full_map: bool,
+    /// They are there only while the game's own "Other" filter under that map is on (filter.rs).
+    pub full_map_other: bool,
 }
 
 impl Default for Settings {
@@ -105,7 +107,7 @@ impl Default for Settings {
             recordable: true, travel: true, lumin: true, eggs: true, explore: true, items: false, aniimo: false, alphas: true, pin_size: 16.0,
             collecting: false, collect: vec![], lists_open: vec![], way: true, walk: true, sync: true, key_done: 0xDD, key_skip: 0xDB, key_hold: 0, key_skip_hold: 0, pad_hold: 0, pad_press: crate::pads::LS, pad_skip_hold: 0, pad_skip: crate::pads::RS,
             key_how: "press".into(), key_skip_how: "press".into(), pad_how: "double_hold".into(), pad_skip_how: "double_hold".into(), pad_icons: "auto".into(), hint: true, locked: false, menu: true, ticks: true, keep_travel: true, keep_lumin: true, keep_alphas: true, keep_eggs: true, keep_explore: true, keep_items: true,
-            rematches: "none".into(), full_map: true,
+            rematches: "none".into(), full_map: true, full_map_other: false,
         }
     }
 }

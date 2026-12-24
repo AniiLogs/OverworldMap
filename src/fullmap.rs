@@ -2878,6 +2878,7 @@ impl Watch {
             return;
         }
         self.read = Some(Instant::now());
+        crate::filter::look(&m);
         let taken = Instant::now() - reader.age();
         // (the very picture that told nothing is not looked at again, wherever the pins have the map)
         let (new, of) = self.missed.as_ref().map_or((1, 1), |l| { let c = changed(l, &m); (c.iter().filter(|c| **c).count(), c.len()) });
