@@ -1047,6 +1047,7 @@ fn take_pins(data: &Value, w: f64, h: f64, sanctums: &HashSet<String>) -> (Vec<P
             (Some(n), _) if !n.trim().is_empty() => n.trim(),
             _ => "Other",
         };
+        let name = &name.replace(crate::live::unseen, "");
         let id = format!("{layer}|{name}");
         let kind = *kind_at.entry(id.clone()).or_insert_with(|| { kinds.push(Kind { id, name: name.to_string(), layer: layer.to_string() }); kinds.len() - 1 });
         let respawn = s["respawn_seconds"].as_u64().or_else(|| item["respawn_seconds"].as_u64()).filter(|n| *n > 0).and_then(|n| u32::try_from(n).ok());
@@ -1395,6 +1396,17 @@ mod tests {
             }
             println!("{}: {} Journal pins, {of_site} with the site's id, {unmatched_site} of the site's that no row here matched, {} places with more than one of a kind", r.name, journal.len(), places.values().filter(|n| **n > 1).count());
         }
+    }
+
+    /// The site's names come from the game's texts, which hold letters nobody sees: one kind with them or without, and
+    /// the pin's own key as the site has it.
+    #[test]
+    fn a_name_is_one_kind_with_or_without_letters_nobody_sees() {
+        let spawn = |name: &str, x: f64| serde_json::json!({ "item_id": "branch", "display_name": name, "layer_id": "items", "coordinate_key": format!("K{x}"), "icon": "a.png", "normalized": { "x": x, "y": 0.5 } });
+        let data = serde_json::json!({ "items": [], "spawns": [spawn("Coral Branch", 0.1), spawn("Coral\u{2060} Bra\u{200b}nch", 0.2)] });
+        let (pins, _, kinds) = take_pins(&data, 100.0, 100.0, &HashSet::new());
+        assert_eq!((kinds.len(), &*kinds[0].name, &*kinds[0].id), (1, "Coral Branch", "items|Coral Branch"));
+        assert_eq!((pins[0].key.as_str(), pins[1].key.as_str()), ("branch@K0.1", "branch@K0.2"));
     }
 
     /// A shop is always there, and a Bloom: not on the checklist, and one marked before isn't done; who is challenged

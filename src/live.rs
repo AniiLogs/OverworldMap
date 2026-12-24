@@ -90,7 +90,14 @@ pub fn shops(pm: &mut alogs_gamedata::pmdata::PmData, scene: i64) -> Vec<Value> 
     }).collect()
 }
 
-/// The game's text without its style tags.
+/// Letters that take no room and show nothing: where a word may or may not break, how letters join. The game puts them
+/// into its texts (2,700 English ones since 24 Dec 2026, "CP" + U+2060 + ":"), and a name with one in it is not the name
+/// a prompt is read as.
+pub fn unseen(c: char) -> bool {
+    matches!(c, '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{2060}' | '\u{feff}' | '\u{ad}')
+}
+
+/// The game's text without its style tags and the letters nobody sees.
 fn plain(s: &str) -> String {
     let mut out = String::new();
     let mut tag = false;
@@ -98,7 +105,7 @@ fn plain(s: &str) -> String {
         match c {
             '<' => tag = true,
             '>' if tag => tag = false,
-            _ if !tag => out.push(c),
+            _ if !tag && !unseen(c) => out.push(c),
             _ => {}
         }
     }
@@ -518,6 +525,14 @@ fn row_id(t: &Thing) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn letters_nobody_sees_are_no_part_of_a_name() {
+        for c in ['\u{200b}', '\u{200c}', '\u{200d}', '\u{2060}', '\u{feff}', '\u{ad}'] {
+            assert_eq!(plain(&format!("{c}<b>Coral{c}</b> Br{c}anch{c}")), "Coral Branch", "U+{:04X}", c as u32);
+        }
+        assert_eq!(plain("Pathfinder's Caf\u{e9} - 2"), "Pathfinder's Caf\u{e9} - 2");
+    }
 
     /// Two gatherables at one rounded place each keep their own row (not the other's place), and a site name stays.
     #[test]
