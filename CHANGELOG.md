@@ -6,6 +6,9 @@ first; group under **New**, **Improved** and **Fixed**. The build fails when plu
 
 ## 0.5.15
 
+### New
+- **Pickups are marked in all 13 of the game's languages:** what you pick up is now recognised whichever language Aniimo is set to, not only in English. If you change the game's language while playing, Idyll Helper follows.
+
 ### Fixed
 - **The small map in Astra's "Guess That Aniimo" and other set-apart places:** it could stay away in places the game treats as a space of their own, such as the new quiz stage. It now shows the map of the world they're in.
 

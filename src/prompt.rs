@@ -73,6 +73,16 @@ fn alike(read: &str, name: &str) -> f64 {
     }).fold(0.0, f64::max)
 }
 
+/// Names read by Windows' text reader in the game's language, back in English: each the likest of `names` as the game
+/// says them. (The reader puts spaces between Chinese letters: none count.)
+pub fn in_english(tongue: &crate::tongue::Tongue, read: Vec<String>, names: &[String]) -> Vec<String> {
+    let bare = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+    read.into_iter().map(|r| {
+        let likest = names.iter().map(|n| (tongue.wordings(n).iter().map(|w| alike(&bare(&r), &bare(w))).fold(0.0, f64::max), n)).filter(|a| a.0 > 0.0).max_by(|a, b| a.0.total_cmp(&b.0));
+        likest.map_or(r, |a| a.1.clone())
+    }).collect()
+}
+
 /// How many letters to put in, leave out or change to make one text the other.
 fn apart(a: &str, b: &str) -> usize {
     let b: Vec<char> = b.chars().collect();
@@ -267,23 +277,47 @@ pub fn around(world: &crate::world::World, at: P2) -> Vec<String> {
 /// How alike a prompt's name and the same name drawn with the game's font are at least (words.rs): the right one was
 /// 0.93 to 0.94 on a prompt of the owner's at three sizes, the likest of the game's 129 others 0.70 (22 Dec 2026).
 const ALIKE: f64 = 0.82;
+/// A longer name is meant when it is as alike as the shorter it begins with, but for this much.
+const BESIDE: f64 = 0.06;
 /// The size prompts are written in, and where across this part of the picture their names begin (1080p pixels).
 const WRITTEN: f64 = 20.8;
 const BEGINS: std::ops::Range<usize> = 85..126;
 
-/// The names of these the prompts show, each as often as it is there, the uppermost first. None when the font has not
-/// the letters of any of them.
-pub fn shown(font: &crate::words::Font, m: &alogs_sanctum::cv::Mat, ui: f64, names: &[String]) -> Option<Vec<String>> {
-    let lines: Vec<_> = names.iter().filter_map(|n| Some((n, font.line(n, WRITTEN, (5, 3))?))).collect();
+/// A name found on a prompt: how alike, how far down, what the game says for it and how wide that is written.
+struct Found<'a> {
+    alike: f64,
+    y: usize,
+    name: &'a String,
+    says: &'a str,
+    wide: usize,
+}
+
+impl Found<'_> {
+    /// Both fit one prompt, and this one is what it says. A name another begins with is there whenever that one is
+    /// ("Champi orange" in "Champi orange anormal"): the longer is meant. And one half as long again, whatever it begins
+    /// with: with a third of it not on the screen it would be alike by sqrt(2/3) at most, less than `ALIKE`.
+    fn instead_of(&self, other: &Found) -> bool {
+        self.y.abs_diff(other.y) <= 14 && (self.wide * 2 >= other.wide * 3 || self.wide > other.wide && self.says.starts_with(other.says) && self.alike > other.alike - BESIDE)
+    }
+}
+
+/// The names of these the prompts show, each as often as it is there, the uppermost first: looked for as the game says
+/// them in its language, and told in English. None when the font has not the letters of any of them.
+pub fn shown(tongue: &crate::tongue::Tongue, m: &alogs_sanctum::cv::Mat, ui: f64, names: &[String]) -> Option<Vec<String>> {
+    let font = tongue.font.as_ref()?;
+    let lines: Vec<_> = names.iter().flat_map(|n| tongue.wordings(n).into_iter().map(move |w| (n, w))).filter_map(|(n, w)| { let l = font.line(&w, WRITTEN, (5, 3))?; Some((n, w, l)) }).collect();
     if lines.is_empty() && !names.is_empty() {
         return None;
     }
     let gray = crate::words::Gray::of(m, 1.0 / ui.max(1.0));
-    let mut all: Vec<(f64, usize, &String)> = lines.iter().flat_map(|(n, l)| gray.find(l, BEGINS, ALIKE).into_iter().map(move |f| (f.0, f.2, *n))).collect();
-    // (one name a prompt: the likest)
-    all.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let mut all: Vec<Found> = lines.iter().flat_map(|(n, w, l)| gray.find(l, BEGINS, ALIKE).into_iter().map(move |f| Found { alike: f.0, y: f.2, name: n, says: w, wide: l.w - 10 })).collect();
+    let meant: Vec<bool> = all.iter().map(|a| !all.iter().any(|b| b.instead_of(a))).collect();
+    let mut at = meant.iter();
+    all.retain(|_| *at.next().unwrap());
+    // (one name a prompt: the likest; of two the game has one word for, the nearer, which comes first)
+    all.sort_by(|a, b| b.alike.total_cmp(&a.alike));
     let mut kept: Vec<(usize, &String)> = vec![];
-    for (_, y, n) in all {
+    for Found { y, name: n, .. } in all {
         if kept.iter().all(|k| k.0.abs_diff(y) > 14) {
             kept.push((y, n));
         }
@@ -330,6 +364,20 @@ pub fn beside(world: &crate::world::World, at: P2, target: Option<usize>, marks:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_longer_of_two_names_that_fit_is_meant() {
+        let name = String::new();
+        let found = |says: &'static str, alike: f64, y: usize, wide: usize| Found { alike, y, name: &name, says, wide };
+        let (short, long) = (found("Champi orange", 0.96, 153, 130), found("Champi orange anormal", 0.93, 153, 205));
+        assert!(long.instead_of(&short) && !short.instead_of(&long));
+        // a little longer: as alike, or it is the shorter one's prompt
+        assert!(found("Coffres", 0.95, 153, 70).instead_of(&found("Coffre", 0.97, 153, 62)));
+        assert!(!found("Coffres", 0.86, 153, 70).instead_of(&found("Coffre", 0.97, 153, 62)));
+        // another name about as long, or another prompt: the likest is
+        assert!(!found("Nid", 0.90, 153, 70).instead_of(&found("Pot", 0.97, 153, 60)));
+        assert!(!found("Champi orange anormal", 0.93, 108, 205).instead_of(&short));
+    }
 
     #[test]
     fn the_keyed_prompt_comes_first() {
@@ -570,14 +618,18 @@ mod tests {
         use std::collections::{BTreeMap, HashMap};
         let data = std::path::PathBuf::from(std::env::var("OW_DATA").unwrap());
         let pm = alogs_gamedata::gamedata::find_game_data(Some(&crate::follow::player_log())).unwrap();
-        let font = crate::words::Font::load(&crate::scenes::Bundles::game_data(&pm).unwrap()).unwrap();
+        // (`OW_LANG`: the game in another language than English, by its code)
+        let t = Instant::now();
+        let tongue = crate::tongue::Tongue::new(&std::env::var("OW_LANG").unwrap_or("en".into()), Some(pm), &crate::tongue::names(&data));
+        println!("LANG {}: (names, with a wording, that can be written) {:?}, ready in {:.0} ms", tongue.code, tongue.knows(), t.elapsed().as_secs_f64() * 1e3);
+        let font = tongue.font.as_ref().unwrap();
         let pic = image::imageops::resize(&image::open(std::env::var("OW_PIC").unwrap()).unwrap().to_rgb8(), 1920, 1080, image::imageops::FilterType::CatmullRom);
         let real = |dy: i32| { let (x, y, w, h) = part((1920, 1080), 1.0); alogs_sanctum::cv::Mat { w: w as usize, h: h as usize, c: 3, data: (0..h).flat_map(|r| (0..w).map(move |c| (r, c))).flat_map(|(r, c)| { let q = pic.get_pixel((x + c) as u32, (y + r + dy) as u32).0; [q[2], q[1], q[0]] }).collect() } };
         // the ground without a prompt: lower in the picture; the names drawn where the game writes them
         let ground = real(260);
         let prompt = |name: &str, faint: f32| {
             let mut m = alogs_sanctum::cv::Mat { w: ground.w, h: ground.h, c: 3, data: ground.data.clone() };
-            let l = font.line(name, WRITTEN + 0.1, (0, 0))?;
+            let l = font.line(&tongue.wordings(name)[0], WRITTEN + 0.1, (0, 0))?;
             for y in 0..44 { for x in 18..320 { let i = ((143 + y) * m.w + x) * 3; m.data[i..i + 3].iter_mut().zip([56u8, 40, 40]).for_each(|(o, c)| *o = (f32::from(*o) * 0.2 + f32::from(c) * 0.8) as u8); } }
             for y in 0..l.h { for x in 0..l.w.min(m.w - 110) { let i = ((156 + y) * m.w + 110 + x) * 3; let a = l.lit[y * l.w + x] * faint; m.data[i..i + 3].iter_mut().for_each(|o| *o = (f32::from(*o) * (1.0 - a) + 245.0 * a) as u8); } }
             Some(m)
@@ -586,7 +638,7 @@ mod tests {
             let w = crate::world::load(&data, &crate::world::REGIONS[1], &|_| {}).unwrap();
             let all: std::collections::BTreeSet<String> = (0..w.pins.len()).filter_map(|i| says(&w, i)).map(str::to_string).collect();
             let t = Instant::now();
-            let got = shown(&font, &real(0), 1.0, &all.iter().cloned().collect::<Vec<_>>());
+            let got = shown(&tongue, &real(0), 1.0, &all.iter().cloned().collect::<Vec<_>>());
             (got, all.len(), format!("{:.0} ms", t.elapsed().as_secs_f64() * 1e3))
         });
         let mut drawn: HashMap<(String, Vec<String>), Option<Vec<String>>> = HashMap::new();
@@ -597,7 +649,7 @@ mod tests {
                 let Some(name) = says(&w, i).map(str::to_string) else { continue };
                 let (p, at) = (&w.pins[i], (f64::from(w.pins[i].x) + 1.0, f64::from(w.pins[i].y)));
                 let names = around(&w, at);
-                let read = drawn.entry((name.clone(), names.clone())).or_insert_with(|| prompt(&name, 0.95).and_then(|m| shown(&font, &m, 1.0, &names))).clone();
+                let read = drawn.entry((name.clone(), names.clone())).or_insert_with(|| prompt(&name, 0.95).and_then(|m| shown(&tongue, &m, 1.0, &names))).clone();
                 let mut k = Pickups::default();
                 let t0 = Instant::now();
                 k.step(true, Some(at), region.metre, t0);

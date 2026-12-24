@@ -10,17 +10,45 @@
 
 use alogs_sanctum::cv::Mat;
 use alogs_unity::{CLASS_MONOBEHAVIOUR, CLASS_TEXTURE2D, Env};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 /// The font the game writes its prompts with in English (Latin letters; 0.9 MB and 0.2 MB of bundles).
-const LATIN: &str = "UI_Font_Europe_Atlas";
+const LATIN: &str = "UI_Font_Europe";
+
+/// The fonts the game writes a language with, a letter from the first that has it. Its own font for a European language
+/// holds the letters with accents alone, the others are the Latin ones.
+fn fonts(code: &str) -> &'static [&'static str] {
+    match code {
+        "zh_CN" => &["UI_Font_Chinese", "UI_Font_Chinese_Other", LATIN],
+        "zh_TW" => &["UI_Font_Traditional_Chinese", "UI_Font_Chinese", "UI_Font_Chinese_Other", LATIN],
+        "ja_JP" => &["UI_Font_Japan", "UI_Font_Japan_Other", LATIN],
+        "ko_KR" => &["UI_Font_Korea", LATIN],
+        "th_TH" => &["UI_Font_Thai", LATIN],
+        "ru_RU" => &["UI_Font_Russian", LATIN],
+        "vi_VN" => &["UI_Font_Vietnamese", LATIN],
+        "de_DE" => &["UI_Font_German", LATIN],
+        "fr_FR" => &["UI_Font_French", LATIN],
+        "es_ES" => &["UI_Font_Spanish", LATIN],
+        "pt_PT" => &["UI_Font_Portugal", LATIN],
+        "id_ID" => &["UI_Font_Indonesian", LATIN],
+        _ => &[LATIN],
+    }
+}
 const BUNDLES: &str = r"StreamingAssets\cvs\res\uab\win\DefaultPackage";
 
 struct Glyph {
-    /// Where its picture is (left, bottom, across, up; the first row is the lowest), and how it stands on the line:
-    /// from the pen to its left edge, from the line up to its top, its size, and on to the next letter.
+    /// How far from an edge each point of its picture lies: 128 on it, 0 and 255 `pad` pixels out and in. The first row
+    /// is the lowest; the letter itself begins `at` (left, bottom).
+    near: Vec<u8>,
+    w: usize,
+    h: usize,
     at: (f64, f64),
+    pad: f64,
+    /// The size its numbers are for.
+    point: f64,
+    /// How it stands on the line: from the pen to its left edge, from the line up to its top, its size, and on to the
+    /// next letter.
     left: f64,
     top: f64,
     size: (f64, f64),
@@ -29,13 +57,6 @@ struct Glyph {
 
 pub struct Font {
     glyphs: HashMap<char, Glyph>,
-    /// How far from an edge each point lies: 128 on it, 0 and 255 `pad` pixels out and in.
-    near: Vec<u8>,
-    w: usize,
-    h: usize,
-    pad: f64,
-    /// The size its numbers are for.
-    point: f64,
 }
 
 /// A line of text as light on nothing (0 to 1).
@@ -45,33 +66,35 @@ pub struct Line {
     pub lit: Vec<f32>,
 }
 
-impl Font {
-    /// From the installed game (its `Aniimo_Data`): None where it can't be read.
-    pub fn load(game_data: &Path) -> Option<Font> {
-        let dir = std::fs::read_dir(game_data.join(BUNDLES)).ok()?;
-        let files: Vec<_> = dir.flatten().map(|e| e.path()).filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with(".uab") && n.contains("xgui") && n.contains("font") && !n.contains("exmat"))).collect();
-        let env = Env::load(&files).ok()?;
-        env.objects().filter(|&o| env.class_id(o) == CLASS_MONOBEHAVIOUR).find_map(|o| {
-            let f = env.read(o).ok()?;
-            let picture = env.deref(o, f.get("m_AtlasTextures").as_list().first()?, CLASS_TEXTURE2D)?;
-            if env.peek_name(picture)? != LATIN {
-                return None;
-            }
-            let n = |v: &alogs_unity::value::V, k: &str| v.get(k).as_f64();
-            let img = env.texture_raw(&env.read(picture).ok()?).ok()?;
-            let near: Vec<u8> = if img.data.len() == img.width * img.height * 4 { img.data.chunks_exact(4).map(|p| p[3]).collect() } else { return None };
-            let shapes: HashMap<i64, &alogs_unity::value::V> = f.get("m_GlyphTable").as_list().iter().filter_map(|g| Some((g.get("m_Index").as_i64()?, g))).collect();
-            let glyphs: HashMap<char, Glyph> = f.get("m_CharacterTable").as_list().iter().filter_map(|c| {
-                let g = shapes.get(&c.get("m_GlyphIndex").as_i64()?)?;
-                let (m, r) = (g.get("m_Metrics"), g.get("m_GlyphRect"));
-                Some((char::from_u32(c.get("m_Unicode").as_i64()? as u32)?, Glyph { at: (n(r, "m_X")?, n(r, "m_Y")?), left: n(m, "m_HorizontalBearingX")?, top: n(m, "m_HorizontalBearingY")?,
-                    size: (n(m, "m_Width")?, n(m, "m_Height")?), on: n(m, "m_HorizontalAdvance")? }))
-            }).collect();
-            (glyphs.len() > 50).then_some(Font { glyphs, near, w: img.width, h: img.height, pad: n(&f, "m_AtlasPadding")?, point: n(f.get("m_FaceInfo"), "m_PointSize")? })
-        })
+/// The letters of one of the game's fonts, each with its own piece of the font's picture.
+fn face(env: &Env, o: alogs_unity::Obj, f: &alogs_unity::value::V, only: Option<&HashSet<char>>) -> Option<HashMap<char, Glyph>> {
+    let n = |v: &alogs_unity::value::V, k: &str| v.get(k).as_f64();
+    let picture = env.deref(o, f.get("m_AtlasTextures").as_list().first()?, CLASS_TEXTURE2D)?;
+    let img = env.texture_raw(&env.read(picture).ok()?).ok()?;
+    if img.data.len() != img.width * img.height * 4 {
+        return None;
     }
+    let (pad, point) = (n(f, "m_AtlasPadding")?, n(f.get("m_FaceInfo"), "m_PointSize").filter(|p| *p > 0.0)?);
+    let shapes: HashMap<i64, &alogs_unity::value::V> = f.get("m_GlyphTable").as_list().iter().filter_map(|g| Some((g.get("m_Index").as_i64()?, g))).collect();
+    Some(f.get("m_CharacterTable").as_list().iter().filter_map(|c| {
+        let letter = char::from_u32(c.get("m_Unicode").as_i64()? as u32).filter(|c| only.is_none_or(|o| o.contains(c) || " '・".contains(*c)))?;
+        let g = shapes.get(&c.get("m_GlyphIndex").as_i64()?)?;
+        let (m, r) = (g.get("m_Metrics"), g.get("m_GlyphRect"));
+        let (at, size) = ((n(r, "m_X")?, n(r, "m_Y")?), (n(m, "m_Width")?, n(m, "m_Height")?));
+        // its piece, with all around it that a line's soft edges reach
+        let room = pad + 2.0;
+        let (x0, y0) = ((at.0 - room).max(0.0) as usize, (at.1 - room).max(0.0) as usize);
+        let (x1, y1) = (((at.0 + size.0 + room).ceil() as usize).min(img.width), ((at.1 + size.1 + room).ceil() as usize).min(img.height));
+        if x1 < x0 + 2 || y1 < y0 + 2 {
+            return None;
+        }
+        let near = (y0..y1).flat_map(|y| (x0..x1).map(move |x| (y * img.width + x) * 4 + 3)).map(|i| img.data[i]).collect();
+        Some((letter, Glyph { near, w: x1 - x0, h: y1 - y0, at: (at.0 - x0 as f64, at.1 - y0 as f64), pad, point, left: n(m, "m_HorizontalBearingX")?, top: n(m, "m_HorizontalBearingY")?, size, on: n(m, "m_HorizontalAdvance")? }))
+    }).collect())
+}
 
-    /// How far a point of the letters' picture is inside a letter (-1 to 1), between its pixels.
+impl Glyph {
+    /// How far a point of its picture is inside the letter (-1 to 1), between its pixels.
     fn inside(&self, x: f64, y: f64) -> f64 {
         let (x, y) = ((x - 0.5).clamp(0.0, self.w as f64 - 1.001), (y - 0.5).clamp(0.0, self.h as f64 - 1.001));
         let (x0, y0) = (x as usize, y as usize);
@@ -80,29 +103,59 @@ impl Font {
         let v = (p(x0, y0) * (1.0 - fx) + p(x0 + 1, y0) * fx) * (1.0 - fy) + (p(x0, y0 + 1) * (1.0 - fx) + p(x0 + 1, y0 + 1) * fx) * fy;
         v / 127.5 - 1.0
     }
+}
+
+impl Font {
+    /// The letters the game writes a language with (its code), from the installed game (its `Aniimo_Data`): all of them,
+    /// or those of `only` (Chinese has 13,000). None where they can't be read.
+    pub fn load(game_data: &Path, code: &str, only: Option<&HashSet<char>>) -> Option<Font> {
+        let chain = fonts(code);
+        let dir = std::fs::read_dir(game_data.join(BUNDLES)).ok()?;
+        // (the pictures of all but the Latin letters are in bundles of their own, 60 MB of them unpacked)
+        let of_fonts = |n: &str| n.ends_with(".uab") && n.contains("xgui") && !n.contains("exmat") && (n.contains("font") || chain.len() > 1 && n.contains("atlase"));
+        let files: Vec<_> = dir.flatten().map(|e| e.path()).filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(of_fonts)).collect();
+        let env = Env::load(&files).ok()?;
+        let mut faces: Vec<Option<HashMap<char, Glyph>>> = chain.iter().map(|_| None).collect();
+        for o in env.objects().filter(|&o| env.class_id(o) == CLASS_MONOBEHAVIOUR) {
+            let Ok(f) = env.read(o) else { continue };
+            let Some(i) = f.get("m_Name").as_str().and_then(|n| chain.iter().position(|c| *c == n)).filter(|&i| faces[i].is_none()) else { continue };
+            faces[i] = face(&env, o, &f, only);
+        }
+        // (without the language's own letters there is nothing to write its names with)
+        faces[0].as_ref()?;
+        let mut glyphs = HashMap::new();
+        for face in faces.into_iter().flatten() {
+            for (c, g) in face {
+                glyphs.entry(c).or_insert(g);
+            }
+        }
+        (glyphs.len() > if only.is_some() { 0 } else { 50 }).then_some(Font { glyphs })
+    }
 
     /// A line of text at this size (px), with as much room around it (px) as a prompt has free. None when the font has
     /// not all of its letters.
     pub fn line(&self, text: &str, px: f64, room: (usize, usize)) -> Option<Line> {
-        let k = px / self.point;
-        let text: Vec<char> = text.chars().map(|c| if self.glyphs.contains_key(&c) { c } else { match c { '’' => '\'', '·' => '・', c => c } }).collect();
-        let across: f64 = text.iter().map(|c| self.glyphs.get(c).map(|g| g.on * k)).sum::<Option<f64>>()?;
-        let (up, down) = ((0.80 * px).ceil() as usize, (0.26 * px).ceil() as usize);
+        let text: Vec<char> = text.chars().map(|c| if self.glyphs.contains_key(&c) { c } else { match c { '’' => '\'', '·' => '・', '\u{a0}' => ' ', c => c } }).collect();
+        let of: Vec<&Glyph> = text.iter().map(|c| self.glyphs.get(c)).collect::<Option<_>>()?;
+        let across: f64 = of.iter().map(|g| g.on * px / g.point).sum();
+        // (as high as Latin letters stand, or higher: a Thai vowel's tone over it, a Vietnamese capital's accents)
+        let up = of.iter().map(|g| g.top * px / g.point).fold(0.80 * px, f64::max).ceil() as usize;
+        let down = of.iter().map(|g| (g.size.1 - g.top) * px / g.point).fold(0.26 * px, f64::max).ceil() as usize;
         let (w, h) = (across.ceil() as usize + 2 * room.0, up + down + 2 * room.1);
         let mut lit = vec![0f32; w * h];
         let mut pen = room.0 as f64;
-        for c in text {
-            let g = &self.glyphs[&c];
+        for g in of {
+            let k = px / g.point;
             let (x0, y0) = (pen + g.left * k, (room.1 + up) as f64 - g.top * k);
             let (gw, gh) = (g.size.0 * k, g.size.1 * k);
             for y in (y0 - 1.0).floor().max(0.0) as usize..((y0 + gh + 1.0).ceil() as usize).min(h) {
                 for x in (x0 - 1.0).floor().max(0.0) as usize..((x0 + gw + 1.0).ceil() as usize).min(w) {
                     let (u, v) = ((x as f64 + 0.5 - x0) / k, (y as f64 + 0.5 - y0) / k);
-                    if u < -self.pad || v < -self.pad || u > g.size.0 + self.pad || v > g.size.1 + self.pad {
+                    if u < -g.pad || v < -g.pad || u > g.size.0 + g.pad || v > g.size.1 + g.pad {
                         continue;
                     }
                     // (an edge is as soft as one pixel of the screen)
-                    let on = (0.5 + self.inside(g.at.0 + u, g.at.1 + g.size.1 - v) * self.pad * k).clamp(0.0, 1.0) as f32;
+                    let on = (0.5 + g.inside(g.at.0 + u, g.at.1 + g.size.1 - v) * g.pad * k).clamp(0.0, 1.0) as f32;
                     let o = &mut lit[y * w + x];
                     *o = o.max(on);
                 }
@@ -229,7 +282,7 @@ mod tests {
     fn a_prompt_against_every_name() {
         let pm = alogs_gamedata::gamedata::find_game_data(Some(&crate::follow::player_log())).unwrap();
         let t = std::time::Instant::now();
-        let font = Font::load(&crate::scenes::Bundles::game_data(&pm).unwrap()).expect("the font");
+        let font = Font::load(&crate::scenes::Bundles::game_data(&pm).unwrap(), "en", None).expect("the font");
         println!("the font: {} letters in {:.0} ms", font.glyphs.len(), t.elapsed().as_secs_f64() * 1e3);
         let (name, names) = (std::env::var("OW_NAME").unwrap(), std::fs::read_to_string(std::env::var("OW_NAMES").unwrap()).unwrap());
         let whole = image::open(std::env::var("OW_PIC").unwrap()).unwrap().to_rgb8();

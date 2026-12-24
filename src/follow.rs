@@ -583,7 +583,7 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
     // what the player picks up (prompt.rs): its prompts read on a thread of their own, one picture at a time
     let mut pickups = crate::prompt::Pickups::default();
     let mut pick_up = crate::prompt::Button::default();
-    let (to_read, prompts) = prompt_reader();
+    let (to_read, prompts) = prompt_reader(data.clone());
     let (mut prompt_asked, mut prompt_looked, mut prompts_unread) = (Instant::now(), Instant::now(), 0usize);
     // the prompts' latest picture not read yet, and when it was taken
     let mut prompt_pic: Option<(Mat, Instant)> = None;
@@ -2028,22 +2028,39 @@ fn asks((picture, taken): (Mat, Instant), world: &World, at: Option<P2>, ui: f64
 }
 
 /// Reads the prompts' pictures (prompt.rs) on a thread of its own: which of the names that may be there are, drawn with
-/// the game's own font (words.rs); by Windows' OCR where that font can't be had.
+/// the game's own font in the game's own language (tongue.rs, words.rs); by Windows' OCR where that font can't be had.
 #[allow(clippy::type_complexity)]
-fn prompt_reader() -> (std::sync::mpsc::Sender<Prompts>, std::sync::mpsc::Receiver<(Vec<String>, Instant)>) {
+fn prompt_reader(data: PathBuf) -> (std::sync::mpsc::Sender<Prompts>, std::sync::mpsc::Receiver<(Vec<String>, Instant)>) {
     let (ask, asks) = std::sync::mpsc::channel::<Prompts>();
     let (tell, told) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         below_normal();
         // (not beside the map's own loading: read once that is up, or when there is something to read)
         let first = asks.recv_timeout(AFTER_FIRST / 2).ok();
-        let font = alogs_gamedata::gamedata::find_game_data(Some(&player_log())).and_then(|pm| crate::scenes::Bundles::game_data(&pm)).and_then(|d| crate::words::Font::load(&d));
-        crate::proof::line(if font.is_some() { "prompts are told by the game's own font" } else { "the game's font could not be read: prompts are read by Windows" });
+        let in_the_game = || {
+            let t = Instant::now();
+            let tongue = crate::tongue::Tongue::new(&crate::tongue::now(), alogs_gamedata::gamedata::find_game_data(Some(&player_log())), &crate::tongue::names(&data));
+            crate::proof::line(&if tongue.font.is_none() { format!("the game's font could not be read ({}): prompts are read by Windows", tongue.code) }
+                else if tongue.english() { "prompts are told by the game's own font".into() }
+                else { let (all, said, written) = tongue.knows(); format!("prompts are told by the game's own font in {}: {said} of {all} names in its words, {written} of them can be written, ready in {:.0} ms", tongue.code, t.elapsed().as_secs_f64() * 1e3) });
+            tongue
+        };
+        let mut tongue = in_the_game();
+        let mut asked = Instant::now();
         let mut ocr = None;
         // each picture's names go back with when it was taken
         for p in first.into_iter().chain(asks.iter()) {
-            let names = crate::cost::spent("prompts", || font.as_ref().and_then(|f| crate::prompt::shown(f, &p.picture, p.ui, &p.names)).unwrap_or_else(|| {
-                crate::prompt::names(&ocr.get_or_insert_with(|| alogs_sanctum::ocr::OcrService::new(Some("en-US"))).read(&p.picture))
+            // (the player may set the game to another language as it runs)
+            if asked.elapsed() > Duration::from_secs(10) {
+                asked = Instant::now();
+                if crate::tongue::now() != tongue.code {
+                    (tongue, ocr) = (in_the_game(), None);
+                }
+            }
+            tongue.learn(&p.names.iter().cloned().collect());
+            let names = crate::cost::spent("prompts", || crate::prompt::shown(&tongue, &p.picture, p.ui, &p.names).unwrap_or_else(|| {
+                let reader = ocr.get_or_insert_with(|| alogs_sanctum::ocr::OcrService::new(Some(alogs_gamedata::gamewords::ocr_language(&tongue.code))));
+                crate::prompt::in_english(&tongue, crate::prompt::names(&reader.read(&p.picture)), &p.names)
             }));
             if tell.send((names, p.taken)).is_err() {
                 break;

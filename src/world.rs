@@ -448,7 +448,7 @@ fn kept_as(data: &Path, region: &'static Region, whole: bool) -> Option<World> {
 }
 
 /// The newest copy of the game's data kept, whichever build's.
-fn game_kept(data: &Path) -> Option<PathBuf> {
+pub fn game_kept(data: &Path) -> Option<PathBuf> {
     std::fs::read_dir(data.join("maps")).ok()?.flatten().filter(|e| { let n = e.file_name().to_string_lossy().to_string(); n.starts_with("game-") && n.ends_with(".json") })
         .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path()))).max().map(|m| m.1)
 }

@@ -97,17 +97,21 @@ pub fn unseen(c: char) -> bool {
     matches!(c, '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{2060}' | '\u{feff}' | '\u{ad}')
 }
 
-/// The game's text without its style tags and the letters nobody sees.
-fn plain(s: &str) -> String {
+/// The game's text without its style tags and the letters nobody sees. (Korean writes titles in the same brackets,
+/// "<별밤의 싹크랩>": what is in them is no tag when it doesn't begin as one.)
+pub fn plain(s: &str) -> String {
     let mut out = String::new();
-    let mut tag = false;
-    for c in s.chars() {
-        match c {
-            '<' => tag = true,
-            '>' if tag => tag = false,
-            _ if !tag && !unseen(c) => out.push(c),
-            _ => {}
+    let mut rest = s;
+    while let Some(c) = rest.chars().next() {
+        let after = &rest[c.len_utf8()..];
+        if c == '<' && after.starts_with(|c: char| c.is_ascii_alphabetic() || c == '/' || c == '#') && let Some(end) = after.find('>') {
+            rest = &after[end + 1..];
+            continue;
         }
+        if !unseen(c) {
+            out.push(c);
+        }
+        rest = after;
     }
     out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -531,6 +535,7 @@ mod tests {
         for c in ['\u{200b}', '\u{200c}', '\u{200d}', '\u{2060}', '\u{feff}', '\u{ad}'] {
             assert_eq!(plain(&format!("{c}<b>Coral{c}</b> Br{c}anch{c}")), "Coral Branch", "U+{:04X}", c as u32);
         }
+        assert_eq!(plain("<별밤의 싹크랩> <color=#fff>전시</color>하기 < 3"), "<별밤의 싹크랩> 전시하기 < 3");
         assert_eq!(plain("Pathfinder's Caf\u{e9} - 2"), "Pathfinder's Caf\u{e9} - 2");
     }
 
