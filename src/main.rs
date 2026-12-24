@@ -27,6 +27,7 @@ mod controls;
 mod pads;
 mod preview;
 mod part;
+mod perf;
 mod pictures;
 mod place;
 mod prompt;
@@ -127,15 +128,25 @@ fn main() {
     // what all this costs, written once a minute (cost.rs)
     let mut turns = cost::Turns::default();
     let mut costed = { let p = cost::process(); (Instant::now(), p.0, p.1) };
+    let mut governor = perf::Governor::new();
     let mut placing: Option<Instant> = None;
     let mut said = Instant::now() - Duration::from_secs(1);
     // the worlds beside this one on the full map: when their done pins were worked out, those, and `Route::changes` then
     let mut beside: (Option<Instant>, Vec<route::Beside>, u64) = (None, vec![], 0);
+    // what the page was told last, and when; the kinds as they were counted for it
+    let mut told: Option<(Instant, Value)> = None;
+    let mut counted: Option<Counted> = None;
+    // which done pins are not drawn, and what that was worked out for
+    let mut unkept: Option<(Arc<world::World>, Arc<std::collections::HashSet<usize>>, settings::Settings, Arc<std::collections::HashSet<usize>>)> = None;
     loop {
         if parent.is_some_and(|p| !process_alive(p)) || try_for.is_some_and(|t| begun.elapsed() > t) || follower.is_finished() {
             break;
         }
         turns.turn("marks, route, page");
+        let choice = settings.lock().unwrap().performance.clone();
+        if let Some(l) = governor.turn(&choice) {
+            proof::line(&format!("performance: {l:?} (set to {choice})"));
+        }
         if costed.0.elapsed() >= Duration::from_secs(60) {
             let (all, cycles, held) = cost::process();
             let over = costed.0.elapsed();
@@ -254,7 +265,7 @@ fn main() {
                     for &i in &new {
                         *kinds.entry(&world.kinds[world.pins[i].kind].name).or_default() += 1;
                     }
-                    proof::line(&format!("marked by the game's own ticks on its {on} ({}): {}", world.region.name, kinds.iter().map(|(k, n)| format!("{n} {k}")).collect::<Vec<_>>().join(", ")));
+                    proof::line(&format!("marked by {on} ({}): {}", world.region.name, kinds.iter().map(|(k, n)| format!("{n} {k}")).collect::<Vec<_>>().join(", ")));
                 }
             }
             // the shortcut: what the player is at, else what the route leads to
@@ -299,10 +310,7 @@ fn main() {
             let (me, mut marks, mut version) = if lv.map == world.region.id { (lv.me, lv.marks, lv.version) } else { (None, Arc::default(), 0) };
             // what the game's own minimap shows as on another level is (ticks.rs): up or down by its height
             let other = shared.other.lock().unwrap().clone();
-            let said: Vec<(usize, i8)> = world.pins.iter().enumerate()
-                .filter(|(i, p)| other.contains(&(world.region.id, p.key.clone())) && marks.get(*i).is_none_or(|m| *m == 0))
-                .map(|(i, p)| (i, match (p.height, me) { (Some(h), Some(me)) if h < me => -1, _ => 1 }))
-                .collect();
+            let said = on_another_level(world, &other, &marks, me);
             if !said.is_empty() {
                 let mut m = if marks.len() == world.pins.len() { (*marks).clone() } else { vec![0; world.pins.len()] };
                 for (i, v) in &said {
@@ -319,7 +327,12 @@ fn main() {
             let mut now = route.step(world, found, file.now.kinds(), &marks);
             (now.me, now.marks_version) = (me.filter(|_| lv.sure), version);
             // done ones stay, ticked, where the settings keep them; the others go
-            now.hidden = Arc::new(now.done.iter().copied().filter(|i| world.pins.get(*i).is_none_or(|p| !file.now.keeps(p))).collect());
+            // (worked out when the done ones, the settings or the map changed)
+            if !unkept.as_ref().is_some_and(|(w, done, s, _)| Arc::ptr_eq(w, world) && Arc::ptr_eq(done, &now.done) && *s == file.now) {
+                let hidden = now.done.iter().copied().filter(|i| world.pins.get(*i).is_none_or(|p| !file.now.keeps(p))).collect();
+                unkept = Some((world.clone(), now.done.clone(), file.now.clone(), Arc::new(hidden)));
+            }
+            now.hidden = unkept.as_ref().map(|u| u.3.clone()).unwrap_or_default();
             // the worlds beside it on the full map: worked out every two seconds, and when something was marked
             let also: Vec<Arc<world::World>> = shared.full.lock().unwrap().as_ref().map_or(vec![], |f| f.also.iter().map(|a| a.0.clone()).chain([f.world.clone()]).filter(|w| w.region.id != world.region.id).collect());
             if also.len() != beside.1.len() || beside.0.is_none_or(|t: Instant| t.elapsed() > Duration::from_secs(2)) || beside.2 != route.changes() {
@@ -358,7 +371,7 @@ fn main() {
             status["build"] = build::told(&data);
             status["news"] = news::told(&data.join("maps"));
             if let Some(world) = &world {
-                collecting(&mut status, world, &way.lock().unwrap(), &route);
+                collecting(&mut status, world, &way.lock().unwrap(), &route, &mut counted);
                 status["only_here"] = if sync.own() { route.done.only_here(world).len() } else { 0 }.into();
                 status["sync"] = if !file.now.sync { "off" } else if sync.state.is_empty() { "none" } else { sync.state.as_str() }.into();
             }
@@ -371,9 +384,25 @@ fn main() {
             if try_for.is_some() {
                 println!("{status}");
             }
-            let _ = write_whole(&hosted.join("status.json"), status.to_string().as_bytes());
+            // written when it says something new, and every three seconds (aLogs takes one older than five for none)
+            let time = status["time"].take();
+            if told.as_ref().is_none_or(|(at, was)| at.elapsed() >= Duration::from_millis(2900) || *was != status) {
+                let was = status.clone();
+                status["time"] = time;
+                if write_whole(&hosted.join("status.json"), status.to_string().as_bytes()).is_ok() {
+                    told = Some((Instant::now(), was));
+                }
+            }
         }
-        std::thread::sleep(Duration::from_millis(100));
+        // ten times a second; while the map is over the game, what the player does is taken up at once
+        let playing = shared.seen.lock().unwrap().client.is_some() || shared.full.lock().unwrap().is_some();
+        let rest = Instant::now();
+        while rest.elapsed() < Duration::from_millis(100) {
+            std::thread::sleep(Duration::from_millis(if playing { 10 } else { 100 }));
+            if playing && (pressed.done.load(Ordering::Relaxed) + pressed.skip.load(Ordering::Relaxed) > 0 || shared.done_something()) {
+                break;
+            }
+        }
     }
     // the last marks go to aLogs, which sends them when it can
     sync.step(file.now.sync, &mut route.done.site);
@@ -396,22 +425,56 @@ fn status(sh: &follow::Shared, d: &draw::Drawn, s: &settings::Settings) -> Value
         "looks": r.looks, "places": r.places, "look_ms": r.look_ms, "place_ms": r.place_ms,
         "said": r.said, "at": r.at,
         "shown": d.shown, "fps": d.fps, "frame_ms": d.ms, "on": s.show,
+        "performance": format!("{:?}", perf::level()),
     })
 }
 
 /// What the page's collecting part shows: the kinds of this world with how many are left, and the route.
-fn collecting(status: &mut Value, world: &world::World, way: &route::Shown, route: &route::Route) {
+fn collecting(status: &mut Value, world: &Arc<world::World>, way: &route::Shown, route: &route::Route, counted: &mut Option<Counted>) {
+    let of = counted.take().filter(|c| Arc::ptr_eq(&c.0, world) && Arc::ptr_eq(&c.1, &way.hidden) && c.2 == route.done.rematches_from);
+    let of = of.unwrap_or_else(|| (world.clone(), way.hidden.clone(), route.done.rematches_from, kinds_left(world, way, route)));
+    status["world"] = world.region.name.into();
+    status["kinds"] = of.3.clone();
+    *counted = Some(of);
+    status["route"] = json!({ "target": if way.stops.is_empty() { None } else { Some(&way.name) }, "left": way.left, "all": way.all,
+        "away": route.away(world), "undo": route.can_undo(), "error": route.error });
+}
+
+/// The kinds as the page has them (`kinds_left`), and what they were counted for: the map, the pins not drawn, and which
+/// Pathfinders are never done.
+type Counted = (Arc<world::World>, Arc<std::collections::HashSet<usize>>, u8, Value);
+
+/// Each kind of this world that can be done: its id, name, layer, how many there are and are left, and whether it is
+/// found once and for all.
+fn kinds_left(world: &world::World, way: &route::Shown, route: &route::Route) -> Value {
     let mut count = vec![(0u32, 0u32); world.kinds.len()];
+    let mut rank: Vec<Option<&str>> = vec![None; world.kinds.len()];      // an Aniimo's kind that is Alphas alone, or Omegas
     let mut once = vec![true; world.kinds.len()];       // collected once and for all: what the page's progress counts
     for (i, p) in world.pins.iter().enumerate().filter(|(_, p)| route.done.can(p)) {
+        let is = if p.key.contains(":special:alpha@") { "Alpha" } else if p.key.contains(":special:omega@") { "Omega" } else { "" };
+        rank[p.kind] = Some(if count[p.kind].0 == 0 || rank[p.kind] == Some(is) { is } else { "" });
         count[p.kind].0 += 1;
         once[p.kind] &= p.check.is_some() && !p.respawns();
         count[p.kind].1 += u32::from(!way.hidden.contains(&i));
     }
-    status["world"] = world.region.name.into();
-    status["kinds"] = world.kinds.iter().zip(&count).enumerate().filter(|(_, (_, count))| count.0 > 0).map(|(n, (k, (all, left)))| json!([k.id, k.name, k.layer, all, left, once[n]])).collect();
-    status["route"] = json!({ "target": if way.stops.is_empty() { None } else { Some(&way.name) }, "left": way.left, "all": way.all,
-        "away": route.away(world), "undo": route.can_undo(), "error": route.error });
+    world.kinds.iter().zip(&count).enumerate().filter(|(_, (_, count))| count.0 > 0).map(|(n, (k, (all, left)))| {
+        // (the site calls it by its bare name, beside "Blazen (Basic Form)")
+        let name = match rank[n] { Some(r) if !r.is_empty() && k.layer == "aniimo" && !k.name.contains(r) => format!("{} ({r})", k.name), _ => k.name.clone() };
+        json!([k.id, name, k.layer, all, left, once[n]])
+    }).collect()
+}
+
+/// The pins the game's minimap shows as on another level (ticks.rs `other`) that aren't known to be (`marks`): up or down
+/// by their height and the player's.
+fn on_another_level(world: &world::World, other: &std::collections::HashSet<(&'static str, String)>, marks: &[i8], me: Option<f32>) -> Vec<(usize, i8)> {
+    let keys: std::collections::HashSet<&str> = other.iter().filter(|o| o.0 == world.region.id).map(|o| &*o.1).collect();
+    if keys.is_empty() {
+        return vec![];
+    }
+    world.pins.iter().enumerate()
+        .filter(|(i, p)| marks.get(*i).is_none_or(|m| *m == 0) && keys.contains(&*p.key))
+        .map(|(i, p)| (i, match (p.height, me) { (Some(h), Some(me)) if h < me => -1, _ => 1 }))
+        .collect()
 }
 
 /// Which pins lie on another level than the player, as last worked out for this map.
@@ -434,6 +497,7 @@ fn keys(sh: &follow::Shared, settings: &Mutex<settings::Settings>, pressed: &Pre
     use alogs_sanctum::input::key_held;
     let (mut done, mut skip, mut on_pad, mut skip_pad) = (pads::Combo::default(), pads::Combo::default(), pads::Combo::default(), pads::Combo::default());
     let (mut pads, mut using) = (pads::Pads::default(), pads::Using::default());
+    let mut looked: Option<Instant> = None;
     while !sh.quit.load(Ordering::Relaxed) {
         let on = { let s = sh.seen.lock().unwrap(); s.client.is_some() && s.place.is_some() };
         if !on {
@@ -441,6 +505,7 @@ fn keys(sh: &follow::Shared, settings: &Mutex<settings::Settings>, pressed: &Pre
             for c in [&mut done, &mut skip, &mut on_pad, &mut skip_pad] {
                 c.forget();
             }
+            looked = None;
             std::thread::sleep(Duration::from_millis(150));
             continue;
         }
@@ -451,6 +516,7 @@ fn keys(sh: &follow::Shared, settings: &Mutex<settings::Settings>, pressed: &Pre
         let down = |key: i32| key != 0 && key_held(key);
         let pad = pads.look(now);
         let held = |button: u32| pad.buttons & button != 0;
+        prompt::watch(pad.buttons, looked.replace(now).map(|l| now.saturating_duration_since(l)));
         if done.step(pads::ready(key, key_skip, down), down(key.1), how[0], keys_apart, now) | on_pad.step(pads::pad_ready(mark, not_now, pad.buttons), held(mark.1), how[2], pad_apart, now) {
             pressed.done.fetch_add(1, Ordering::Relaxed);
         }
@@ -515,4 +581,99 @@ fn process_alive(pid: u32) -> bool {
 #[cfg(not(windows))]
 fn process_alive(_: u32) -> bool {
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    fn pin(key: &str, height: f32) -> world::Pin {
+        world::Pin { x: 1.0, y: 1.0, layer: "items".into(), icon: 0, kind: 0, key: key.into(), respawn: None, check: None, height: Some(height), badge: None, rematch: 0, when: vec![] }
+    }
+
+    #[test]
+    fn the_page_tells_an_alpha_from_its_kin() {
+        let kind = |name: &str| world::Kind { id: format!("aniimo|{name}"), name: name.into(), layer: "aniimo".into() };
+        let of = |key: &str, kind: usize| world::Pin { layer: "aniimo".into(), kind, respawn: Some(60), ..pin(key, 1.0) };
+        let w = world::World::of(&world::REGIONS[0], vec![of("aniimo:1:special:alpha@A", 0), of("aniimo:1:form@B", 1), of("aniimo:2:special:omega@C", 2), of("aniimo:2:form@D", 2)], vec![kind("Blazen"), kind("Blazen (Basic Form)"), kind("Tuckin")]);
+        let route = route::Route::new(route::Done::open(std::env::temp_dir().join("ow-no-such-list.json")));
+        let told = kinds_left(&w, &route::Shown::default(), &route);
+        assert_eq!(told.as_array().unwrap().iter().map(|k| (k[0].as_str().unwrap(), k[1].as_str().unwrap())).collect::<Vec<_>>(),
+            [("aniimo|Blazen", "Blazen (Alpha)"), ("aniimo|Blazen (Basic Form)", "Blazen (Basic Form)"), ("aniimo|Tuckin", "Tuckin")]);
+    }
+
+    #[test]
+    fn pins_the_game_has_on_another_level_are_up_or_down() {
+        let kinds = vec![world::Kind { id: "items|A".into(), name: "A".into(), layer: "items".into() }];
+        let w = world::World::of(&world::REGIONS[0], vec![pin("a", 10.0), pin("b", 90.0), pin("c", 10.0), pin("d", 10.0)], kinds);
+        let here = w.region.id;
+        let other = HashSet::from([(here, "a".to_string()), (here, "b".to_string()), (here, "c".to_string()), ("elsewhere", "d".to_string())]);
+        // (what is known already stays as it is; another map's pin is not this one's)
+        assert_eq!(on_another_level(&w, &other, &[0, 0, 1, 0], Some(50.0)), [(0, -1), (1, 1)]);
+        assert_eq!(on_another_level(&w, &other, &[], None), [(0, 1), (1, 1), (2, 1)]);
+        assert!(on_another_level(&w, &HashSet::new(), &[], None).is_empty());
+    }
+
+    /// By hand (`OW_DATA`): the main loop's work of one pass on each kept world, half of its pins marked, as it was up to
+    /// 0.5.16 and as it is, and what the page is told once a second.
+    #[test]
+    #[ignore]
+    fn what_a_pass_costs() {
+        let data = PathBuf::from(std::env::var("OW_DATA").unwrap());
+        for r in &world::REGIONS {
+            let Some(w) = world::kept(&data, r).map(Arc::new) else { continue };
+            let file = std::env::temp_dir().join(format!("ow-pass-{}.json", std::process::id()));
+            let mut route = route::Route::new(route::Done::open(file.clone()));
+            let half: Vec<usize> = (0..w.pins.len()).step_by(2).collect();
+            route.mark_all(&w, &half, true);
+            let marks = Arc::new(vec![0i8; w.pins.len()]);
+            let (mut other, s) = (HashSet::new(), settings::Settings::default());
+            let time = |what: &str, f: &mut dyn FnMut()| {
+                f();
+                let t = Instant::now();
+                (0..100).for_each(|_| f());
+                println!("  {what}: {:.3} ms", t.elapsed().as_secs_f64() * 10.0);
+            };
+            println!("{}, {} pins, {} of them twins, {} on its floors:", r.name, w.pins.len(), w.twins.len(), w.floors.iter().map(|f| f.twins.len()).sum::<usize>());
+            let now = route.step(&w, None, &[], &marks);
+            let picked: HashSet<String> = HashSet::new();
+            time("the kinds picked, before", &mut || { std::hint::black_box((0..w.pins.len()).filter(|i| picked.contains(&w.kinds[w.pins[*i].kind].id)).collect::<Vec<_>>()); });
+            time("other levels, before", &mut || { std::hint::black_box(w.pins.iter().filter(|p| other.contains(&(w.region.id, p.key.clone()))).count()); });
+            time("not drawn, before", &mut || { std::hint::black_box(now.done.iter().copied().filter(|i| w.pins.get(*i).is_none_or(|p| !s.keeps(p))).collect::<HashSet<usize>>()); });
+            time("the route's step, now", &mut || { std::hint::black_box(route.step(&w, None, &[], &marks)); });
+            time("other levels, now", &mut || { std::hint::black_box(on_another_level(&w, &other, &marks, None)); });
+            other.extend(w.pins.iter().step_by(200).map(|p| (w.region.id, p.key.clone())));
+            time("other levels, some, now", &mut || { std::hint::black_box(on_another_level(&w, &other, &marks, None)); });
+            time("looked at every two seconds", &mut || { std::hint::black_box(route.done_in(&w)); });
+            time("told the page once a second", &mut || { let mut v = json!({}); collecting(&mut v, &w, &now, &route, &mut None); std::hint::black_box((v.to_string(), route.done.only_here(&w).len())); });
+            let mut counted = None;
+            time("the same with nothing new", &mut || { let mut v = json!({}); collecting(&mut v, &w, &now, &route, &mut counted); std::hint::black_box((v, route.done.only_here(&w).len())); });
+            let _ = std::fs::remove_file(file);
+        }
+        let hosted = data.join("hosted");
+        let _ = std::fs::create_dir_all(&hosted);
+        let time = |what: &str, f: &mut dyn FnMut()| {
+            f();
+            let (t, c, all) = (Instant::now(), cost::thread_time(), cost::process());
+            (0..100).for_each(|_| f());
+            let now = cost::process();
+            // (its processor time: a wait for the disk is none)
+            let ms = (cost::thread_time() - c) as f64 / (now.1 - all.1).max(1) as f64 * (now.0 - all.0).as_secs_f64() * 10.0;
+            println!("  {what}: {:.3} ms, {ms:.3} of the processor", t.elapsed().as_secs_f64() * 10.0);
+        };
+        println!("whatever the world:");
+        time("the page's asks", &mut || { std::hint::black_box(commands(&hosted)); });
+        let mut file = settings::File::open(&data);
+        time("the settings", &mut || { std::hint::black_box((file.now.clone(), file.reload())); });
+        let mut d = proof::Switch::new(&data);
+        time("diagnostics", &mut || d.look(&data));
+        let (mut sync, mut site) = (sync::Sync::new(&data), sync::Site::default());
+        time("the checklist", &mut || sync.step(true, &mut site));
+        time("which controller, every 3 s", &mut || { std::hint::black_box(pads::make()); });
+        time("the status written, every second", &mut || { let _ = write_whole(&hosted.join("status-test.json"), &[b' '; 9000]); });
+        time("what is built, every second", &mut || { std::hint::black_box(build::told(&data)); });
+        time("aLogs still runs", &mut || { std::hint::black_box(process_alive(std::process::id())); });
+        let _ = std::fs::remove_file(hosted.join("status-test.json"));
+    }
 }

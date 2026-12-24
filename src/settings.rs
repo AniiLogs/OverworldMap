@@ -26,6 +26,8 @@ pub struct Settings {
     pub cone: bool,
     /// The map's own frames a second at most: 60, or 30 for a weaker PC.
     pub fps: u32,
+    /// How much of the PC the plug-in may use at once (perf.rs CHOICES): "auto" by the PC and how busy it is.
+    pub performance: String,
     /// Also in screenshots and recordings: on unless switched off (off up to 0.5.6, which a tester took for a fault:
     /// a player's screenshot should show what their screen does). aLogs' own picture of the game is of the game's
     /// window alone, which never has this map in it; where aLogs copies the screen instead, and while the meter takes a
@@ -99,7 +101,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Settings {
         Settings {
-            show: true, shape: "square".into(), size: 320.0, x: 3.0, y: 67.0, zoom: 0.5, opacity: 0.95, turn: false, cone: true, fps: 60,
+            show: true, shape: "square".into(), size: 320.0, x: 3.0, y: 67.0, zoom: 0.5, opacity: 0.95, turn: false, cone: true, fps: 60, performance: "auto".into(),
             recordable: true, travel: true, lumin: true, eggs: true, explore: true, items: false, aniimo: false, alphas: true, pin_size: 16.0,
             collecting: false, collect: vec![], lists_open: vec![], way: true, walk: true, sync: true, key_done: 0xDD, key_skip: 0xDB, key_hold: 0, key_skip_hold: 0, pad_hold: 0, pad_press: crate::pads::LS, pad_skip_hold: 0, pad_skip: crate::pads::RS,
             key_how: "press".into(), key_skip_how: "press".into(), pad_how: "double_hold".into(), pad_skip_how: "double_hold".into(), pad_icons: "auto".into(), hint: true, locked: false, menu: true, ticks: true, keep_travel: true, keep_lumin: true, keep_alphas: true, keep_eggs: true, keep_explore: true, keep_items: true,
@@ -119,6 +121,9 @@ impl Settings {
         self.opacity = c(self.opacity, 0.2, 1.0, 0.95);
         self.pin_size = c(self.pin_size, 10.0, 48.0, 16.0);
         self.fps = self.fps.clamp(15, 60);
+        if !crate::perf::CHOICES.contains(&&*self.performance) {
+            self.performance = "auto".into();
+        }
         self.collect.truncate(300);
         self.lists_open.truncate(20);
         // never a mouse button, and not one key for both

@@ -26,6 +26,11 @@ const STILL: f64 = 1.5;
 /// 0.2 to 0.5 s. Not kept through it, our map went, came back and went again, each time the game's was opened (some 110
 /// times in two days of the owner's log, 22 and 23 Dec 2026).
 const BLANK: Duration = Duration::from_millis(800);
+/// And for a player on the move, or of ground that says too little for a moment: hidden after `SHOWN` the map blinked
+/// off for a fifth of a second and up as the player went, and was back at the very place it would have had. Something
+/// else in the minimap's place still ends it at once (`cover`), and so does the arrow gone. No longer than it takes them
+/// to go 5 m (`HERE`): gliding at 40 m a second over the sea, the place was up to 18 m off (measure.rs `rides`).
+const DOUBTED: Duration = Duration::from_millis(600);
 /// Back from such a stretch, the place near by may be a look-alike: the whole map has this long to agree.
 const DOUBT: Duration = Duration::from_millis(1500);
 /// Between two ways the minimap is drawn the game glides for about 0.3 s: while it does, every size between them is tried,
@@ -176,8 +181,9 @@ impl Track {
         // or seen standing still since (`near`)
         self.shown.max(self.still).is_some_and(|t| {
             let age = now.saturating_duration_since(t);
-            let still = self.speed.0.hypot(self.speed.1) < STILL;
-            age <= SHOWN || still && (!arrow && age <= COVERED || self.blank && age <= BLANK)
+            let speed = self.speed.0.hypot(self.speed.1);
+            let still = speed < STILL;
+            age <= SHOWN || arrow && age <= DOUBTED && speed * age.as_secs_f64() <= HERE || still && (!arrow && age <= COVERED || self.blank && age <= BLANK)
         })
     }
 
@@ -489,7 +495,7 @@ mod tests {
             }
         }
         let art = Arc::new(art);
-        World { region: &REGIONS[0], small: place::Small::new(&art), half: None, art, pins: vec![], icons: vec![], kinds: vec![], links: Default::default(), floors: vec![], outline: vec![], within: None, beside: vec![], said: Default::default(), turns: None }
+        World { region: &REGIONS[0], small: place::Small::new(&art), half: None, art, pins: vec![], icons: vec![], kinds: vec![], links: Default::default(), floors: vec![], outline: vec![], within: None, beside: vec![], said: Default::default(), twins: Default::default(), turns: None }
     }
 
     /// The place the game's map said is taken where the minimap shows that very ground, and not where it shows ground
@@ -529,6 +535,11 @@ mod tests {
             }
             // what the drawing goes by
             assert_eq!(track.shows(true, now), now.saturating_duration_since(last_shown) <= SHOWN, "{k}");
+            // (carried on along the way it had while the ground doesn't say)
+            if track.shows(true, now) && track.followed(now) {
+                let p = track.at.unwrap();
+                assert!((p.0 - at.0).hypot(p.1 - at.1) < 8.0, "{k}: carried on to {p:?} at {at:?}");
+            }
             if at.0 < 480.0 {
                 on_land += usize::from(p.is_some());
             } else if at.0 > 640.0 {
@@ -537,7 +548,7 @@ mod tests {
         }
         assert!(on_land >= 45 && at_sea == 0, "{on_land} {at_sea}");
         // covered by a menu, a player who stood still stays shown a little longer; one who rode doesn't
-        let now = t0 + Duration::from_millis(600);
+        let now = t0 + Duration::from_millis(700);
         let mut stood = Track::default();
         stood.set(at, t0, t0, place::DRAWN);
         assert!(stood.shows(false, now) && !stood.shows(true, now));
@@ -546,14 +557,14 @@ mod tests {
     }
 
     /// The game's map opening: nothing on the minimap for half a second, its arrow still there. A player who stood keeps
-    /// the map through it, one who rode doesn't; and nobody for longer.
+    /// the map through it, one who walks for a little less, one who glides doesn't; and nobody for longer, or once something else is there.
     #[test]
     fn shown_while_the_minimap_is_blank_for_a_moment() {
         let world = coast();
         let tone = Tone::default();
         let nothing = Mat { data: vec![0; 0], ..minimap(&world.art, (380.0, 300.0), 2.0, &tone, 30.0) };
         let nothing = Mat { data: vec![0; nothing.w * nothing.h * nothing.c], ..nothing };
-        for speed in [0.0, 2.0] {
+        for (speed, seen) in [(0.0, 800), (0.3, 600), (2.0, 200)] {
             let t0 = Instant::now();
             let mut track = Track::default();
             let mut at = (380.0, 300.0);
@@ -570,9 +581,13 @@ mod tests {
             for k in 1..=40u64 {
                 let now = when + Duration::from_millis(33 * k);
                 assert_eq!(track.step(&nothing, 2.0, None, &world, now, now), None);
-                assert_eq!(track.shows(true, now), 33 * k <= if speed == 0.0 { 800 } else { 200 }, "{speed} {k}");
+                assert_eq!(track.shows(true, now), 33 * k <= seen, "{speed} {k}");
+                assert_eq!(track.shows(false, now), 33 * k <= if speed == 0.0 { 1500 } else { 200 }, "no arrow, {speed} {k}");
                 assert_eq!(track.at, Some(had));
             }
+            assert!(track.shows(true, when));
+            track.cover();
+            assert!(!track.shows(true, when));
         }
     }
 
@@ -621,7 +636,7 @@ mod tests {
     fn followed_while_the_minimap_zooms_out_and_back() {
         let art = Arc::new(world());
         let region = &REGIONS[2];
-        let world = World { region, small: place::Small::new(&art), half: crate::world::half(region, &art), art, pins: vec![], icons: vec![], kinds: vec![], links: Default::default(), floors: vec![], outline: vec![], within: None, beside: vec![], said: Default::default(), turns: None };
+        let world = World { region, small: place::Small::new(&art), half: crate::world::half(region, &art), art, pins: vec![], icons: vec![], kinds: vec![], links: Default::default(), floors: vec![], outline: vec![], within: None, beside: vec![], said: Default::default(), twins: Default::default(), turns: None };
         let far = region.far.unwrap();
         let tone = Tone::default();
         // drawn at a size: the art resized to it, as the test's own minimap draws one art pixel at DRAWN

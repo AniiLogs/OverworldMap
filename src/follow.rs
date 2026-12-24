@@ -89,7 +89,7 @@ pub struct Shared {
     pub renewed: Mutex<Option<World>>,
     /// Pins the player marked on the map (its right-click menu): the map's id, the pin's key, collected or not.
     pub marking: Mutex<Vec<(&'static str, String, bool)>>,
-    /// Seen ticked by the game: the world, its pins, and where ("minimap", "full map").
+    /// Seen ticked by the game: the world, its pins, and by what (for the log). And a Bloom Branch the player travelled to.
     pub ticked: Mutex<Vec<(Arc<World>, Vec<usize>, &'static str)>>,
     /// Picked up by the game's prompt (prompt.rs): the map's id, and what.
     pub picked: Mutex<Vec<(&'static str, crate::prompt::Picked)>>,
@@ -118,6 +118,13 @@ pub struct Shared {
     pub near: Mutex<crate::fullmap::Near>,
     /// The watch saw the map's picture change, before any look at it: it may be moving (glances begin).
     pub stir: AtomicBool,
+}
+
+impl Shared {
+    /// Something the player did in the game or on the map waits for the main loop.
+    pub fn done_something(&self) -> bool {
+        !self.picked.lock().unwrap().is_empty() || !self.marking.lock().unwrap().is_empty() || !self.ticked.lock().unwrap().is_empty()
+    }
 }
 
 pub fn player_log() -> PathBuf {
@@ -680,6 +687,10 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
             crate::proof::line(&format!("an event began or ended: the map of {} is read anew", w.region.name));
             look_after(&sh, data.clone(), w.region, String::new(), Duration::ZERO);
         }
+        // the installed game's pictures were taken after the map was read (pictures.rs): the pins get them now
+        if let Map::Ready(w) = &map && crate::pictures::TAKEN.swap(false, Ordering::Relaxed) {
+            look_after(&sh, data.clone(), w.region, String::new(), Duration::ZERO);
+        }
         // what the site or the game brought since: taken up while the full map is closed, where the player is stays
         if sh.full.lock().unwrap().is_none() && search.is_none()
             && let Some(new) = sh.renewed.lock().unwrap().take_if(|_| !map.busy())
@@ -756,21 +767,22 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
         // the player's arrow is on the minimap and on no menu that covers it
         let arrow = facing.arrow();
         // the game's full map open: what part of the world it shows (its own map's, a cave's or a floor's or not)
-        let map_said = said.is_some_and(|s| s.1.elapsed() < Duration::from_secs(3));
+        let written = said.filter(|s| s.1.elapsed() < Duration::from_secs(3)).map(|s| said_at(&top, s.0));
         let now_seen = crate::sight::cells(&mm);
         // (where the player was last, on the world's own art: the game opens its map there)
         let at_last = last_shown.as_ref().filter(|l| Arc::ptr_eq(&l.2, &top) || top.floors.iter().any(|f| Arc::ptr_eq(f, &l.2))).map(|l| top.region.to_art(l.2.region.to_game(l.0)));
-        watch.step(&sh.full, &sh.over, (&sh.near, &sh.stir), sh.dragging.load(Ordering::Relaxed), &data, &top, &game, sh.full_map.load(Ordering::Relaxed), !arrow, map_said, at_last);
+        watch.step(&sh.full, &sh.over, (&sh.near, &sh.stir), sh.dragging.load(Ordering::Relaxed), &data, &top, &game, sh.full_map.load(Ordering::Relaxed), !arrow, written, at_last);
         // (what the game writes on another world's map is no place of the player's)
         let seen = watch.ticked();
         if sh.ticks.load(Ordering::Relaxed) && !seen.is_empty() {
-            sh.ticked.lock().unwrap().extend(seen.into_iter().map(|(w, pins)| (w, pins, "full map")));
+            sh.ticked.lock().unwrap().extend(seen.into_iter().map(|(w, pins)| (w, pins, "the game's own ticks on its full map")));
         }
         if watch.away() {
             said = None;
         }
         load_in.minimap(arrow, facing.missed, Instant::now());
-        // the game's map open: its coordinates, about once a second, read on a thread of their own
+        // the game's map open: its coordinates, three times a second, read on a thread of their own (the same picture of
+        // them is not read again; the pins wait for them after an icon is clicked)
         let mut heard = None;
         if let Ok(at) = words_read.try_recv() {
             words_busy = false;
@@ -779,12 +791,12 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
             }
             heard = at;
         }
-        if !arrow && !words_busy && read_at.elapsed() > Duration::from_millis(900) {
+        if !arrow && !words_busy && read_at.elapsed() > Duration::from_millis(300) {
             read_at = Instant::now();
             let (_, _, w, h) = game.client;
             // through a reader of its own (part.rs); not there yet the first time asked: again in a moment
             match words_part.read(game.handle, (w, h), crate::mapcoord::part((w, h), ui)) {
-                None => read_at -= Duration::from_millis(800),
+                None => read_at -= Duration::from_millis(200),
                 // the very same picture as the last one read says the same: nothing is read again
                 Some(words) if words_last.as_ref().is_some_and(|l| l.0 == words.data) => {
                     crate::cost::count("map words unchanged");
@@ -809,6 +821,14 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
                 said = None;
             } else if let Some((fit, zoom)) = said_at(&world, at_said).and_then(|p| track.checked(&mm, ui, cone, &world, p)) {
                 let p = fit.at;
+                // Travelled to by the game's map: it wrote the very place of a Bloom Branch, and the player, elsewhere
+                // before, stands there now. Only one unlocked can be travelled to.
+                if sh.ticks.load(Ordering::Relaxed)
+                    && let Some((there, from)) = said_at(&top, at_said).zip(at_last)
+                    && let Some(i) = crate::world::travelled(&top, there, from, top.region.to_art(world.region.to_game(p)))
+                {
+                    sh.ticked.lock().unwrap().push((top.clone(), vec![i], "travelling there"));
+                }
                 Trace::map_checked(&world, at_said, if track.at.is_some_and(|t| (t.0 - p.0).hypot(t.1 - p.1) <= 20.0) { "the place had is right" } else { "the minimap agrees with the map, the place is set there" }, Some(fit));
                 // the map was right: from here on, whatever was followed before
                 if track.at.is_none_or(|t| (t.0 - p.0).hypot(t.1 - p.1) > 20.0) || !track.going(t1) {
@@ -924,7 +944,7 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
                 if let (true, Some(p)) = (sh.ticks.load(Ordering::Relaxed), place) {
                     let seen: Vec<usize> = ticks.look(&mm, ui, track.zoom(), &world, p).iter().filter_map(|key| world.pins.iter().position(|p| p.key == *key)).collect();
                     if !seen.is_empty() {
-                        sh.ticked.lock().unwrap().push((world.clone(), seen, "minimap"));
+                        sh.ticked.lock().unwrap().push((world.clone(), seen, "the game's own ticks on its minimap"));
                     }
                     if ticks.other.len() != sh.other.lock().unwrap().len() {
                         sh.other.lock().unwrap().clone_from(&ticks.other);
@@ -1077,6 +1097,9 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
             s.camera = facing.camera.filter(|c| c.1.elapsed() < Duration::from_millis(1500)).map(|c| c.0);
             if place.is_some() {
                 (s.world, s.place, s.speed, s.at) = (Some(world.clone()), place, track.speed, Some(at));
+            } else if shown && track.followed(at) {
+                // (not told by the ground just now: shown on where the way they had takes them)
+                (s.world, s.place, s.speed, s.at) = (Some(world.clone()), track.at, track.speed, Some(at));
             } else if !shown {
                 s.place = None;
             }
@@ -1101,7 +1124,8 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
         // the minimap gone (a menu, the full map, a loading screen): a look only when the arrow is looked for again,
         // which is what tells of its return (the same 60 ms; every other picture is not even copied)
         // (a world being loaded, or the player looked for with no place to show: taken up as soon as it is there)
-        let pause = if map.busy() || !shown && search.is_some() { LOOK / 3 } else if arrow || shown || sh.full.lock().unwrap().as_ref().is_some_and(|f| !f.blind) { LOOK } else { Duration::from_millis(60) };
+        let look = crate::perf::turn();
+        let pause = if map.busy() || !shown && search.is_some() { LOOK / 3 } else if arrow || shown || sh.full.lock().unwrap().as_ref().is_some_and(|f| !f.blind) || watch.opening() { look } else { Duration::from_millis(60) };
         std::thread::sleep(pause.saturating_sub(t0.elapsed()).max(Duration::from_millis(1)));
     }
 }
@@ -1193,6 +1217,8 @@ fn clear(sh: &Shared) {
     *sh.seen.lock().unwrap() = Seen::default();
 }
 
+use crate::cost::Counted;
+
 fn wait(sh: &Shared, ms: u64) {
     if !sh.quit.load(Ordering::Relaxed) {
         std::thread::sleep(Duration::from_millis(ms));
@@ -1200,16 +1226,19 @@ fn wait(sh: &Shared, ms: u64) {
 }
 
 /// The long work (a whole-map search, unpacking a map) gives way to the game.
-/// A thread's work counted (cost.rs) when it ends, however it ends: the kind, and the thread's time when it began.
-struct Counted(&'static str, u64);
-
-impl Drop for Counted {
-    fn drop(&mut self) {
-        crate::cost::add(self.0, crate::cost::thread_time().saturating_sub(self.1), 1);
-    }
-}
-
+#[track_caller]
 pub fn below_normal() {
+    // (which worker, by where in the source it begins: "other" had two thirds of what the full map cost, 24 Dec 2026)
+    let at = std::panic::Location::caller();
+    static SEEN: Mutex<Vec<((&'static str, u32), &'static str)>> = Mutex::new(vec![]);
+    let mut seen = SEEN.lock().unwrap();
+    let what = seen.iter().find(|s| s.0 == (at.file(), at.line())).map(|s| s.1).unwrap_or_else(|| {
+        let name: &'static str = Box::leak(format!("worker {}:{}", at.file().trim_start_matches("src\\").trim_start_matches("src/"), at.line()).into_boxed_str());
+        seen.push(((at.file(), at.line()), name));
+        name
+    });
+    drop(seen);
+    crate::cost::worker(what);
     #[cfg(windows)]
     unsafe {
         use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
@@ -1476,7 +1505,7 @@ mod live {
         std::fs::create_dir_all(&home).unwrap();
         art.save(home.join("art.png")).unwrap();
         let art = world::art_of(&home, 3000, (part.width(), part.height())).unwrap();
-        let world = World { region: &world::REGIONS[0], small: place::Small::new(&art), half: None, art, pins: vec![], icons: vec![], kinds: vec![], links: Default::default(), floors: vec![], outline: vec![], within: None, beside: vec![], said: Default::default(), turns: None };
+        let world = World { region: &world::REGIONS[0], small: place::Small::new(&art), half: None, art, pins: vec![], icons: vec![], kinds: vec![], links: Default::default(), floors: vec![], outline: vec![], within: None, beside: vec![], said: Default::default(), twins: Default::default(), turns: None };
         let mut game = GameWindow::default();
         game.refresh("Aniimo");
         for k in 0..6 {

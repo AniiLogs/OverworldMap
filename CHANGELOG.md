@@ -4,6 +4,31 @@ Each `## x.y.z` section is that version's patch notes: aLogs shows them (General
 the build puts them on the GitHub release. Write for players: what is different for them, not how it was done. Newest
 first; group under **New**, **Improved** and **Fixed**. The build fails when plugin.json's version has no section.
 
+## 0.5.17
+
+### New
+- **Performance setting:** on the More tab, choose Lighter, Balanced or Faster. Automatic, the default, picks what suits your PC and does less while your PC is busy.
+
+### Improved
+- **Pins are there as the full map opens:** they now come up while the map is still fading in. The plug-in remembers the zoom you left the map at, also after a restart.
+- **A shorter Aniimo list:** on the Collection tab, an Aniimo's forms are now together under its name. Tick the name to pick them all, or open it to pick one form. Alphas and Omegas are marked as such, where some only had the Aniimo's name before.
+- **A Wild Hiding Spot and its Dig Spot count as one:** they're the same spot, so marking one marks the other, on your checklist too. If you had only one of them marked, both now show as collected.
+- **Less work for your PC when nothing is going on:** keeping track of your marks, your route and this page takes about two thirds less work while nothing changes, such as when the game is closed or you're in a menu.
+- **Marking is quicker:** a shortcut, a pickup or a right-click on a pin now counts right away, instead of up to a tenth of a second later.
+- **New icons after a game update show by themselves:** pins get them as soon as they're read from your game, without loading the map again.
+- **Teleporting to a Bloom Branch marks it:** you can only teleport to one you've unlocked, so it's marked as completed for you. It follows the setting for reading the game's green check marks.
+
+### Fixed
+- **High processor use with the full map open:** the plug-in kept working out where the map is many times a second, even while it stood still, which used more than a whole processor core. It now does that about once a second, and more often only while the map moves.
+- **Pins gone for a moment after zooming the full map:** zooming to where the game's icons crowd the map could leave it without pins for two seconds or more.
+- **Pins stay when you click an icon on the full map:** the game slides its map to that icon, and over plain ground with many icons on it our pins could disappear for several seconds. They're now back in about half a second.
+- **Quicker pins on Astra's map zoomed all the way out:** the first time you opened it that way, the pins could take a second or more longer than on other maps.
+- **The small map stays while you move:** where the game's minimap shows too little for a moment, our map could blink off and on as you walked or rode. It now stays, unless a menu or a loading screen comes up.
+- **Pins go when you switch to another world's map:** now and then they stayed for up to a second after the old map had faded out.
+- **Pins stay with another window over the map:** a chat or meter window covering part of the full map could make our pins blink.
+- **Quick taps count:** picking something up with a very short tap of F could go unnoticed, so its pin stayed on the map.
+- **Much less reading from your disk after a game update:** to find a few map icons, 0.5.16 read through every file of the game in the background, and started over if you closed it too soon. It now looks only where the game keeps its icons, which takes about a second.
+
 ## 0.5.16
 
 ### Improved

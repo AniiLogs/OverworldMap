@@ -95,6 +95,11 @@ h3 + .note { margin: 2px 0 6px; }
 #kinds details[open] > summary::before { transform: translateY(-2px) rotate(45deg); }
 #kinds details[open] { padding-bottom: 8px; }
 #kinds .check { margin: 4px 0 4px 22px; }
+/* an Aniimo with several forms: its box where the others' are, the arrow before it */
+#kinds details details, #kinds details details[open] { margin: 4px 0; border: 0; padding: 0; }
+#kinds details details summary { gap: 8px; padding: 0; font-weight: 400; }
+#kinds details details summary::before { margin: 0 3px 0 3px; }
+#kinds details details .check { margin-left: 46px; }
 .count { margin-left: auto; }
 .buttons { display: flex; flex-wrap: wrap; gap: 8px; margin: 8px 0; }
 .key { justify-self: start; min-width: 90px; }

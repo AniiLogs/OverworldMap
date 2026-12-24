@@ -72,8 +72,34 @@ pub fn process() -> (Duration, u64, u64) {
     (Duration::ZERO, 0, 0)
 }
 
+/// A thread that works beside the others: what it did that nothing named is counted under `what` as it ends.
+struct Worker {
+    what: std::cell::Cell<&'static str>,
+    named: std::cell::Cell<u64>,
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        if !self.what.get().is_empty() {
+            let (cycles, mut s) = (thread_time().saturating_sub(self.named.get()), SPENT.lock().unwrap());
+            let e = s.entry(self.what.get()).or_default();
+            (e.0, e.1) = (e.0 + cycles, e.1 + 1);
+        }
+    }
+}
+
+thread_local! {
+    static WORKER: Worker = const { Worker { what: std::cell::Cell::new(""), named: std::cell::Cell::new(0) } };
+}
+
+/// This thread is a worker at `what` (`Worker`).
+pub fn worker(what: &'static str) {
+    WORKER.with(|w| w.what.set(what));
+}
+
 /// `cycles` more of this kind of work, `times` more times.
 pub fn add(what: &'static str, cycles: u64, times: u64) {
+    let _ = WORKER.try_with(|w| w.named.set(w.named.get() + cycles));
     let mut s = SPENT.lock().unwrap();
     let e = s.entry(what).or_default();
     (e.0, e.1) = (e.0 + cycles, e.1 + times);
@@ -85,6 +111,21 @@ pub fn spent<T>(what: &'static str, work: impl FnOnce() -> T) -> T {
     let out = work();
     add(what, thread_time().saturating_sub(before), 1);
     out
+}
+
+/// A thread's work counted when it ends, however it ends: the kind, and the thread's time when it began.
+pub struct Counted(pub &'static str, pub u64);
+
+impl Counted {
+    pub fn begin(kind: &'static str) -> Counted {
+        Counted(kind, thread_time())
+    }
+}
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        add(self.0, thread_time().saturating_sub(self.1), 1);
+    }
 }
 
 /// A thread that goes round and round: each turn's processor cycles counted under what the turn did.
