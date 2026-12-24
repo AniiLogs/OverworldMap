@@ -131,6 +131,9 @@ pub struct Pin {
     pub height: Option<f32>,
     /// A small badge drawn on its icon (World::icons): an Alpha's or an Omega's, as on the game's map.
     pub badge: Option<usize>,
+    /// A Pathfinder who can be fought again once beaten: 1 once more (a harder fight, won once), 2 as often as the
+    /// player likes; 0 for everything else (`rematch`).
+    pub rematch: u8,
 }
 
 impl Pin {
@@ -797,7 +800,7 @@ fn build_of(list: &str) -> Option<&str> {
 fn make_pins(home: &Path, region: &Region, game: Option<&Value>, online: bool, anew: bool, said: &dyn Fn(String)) -> Result<(), String> {
     let url = std::fs::read_to_string(home.join("site-url.txt")).map_err(|e| e.to_string())?;
     let data_links: Value = std::fs::read(home.join("lumin-data.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-    let made = key(&format!("7 {url} {} {}", game.map_or("site".to_string(), |g| g["build"].to_string()), if data_links.is_null() { String::new() } else { data_links.to_string() }));
+    let made = key(&format!("8 {url} {} {}", game.map_or("site".to_string(), |g| g["build"].to_string()), if data_links.is_null() { String::new() } else { data_links.to_string() }));
     let kept: Option<Value> = std::fs::read(home.join("pins.json")).ok().and_then(|b| serde_json::from_slice(&b).ok());
     if let Some(k) = kept.filter(|k| !anew && k["made"] == made.as_str()) {
         // (the folder listed once: looking for each of Breezy Plains' 256 icons by itself took 50 to 90 ms beside the game)
@@ -858,7 +861,7 @@ fn make_pins(home: &Path, region: &Region, game: Option<&Value>, online: bool, a
         }
         Ok(())
     }, |n| if n % 10 == 0 { said(format!("Getting the pins of {} ({n} of {})", region.name, lacking.len())) }).into_iter().collect::<Result<(), String>>()?;
-    let kept = serde_json::json!({ "made": made, "pins": pins.iter().map(|p| serde_json::json!([p.x, p.y, p.layer, p.icon, p.kind, p.key, p.respawn, p.check, p.height, p.badge])).collect::<Vec<_>>(), "icons": icons.iter().map(|i| key(i)).collect::<Vec<_>>(),
+    let kept = serde_json::json!({ "made": made, "pins": pins.iter().map(|p| serde_json::json!([p.x, p.y, p.layer, p.icon, p.kind, p.key, p.respawn, p.check, p.height, p.badge, p.rematch])).collect::<Vec<_>>(), "icons": icons.iter().map(|i| key(i)).collect::<Vec<_>>(),
         "links": lumin.links.iter().filter(|(id, _)| pins.iter().any(|p| p.check.as_ref() == Some(id))).collect::<HashMap<_, _>>(),
         "kinds": kinds.iter().map(|k| serde_json::json!([k.id, k.name, k.layer])).collect::<Vec<_>>() });
     whole(&home.join("pins.json"), kept.to_string().as_bytes())
@@ -951,6 +954,18 @@ fn service(item: &str, name: &str) -> bool {
     item == "current-poi-16" || item == "current-poi-10410" || item == "current-poi-35" && name.ends_with("Shop")
 }
 
+/// How often a Pathfinder can be fought again (`Pin::rematch`). The site's list says who has a second fight ("Fights
+/// here: 2 (first fight + re-challenge)"). The Elite Pathfinders of Breezy Plains and Astra (marks 10511), nine of them, have a third
+/// stage besides, won without end (the game's npc_duel_data: maxClearCount -1, 23 Dec 2026); Whisperwake Isles' (10512) don't.
+fn rematch(s: &Value) -> u8 {
+    match s["item_id"].as_str() {
+        Some("current-poi-10511") => 2,
+        Some("current-poi-10510" | "current-poi-10512") => u8::from(s["detail_rows"].as_array().into_iter().flatten()
+            .any(|r| r["label"] == "Fights here" && r["value"].as_str().is_some_and(|v| v.contains("re-challenge")))),
+        _ => 0,
+    }
+}
+
 /// A pin's id on the player's checklist, as the website names it (explorer/app.js, spawnCompletionId): one-time finds
 /// only, not what respawns and not where an Aniimo lives.
 pub(crate) fn check_id(s: &Value, respawn: Option<u32>, sanctums: &HashSet<String>) -> Option<String> {
@@ -1028,7 +1043,7 @@ fn take_pins(data: &Value, w: f64, h: f64, sanctums: &HashSet<String>) -> (Vec<P
         let kind = *kind_at.entry(id.clone()).or_insert_with(|| { kinds.push(Kind { id, name: name.to_string(), layer: layer.to_string() }); kinds.len() - 1 });
         let respawn = s["respawn_seconds"].as_u64().or_else(|| item["respawn_seconds"].as_u64()).filter(|n| *n > 0).and_then(|n| u32::try_from(n).ok());
         let key = format!("{}@{}", s["item_id"].as_str().unwrap_or(""), s["coordinate_key"].as_str().map_or_else(|| format!("{x:.5},{y:.5}"), str::to_string));
-        pins.push(Pin { x: (x * w) as f32, y: (y * h) as f32, layer: layer.to_string(), icon: n, kind, key, respawn, check: check_id(s, respawn, sanctums), height: s["height_y"].as_f64().map(|h| h as f32), badge });
+        pins.push(Pin { x: (x * w) as f32, y: (y * h) as f32, layer: layer.to_string(), icon: n, kind, key, respawn, check: check_id(s, respawn, sanctums), height: s["height_y"].as_f64().map(|h| h as f32), badge, rematch: rematch(s) });
     }
     (pins, icons, kinds)
 }
@@ -1107,7 +1122,7 @@ fn pins_of(home: &Path, region: &'static Region) -> Result<World, String> {
     let kinds: Vec<Kind> = kept["kinds"].as_array().into_iter().flatten().filter_map(|k| Some(Kind { id: text(&k[0])?, name: text(&k[1])?, layer: text(&k[2])? })).collect();
     let pins = kept["pins"].as_array().into_iter().flatten().filter_map(|p| {
         Some(Pin { x: p[0].as_f64()? as f32, y: p[1].as_f64()? as f32, layer: text(&p[2])?, icon: p[3].as_u64()? as usize,
-            kind: p[4].as_u64().map(|k| k as usize).filter(|k| *k < kinds.len())?, key: text(&p[5])?, respawn: p[6].as_u64().map(|s| s as u32), check: text(&p[7]), height: p[8].as_f64().map(|h| h as f32), badge: p[9].as_u64().map(|b| b as usize) })
+            kind: p[4].as_u64().map(|k| k as usize).filter(|k| *k < kinds.len())?, key: text(&p[5])?, respawn: p[6].as_u64().map(|s| s as u32), check: text(&p[7]), height: p[8].as_f64().map(|h| h as f32), badge: p[9].as_u64().map(|b| b as usize), rematch: p[10].as_u64().map_or(0, |r| r as u8) })
     }).collect();
     let links = serde_json::from_value(kept["links"].clone()).unwrap_or_default();
     // (eight at a time: Breezy Plains has 256)
@@ -1396,6 +1411,38 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// Who can be fought again is told from the site's list; kept on the map by the setting, they can't be marked, and
+    /// what was marked before counts again once it lets them.
+    #[test]
+    fn a_pathfinder_with_a_rematch_can_stay() {
+        let spawn = |item: &str, fights: &str, x: f64| serde_json::json!({ "item_id": item, "display_name": "Pathfinder", "marker_type": "misc", "layer_id": "misc", "map_id": "astra", "scene_id": "501",
+            "coordinate_key": format!("K{x}"), "icon": "a.png", "normalized": { "x": x, "y": 0.5 }, "detail_rows": [{ "label": "Fights here", "value": fights }] });
+        let twice = "2 (first fight + re-challenge)";
+        let data = serde_json::json!({ "items": [], "spawns": [spawn("current-poi-10510", "1", 0.1), spawn("current-poi-10510", twice, 0.2), spawn("current-poi-10511", twice, 0.3), spawn("current-poi-10512", twice, 0.4)] });
+        let (pins, _, kinds) = take_pins(&data, 100.0, 100.0, &HashSet::new());
+        assert_eq!(pins.iter().map(|p| p.rematch).collect::<Vec<_>>(), [0, 1, 2, 1]);
+        let w = World::of(&REGIONS[2], pins, kinds);
+        let dir = std::env::temp_dir().join(format!("overworld-rematch-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut route = crate::route::Route::new(crate::route::Done::open(dir.join("done.json")));
+        let marked = |r: &crate::route::Route| (0..4).map(|i| r.is_marked(&w, i)).collect::<Vec<_>>();
+        route.mark(&w, 2, true);
+        for (rematches, can) in [("none", [true; 4]), ("endless", [true, true, false, true]), ("all", [true, false, false, false])] {
+            let s = crate::settings::Settings { rematches: rematches.into(), ..Default::default() };
+            route.rematches(s.rematches_from());
+            assert_eq!(w.pins.iter().map(|p| s.markable(p)).collect::<Vec<_>>(), can);
+            assert_eq!(marked(&route), [false, false, can[2], false], "{rematches}");
+        }
+        route.mark_all(&w, &[0, 1], true);
+        assert_eq!(marked(&route), [true, false, false, false], "one kept on the map isn't marked");
+        route.rematches(u8::MAX);
+        assert_eq!(marked(&route), [true, false, true, false]);
+        route.mark_all(&w, &[1, 3], true);
+        route.undo();
+        assert_eq!(marked(&route), [true, false, true, false], "several at once are taken back at once");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// By hand (`OW_DATA`): Astra's shops and which of the game's icons each has.
     #[test]
     #[ignore]
@@ -1434,7 +1481,7 @@ mod tests {
 
     #[test]
     fn an_alphas_and_an_omegas_pins_look_as_on_the_games_map() {
-        let pin = |layer: &str, icon: usize, key: &str, badge| Pin { x: 1.0, y: 1.0, layer: layer.into(), icon, kind: 0, key: key.into(), respawn: None, check: None, height: None, badge };
+        let pin = |layer: &str, icon: usize, key: &str, badge| Pin { x: 1.0, y: 1.0, layer: layer.into(), icon, kind: 0, key: key.into(), respawn: None, check: None, height: None, badge, rematch: 0 };
         let mut w = World::of(&REGIONS[0], vec![pin("aniimo", 0, "aniimo:1:special:alpha@A", Some(1)), pin("ambers", 0, "current-field-boss-lumin-rewards@A", Some(1)),
             pin("aniimo", 0, "aniimo:1:base@B", None), pin("ambers", 0, "current-field-boss-lumin-rewards@C", Some(2)),
             Pin { x: 30.0, y: 1.0, ..pin("misc", 1, "current-poi-10304@D", None) }, Pin { x: 90.0, y: 1.0, ..pin("misc", 1, "current-poi-10304@E", None) }],
@@ -1449,7 +1496,7 @@ mod tests {
     #[test]
     fn a_journal_page_the_sites_map_lists_is_that_pin_and_not_a_second_one() {
         let site = Pin { x: 5.0, y: 5.0, layer: "misc".into(), icon: 0, kind: 0, key: "journal_curio@CURRENT_N10_00_20_00".into(), respawn: None,
-            check: Some("pin:country-of-time:journal_curio:CURRENT_N10_00_20_00:collected".into()), height: None, badge: None };
+            check: Some("pin:country-of-time:journal_curio:CURRENT_N10_00_20_00:collected".into()), height: None, badge: None, rematch: 0 };
         let mut w = World::of(&REGIONS[0], vec![site], vec![Kind { id: "misc|Journal: Curio".into(), name: "Journal: Curio".into(), layer: "misc".into() }]);
         // a Curio the site lists, another quest's Curio at the very same place (one pin on the site), and a Writing it doesn't list
         let game = serde_json::json!({ "journal": [["Curio", "chest", 3000, 5, -10.0, 20.0, 3.0, [100], 0, null], ["Curio", "quest", 3000, 6, -10.0, 20.0, 3.0, [101], 9, null],
@@ -1468,7 +1515,7 @@ mod tests {
 
     #[test]
     fn the_log_says_which_kind_is_drawn_with_which_picture() {
-        let pin = |layer: &str, icon: usize, kind: usize| Pin { x: 1.0, y: 1.0, layer: layer.into(), icon, kind, key: format!("{kind}@{icon}"), respawn: None, check: None, height: None, badge: None };
+        let pin = |layer: &str, icon: usize, kind: usize| Pin { x: 1.0, y: 1.0, layer: layer.into(), icon, kind, key: format!("{kind}@{icon}"), respawn: None, check: None, height: None, badge: None, rematch: 0 };
         let kind = |layer: &str, name: &str| Kind { id: format!("{layer}|{name}"), name: name.into(), layer: layer.into() };
         let mut w = World::of(&REGIONS[0], vec![pin("ambers", 0, 0), pin("ambers", 0, 0), pin("ambers", 1, 1), pin("misc", 2, 2)], vec![kind("ambers", "Lumin Amber"), kind("ambers", "Lumin Marking"), kind("misc", "Journal: Curio")]);
         // the Marking's picture could not be had; the Journal's is drawn here
@@ -1690,7 +1737,7 @@ fn spots(world: &mut World, all: &Value, scene: i64, inside: &dyn Fn(&World, (f6
             (kind, world.icons.len() - 1)
         });
         listed.insert(check.clone(), world.pins.len());
-        world.pins.push(Pin { x: ax as f32, y: ay as f32, layer: "items".into(), icon, kind, key, respawn: Some(NEVER), check: Some(check), height: Some(h as f32), badge: None });
+        world.pins.push(Pin { x: ax as f32, y: ay as f32, layer: "items".into(), icon, kind, key, respawn: Some(NEVER), check: Some(check), height: Some(h as f32), badge: None, rematch: 0 });
     }
 }
 
@@ -1741,7 +1788,7 @@ fn journal_pins(world: &mut World, all: &Value, scene: i64, pictures: &Path) {
         };
         let (ax, ay) = world.region.to_art((x, z));
         listed.insert(check.clone(), world.pins.len());
-        world.pins.push(Pin { x: ax as f32, y: ay as f32, layer: "misc".into(), icon, kind, key, respawn: Some(NEVER), check: Some(check), height: Some(h as f32), badge: None });
+        world.pins.push(Pin { x: ax as f32, y: ay as f32, layer: "misc".into(), icon, kind, key, respawn: Some(NEVER), check: Some(check), height: Some(h as f32), badge: None, rematch: 0 });
     }
 }
 

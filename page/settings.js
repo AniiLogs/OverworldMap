@@ -2,7 +2,7 @@
 "use strict";
 (() => {
 // the same as Settings::default() in src/settings.rs (a test there compares them)
-const DEFAULTS = { "show": true, "shape": "square", "size": 320, "x": 3, "y": 67, "zoom": 0.5, "opacity": 0.95, "turn": false, "cone": true, "fps": 60, "recordable": true, "travel": true, "lumin": true, "eggs": true, "explore": true, "items": false, "aniimo": false, "alphas": true, "pin_size": 16, "collecting": false, "collect": [], "way": true, "walk": true, "sync": true, "key_done": 221, "key_skip": 219, "key_hold": 0, "key_skip_hold": 0, "pad_hold": 512, "pad_press": 1024, "pad_skip_hold": 131072, "pad_skip": 1024, "pad_icons": "auto", "hint": true, "locked": false, "menu": true, "ticks": true, "keep_travel": true, "keep_lumin": true, "keep_alphas": true, "keep_eggs": true, "keep_explore": true, "keep_items": true, "full_map": true };
+const DEFAULTS = { "show": true, "shape": "square", "size": 320, "x": 3, "y": 67, "zoom": 0.5, "opacity": 0.95, "turn": false, "cone": true, "fps": 60, "recordable": true, "travel": true, "lumin": true, "eggs": true, "explore": true, "items": false, "aniimo": false, "alphas": true, "rematches": "none", "pin_size": 16, "collecting": false, "collect": [], "way": true, "walk": true, "sync": true, "key_done": 221, "key_skip": 219, "key_hold": 0, "key_skip_hold": 0, "pad_hold": 0, "pad_press": 64, "pad_skip_hold": 0, "pad_skip": 128, "key_how": "press", "key_skip_how": "press", "pad_how": "double_hold", "pad_skip_how": "double_hold", "pad_icons": "auto", "hint": true, "locked": false, "menu": true, "ticks": true, "keep_travel": true, "keep_lumin": true, "keep_alphas": true, "keep_eggs": true, "keep_explore": true, "keep_items": true, "full_map": true };
 const fields = [...document.querySelectorAll("[data-key]:not(.key)")];
 const keys = [...document.querySelectorAll(".key")];
 let picking = null, touched = 0;
@@ -21,16 +21,18 @@ addEventListener("keydown", (e) => {
   e.preventDefault();
   const k = picking, code = e.keyCode === 27 ? 0 : e.keyCode;
   if ([16, 17, 18, 91].includes(code)) return;      // Shift, Ctrl, Alt and Windows are the game's and Windows' own
-  if (game.keys.includes(code)) { clash(k.dataset.key).textContent = `The game already uses ${keyName(code)}. Press another key, or Esc for none.`; return; }
+  if (game.keys.includes(code) && howOf(k.dataset.key) === "press") { clash(k.dataset.key).textContent = `The game already uses ${keyName(code)}. Press another key, Esc for none, or choose another way to press it.`; return; }
   picking = null;
   const other = keys.find((o) => o !== k);
   const changes = { [k.dataset.key]: code };
   // one key can't be both, unless they differ in what is held
-  if (code && Number(other.value) === code && holdOf(k).value === holdOf(other).value) { changes[other.dataset.key] = 0; keyShown(other, 0); }
+  if (code && Number(other.value) === code && holdOf(k).value === holdOf(other).value && howOf(k.dataset.key) === howOf(other.dataset.key)) { changes[other.dataset.key] = 0; keyShown(other, 0); }
   keyShown(k, code);
   pairs();
   save(changes);
 });
+// how the shortcut of this key or button is pressed
+const howOf = (key) => fields.find((f) => f.dataset.how === key).value;
 const holdOf = (k) => fields.find((f) => f.dataset.with === k.dataset.key);
 function shown(f) {
   const out = f.parentElement.querySelector("output");
@@ -55,7 +57,7 @@ function pairs() {
     for (const o of f.options) {
       const v = Number(o.value), both = v | partner;
       // (why, for the picker to say: buttons.js)
-      o.dataset.why = v === 0 ? "" : v === partner ? "held" : both === (256 | 1024) ? "steam" : b !== 0 && both === (a | b) ? (skip ? "mark" : "skip") : gameHas(partner, v) ? "game" : "";
+      o.dataset.why = v === 0 ? "" : v === partner ? "held" : both === (256 | 1024) ? "steam" : b !== 0 && both === (a | b) && howOf("pad_press") === howOf("pad_skip") ? (skip ? "mark" : "skip") : howOf(f.dataset.key) === "press" && gameHas(partner, v) ? "game" : "";
       o.disabled = o.dataset.why !== "";
     }
   }
@@ -63,17 +65,20 @@ function pairs() {
   // one that was set before and is the game's too: it stays, and says so
   if (!picking) for (const at of document.querySelectorAll("[data-clash]")) {
     const [key, pad] = at.dataset.clash.split(" "), code = Number(document.querySelector(`[data-key="${key}"]`).value), press = Number(of(pad).value), hold = Number(of(of(pad).dataset.pad).value);
+    const once = howOf(key) === "press", padOnce = howOf(pad) === "press";
     const two = [...(game.keys.includes(code) ? [keyName(code)] : []), ...(gameHas(hold, press) ? [[...(hold ? [button(hold), " + "] : []), button(press)]] : [])];
-    at.replaceChildren(...(two.length ? ["The game also uses ", ...two.flatMap((t, i) => [...(i ? [" and "] : []), ...[t].flat()]), ", so both happen when you press it."] : []));
+    const both = two.length && (game.keys.includes(code) && once || gameHas(hold, press) && padOnce);
+    at.replaceChildren(...(two.length ? ["The game also uses ", ...two.flatMap((t, i) => [...(i ? [" and "] : []), ...[t].flat()]), both ? ", so both happen when you press it." : " and still reacts to each press."] : []));
   }
 }
 // anything can be held: what is pressed with it goes when the two can't be together, and another is chosen then
 function held(f) {
-  if (f.dataset.with) {
-    const k = keys.find((k) => k.dataset.key === f.dataset.with), other = keys.find((o) => o !== k);
-    if (Number(k.value) && k.value === other.value && f.value === holdOf(other).value) { keyShown(k, 0); soon(k.dataset.key, 0); }
-  } else if (f.dataset.key === "pad_hold" || f.dataset.key === "pad_skip_hold") {
-    const press = fields.find((p) => p.dataset.key === f.dataset.pad);
+  const key = f.dataset.with || f.dataset.how;
+  if (keys.some((k) => k.dataset.key === key)) {
+    const k = keys.find((k) => k.dataset.key === key), other = keys.find((o) => o !== k);
+    if (Number(k.value) && k.value === other.value && holdOf(k).value === holdOf(other).value && howOf(k.dataset.key) === howOf(other.dataset.key)) { keyShown(k, 0); soon(k.dataset.key, 0); }
+  } else if (f.dataset.key === "pad_hold" || f.dataset.key === "pad_skip_hold" || f.dataset.how) {
+    const press = fields.find((p) => p.dataset.key === (f.dataset.how || f.dataset.pad));
     if (press.selectedOptions[0]?.disabled) { press.value = "0"; soon(press.dataset.key, 0); pairs(); }
   }
 }

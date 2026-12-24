@@ -64,6 +64,11 @@ pub struct Settings {
     /// Not this one now, on a controller: two more; pad_skip 0: none.
     pub pad_skip_hold: u32,
     pub pad_skip: u32,
+    /// How each is pressed (pads.rs HOWS): once, held, so many times in a row, tapped and then held.
+    pub key_how: String,
+    pub key_skip_how: String,
+    pub pad_how: String,
+    pub pad_skip_how: String,
     /// Which make's buttons the icons are (icons.rs MAKES), or `auto`: the controller's that is plugged in.
     pub pad_icons: String,
     /// Under the map, what marks the thing the player is at.
@@ -82,6 +87,9 @@ pub struct Settings {
     pub keep_eggs: bool,
     pub keep_explore: bool,
     pub keep_items: bool,
+    /// Which Pathfinders with a rematch stay on the map and can't be marked: "none", "endless" (the Elites that can be
+    /// fought again and again), "all" (also those with one harder rematch).
+    pub rematches: String,
     /// Our pins over the game's own full map (M), where it shows them (fullmap.rs).
     pub full_map: bool,
 }
@@ -91,8 +99,9 @@ impl Default for Settings {
         Settings {
             show: true, shape: "square".into(), size: 320.0, x: 3.0, y: 67.0, zoom: 0.5, opacity: 0.95, turn: false, cone: true, fps: 60,
             recordable: true, travel: true, lumin: true, eggs: true, explore: true, items: false, aniimo: false, alphas: true, pin_size: 16.0,
-            collecting: false, collect: vec![], way: true, walk: true, sync: true, key_done: 0xDD, key_skip: 0xDB, key_hold: 0, key_skip_hold: 0, pad_hold: crate::pads::RB, pad_press: crate::pads::XBOX, pad_skip_hold: crate::pads::RT, pad_skip: crate::pads::XBOX, pad_icons: "auto".into(), hint: true, locked: false, menu: true, ticks: true, keep_travel: true, keep_lumin: true, keep_alphas: true, keep_eggs: true, keep_explore: true, keep_items: true,
-            full_map: true,
+            collecting: false, collect: vec![], way: true, walk: true, sync: true, key_done: 0xDD, key_skip: 0xDB, key_hold: 0, key_skip_hold: 0, pad_hold: 0, pad_press: crate::pads::LS, pad_skip_hold: 0, pad_skip: crate::pads::RS,
+            key_how: "press".into(), key_skip_how: "press".into(), pad_how: "double_hold".into(), pad_skip_how: "double_hold".into(), pad_icons: "auto".into(), hint: true, locked: false, menu: true, ticks: true, keep_travel: true, keep_lumin: true, keep_alphas: true, keep_eggs: true, keep_explore: true, keep_items: true,
+            rematches: "none".into(), full_map: true,
         }
     }
 }
@@ -123,17 +132,25 @@ impl Settings {
         if !crate::icons::MAKES.iter().any(|m| m.1 == self.pad_icons) {
             self.pad_icons = "auto".into();
         }
+        if !["none", "endless", "all"].contains(&&*self.rematches) {
+            self.rematches = "none".into();
+        }
         if self.pad_hold | self.pad_press == crate::pads::LB | crate::pads::XBOX {
             // (Steam's own; the test copies before 0.5.10 had it)
-            (self.pad_hold, self.pad_press) = (crate::pads::RB, crate::pads::XBOX);
+            (self.pad_hold, self.pad_press, self.pad_how) = (0, crate::pads::LS, "double_hold".into());
+        }
+        for h in [&mut self.key_how, &mut self.key_skip_how, &mut self.pad_how, &mut self.pad_skip_how] {
+            if !crate::pads::HOWS.iter().any(|w| w.0 == h) {
+                *h = "press".into();
+            }
         }
         if !crate::pads::pair(self.pad_hold, self.pad_press) {
             self.pad_press = 0;
         }
-        if !crate::pads::pair(self.pad_skip_hold, self.pad_skip) || self.pad_skip_hold | self.pad_skip == self.pad_hold | self.pad_press {
+        if !crate::pads::pair(self.pad_skip_hold, self.pad_skip) || self.pad_skip_hold | self.pad_skip == self.pad_hold | self.pad_press && self.pad_skip_how == self.pad_how {
             self.pad_skip = 0;
         }
-        if self.key_skip == self.key_done && self.key_skip_hold == self.key_hold {
+        if self.key_skip == self.key_done && self.key_skip_hold == self.key_hold && self.key_skip_how == self.key_how {
             self.key_skip = 0;
         }
         self
@@ -147,6 +164,8 @@ impl Settings {
             let key = crate::pads::key_name(self.key_done);
             if self.key_hold == 0 { key } else { format!("{} + {key}", crate::pads::key_name(self.key_hold)) }
         });
+        let on_pad = on_pad.map(|b| crate::pads::How::of(&self.pad_how).told(&b));
+        let on_keys = on_keys.map(|k| crate::pads::How::of(&self.key_how).told(&k));
         if pad { on_pad.or(on_keys) } else { on_keys.or(on_pad) }
     }
 
@@ -165,6 +184,16 @@ impl Settings {
             "aniimo" => self.aniimo,
             _ => false,
         }
+    }
+
+    /// Pathfinders with this many rematches (world.rs Pin::rematch) or more stay on the map, never done.
+    pub fn rematches_from(&self) -> u8 {
+        match &*self.rematches { "all" => 1, "endless" => 2, _ => u8::MAX }
+    }
+
+    /// Whether this pin can be marked as collected or completed.
+    pub fn markable(&self, p: &crate::world::Pin) -> bool {
+        (p.check.is_some() || p.respawn.is_some()) && p.rematch < self.rematches_from()
     }
 
     /// Whether a pin is on the map by its layer's switch (what is being collected shows besides: draw.rs).
@@ -240,7 +269,9 @@ pub fn changes(was: &Settings, now: &Settings) -> String {
 /// before must follow: the page saves every key, so a file holds an old default as if the player had chosen it (a
 /// tester's, minutes after installing, said `"recordable": false`).
 /// 1 (0.5.7): the map shows in screenshots and recordings, on every install once; switched off after, it stays off.
-const VERSION: u64 = 1;
+/// 2 (0.5.14): the controller's shortcuts are on the sticks' buttons, where the player had left them on RB and RT with
+/// the Xbox button: those two do something of the game's as soon as they are pressed. Any others stay as they are.
+const VERSION: u64 = 2;
 
 /// Brings a settings file written for an older version up to this one, once; a new install's is marked as this one's.
 fn migrate(path: &Path) {
@@ -248,10 +279,24 @@ fn migrate(path: &Path) {
     let read = text.as_deref().and_then(|t| serde_json::from_str::<serde_json::Value>(t.trim_start_matches('\u{feff}')).ok()).and_then(|v| v.as_object().cloned());
     // half written (the page is saving right now): at the next start
     let Some(mut all) = read.or_else(|| text.is_none().then(serde_json::Map::new)) else { return };
-    if all.get("settings_version").and_then(serde_json::Value::as_u64).unwrap_or(0) >= VERSION {
+    let version = all.get("settings_version").and_then(serde_json::Value::as_u64).unwrap_or(0);
+    if version >= VERSION {
         return;
     }
-    all.insert("recordable".into(), true.into());
+    if version < 1 {
+        all.insert("recordable".into(), true.into());
+    }
+    let before: [(&str, u32); 4] = [("pad_hold", crate::pads::RB), ("pad_press", crate::pads::XBOX), ("pad_skip_hold", crate::pads::RT), ("pad_skip", crate::pads::XBOX)];
+    if before.iter().all(|(k, was)| all.get(*k).is_none_or(|v| v.as_u64() == Some(u64::from(*was)))) {
+        before.iter().for_each(|(k, _)| drop(all.remove(*k)));
+    } else {
+        for (k, was) in before {
+            all.entry(k).or_insert(was.into());
+        }
+        for k in ["pad_how", "pad_skip_how"] {
+            all.insert(k.into(), "press".into());
+        }
+    }
     all.insert("settings_version".into(), VERSION.into());
     let tmp = path.with_extension("version.tmp");
     if let Ok(text) = serde_json::to_string_pretty(&all)
@@ -297,7 +342,7 @@ mod tests {
     /// A done Alpha's or Omega's reward stays or goes by its own switch, not by Lumin's, though it is on Lumin's layer.
     #[test]
     fn an_alphas_reward_done_is_kept_by_its_own_switch() {
-        let pin = |key: &str| crate::world::Pin { x: 0.0, y: 0.0, layer: "ambers".into(), icon: 0, kind: 0, key: key.into(), respawn: None, check: None, height: None, badge: None };
+        let pin = |key: &str| crate::world::Pin { x: 0.0, y: 0.0, layer: "ambers".into(), icon: 0, kind: 0, key: key.into(), respawn: None, check: None, height: None, badge: None, rematch: 0 };
         let (alpha, amber) = (pin("current-field-boss-lumin-rewards@CURRENT_1_2"), pin("current-poi-10505@CURRENT_3_4"));
         let all = Settings::default();
         assert!(all.keeps(&alpha) && all.keeps(&amber), "all kept as it starts");
@@ -319,16 +364,18 @@ mod tests {
         assert_eq!((s.key_hold, s.pad_press), (0, 0));
         // LB and Xbox is Steam's, either way round; the two shortcuts are never the same pair
         let s = parse(r#"{"pad_hold": 1024, "pad_press": 256, "pad_skip_hold": 256, "pad_skip": 1024}"#).unwrap();
-        assert_eq!((s.pad_hold, s.pad_press, s.pad_skip), (512, 1024, 0));
-        assert!(crate::pads::pair(Settings::default().pad_skip_hold, Settings::default().pad_skip), "RT and Xbox");
-        let s = parse(r#"{"pad_skip_hold": 1024, "pad_skip": 512}"#).unwrap();
+        assert_eq!((s.pad_hold, s.pad_press, s.pad_skip), (0, 64, 0));
+        let s = parse(r#"{"pad_hold": 512, "pad_press": 1024, "pad_skip_hold": 1024, "pad_skip": 512}"#).unwrap();
         assert_eq!((s.pad_press, s.pad_skip), (1024, 0));
+        // but pressed another way each they are two
+        let s = parse(r#"{"pad_press": 32, "pad_skip": 32, "pad_skip_how": "four", "key_skip": 221, "key_skip_how": "hold", "key_how": "often"}"#).unwrap();
+        assert_eq!((s.pad_press, s.pad_skip, s.key_done, s.key_skip, &*s.key_how), (32, 32, 221, 221, "press"));
         let s = parse(r#"{"pad_skip_hold": 512, "pad_skip": 32}"#).unwrap();
         assert_eq!((s.pad_skip_hold, s.pad_skip), (512, 32));
         // nothing held is a choice; one key for both only with another held
         let s = parse(r#"{"pad_hold": 0, "pad_press": 32, "key_skip": 221, "key_skip_hold": 17}"#).unwrap();
         assert_eq!((s.pad_hold, s.pad_press, s.key_done, s.key_skip), (0, 32, 221, 221));
-        assert_eq!(s.shortcut(true).unwrap().chars().count(), 1);
+        assert_eq!(Settings { pad_how: "press".into(), ..s }.shortcut(true).unwrap().chars().count(), 1);
         assert_eq!(parse(r#"{"key_skip": 221}"#).unwrap().key_skip, 0);
     }
 
@@ -336,7 +383,9 @@ mod tests {
     #[test]
     fn the_shortcut_as_it_is_told() {
         let s = Settings::default();
-        assert_eq!((s.shortcut(true).unwrap(), s.shortcut(false).unwrap()), ("\u{E009} + \u{E00A}".to_string(), "]".to_string()));
+        assert_eq!((s.shortcut(true).unwrap(), s.shortcut(false).unwrap()), ("Tap \u{E006}, then hold it".to_string(), "]".to_string()));
+        let s = Settings { pad_hold: 512, pad_press: 1024, pad_how: "four".into(), key_how: "hold".into(), ..Settings::default() };
+        assert_eq!((s.shortcut(true).unwrap(), s.shortcut(false).unwrap()), ("\u{E009} + \u{E00A} 4 times".to_string(), "Hold ]".to_string()));
         let s = Settings { key_hold: 17, key_done: 0x4B, pad_press: 0, ..Settings::default() };
         assert_eq!((s.shortcut(true).unwrap(), s.shortcut(false).unwrap()), ("Ctrl + K".to_string(), "Ctrl + K".to_string()));
         assert!(Settings { key_done: 0, pad_press: 0, ..Settings::default() }.shortcut(false).is_none());
@@ -356,7 +405,7 @@ mod tests {
     #[test]
     fn alphas_and_omegas_show_where_they_roam_with_the_aniimo_layer_off() {
         use crate::world::Pin;
-        let pin = |layer: &str, badge: Option<usize>| Pin { x: 0.0, y: 0.0, layer: layer.into(), icon: 0, kind: 0, key: "k".into(), respawn: None, check: None, height: None, badge };
+        let pin = |layer: &str, badge: Option<usize>| Pin { x: 0.0, y: 0.0, layer: layer.into(), icon: 0, kind: 0, key: "k".into(), respawn: None, check: None, height: None, badge, rematch: 0 };
         let s = Settings::default();
         assert!(!s.aniimo && s.alphas);
         // the Alpha itself, not every Aniimo; and its reward's pin goes by the Lumin layer as before
@@ -386,17 +435,36 @@ mod tests {
         assert!(f.now.recordable && f.now.zoom == 0.8 && !f.now.lumin && f.now.alphas, "{:?}", f.now);
         // the player switches it off: it stays off at every later start
         let kept = std::fs::read_to_string(&file).unwrap().replace("\"recordable\": true", "\"recordable\": false");
-        assert!(kept.contains("\"settings_version\": 1") && kept.contains("\"recordable\": false"));
+        assert!(kept.contains("\"settings_version\": 2") && kept.contains("\"recordable\": false"));
         std::fs::write(&file, kept).unwrap();
         assert!(!File::open(&data).now.recordable);
         // no file yet: marked, so that what the page saves first is not taken for an old file's
         std::fs::remove_file(&file).unwrap();
         assert!(File::open(&data).now.recordable);
-        assert!(std::fs::read_to_string(&file).unwrap().contains("\"settings_version\": 1"));
+        assert!(std::fs::read_to_string(&file).unwrap().contains("\"settings_version\": 2"));
         // a file that can't be read (half written) is left as it is
         std::fs::write(&file, "{\"recordable\": fal").unwrap();
         let _ = File::open(&data);
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "{\"recordable\": fal");
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    /// The controller's shortcuts as they came before 0.5.14 are the new ones once; the player's own stay, pressed as ever.
+    #[test]
+    fn the_controllers_old_shortcuts_make_way_for_the_new_ones() {
+        let data = std::env::temp_dir().join(format!("overworld-pads-{}", std::process::id()));
+        std::fs::create_dir_all(&data).unwrap();
+        let read = |text: &str| { std::fs::write(data.join("settings.json"), text).unwrap(); File::open(&data).now };
+        let pad = |s: &Settings| (s.pad_hold, s.pad_press, s.pad_how.clone(), s.pad_skip_hold, s.pad_skip, s.pad_skip_how.clone());
+        let new = pad(&Settings::default());
+        let s = read(r#"{"settings_version": 1, "recordable": false, "pad_hold": 512, "pad_press": 1024, "pad_skip_hold": 131072, "pad_skip": 1024}"#);
+        assert!(pad(&s) == new && !s.recordable, "{s:?}");
+        assert_eq!(pad(&read(r#"{"settings_version": 1, "zoom": 1}"#)), new);
+        let s = read(r#"{"settings_version": 1, "pad_hold": 32, "pad_press": 16}"#);
+        assert_eq!(pad(&s), (32, 16, "press".into(), 131072, 1024, "press".into()));
+        // chosen again after: kept
+        let s = read(r#"{"settings_version": 2, "pad_hold": 512, "pad_press": 1024, "pad_how": "press"}"#);
+        assert_eq!((s.pad_hold, s.pad_press, &*s.pad_how), (512, 1024, "press"));
         let _ = std::fs::remove_dir_all(&data);
     }
 

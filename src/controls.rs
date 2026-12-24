@@ -45,6 +45,10 @@ pub fn of_the_game() -> Option<Controls> {
             all.extend(map.get("m_Bindings").as_list().iter().map(|b| Binding { map: of.clone(), action: text(b, "m_Action"), name: text(b, "m_Name"), path: text(b, "m_Path"), flags: b.get("m_Flags").as_i64().unwrap_or(0) }));
         }
     }
+    #[cfg(test)]
+    if std::env::var("OW_BINDINGS").is_ok() {
+        all.iter().filter(|b| b.path.starts_with("<Gamepad>")).for_each(|b| println!("{} | {} | {} | {} | {}", b.path, b.map, b.action, b.name, b.flags));
+    }
     (!all.is_empty()).then(|| Controls::of(&all))
 }
 
@@ -215,8 +219,8 @@ mod tests {
         println!("alone {}", c.alone.iter().map(name).collect::<Vec<_>>().join(", "));
         println!("pairs {}", c.pairs.iter().map(|(a, b)| format!("{}+{}", name(a), name(b))).collect::<Vec<_>>().join(", "));
         let s = crate::settings::Settings::default();
-        assert!(!c.keys.contains(&s.key_done) && !c.keys.contains(&s.key_skip) && !c.alone.contains(&XBOX));
-        assert!([(s.pad_hold, s.pad_press), (s.pad_skip_hold, s.pad_skip)].iter().all(|(a, b)| !c.pairs.contains(&(*a.min(b), *a.max(b)))));
+        // (the controller's are on buttons the game has: tapped and then held, which it has nothing for)
+        assert!(!c.keys.contains(&s.key_done) && !c.keys.contains(&s.key_skip) && !c.alone.contains(&XBOX) && [&s.pad_how, &s.pad_skip_how].iter().all(|h| *h == "double_hold"));
         std::fs::write(std::env::var("OW_OUT").unwrap(), c.told().to_string()).unwrap();
     }
 }

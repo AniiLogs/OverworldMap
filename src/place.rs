@@ -797,7 +797,7 @@ fn spots(look: &Look, small: &Small, sliced: bool) -> Vec<P2> {
 }
 
 /// `f` of each number up to `n`, in their order, on `threads` threads.
-fn side_by_side<T: Send>(n: usize, threads: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
+pub fn side_by_side<T: Send>(n: usize, threads: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
     let each = n.div_ceil(threads).max(1);
     std::thread::scope(|s| {
         let runs: Vec<_> = (0..n).step_by(each).map(|from| {

@@ -4,6 +4,22 @@ Each `## x.y.z` section is that version's patch notes: aLogs shows them (General
 the build puts them on the GitHub release. Write for players: what is different for them, not how it was done. Newest
 first; group under **New**, **Improved** and **Fixed**. The build fails when plugin.json's version has no section.
 
+## 0.5.14
+
+### New
+- **What you already have marks itself:** open the game's full map and everything it shows with a green check mark (chests, Ambers, Pathfinders, Sanctums and more) is marked for you, on your checklist too. Move the map around to pick up the rest. One *Undo* takes back a whole batch. It's the *Read the game's green check marks* switch on the Collection tab.
+- **More ways to press a shortcut:** hold it, press it 2, 3 or 4 times, or tap it and then hold it, on the keyboard and on a controller. Buttons the game uses work too this way. Choose it on the Shortcuts tab.
+- **Keep Pathfinders you can rematch on the map:** on the Pins tab, choose the Elites you can fight endlessly, or everyone with a rematch. They stay on the map and can't be marked as completed. What you marked before is kept in case you change your mind.
+
+### Improved
+- **The small map comes back faster after a teleport:** it now checks the place you clicked on the game's map first, then every Transporter and where you were last, as soon as the game's minimap is back.
+- **The map and its pins go away when the game's do:** on a loading screen, in a menu, or when you close the full map, instead of staying a moment longer.
+- **New default controller shortcuts, without LB, RB or the Xbox button:** tap the left stick's button, then press it again and hold to mark. The right stick's button skips. If you had chosen your own buttons, they stay as they are.
+
+### Fixed
+- **Breezy Plains and Whisperwake Isles on the full map:** pins of the one you're not in now show what you've completed there, and right-clicking them marks them.
+- **The Shortcuts tab in a wide or full-screen window:** boxes no longer spill out of their cards.
+
 ## 0.5.13
 
 ### New

@@ -26,6 +26,9 @@ pub struct Done {
     worlds: BTreeMap<String, BTreeMap<String, u64>>,
     /// With the checklist synced, it is what counts for the pins that are on it (sync.rs).
     pub site: crate::sync::Site,
+    /// Pathfinders with this many rematches or more are never done (Settings::rematches_from). What was marked of them
+    /// is kept, on the checklist too, and counts again once this lets it.
+    pub rematches_from: u8,
 }
 
 impl Done {
@@ -38,7 +41,7 @@ impl Done {
             }),
             Err(_) => BTreeMap::new(),
         };
-        Done { file, worlds, site: crate::sync::Site::default() }
+        Done { file, worlds, site: crate::sync::Site::default(), rematches_from: u8::MAX }
     }
 
     fn save(&self) -> Result<(), String> {
@@ -60,10 +63,15 @@ impl Done {
             .filter_map(|p| Some((p.key.clone(), p.check.clone().filter(|id| self.site.marked(id) == Some(false))?))).collect()
     }
 
+    /// Whether this pin can be done at all.
+    pub fn can(&self, pin: &Pin) -> bool {
+        !pin.stays() && pin.rematch < self.rematches_from
+    }
+
     /// Whether this pin is collected and not back yet.
     pub fn is(&self, world: &str, pin: &Pin, now: u64) -> bool {
         // (one marked before 0.5.10 isn't any more)
-        if pin.stays() {
+        if !self.can(pin) {
             return false;
         }
         if let Some(marked) = pin.check.as_deref().and_then(|id| self.site.marked(id)) {
@@ -106,7 +114,12 @@ pub struct Shown {
     pub version: u64,
     /// Pins not to draw: collected ones.
     pub hidden: std::sync::Arc<HashSet<usize>>,
+    /// The same of the worlds beside this one on the game's full map: the map's id, its done pins, and those hidden.
+    pub beside: Vec<Beside>,
 }
+
+/// A world's id, its done pins, and those of them not to draw.
+pub type Beside = (&'static str, std::sync::Arc<HashSet<usize>>, std::sync::Arc<HashSet<usize>>);
 
 pub struct Route {
     pub done: Done,
@@ -121,15 +134,30 @@ pub struct Route {
     hidden: std::sync::Arc<HashSet<usize>>,
     version: u64,
     looked: Option<Instant>,
+    /// Goes up with every mark made or taken back, in whichever world.
+    changes: u64,
 }
 
 impl Route {
     pub fn new(done: Done) -> Route {
         Route { done, error: None, world: "", kinds: HashSet::new(), target: None, stops: vec![], skipped: HashMap::new(), marked: vec![],
-            hidden: std::sync::Arc::default(), version: 0, looked: None }
+            hidden: std::sync::Arc::default(), version: 0, looked: None, changes: 0 }
+    }
+
+    /// Which Pathfinders are never done (Settings::rematches_from): looked at anew when that changed.
+    pub fn rematches(&mut self, from: u8) {
+        if self.done.rematches_from != from {
+            self.done.rematches_from = from;
+            self.again();
+        }
+    }
+
+    pub fn changes(&self) -> u64 {
+        self.changes
     }
 
     fn again(&mut self) {
+        self.changes += 1;
         (self.target, self.looked) = (None, None);
         self.stops.clear();
     }
@@ -155,7 +183,7 @@ impl Route {
             }
         }
         let wanted = |i: &usize| self.kinds.contains(&world.kinds[world.pins[*i].kind].id);
-        let all: Vec<usize> = (0..world.pins.len()).filter(wanted).collect();
+        let all: Vec<usize> = (0..world.pins.len()).filter(wanted).filter(|i| self.done.rematches_from > world.pins[*i].rematch).collect();
         let left: Vec<usize> = all.iter().copied().filter(|i| !self.hidden.contains(i)).collect();
         if self.target.is_none()
             && let Some(at) = at
@@ -191,7 +219,7 @@ impl Route {
             marks_version: 0,
             stops: if self.target.is_some() { self.stops.iter().take(SHOWN).map(|&i| place(&world.pins[i])).collect() } else { vec![] },
             name: self.target.map_or(String::new(), |t| world.kinds[world.pins[t].kind].name.clone()),
-            left: left.len(), all: all.len(), version: self.version, hidden: self.hidden.clone(),
+            left: left.len(), all: all.len(), version: self.version, hidden: self.hidden.clone(), beside: vec![],
         }
     }
 
@@ -205,6 +233,12 @@ impl Route {
         self.target.filter(|_| self.world == world.region.id)
     }
 
+    /// The pins done in any world.
+    pub fn done_in(&self, world: &World) -> HashSet<usize> {
+        let now = now();
+        (0..world.pins.len()).filter(|&i| self.done.is(world.region.id, &world.pins[i], now)).collect()
+    }
+
     /// Whether a pin is marked collected (or done) and not back yet.
     pub fn is_marked(&self, world: &World, i: usize) -> bool {
         world.pins.get(i).is_some_and(|p| self.done.is(world.region.id, p, now()))
@@ -213,13 +247,19 @@ impl Route {
     /// A pin marked collected (or done), or not any more, by the player's own word (the map's right-click menu, a
     /// checkmark the game shows): kept, on the checklist too, and undone by Undo like the rest.
     pub fn mark(&mut self, world: &World, t: usize, on: bool) {
-        if world.pins.get(t).is_none_or(Pin::stays) {
+        self.mark_all(world, &[t], on);
+    }
+
+    /// The same for several at once: one save, and one Undo.
+    pub fn mark_all(&mut self, world: &World, these: &[usize], on: bool) {
+        let these: Vec<usize> = these.iter().copied().filter(|t| world.pins.get(*t).is_some_and(|p| self.done.can(p))).collect();
+        if these.is_empty() {
             return;
         }
         let here = world.region.id;
         // a Lumin puzzle and its Amber are one find
-        let ids: Vec<String> = world.pins[t].check.iter().flat_map(|id| std::iter::once(id).chain(world.links.get(id).into_iter().flatten())).cloned().collect();
-        let keys: Vec<String> = world.pins.iter().enumerate().filter(|(i, p)| *i == t || p.check.as_ref().is_some_and(|c| ids.contains(c))).map(|(_, p)| p.key.clone()).collect();
+        let ids: Vec<String> = these.iter().filter_map(|t| world.pins[*t].check.as_ref()).flat_map(|id| std::iter::once(id).chain(world.links.get(id).into_iter().flatten())).cloned().collect();
+        let keys: Vec<String> = world.pins.iter().enumerate().filter(|(i, p)| these.contains(i) || p.check.as_ref().is_some_and(|c| ids.contains(c))).map(|(_, p)| p.key.clone()).collect();
         let of = self.done.worlds.entry(here.into()).or_default();
         let before = keys.into_iter().map(|k| { let was = if on { of.insert(k.clone(), now()) } else { of.remove(&k) }; (k, was) }).collect();
         self.done.site.change(&ids, on);
@@ -373,7 +413,7 @@ mod tests {
 
     fn world() -> World {
         let kind = |id: &str| Kind { id: id.into(), name: id.to_uppercase(), layer: "items".into() };
-        let pin = |x: f32, kind: usize, respawn: Option<u32>| Pin { x, y: 0.0, layer: "items".into(), icon: 0, kind, key: format!("k{x}"), respawn, check: respawn.is_none().then(|| format!("pin:w:{x}:collected")), height: None, badge: None };
+        let pin = |x: f32, kind: usize, respawn: Option<u32>| Pin { x, y: 0.0, layer: "items".into(), icon: 0, kind, key: format!("k{x}"), respawn, check: respawn.is_none().then(|| format!("pin:w:{x}:collected")), height: None, badge: None, rematch: 0 };
         World::of(&REGIONS[0], vec![pin(10.0, 0, None), pin(20.0, 0, Some(900)), pin(-15.0, 0, None), pin(5.0, 1, None)], vec![kind("egg"), kind("daisy")])
     }
 
