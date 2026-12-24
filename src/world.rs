@@ -113,6 +113,14 @@ pub fn region(scene: i64) -> Option<&'static Region> {
     REGIONS.iter().find(|r| r.scene == scene)
 }
 
+/// The world a space of this number is on: itself, or a copy of a part of it, whose number of seven digits begins with
+/// the world's (5010007, where "Guess That Aniimo" is played in Astra since 24 Dec 2026; 5010001, the Principal's office;
+/// 3000001 and 3003001, camps). Those are on the world's own ground, at the same places (the game's scene_data).
+pub fn region_of_space(scene: i64) -> Option<&'static Region> {
+    let part = || (1_000_000..10_000_000).contains(&scene).then(|| region(scene / 1000).or_else(|| region(scene / 10_000))).flatten();
+    region(scene).or_else(part)
+}
+
 #[derive(Clone, Debug)]
 pub struct Pin {
     /// On the prepared art.
@@ -2029,17 +2037,22 @@ mod spots_by_hand {
 /// kept in the data folder until the game's data changes (its size and time), so an update of the game is followed by
 /// itself. None where the game or a table can't be read (the bundled copy is used then).
 pub fn live_spots(data: &Path) -> Option<Value> {
-    use alogs_pyval::Value as V;
     let pm = alogs_gamedata::gamedata::find_game_data(Some(&crate::follow::player_log()))?;
-    let meta = std::fs::metadata(&pm).ok()?;
+    spots_of(data, &pm)
+}
+
+/// The same of the game whose data tables are at `pm`.
+fn spots_of(data: &Path, pm: &Path) -> Option<Value> {
+    use alogs_pyval::Value as V;
+    let meta = std::fs::metadata(pm).ok()?;
     let stamp = format!("{}-{}", meta.len(), meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs());
     let kept = data.join("maps").join(format!("game-{GAME_FORMAT}-{stamp}.json"));
     if let Some(v) = std::fs::read(&kept).ok().and_then(|b| serde_json::from_slice(&b).ok()) {
         return Some(v);
     }
-    let mut pm_data = alogs_gamedata::pmdata::PmData::open(&pm).ok()?;
+    let mut pm_data = alogs_gamedata::pmdata::PmData::open(pm).ok()?;
     // the game's English text, for what its marks and things are called (without it they keep the site's names)
-    let text = alogs_gamedata::gamedata::GameText::open(&pm).ok();
+    let text = alogs_gamedata::gamedata::GameText::open(pm).ok();
     let chests = pm_data.table("chest_data").ok()?;
     let dig: HashSet<i64> = chests.as_dict()?.iter().filter(|(_, v)| v.get("editorName").as_str().is_some_and(|n| n.contains("挖掘")) || v.get("model").as_str().is_some_and(|m| m.contains("Mound")))
         .filter_map(|(k, _)| k.as_i64().or_else(|| k.as_str()?.parse().ok())).collect();
@@ -2110,6 +2123,57 @@ const GAME_FORMAT: u32 = 7;
 
 #[cfg(test)]
 mod live_by_hand {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    /// By hand, after an update of the game: what the plug-in makes of two of its builds, kind by kind and pin by pin,
+    /// each through all of it (the game's tables, the site's list laid over them, the world as shown). `OW_OLD` and
+    /// `OW_NEW`: each build's `pmdata.bin`, where the game has it (LuaScripts.xdf four folders up). `OW_OLD_DATA`
+    /// and `OW_NEW_DATA`: a copy each of the plug-in's data folder, without its `game-*.json`.
+    #[test]
+    #[ignore]
+    fn two_builds() {
+        let path = |k: &str| PathBuf::from(std::env::var(k).unwrap());
+        type Told = BTreeMap<String, (String, f32, f32, Option<f32>, Option<u32>)>;
+        let read = |which: &str| -> (Value, Vec<(Told, usize)>) {
+            let (pm, data) = (path(&format!("OW_{which}")), path(&format!("OW_{which}_DATA")));
+            let game = spots_of(&data, &pm).expect("the game's data");
+            let worlds = REGIONS.iter().map(|r| {
+                make_pins(&data.join("maps").join(r.id), r, Some(&game), false, true, &|s| println!("{which}: {s}")).unwrap();
+                let w = kept(&data, r).unwrap();
+                let bare = w.pins.iter().filter(|p| w.kinds[p.kind].name.is_empty()).count();
+                (w.pins.iter().map(|p| (p.key.clone(), (format!("{}: {}", p.layer, w.kinds[p.kind].name), p.x, p.y, p.height, p.respawn))).collect(), bare)
+            }).collect();
+            (game, worlds)
+        };
+        let ((old, was), (new, now)) = (read("OLD"), read("NEW"));
+        println!("new worlds and kinds: {}", crate::news::compare(&old, &new, 0).unwrap_or_default());
+        println!("journal pages {} -> {}", old["journal"].as_array().map_or(0, Vec::len), new["journal"].as_array().map_or(0, Vec::len));
+        for (n, r) in REGIONS.iter().enumerate() {
+            let s = |v: &Value, k: &str| v["scenes"][r.scene.to_string()][k].as_array().map_or(0, Vec::len);
+            println!("== {}: pins {} -> {}, without a name {} -> {}", r.name, was[n].0.len(), now[n].0.len(), was[n].1, now[n].1);
+            for k in ["things", "collect", "dig", "shops"] {
+                println!("   {k}: {} -> {}", s(&old, k), s(&new, k));
+            }
+            let count = |t: &Told| { let mut m = BTreeMap::<String, usize>::new(); t.values().for_each(|p| *m.entry(p.0.clone()).or_default() += 1); m };
+            let (a, b) = (count(&was[n].0), count(&now[n].0));
+            let layers = |m: &BTreeMap<String, usize>| { let mut l = BTreeMap::<String, usize>::new(); m.iter().for_each(|(k, c)| *l.entry(k.split(':').next().unwrap().to_string()).or_default() += c); l };
+            println!("   by layer: {:?}\n          -> {:?}", layers(&a), layers(&b));
+            for k in a.keys().chain(b.keys()).collect::<std::collections::BTreeSet<_>>() {
+                if a.get(k) != b.get(k) {
+                    println!("   {k}: {} -> {}", a.get(k).unwrap_or(&0), b.get(k).unwrap_or(&0));
+                }
+            }
+            for (k, p) in was[n].0.iter().filter(|p| !now[n].0.contains_key(p.0)) { println!("   gone {k} {p:?}"); }
+            for (k, p) in now[n].0.iter().filter(|p| !was[n].0.contains_key(p.0)) { println!("   added {k} {p:?}"); }
+            for (k, p) in &was[n].0 {
+                if let Some(q) = now[n].0.get(k).filter(|q| *q != p) {
+                    println!("   changed {k} {}: {:.1} m on the map, height {:?} -> {:?}, back after {:?} -> {:?}{}", p.0, f64::from((p.1 - q.1).hypot(p.2 - q.2)) / r.metre, p.3, q.3, p.4, q.4, if p.0 == q.0 { String::new() } else { format!(", now {}", q.0) });
+                }
+            }
+        }
+    }
+
     /// By hand: whether the game's scene tables can be read here, and how big they come out.
     #[test]
     #[ignore]

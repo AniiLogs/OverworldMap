@@ -391,7 +391,7 @@ fn candidates(space: Option<&str>, instance: bool, found: Option<&'static Region
         return vec![];
     }
     if let Some(s) = scene {
-        return world::region(s).into_iter().collect();
+        return world::region_of_space(s).into_iter().collect();
     }
     // the game's own bundle of scenes for this space (scenes.rs): that world and no other
     if let Some(r) = told {
@@ -1381,6 +1381,13 @@ mod live {
         assert_eq!(scenes(candidates(Some("100-302000000001-3000"), false, None, None, world::region(501))), [3000]);
         assert!(candidates(room, true, None, None, world::region(3003)).is_empty());
         assert!(candidates(Some("100-302000000001-550"), false, None, None, None).is_empty());
+        // a part of a world played by itself is on that world's map; a race or a duel elsewhere is none of ours
+        for (space, world) in [(5010007, 501), (5010001, 501), (3000001, 3000), (3003001, 3003)] {
+            assert_eq!(scenes(candidates(Some(&format!("100-302000000001-{space}")), false, None, None, None)), [world]);
+        }
+        for space in [4000, 30001, 430001] {
+            assert!(candidates(Some(&format!("100-302000000001-{space}")), false, None, None, None).is_empty());
+        }
     }
 
     #[test]

@@ -4,6 +4,11 @@ Each `## x.y.z` section is that version's patch notes: aLogs shows them (General
 the build puts them on the GitHub release. Write for players: what is different for them, not how it was done. Newest
 first; group under **New**, **Improved** and **Fixed**. The build fails when plugin.json's version has no section.
 
+## 0.5.15
+
+### Fixed
+- **The small map in Astra's "Guess That Aniimo" and other set-apart places:** it could stay away in places the game treats as a space of their own, such as the new quiz stage. It now shows the map of the world they're in.
+
 ## 0.5.14
 
 ### New
