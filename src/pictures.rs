@@ -16,7 +16,7 @@ use std::time::{Instant, SystemTime};
 
 /// The side of a kept picture: the size the site's pin icons are kept at.
 const SIDE: u32 = 64;
-const LIKELY: [&str; 3] = ["ar_xgui_icon_item_i_", "ar_xgui_image_itemvi_", MARKS];
+const LIKELY: [&str; 4] = ["ar_xgui_icon_item_i_", "ar_xgui_image_itemvi_", "ar_xgui_image_map_", "mres_xgui_"];
 /// The nine bundles with the map's own icons.
 const MARKS: &str = "mres_xgui_texture_expng_";
 const BUNDLES: &str = r"cvs\res\uab\win\DefaultPackage";
@@ -83,7 +83,8 @@ pub fn ensure(data: &Path, game: &Value) {
     std::thread::spawn(move || {
         crate::follow::below_normal();
         let t = Instant::now();
-        let (got, all) = take(&game_data, &lacking, &home);
+        // (a map icon that isn't among the interface's pictures is not worth reading the whole game for: the site's is kept)
+        let (got, all) = take(&game_data, &lacking, &want, &home);
         let mut left: Vec<&String> = lacking.iter().filter(|n| !home.join(format!("{n}.png")).is_file()).collect();
         left.sort();
         crate::proof::line(&format!("Journal pictures and map icons: {} of {} taken from the installed game in {:.1} s{}{}", got, lacking.len(), t.elapsed().as_secs_f64(),
@@ -130,7 +131,9 @@ fn patch(name: &str) -> bool {
 
 /// Takes the sprites named `want` out of the game's bundles into `home`: how many, and whether every bundle had to be
 /// looked through. Where two bundles have one of a name, the newer file's is kept.
-pub fn take(game_data: &Path, want: &HashSet<String>, home: &Path) -> (usize, bool) {
+/// First where such pictures are, then among all of the interface's; every bundle (14,000 of them, most of a minute from
+/// a cold disk) only for one that is in `must`.
+pub fn take(game_data: &Path, want: &HashSet<String>, must: &HashSet<String>, home: &Path) -> (usize, bool) {
     if std::fs::create_dir_all(home).is_err() {
         return (0, false);
     }
@@ -139,7 +142,14 @@ pub fn take(game_data: &Path, want: &HashSet<String>, home: &Path) -> (usize, bo
     let (first, rest): (Vec<PathBuf>, Vec<PathBuf>) = shipped.into_iter().partition(likely);
     let mut got: HashMap<String, SystemTime> = HashMap::new();
     look(first.iter().chain(&downloaded), want, home, &mut got);
-    let all = got.len() < want.len();
+    let (more, rest): (Vec<PathBuf>, Vec<PathBuf>) = rest.into_iter().partition(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.contains("xgui")));
+    for f in &more {
+        if got.len() >= want.len() {
+            break;
+        }
+        look(std::iter::once(f), want, home, &mut got);
+    }
+    let all = want.iter().any(|n| must.contains(n) && !got.contains_key(n));
     if all {
         look(rest.iter(), want, home, &mut got);
     }
@@ -254,7 +264,7 @@ mod tests {
         println!("{} rows, {} without a picture named, {} pictures wanted", rows.len(), rows.iter().filter(|r| r[9].is_null()).count(), want.len());
         let game_data = alogs_gamedata::gamedata::find_game_data(Some(&crate::follow::player_log())).and_then(|pm| crate::scenes::Bundles::game_data(&pm)).unwrap();
         let t = Instant::now();
-        let (got, all) = take(&game_data, &want, &out);
+        let (got, all) = take(&game_data, &want, &want, &out);
         let mut left: Vec<&String> = want.iter().filter(|n| !out.join(format!("{n}.png")).is_file()).collect();
         left.sort();
         println!("{got} of {} taken in {:.1} s, every bundle looked through: {all}; not there: {left:?}", want.len(), t.elapsed().as_secs_f64());
@@ -378,7 +388,7 @@ mod by_hand {
         let want: HashSet<String> = rows.iter().filter_map(|r| name_of(r[1])).filter(|n| !home.join(format!("{n}.png")).is_file()).collect();
         let game = alogs_gamedata::gamedata::find_game_data(Some(&crate::follow::player_log())).and_then(|pm| crate::scenes::Bundles::game_data(&pm)).unwrap();
         if !want.is_empty() {
-            println!("taken: {:?} of {}", take(&game, &want, &home), want.len());
+            println!("taken: {:?} of {}", take(&game, &want, &want, &home), want.len());
         }
         let on_grey = |f: &Path| -> Option<Vec<f32>> {
             let p = image::open(f).ok()?.to_rgba8();
