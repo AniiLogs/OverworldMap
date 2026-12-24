@@ -4,6 +4,16 @@ Each `## x.y.z` section is that version's patch notes: aLogs shows them (General
 the build puts them on the GitHub release. Write for players: what is different for them, not how it was done. Newest
 first; group under **New**, **Improved** and **Fixed**. The build fails when plugin.json's version has no section.
 
+## 0.5.16
+
+### Improved
+- **Shorter lists:** on the Collection tab, Lumin, Eggs, Items, Explore, Travel and Aniimo are now lists you open and close. They start closed, show how many you've picked, and stay the way you leave them. A search opens the lists that have a match.
+- **It knows better how high up you are:** what the game offers you to pick up now says which level you're on, even when the same thing also lies above or below you. It goes by the nearest match and by what you've already collected.
+- **The right one is marked when you pick something up:** with two of a kind above each other, Idyll Helper now takes the one on your level.
+
+### Fixed
+- **Icons that didn't match the game:** Wild Hiding Spots looked like chests, Elite Pathfinders wore the rematch icon from the start, and a few plants and activities had old pictures. Map icons now come from your installed game, so they stay right after its updates. The first time, they change once the map is loaded again.
+
 ## 0.5.15
 
 ### New

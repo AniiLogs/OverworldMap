@@ -88,8 +88,13 @@ h3 + .note { margin: 2px 0 6px; }
 .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); }
 @media (max-width: 420px) { .row { grid-template-columns: 1fr 52px; } .row input, .row select { grid-column: 1; } }
 #kinds { max-height: max(300px, calc(100vh - 260px)); overflow: auto; margin-top: 8px; padding-right: 6px; }
-#kinds h3 { margin-top: 12px; color: var(--muted); font-size: 12.5px; }
-#kinds .check { margin: 4px 0; }
+#kinds details { margin: 0; border-top: 1px solid var(--line); }
+#kinds details:first-child { border-top: 0; }
+#kinds summary { display: flex; align-items: center; gap: 10px; padding: 10px 2px; list-style: none; }
+#kinds summary::before { content: ""; flex: none; width: 7px; height: 7px; margin: 0 2px 0 3px; border: solid var(--muted); border-width: 0 1.5px 1.5px 0; transform: rotate(-45deg); }
+#kinds details[open] > summary::before { transform: translateY(-2px) rotate(45deg); }
+#kinds details[open] { padding-bottom: 8px; }
+#kinds .check { margin: 4px 0 4px 22px; }
 .count { margin-left: auto; }
 .buttons { display: flex; flex-wrap: wrap; gap: 8px; margin: 8px 0; }
 .key { justify-self: start; min-width: 90px; }

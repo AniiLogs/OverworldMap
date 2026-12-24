@@ -239,32 +239,40 @@
     const LAYERS = { ambers: "Lumin", eggs: "Eggs", items: "Items", misc: "Explore", teleports: "Travel", aniimo: "Aniimo" };
     const KEY = (c) => ({ 0: "", 186: ";", 187: "=", 188: ",", 189: "-", 190: ".", 191: "/", 192: "`", 219: "[", 220: "\\", 221: "]", 222: "'", 32: "Space", 13: "Enter", 35: "End", 36: "Home", 45: "Insert", 46: "Delete" }[c] ?? (c >= 112 && c <= 135 ? `F${c - 111}` : c >= 96 && c <= 105 ? `Num ${c - 96}` : c >= 48 && c <= 90 ? String.fromCharCode(c) : `key ${c}`));
     let chosen = new Set(), kinds = [], saving = 0, drawnAs = "";
+    const listsOpen = new Set();      // the lists that are open, by layer; kept in the settings
     function list() {
       const find = $("find").value.trim().toLowerCase();
       $("none").hidden = !chosen.size;
       const all = [...kinds];
       // chosen ones this world doesn't have stay listed, so they can be taken off
       for (const id of chosen) if (!all.some((k) => k[0] === id)) all.push([id, id.split("|")[1] || id, id.split("|")[0], 0, 0]);
-      const as = JSON.stringify([all, [...chosen], find]);
+      const as = JSON.stringify([all, [...chosen], find, [...listsOpen]]);
       if (as === drawnAs) return;
       drawnAs = as;
       const box = $("kinds");
-      const at = box.scrollTop;
+      const at = box.scrollTop, on = document.activeElement, had = box.contains(on) ? on.dataset.id || on.parentElement.dataset.layer : "";
       box.replaceChildren();
       if (!all.length) { const p = document.createElement("p"); p.className = "note"; p.textContent = "Start Aniimo to see what there is in the world you're in."; box.append(p); return; }
       for (const [layer, title] of Object.entries(LAYERS)) {
         const rows = all.filter((k) => k[2] === layer && k[1].toLowerCase().includes(find)).sort((a, b) => chosen.has(b[0]) - chosen.has(a[0]) || a[1].localeCompare(b[1]));
         if (!rows.length) continue;
-        const h = document.createElement("h3"); h.textContent = title; box.append(h);
+        // a list each, closed until it is opened; a search opens those that have something
+        const group = document.createElement("details"), head = document.createElement("summary"), many = document.createElement("span");
+        const picked = rows.filter((k) => chosen.has(k[0])).length;
+        group.dataset.layer = layer; group.open = !!find || listsOpen.has(layer);
+        many.className = "note count"; many.textContent = find ? `${rows.length} found` : picked ? `${picked} of ${rows.length} picked` : String(rows.length);
+        head.append(title, many); group.append(head); box.append(group);
         for (const [id, name, , count, left] of rows) {
           const l = document.createElement("label"); l.className = "check";
           const c = document.createElement("input"); c.type = "checkbox"; c.checked = chosen.has(id); c.dataset.id = id;
           const n = document.createElement("span"); n.textContent = name;
           const m = document.createElement("span"); m.className = "note count"; m.textContent = !count ? "not in this world" : left === count ? String(count) : `${left} of ${count} left`;
-          l.append(c, n, m); box.append(l);
+          l.append(c, n, m); group.append(l);
         }
       }
+      if (![...box.children].some((e) => e.dataset.layer)) { const p = document.createElement("p"); p.className = "note"; p.textContent = "Nothing by that name in this world."; box.append(p); }
       box.scrollTop = at;
+      if (had) [...box.querySelectorAll("[data-id], summary")].find((e) => (e.dataset.id || e.parentElement.dataset.layer) === had)?.focus({ preventScroll: true });
     }
     // how far the player is with what can be collected only once, per layer of this world
     let progressAs = "";
@@ -299,6 +307,15 @@
       keep({ collect });
       if (e.target.checked && !$("collecting").checked) { $("collecting").checked = true; keep({ collecting: true }); }
       list();
+    });
+    $("kinds").addEventListener("click", (e) => {
+      const head = e.target.closest("summary");
+      if (!head || $("find").value.trim()) return;      // (while searching, a list closes for now only)
+      const { layer } = head.parentElement.dataset;
+      if (head.parentElement.open) listsOpen.delete(layer); else listsOpen.add(layer);
+      const lists_open = [...listsOpen];
+      keep({ lists_open });
+      setTimeout(list);
     });
     $("find").addEventListener("input", list);
     $("none").addEventListener("click", () => { chosen.clear(); keep({ collect: [] }); list(); });
@@ -368,7 +385,9 @@
       if (Date.now() - settled > 2500) $("missing").hidden = !lost;
       $("missed").textContent = `${lost} ${lost === 1 ? "thing is" : "things are"} marked on this PC in ${s.status?.world || "this world"}, but not on your checklist.`;
       const r = s.status?.route, on = s.settings?.collecting === true;
-      if (Date.now() - saving > 2500) { $("collecting").checked = on; chosen = new Set(Array.isArray(s.settings?.collect) ? s.settings.collect : []); }
+      if (Date.now() - saving > 2500) { $("collecting").checked = on; chosen = new Set(Array.isArray(s.settings?.collect) ? s.settings.collect : []);
+        listsOpen.clear(); for (const l of s.settings?.lists_open || []) listsOpen.add(l);
+      }
       kinds = s.status?.kinds || [];
       $("route").textContent = !on ? "" : !chosen.size ? "Pick something first." : !r ? "Your route starts when you're in the game." : r.target ? `Next: ${r.target} · ${r.left} of ${r.all} left in ${s.status.world}`
         : !r.all ? `There are none of these in ${s.status.world}` : !r.left ? `All ${r.all} collected in ${s.status.world}` : "Finding your position";
@@ -389,11 +408,15 @@
       if (as === newsAs) return;
       newsAs = as;
       $("news").hidden = !all.length;
-      const box = $("updates"), add = (tag, text, cls) => { const e = document.createElement(tag); e.textContent = text; if (cls) e.className = cls; box.append(e); };
+      let box = $("updates");
+      const add = (tag, text, cls) => { const e = document.createElement(tag); e.textContent = text; if (cls) e.className = cls; box.append(e); };
       const places = (rows) => rows.map(([name, world, n]) => `${name} (${n} in ${world})`).join(", ");
       box.replaceChildren();
-      for (const u of all) {
-        add("h3", `Update found ${new Date(u.when * 1000).toLocaleDateString()}`);
+      const updates = box;
+      for (const [i, u] of all.entries()) {
+        // the latest open, the ones before it closed
+        box = document.createElement("details"); box.open = !i; updates.append(box);
+        add("summary", `Update found ${new Date(u.when * 1000).toLocaleDateString()}`);
         if (u.worlds?.length) add("p", `New world: Idyll Helper has no map for it yet (${u.worlds.map((w) => `number ${w}`).join(", ")}).`);
         if (u.kinds?.length) add("p", `New kinds, which need a map update before they show: ${places(u.kinds)}`);
         if (u.creatures) add("p", `New kinds of Aniimo or characters, which also need one: ${u.creatures}`);

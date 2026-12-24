@@ -464,7 +464,7 @@ pub fn state(data: &Path, region: &Region) -> String {
     let many = |p: PathBuf| std::fs::read_dir(p).into_iter().flatten().count();
     let text = |p: PathBuf| std::fs::read_to_string(p).unwrap_or_default();
     let mut out = vec![text(home.join("version.txt")), stamp(home.join("art.png")), stamp(home.join("pins.json")), text(home.join("floors.json")), many(home.join("icons")).to_string(),
-        many(crate::pictures::home(data)).to_string(), game_kept(data).map_or(String::new(), |p| p.display().to_string())];
+        many(crate::pictures::home(data)).to_string(), text(crate::pictures::home(data).join(crate::pictures::LOOKED)), game_kept(data).map_or(String::new(), |p| p.display().to_string())];
     let mut floors: Vec<PathBuf> = std::fs::read_dir(home.join("floors")).into_iter().flatten().flatten().map(|e| e.path()).collect();
     floors.sort();
     for f in floors {
@@ -580,6 +580,7 @@ fn assemble(data: &Path, region: &'static Region, game: impl FnOnce() -> Value, 
         let own = own.and_then(|mut world| {
             spots(&mut world, &game, region.scene, &|_, _, _| true);
             journal_pins(&mut world, &game, region.scene, &pictures);
+            game_icons(&mut world, &game, &pictures, None);
             shop_pictures(&mut world, &game, region.scene, &pictures);
             boss_icons(&mut world);
             pair_pages(&mut world);
@@ -592,7 +593,7 @@ fn assemble(data: &Path, region: &'static Region, game: impl FnOnce() -> Value, 
         (own, runs.into_iter().filter_map(|(f, h)| Some((f, h.join().ok()?.ok()?))).collect::<Vec<_>>(), game)
     });
     let mut world = own?;
-    let game = &game;
+    let (game, pictures) = (&game, &*pictures);
     let made: Vec<Arc<World>> = std::thread::scope(|s| {
         let world = &world;
         let runs: Vec<_> = floors.into_iter().map(|(f, mut w)| s.spawn(move || {
@@ -601,6 +602,7 @@ fn assemble(data: &Path, region: &'static Region, game: impl FnOnce() -> Value, 
             // the floor's own pins get the game's respawn times; its dig spots come from the world's, with the rest
             spots(&mut w, game, region.scene, &|_, _, _| false);
             take_in(world, &mut w);
+            game_icons(&mut w, game, pictures, Some(world));
             pair_pages(&mut w);
             name_things(&mut w, game, region.scene);
             Arc::new(w)
@@ -1358,6 +1360,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pins_have_the_installed_games_icons() {
+        let home = std::env::temp_dir().join(format!("ow-icons-{}", std::process::id()));
+        std::fs::create_dir_all(&home).unwrap();
+        for (name, size) in [("plant", 11), ("elite", 12)] {
+            tiny_skia::Pixmap::new(size, size).unwrap().save_png(home.join(format!("{name}.png"))).unwrap();
+        }
+        let game = serde_json::json!({"icons": {"marks": {"13": "elite", "20": "not kept"}, "collect": {"77": "plant"}}});
+        let world = |keys: &[&str]| {
+            let pins = keys.iter().map(|k| Pin { x: 1.0, y: 1.0, layer: "items".into(), icon: 0, kind: 0, key: (*k).into(), respawn: None, check: None, height: None, badge: None, rematch: 0, when: vec![] }).collect();
+            let mut w = World::of(&REGIONS[0], pins, vec![Kind { id: "items|A".into(), name: "A".into(), layer: "items".into() }]);
+            w.icons = vec![tiny_skia::Pixmap::new(5, 5), tiny_skia::Pixmap::new(7, 7)];
+            w
+        };
+        let sizes = |w: &World| w.pins.iter().map(|p| w.icons[p.icon].as_ref().unwrap().width()).collect::<Vec<_>>();
+        let mut w = world(&["current-poi-13@A", "current-poi-20@A", "collect:77@A", "77@B", "78@A", "source:wild_hiding_spot@A", "dig@1.0_1.0"]);
+        w.pins[6].icon = 1;
+        game_icons(&mut w, &game, &home, None);
+        // (one that isn't kept, or that the game names none for, has the site's still)
+        assert_eq!(sizes(&w), [12, 5, 11, 11, 5, 7, 7]);
+        // a floor without a dig spot of its own: its world's
+        let mut floor = world(&["source:wild_hiding_spot@A"]);
+        game_icons(&mut floor, &game, &home, Some(&w));
+        assert_eq!(sizes(&floor), [7]);
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
     fn a_picture_is_resized_as_the_library_does() {
         let a = image::RgbaImage::from_fn(613, 401, |x, y| image::Rgba([(x * 7 % 256) as u8, (y * 5 % 256) as u8, ((x * y) % 256) as u8, 255]));
         for (w, h) in [(420, 275), (613, 200), (900, 700)] {
@@ -1872,6 +1901,49 @@ fn journal_pins(world: &mut World, all: &Value, scene: i64, pictures: &Path) {
     }
 }
 
+/// Map marks and gatherables with the picture the installed game has for them (live.rs `icons`, pictures.rs), as an update
+/// may draw them anew: the site's of 24 Dec 2026 had the hand for "Gather Abnormal Gatherable", by then a sheet with a
+/// glass, and a rematch's mark on every Elite Pathfinder. One that isn't kept (yet) leaves the site's. And a Wild Hiding
+/// Spot is a place to dig, each at a dig spot's very place (all 223): it has that one's picture, not a chest's (`above`: a
+/// floor's world, which has dig spots where the floor has none).
+fn game_icons(world: &mut World, game: &Value, pictures: &Path, above: Option<&World>) {
+    let dug = |w: &World| w.pins.iter().find(|p| p.key.starts_with("dig@")).map(|p| p.icon).filter(|i| w.icons.get(*i).is_some_and(Option::is_some));
+    let mut icon_of: HashMap<String, Option<usize>> = HashMap::new();
+    let mut dig = dug(world);
+    for i in 0..world.pins.len() {
+        let key = &world.pins[i].key;
+        let Some((id, _)) = key.split_once('@') else { continue };
+        if id == "source:wild_hiding_spot" {
+            let icon = *dig.get_or_insert_with(|| {
+                world.icons.push(above.and_then(|a| a.icons[dug(a)?].clone()).or_else(dig_icon));
+                world.icons.len() - 1
+            });
+            world.pins[i].icon = icon;
+            continue;
+        }
+        let name = match id.strip_prefix("current-poi-") {
+            Some(sort) => &game["icons"]["marks"][sort],
+            // (the site writes Season 2's "collect:4010134")
+            None => &game["icons"]["collect"][id.strip_prefix("collect:").unwrap_or(id)],
+        };
+        let Some(name) = name.as_str() else { continue };
+        let icon = match icon_of.get(name) {
+            Some(icon) => *icon,
+            None => {
+                let icon = crate::pictures::kept(pictures, name).map(|p| {
+                    world.icons.push(Some(p));
+                    world.icons.len() - 1
+                });
+                icon_of.insert(name.to_string(), icon);
+                icon
+            }
+        };
+        if let Some(icon) = icon {
+            world.pins[i].icon = icon;
+        }
+    }
+}
+
 /// Each shop with the icon the game's own map has for it (a vendor's money bag, a shirt, a cup of coffee), out of the
 /// installed game (pictures.rs); one the game names none for keeps the site's.
 fn shop_pictures(world: &mut World, all: &Value, scene: i64, pictures: &Path) {
@@ -2168,7 +2240,7 @@ fn spots_of(data: &Path, pm: &Path) -> Option<Value> {
     // the Journey Journal's pages, where the open world gives them (journal.rs)
     let scene_ids: Vec<i64> = REGIONS.iter().map(|r| r.scene).collect();
     let journal = crate::journal::rows_of(&crate::journal::finds(&mut |t| pm_data.table(t).ok(), &scene_ids));
-    let v = serde_json::json!({ "build": stamp, "scenes": scenes, "journal": journal, "worlds": pm_data.table("scene_data").map(|t| crate::news::worlds(&t)).unwrap_or_default() });
+    let v = serde_json::json!({ "build": stamp, "scenes": scenes, "journal": journal, "icons": crate::live::icons(&mut pm_data), "worlds": pm_data.table("scene_data").map(|t| crate::news::worlds(&t)).unwrap_or_default() });
     // the copies of older game data go, once what the update brought is told (news.rs)
     let (mut last, mut older): (Option<(std::time::SystemTime, PathBuf)>, Vec<PathBuf>) = (None, vec![]);
     for old in std::fs::read_dir(data.join("maps")).into_iter().flatten().flatten() {
@@ -2191,7 +2263,7 @@ fn spots_of(data: &Path, pm: &Path) -> Option<Value> {
 }
 
 /// What the kept copy of the game's data holds: a new one is read when this changes.
-const GAME_FORMAT: u32 = 7;
+const GAME_FORMAT: u32 = 8;
 
 #[cfg(test)]
 mod live_by_hand {

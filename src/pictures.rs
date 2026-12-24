@@ -43,6 +43,16 @@ pub fn wanted(game: &Value) -> HashSet<String> {
     game["journal"].as_array().into_iter().flatten().filter_map(|r| r[9].as_str().map(str::to_string)).collect()
 }
 
+/// Those of the map's marks and gatherables that are in a world (live.rs `icons`: the game has many it uses nowhere there).
+fn icons(game: &Value) -> HashSet<String> {
+    let there: HashSet<(&str, String)> = game["scenes"].as_object().into_iter().flat_map(|s| s.values()).flat_map(|s| s["things"].as_array().into_iter().flatten())
+        .filter_map(|t| Some((match t[0].as_str()? { "m" => "marks", "CollectItem" => "collect", _ => return None }, t[2].as_i64()?.to_string()))).collect();
+    there.iter().filter_map(|(of, sort)| game["icons"][*of][sort].as_str().map(str::to_string)).collect()
+}
+
+/// The build of the game whose pictures are kept. (Up to 0.5.15 `looked.txt`, for the Journal's alone.)
+pub const LOOKED: &str = "looked-2.txt";
+
 /// A kept picture, for a pin.
 pub fn kept(home: &Path, name: &str) -> Option<tiny_skia::Pixmap> {
     tiny_skia::Pixmap::load_png(home.join(format!("{name}.png"))).ok()
@@ -57,9 +67,10 @@ pub fn ensure(data: &Path, game: &Value) {
     let (home, want) = (home(data), wanted(game));
     shop_icons(&home, &shops(game), game["build"].as_str().unwrap_or_default());
     let have: HashSet<String> = std::fs::read_dir(&home).into_iter().flatten().flatten().filter_map(|e| e.file_name().into_string().ok()).collect();
-    let lacking: HashSet<String> = want.iter().filter(|n| !have.contains(&format!("{n}.png"))).cloned().collect();
+    // (the map's own anew with every build: an update draws one anew under its old name)
+    let lacking: HashSet<String> = want.iter().filter(|n| !have.contains(&format!("{n}.png"))).cloned().chain(icons(game)).collect();
     let build = game["build"].as_str().unwrap_or_default().to_string();
-    if lacking.is_empty() || build.is_empty() || std::fs::read_to_string(home.join("looked.txt")).is_ok_and(|b| b == build) {
+    if lacking.is_empty() || build.is_empty() || std::fs::read_to_string(home.join(LOOKED)).is_ok_and(|b| b == build) {
         return;
     }
     let Some(game_data) = alogs_gamedata::gamedata::find_game_data(Some(&crate::follow::player_log())).and_then(|pm| crate::scenes::Bundles::game_data(&pm)) else { return };
@@ -72,10 +83,10 @@ pub fn ensure(data: &Path, game: &Value) {
         let (got, all) = take(&game_data, &lacking, &home);
         let mut left: Vec<&String> = lacking.iter().filter(|n| !home.join(format!("{n}.png")).is_file()).collect();
         left.sort();
-        crate::proof::line(&format!("Journal pictures: {} of {} taken from the installed game in {:.1} s{}{}", got, lacking.len(), t.elapsed().as_secs_f64(),
+        crate::proof::line(&format!("Journal pictures and map icons: {} of {} taken from the installed game in {:.1} s{}{}", got, lacking.len(), t.elapsed().as_secs_f64(),
             if all { ", every bundle looked through" } else { "" }, if left.is_empty() { String::new() } else { format!("; not in it: {}", left.iter().map(|n| n.as_str()).collect::<Vec<_>>().join(", ")) }));
         // this build is done with: what it doesn't have is not looked for again
-        let _ = std::fs::write(home.join("looked.txt"), build);
+        let _ = std::fs::write(home.join(LOOKED), build);
     });
 }
 
@@ -142,7 +153,9 @@ fn look<'a>(files: impl Iterator<Item = &'a PathBuf>, want: &HashSet<String>, ho
             }
             let Ok(img) = env.read(o).and_then(|s| env.sprite_from(o, &s)) else { continue };
             if let Some(small) = pin_picture(img.width, img.height, &img.data)
-                && small.save_with_format(home.join(format!("{name}.png")), image::ImageFormat::Png).is_ok()
+                && let half = home.join(format!("{name}.new"))
+                && small.save_with_format(&half, image::ImageFormat::Png).is_ok()
+                && std::fs::rename(&half, home.join(format!("{name}.png"))).is_ok()
             {
                 got.insert(name, stamp);
             }
@@ -274,5 +287,108 @@ mod tests {
                 });
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod by_hand {
+    use super::*;
+
+    /// By hand (`OW_DATA`, `OW_OUT`): the map's icons taken from the installed game as the plug-in does it, how long that and
+    /// a load of each world after it take, and a sheet of each kind's picture (not the Aniimo's), a row told for each.
+    #[test]
+    #[ignore]
+    fn icons_as_the_game_has_them() {
+        let data = PathBuf::from(std::env::var("OW_DATA").unwrap());
+        let game = crate::world::live_spots(&data).unwrap();
+        println!("icons wanted: {}", icons(&game).len());
+        let t = Instant::now();
+        ensure(&data, &game);
+        while !std::fs::read_to_string(home(&data).join(LOOKED)).is_ok_and(|b| b == game["build"]) {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        println!("taken in {:.1} s; not there: {:?}", t.elapsed().as_secs_f64(), icons(&game).iter().filter(|n| kept(&home(&data), n).is_none()).collect::<Vec<_>>());
+        let mut sheet = tiny_skia::Pixmap::new(1280, 1024).unwrap();
+        sheet.fill(tiny_skia::Color::from_rgba8(100, 100, 115, 255));
+        let mut n = 0;
+        for r in &crate::world::REGIONS {
+            let t = Instant::now();
+            let w = crate::world::kept(&data, r).unwrap();
+            println!("{} loaded in {} ms", r.name, t.elapsed().as_millis());
+            for w in std::iter::once(&w).chain(w.floors.iter().map(|f| &**f)) {
+                let mut seen = HashSet::new();
+                for p in w.pins.iter().filter(|p| p.layer != "aniimo" && p.layer != "eggs" && !p.page() && !p.boss() && !p.field_boss()) {
+                    if !w.kinds[p.kind].name.is_empty() && seen.insert((p.kind, p.icon)) && (w.region.id == r.id || p.key.contains("hiding")) {
+                        if let Some(i) = w.icons[p.icon].as_ref() {
+                            sheet.draw_pixmap(n % 20 * 64, n / 20 * 64, i.as_ref(), &Default::default(), Default::default(), None);
+                        }
+                        println!("  row {} place {}: {} ({}x{})", n / 20 + 1, n % 20 + 1, w.kinds[p.kind].name, w.icons[p.icon].as_ref().map_or(0, |i| i.width()), w.icons[p.icon].as_ref().map_or(0, |i| i.height()));
+                        n += 1;
+                    }
+                }
+            }
+        }
+        sheet.save_png(Path::new(&std::env::var("OW_OUT").unwrap()).join("map-icons.png")).unwrap();
+    }
+
+    /// By hand (`OW_WANT`: names with commas between; `OW_OUT`): every bundle of the installed game that has a picture of
+    /// that name, when its file was written, and the picture; and the row of the mark table as it is read.
+    #[test]
+    #[ignore]
+    fn where_a_picture_is() {
+        let pm = alogs_gamedata::gamedata::find_game_data(Some(&crate::follow::player_log())).unwrap();
+        let game = crate::scenes::Bundles::game_data(&pm).unwrap();
+        let mut data = alogs_gamedata::pmdata::PmData::open(&pm).unwrap();
+        println!("{:.600}", format!("{:?}", data.table("map_mark_resource_data").map(|t| t.as_dict().and_then(|d| d.iter().next().map(|(k, v)| (k.clone(), v.clone()))))));
+        let want: HashSet<String> = std::env::var("OW_WANT").unwrap().split(',').map(str::to_string).collect();
+        let out = PathBuf::from(std::env::var("OW_OUT").unwrap());
+        let (shipped, downloaded) = bundles(&game);
+        let all: Vec<PathBuf> = shipped.into_iter().chain(downloaded).collect();
+        let n = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|s| for part in all.chunks(all.len().div_ceil(4)) {
+            let (want, out, n, game) = (&want, &out, &n, &game);
+            s.spawn(move || for f in part {
+                let Ok(env) = Env::load(&[f]) else { continue };
+                for o in env.objects().filter(|&o| env.class_id(o) == CLASS_SPRITE).collect::<Vec<_>>() {
+                    let name = env.peek_name(o).unwrap_or_default().to_lowercase();
+                    if want.contains(&name) && let Ok(img) = env.read(o).and_then(|s| env.sprite_from(o, &s)) {
+                        let i = n.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let when = std::fs::metadata(f).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).map_or(0.0, |d| d.as_secs_f64() / 3600.0);
+                        println!("{i}: {name} {}x{} in {} written {when:.1} h ago", img.width, img.height, f.strip_prefix(game).unwrap().display());
+                        if let Some(p) = pin_picture(img.width, img.height, &img.data) { p.save(out.join(format!("w{i}.png"))).unwrap(); }
+                    }
+                }
+            });
+        });
+    }
+
+    /// By hand: whether pins' pictures are the installed game's. `OW_LIST`: a line each, tab between: a kept picture's
+    /// file, the game's sprite, what it is; `OW_SPRITES`: a folder the sprites are taken into. Told: how unlike the two
+    /// are (0 to 255 a colour, both on grey), the most unlike first, and which sprites the game hasn't.
+    #[test]
+    #[ignore]
+    fn pins_pictures_beside_the_games() {
+        let home = PathBuf::from(std::env::var("OW_SPRITES").unwrap());
+        let list = std::fs::read_to_string(std::env::var("OW_LIST").unwrap()).unwrap();
+        let rows: Vec<Vec<&str>> = list.lines().map(|l| l.split('\t').collect()).collect();
+        let want: HashSet<String> = rows.iter().filter_map(|r| name_of(r[1])).filter(|n| !home.join(format!("{n}.png")).is_file()).collect();
+        let game = alogs_gamedata::gamedata::find_game_data(Some(&crate::follow::player_log())).and_then(|pm| crate::scenes::Bundles::game_data(&pm)).unwrap();
+        if !want.is_empty() {
+            println!("taken: {:?} of {}", take(&game, &want, &home), want.len());
+        }
+        let on_grey = |f: &Path| -> Option<Vec<f32>> {
+            let p = image::open(f).ok()?.to_rgba8();
+            let p = image::imageops::resize(&p, 32, 32, image::imageops::FilterType::Triangle);
+            Some(p.pixels().flat_map(|q| { let a = f32::from(q.0[3]) / 255.0; [0, 1, 2].map(|c| f32::from(q.0[c]) * a + 128.0 * (1.0 - a)) }).collect())
+        };
+        let mut told: Vec<(f32, String)> = rows.iter().map(|r| {
+            let sprite = home.join(format!("{}.png", name_of(r[1]).unwrap()));
+            let off = on_grey(Path::new(r[0])).zip(on_grey(&sprite)).map(|(a, b)| a.iter().zip(&b).map(|(x, y)| (x - y).abs()).sum::<f32>() / a.len() as f32);
+            (off.unwrap_or(999.0), format!("{} [{}]", r[2], r[1]))
+        }).collect();
+        told.sort_by(|a, b| b.0.total_cmp(&a.0));
+        for (off, what) in told {
+            println!("{off:6.1}  {what}");
+        }
     }
 }

@@ -90,6 +90,29 @@ pub fn shops(pm: &mut alogs_gamedata::pmdata::PmData, scene: i64) -> Vec<Value> 
     }).collect()
 }
 
+/// The picture the game has for each sort of thing on the map: `{ "marks": { sort: picture }, "collect": { sort: picture } }`
+/// (pictures.rs names). A mark has two, before the player had it and after; a pin wears the second, as on the map of who
+/// has been everywhere, but for a Bloom and a Pathfinder: theirs is the first, for one not faced yet (the second is a
+/// rematch's, the coloured one).
+pub fn icons(pm: &mut alogs_gamedata::pmdata::PmData) -> Value {
+    use alogs_pyval::Value as V;
+    const FIRST: [i64; 4] = [10410, 10510, 10511, 10512];
+    // (a boss's is a frame its face goes in, world.rs boss_icons; a shop's is its own, `shops`)
+    const NOT: [i64; 3] = [10304, 16, 35];
+    let int = |v: &V| v.as_i64().or_else(|| v.as_str()?.trim().parse().ok());
+    let name = |v: &V| crate::pictures::name_of(v.as_str()?);
+    let rows = |pm: &mut alogs_gamedata::pmdata::PmData, table: &str, of: &dyn Fn(i64, &V) -> Option<String>| -> Value {
+        let t = pm.table(table).ok();
+        t.as_ref().and_then(|t| t.as_dict()).into_iter().flat_map(|d| d.iter()).filter_map(|(k, v)| { let k = int(k)?; Some((k.to_string(), Value::from(of(k, v)?))) }).collect::<serde_json::Map<_, _>>().into()
+    };
+    let marks = rows(pm, "map_mark_resource_data", &|sort, r| {
+        // (its first look: some have more, for a time of the year)
+        let r = r.as_dict()?.iter().map(|(_, r)| r).find(|r| r.as_dict().is_some())?;
+        (!NOT.contains(&sort)).then(|| name(r.get(if FIRST.contains(&sort) { "iconUnknow" } else { "icon" })))?
+    });
+    json!({ "marks": marks, "collect": rows(pm, "collect_item_data", &|_, r| name(r.get("icon"))) })
+}
+
 /// Letters that take no room and show nothing: where a word may or may not break, how letters join. The game puts them
 /// into its texts (2,700 English ones since 24 Dec 2026, "CP" + U+2060 + ":"), and a name with one in it is not the name
 /// a prompt is read as.
