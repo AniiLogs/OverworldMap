@@ -21,6 +21,10 @@ pub trait Picture: Send {
     fn bits(self: Box<Self>) -> Bits;
     /// As it is drawn.
     fn hand(self: Box<Self>, to: Take);
+    /// Its window is put in front of the others again with it, even where it stays in its place.
+    fn in_front(&self) -> bool {
+        true
+    }
 }
 
 /// Where a drawing lies on the game's picture: each of its pixels at `by` times its place, and `at` from the corner.
@@ -53,6 +57,11 @@ impl Window {
 
     /// A new drawing costs the screen nothing: it may be shown while the map moves, and larger or smaller than drawn.
     pub fn free(&self) -> bool {
+        !matches!(self, Window::Keyed(_))
+    }
+
+    /// It is the graphics card's.
+    pub fn card(&self) -> bool {
         !matches!(self, Window::Keyed(_))
     }
 
@@ -499,7 +508,7 @@ pub mod imp {
                             if place != client {
                                 SetWindowPos(hwnd, Some(HWND_TOPMOST), client.0, client.1, client.2, client.3, SWP_NOACTIVATE)?;
                                 place = client;
-                            } else {
+                            } else if picture.in_front() {
                                 SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE)?;
                             }
                             let mut did = Ok(());

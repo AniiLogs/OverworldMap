@@ -4,6 +4,12 @@ Each `## x.y.z` section is that version's patch notes: aLogs shows them (General
 the build puts them on the GitHub release. Write for players: what is different for them, not how it was done. Newest
 first; group under **New**, **Improved** and **Fixed**. The build fails when plugin.json's version has no section.
 
+## 0.5.19
+
+### New
+- **Loot messages beside the map:** when the map covers what the game says you picked up ("Voxel Coin x4"), a new option on the Map tab shows a copy right next to the map. It is read from the picture on your screen; nothing in the game is changed. On Windows 10 the map is left out of screenshots and recordings while this is on.
+- **The café lights up in Astra:** while its Star-Crossed Tea Party is on, its ground is golden on the small map, as on the game's full map.
+
 ## 0.5.18
 
 ### New
