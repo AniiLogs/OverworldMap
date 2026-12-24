@@ -209,27 +209,48 @@ impl Pickups {
     }
 }
 
+/// The pick-up button was down since the follower last looked: noted by the watch of the keys (main.rs `keys`), which
+/// looks nearly three times as often and asks Windows for every key, so that only it is told of a tap between two looks.
+static TAPPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// One look of the watch of the keys, `since` its last; before it asks for the keys itself.
+pub fn watch(pad: u32, since: Option<Duration>) {
+    if f_said(f_key(), since) || pad & crate::pads::Y != 0 {
+        TAPPED.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// The game's pick-up button, held down now: F, or Y on a controller (one the game sees as an Xbox pad). In the game's
 /// own files both are fixed to "Interact" (the test `the_pick_up_button`).
 #[derive(Default)]
 pub struct Button {
     pads: crate::pads::Pads,
+    /// The last look at it.
+    looked: Option<Instant>,
 }
 
 impl Button {
     pub fn down(&mut self, now: Instant) -> bool {
-        self.pads.look(now).buttons & crate::pads::Y != 0 || f_down()
+        // (noted during a pause of the follower: of before)
+        let lately = self.looked.replace(now).is_some_and(|l| now.saturating_duration_since(l) < Duration::from_millis(250));
+        TAPPED.swap(false, std::sync::atomic::Ordering::Relaxed) && lately || f_key() < 0 || self.pads.look(now).buttons & crate::pads::Y != 0
     }
 }
 
-/// F is held down now (the game's own key for picking up).
-fn f_down() -> bool {
+/// What Windows says of F (the game's own key for picking up): held down now, or tapped between this look and the last
+/// one, `since` ago (the lowest bit: pressed since it was last asked for). After a pause that tap may be of long ago,
+/// a letter written elsewhere: not counted.
+fn f_said(state: i16, since: Option<Duration>) -> bool {
+    state < 0 || state & 1 != 0 && since.is_some_and(|s| s < Duration::from_millis(250))
+}
+
+fn f_key() -> i16 {
     #[cfg(windows)]
     unsafe {
-        return windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(0x46) < 0;
+        return windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(0x46);
     }
     #[cfg(not(windows))]
-    false
+    0
 }
 
 /// What the game's prompt says at a pin: the game's own name of what lies there ("Elite Egg" at an Incredible Egg,
@@ -514,6 +535,16 @@ mod tests {
         let t = Instant::now();
         b.down(t0 + Duration::from_secs(9));
         println!("a look that asks for a missing one {:.3} ms", t.elapsed().as_secs_f64() * 1e3);
+    }
+
+    /// Seen live on 24 Dec 2026: a tap shorter than the third of a tenth of a second between two looks went unseen.
+    #[test]
+    fn a_quick_tap_counts_though_no_look_saw_it_down() {
+        let ms = |n| Some(Duration::from_millis(n));
+        assert!(f_said(i16::MIN, None) && f_said(i16::MIN | 1, ms(33)), "held down");
+        assert!(f_said(1, ms(33)), "tapped between two looks");
+        assert!(!f_said(0, ms(33)), "not pressed");
+        assert!(!f_said(1, ms(5000)) && !f_said(1, None), "pressed some time during a pause");
     }
 
     /// F on a Threadstar Plant, the prompt gone: picked up. F, and the prompt still there after five seconds: not.

@@ -14,6 +14,7 @@ first; group under **New**, **Improved** and **Fixed**. The build fails when plu
 - **New icons after a game update show by themselves:** pins get them as soon as they're read from your game, without loading the map again.
 
 ### Fixed
+- **Quick taps count:** picking something up with a very short tap of F could go unnoticed, so its pin stayed on the map.
 - **Much less reading from your disk after a game update:** to find a few map icons, 0.5.16 read through every file of the game in the background, and started over if you closed it too soon. It now looks only where the game keeps its icons, which takes about a second.
 
 ## 0.5.16

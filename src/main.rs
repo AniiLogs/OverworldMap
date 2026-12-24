@@ -490,6 +490,7 @@ fn keys(sh: &follow::Shared, settings: &Mutex<settings::Settings>, pressed: &Pre
     use alogs_sanctum::input::key_held;
     let (mut done, mut skip, mut on_pad, mut skip_pad) = (pads::Combo::default(), pads::Combo::default(), pads::Combo::default(), pads::Combo::default());
     let (mut pads, mut using) = (pads::Pads::default(), pads::Using::default());
+    let mut looked: Option<Instant> = None;
     while !sh.quit.load(Ordering::Relaxed) {
         let on = { let s = sh.seen.lock().unwrap(); s.client.is_some() && s.place.is_some() };
         if !on {
@@ -497,6 +498,7 @@ fn keys(sh: &follow::Shared, settings: &Mutex<settings::Settings>, pressed: &Pre
             for c in [&mut done, &mut skip, &mut on_pad, &mut skip_pad] {
                 c.forget();
             }
+            looked = None;
             std::thread::sleep(Duration::from_millis(150));
             continue;
         }
@@ -507,6 +509,7 @@ fn keys(sh: &follow::Shared, settings: &Mutex<settings::Settings>, pressed: &Pre
         let down = |key: i32| key != 0 && key_held(key);
         let pad = pads.look(now);
         let held = |button: u32| pad.buttons & button != 0;
+        prompt::watch(pad.buttons, looked.replace(now).map(|l| now.saturating_duration_since(l)));
         if done.step(pads::ready(key, key_skip, down), down(key.1), how[0], keys_apart, now) | on_pad.step(pads::pad_ready(mark, not_now, pad.buttons), held(mark.1), how[2], pad_apart, now) {
             pressed.done.fetch_add(1, Ordering::Relaxed);
         }
