@@ -259,7 +259,7 @@ fn main() {
                     for &i in &new {
                         *kinds.entry(&world.kinds[world.pins[i].kind].name).or_default() += 1;
                     }
-                    proof::line(&format!("marked by the game's own ticks on its {on} ({}): {}", world.region.name, kinds.iter().map(|(k, n)| format!("{n} {k}")).collect::<Vec<_>>().join(", ")));
+                    proof::line(&format!("marked by {on} ({}): {}", world.region.name, kinds.iter().map(|(k, n)| format!("{n} {k}")).collect::<Vec<_>>().join(", ")));
                 }
             }
             // the shortcut: what the player is at, else what the route leads to

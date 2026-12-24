@@ -821,6 +821,35 @@ fn follow_at(pic: &Picture, keys: &Keys, had: View, settled: bool) -> Option<See
     None
 }
 
+/// How far from the picture's middle (px at 1080p) the place the game writes on its map may lie by a view lined up from
+/// there, for the two to bear each other out.
+const WRITTEN: f64 = 4.0;
+
+/// The view had at the zoom `by` with the place the game writes on its map in the picture's middle: it slides there when
+/// one of its icons is clicked, further than can be followed. Where that place is on plain ground under a crowd of icons
+/// the picture tells it too faintly for `follow_at` (Nimbus Fields, 24 Dec 2026: lined up to a pixel at 0.32, alike in
+/// 0.46 of its squares; no pins for seven seconds). Two that know nothing of each other saying the same place to a few
+/// pixels is proof enough for less of each.
+fn follow_written(pic: &Picture, keys: &Keys, by: f64, place: (f64, f64), settled: bool) -> Option<Seen> {
+    let middle = (pic.size.0 as f64 / 2.0, pic.size.1 as f64 / 2.0);
+    let v = View { by, at: (place.0 - by * middle.0, place.1 - by * middle.1) };
+    if let Some(s) = follow_at(pic, keys, v, settled) {
+        return Some(s);
+    }
+    let (w, h) = (pic.half.w, pic.half.h);
+    let window = cv2::hanning(w, h);
+    let raw = art_raw(keys, v, (w, h), pic.per());
+    let (clear, view) = line_up_shown(pic, &raw, v, &pic.seen(&pic.half, &window), &window);
+    let at = view.to_screen(place);
+    if clear < 0.2 || (at.0 - middle.0).hypot(at.1 - middle.1) > WRITTEN * pic.size.1 as f64 / 1080.0 {
+        return None;
+    }
+    // (0.3%: 3 px at the edges at 1080p)
+    let zoom = slope(pic, &raw).is_some_and(|s| s.1 >= 40 && s.0.abs() <= ZOOM_OFF / 2.0);
+    let (alike, parts) = check(pic, keys, view);
+    (zoom && parts >= 40 && alike >= 0.4).then_some(Seen { view, followed: true, agree: 0, matched: 0, alike, parts, parted: false, clear })
+}
+
 /// `follow` at every zoom of the ladder, four at a time (one after the other they took 200 ms): until `stop` is set.
 fn follow_zoomed(pic: &Picture, keys: &Keys, had: View, stop: &AtomicBool) -> Option<Seen> {
     let (w, h) = (pic.half.w, pic.half.h);
@@ -2041,7 +2070,9 @@ impl Maps {
 
     /// As `Watch::step`, `world` being the one the player is in.
     #[allow(clippy::too_many_arguments)]
-    pub fn step(&mut self, full: &Arc<Mutex<Option<Shown>>>, over: &Mutex<Vec<(Instant, Arc<Vec<(f32, f32)>>, f32)>>, hints: (&Mutex<Near>, &AtomicBool), dragging: bool, data: &Path, world: &Arc<World>, game: &GameWindow, on: bool, open: bool, map_said: bool, at: Option<(f64, f64)>) {
+    pub fn step(&mut self, full: &Arc<Mutex<Option<Shown>>>, over: &Mutex<Vec<(Instant, Arc<Vec<(f32, f32)>>, f32)>>, hints: (&Mutex<Near>, &AtomicBool), dragging: bool, data: &Path, world: &Arc<World>, game: &GameWindow, on: bool, open: bool, written: Option<Option<(f64, f64)>>, at: Option<(f64, f64)>) {
+        // (a place that isn't on this world's art: its map's words were read all the same)
+        let (map_said, written) = (written.is_some(), written.flatten());
         let id = world.region.id;
         if self.of.as_ref().is_none_or(|w| !std::ptr::eq(w.as_ptr(), Arc::as_ptr(world))) {
             // (another copy of the same world: only what was told of its pins goes)
@@ -2049,6 +2080,13 @@ impl Maps {
             self.of = Some(Arc::downgrade(world));
         }
         self.home.player = at;
+        if self.home.written != written {
+            self.home.written = written;
+            // (an icon was clicked: the map stands elsewhere now, and that place is looked at without waiting)
+            if written.is_some() && full.lock().unwrap().as_ref().is_some_and(|f| f.blind) {
+                self.home.next = None;
+            }
+        }
         if self.others.as_ref().is_some_and(|o| o.0 != id) {
             (self.others, self.away) = (None, None);
             self.home.others.clear();
@@ -2243,6 +2281,8 @@ pub struct Watch {
     dragged: Option<Instant>,
     /// Where the player is on this world's art: the game opens its map there.
     player: Option<(f64, f64)>,
+    /// The place the game writes on its map, on this world's art: the player's, then the icon's clicked last.
+    written: Option<(f64, f64)>,
     /// The view each world's map was last seen in, by its id: tried first when it is looked for.
     last: Arc<Mutex<std::collections::HashMap<&'static str, View>>>,
     /// When the picture was last another altogether: the map opened, or turned to another world's. For `COMING` after it
@@ -2789,6 +2829,7 @@ impl Watch {
             tries.extend(std::iter::once(id).filter(|_| own.is_none()).chain(others.iter().map(|o| o.0.region.id)).filter_map(|i| Some((i, *last.get(i)?))));
         }
         let (deep, went) = (self.deep.clone(), self.went.clone());
+        let written = self.written.filter(|_| !dragging && !by_hand);
         // (the picture as it was read, kept if the key points tell nothing of it)
         let arts_there = 1 + beside.len() + others.len();
         let to_ask = (thorough && !quick && deep.failed.lock().unwrap().as_ref().is_none_or(|f| f.again(&m, id, arts_there, self.sure, Instant::now()))).then(|| m.clone());
@@ -2845,7 +2886,8 @@ impl Watch {
             };
             let mut there = None;
             // (at its zoom; the other zooms beside the search all over the art, or here where there is none)
-            let followed = had.and_then(|v| follow_at(&pic, art, v, settled).or_else(|| if quick || few { follow_zoomed(&pic, art, v, &AtomicBool::new(false)) } else { None }));
+            let followed = had.and_then(|v| follow_at(&pic, art, v, settled).or_else(|| if quick || few { follow_zoomed(&pic, art, v, &AtomicBool::new(false)) } else { None })
+                .or_else(|| written.filter(|_| first == 0).and_then(|p| follow_written(&pic, art, v.by, p, settled))));
             let mut got = match followed {
                 // where it was: the view is kept as it was
                 Some(s) => Ok((first, Seen { view: had.filter(|n| settled && stands(*n, s.view, size)).unwrap_or(s.view), ..s })),
@@ -3644,7 +3686,7 @@ mod record_by_hand {
             let (mut last, mut first) = (String::new(), None);
             while t.elapsed() < Duration::from_secs(12) {
                 // (its words never read, as when it opens on another world's map than the player's)
-                maps.step(&full, &Mutex::default(), (&Mutex::default(), &Default::default()), false, &data, &here, &game, true, true, false, None);
+                maps.step(&full, &Mutex::default(), (&Mutex::default(), &Default::default()), false, &data, &here, &game, true, true, None, None);
                 let now = full.lock().unwrap().as_ref().map_or("nothing".to_string(), |f| {
                     first.get_or_insert(t.elapsed());
                     format!("{} x{:.2} at {:.0},{:.0}, {} pins, beside it {:?}", f.world.region.name, 1.0 / f.view.by, f.view.at.0, f.view.at.1, f.free.len(), f.also.iter().map(|a| (a.0.region.name, a.2.len())).collect::<Vec<_>>())
@@ -3701,7 +3743,7 @@ mod record_by_hand {
                 }
                 // strokes of 400 ms, 200 ms apart
                 let dragging = hand && secs % 0.6 < 0.4;
-                maps.step(&full, &Mutex::default(), (&near, &Default::default()), dragging, &data, &here, &game, true, true, false, None);
+                maps.step(&full, &Mutex::default(), (&near, &Default::default()), dragging, &data, &here, &game, true, true, None, None);
                 let now = full.lock().unwrap().as_ref().map_or("nothing".to_string(), |f| format!("{}{}", f.world.region.name, if f.blind { ", no pins" } else { "" }));
                 if now != last {
                     println!("{}, {secs:.1} s: {now}", if hand { "dragged" } else { "standing" });
@@ -3990,7 +4032,7 @@ mod measure_by_hand {
         // (everything loaded, as it is once the player has been in the world a moment)
         let t = Instant::now();
         while maps.others.is_none() || maps.home.beside.is_none() {
-            maps.step(&full, &Mutex::default(), (&near, &Default::default()), false, &data, &here, &game, true, false, false, at);
+            maps.step(&full, &Mutex::default(), (&near, &Default::default()), false, &data, &here, &game, true, false, None, at);
             std::thread::sleep(Duration::from_millis(5));
         }
         println!("ready {:.0?} after the world", t.elapsed());
@@ -4012,7 +4054,7 @@ mod measure_by_hand {
             }
             // (the map is open while the recording's pictures show one, or are on their way from one to the next)
             let open = truth[k].is_some() || truth[k.saturating_sub(40)..(k + 40).min(truth.len())].iter().any(Option::is_some);
-            maps.step(&full, &Mutex::default(), (&near, &Default::default()), false, &data, &here, &game, true, open, false, at);
+            maps.step(&full, &Mutex::default(), (&near, &Default::default()), false, &data, &here, &game, true, open, None, at);
             let has = full.lock().unwrap().as_ref().filter(|f| !f.blind).map(|f| (f.world.region.name, f.view));
             *near.lock().unwrap() = full.lock().unwrap().as_ref().map(|f| (f.view, Instant::now())).into_iter().collect();
             let text = has.map_or("no pins".to_string(), |h| format!("pins of {} x{:.2}", h.0, 1.0 / h.1.by));
@@ -4388,6 +4430,64 @@ mod measure_by_hand {
             let v = if sx >= 0 && sy >= 0 && (sx as usize) < keys.small.w && (sy as usize) < keys.small.h { keys.small.data[sy as usize * keys.small.w + sx as usize] } else { 0 };
             image::Rgb([v, v, v])
         })
+    }
+
+    /// By hand (`OW_DATA`, `OW_PICS` a folder of pictures named `<n>=<x>,<z>.jpg` by the place the game's map writes,
+    /// `OW_ZOOM` art pixels to a pixel of a 4K screen the other way round): Breezy Plains looked for all over, and
+    /// lined up with that place in the picture's middle.
+    #[test]
+    #[ignore]
+    fn from_the_place_written() {
+        let var = |k: &str| std::env::var(k).ok();
+        let data = PathBuf::from(var("OW_DATA").unwrap());
+        let w = world::load(&data, &world::REGIONS[0], &|_| {}).unwrap();
+        let keys = Keys::load_or_make(&data.join("maps").join(w.region.id), Some(&w.art)).unwrap();
+        let zoom: f64 = var("OW_ZOOM").map_or(2.81, |z| z.parse().unwrap());
+        let mut pics: Vec<PathBuf> = std::fs::read_dir(var("OW_PICS").unwrap()).unwrap().flatten().map(|e| e.path()).collect();
+        pics.sort();
+        for p in pics {
+            let name = p.file_stem().unwrap().to_string_lossy().to_string();
+            let said: Vec<f64> = name.split('=').nth(1).unwrap().split(',').map(|v| v.parse().unwrap()).collect();
+            let m = bgr(&p);
+            let pic = Picture::of(&m);
+            let (pw, ph, by) = (m.w as f64, m.h as f64, 3840.0 / m.w as f64 / zoom);
+            let at = crate::follow::said_at(&w, (said[0], said[1])).unwrap();
+            let v = View { by, at: (at.0 - by * pw / 2.0, at.1 - by * ph / 2.0) };
+            let t = Instant::now();
+            let cold = by_sweep(&pic, &keys, &AtomicBool::new(false));
+            let swept = t.elapsed();
+            let near = follow_at(&pic, &keys, v, false);
+            let took = t.elapsed() - swept;
+            let told = |s: Option<Seen>| s.map_or("nothing".into(), |s| { let q = s.view.to_screen(at); format!("x{:.2} place {:.0},{:.0} from the middle, alike {:.2} of {}", 3840.0 / pw / s.view.by, q.0 - pw / 2.0, q.1 - ph / 2.0, s.alike, s.parts) });
+            // why, if not: how clearly it lines up there, how alike, and by how much its zoom looks off
+            let (half, per) = ((pic.half.w, pic.half.h), pic.per());
+            let window = cv2::hanning(half.0, half.1);
+            let seen = pic.seen(&pic.half, &window);
+            let (response, moved) = line_up(&keys, v, &seen, per, &window);
+            let raw = art_raw(&keys, moved, half, per);
+            let (clear, on) = line_up_shown(&pic, &raw, moved, &seen, &window);
+            println!("  there: lines up {response:.3}, again {clear:.3}, {:?} px on; alike as written {:?}, as lined up {:?}; zoom by its windows {:?}, by its halves {:?}; shows {:?} of {half:?}", { let q = on.to_screen(at); ((q.0 - pw / 2.0).round(), (q.1 - ph / 2.0).round()) },
+                check(&pic, &keys, v), check(&pic, &keys, on), slope(&pic, &raw), apart(&pic, &raw), shows(&pic, &raw));
+            let own = follow_written(&pic, &keys, by, at, true);
+            // and from places it isn't, and at zooms it isn't: whatever is believed must be the view
+            let truth = own.or(cold).map(|s| s.view);
+            let (mut tried, mut wrong, mut worst) = (0, 0, 0.0f64);
+            for n in 0..120 {
+                let (a, far) = (f64::from(n) * 2.399, 3.0 * 1.056f64.powi(n));
+                let place = (at.0 + a.cos() * far, at.1 + a.sin() * far);
+                let zoom = [1.0, 1.004, 1.01, 0.98][n as usize % 4];
+                tried += 1;
+                if let (Some(s), Some(t)) = (follow_written(&pic, &keys, by * zoom, place, true), truth) {
+                    let q = t.to_screen(s.view.to_art((0.0, 0.0)));
+                    let r = t.to_screen(s.view.to_art((pw, ph)));
+                    let off = q.0.hypot(q.1).max((r.0 - pw).hypot(r.1 - ph)) * 1080.0 / ph;
+                    worst = worst.max(off);
+                    wrong += usize::from(off > 4.0);
+                }
+            }
+            println!("  as written: {}; {tried} other places and zooms: {wrong} wrong, the furthest off {worst:.1} px at 1080p", own.map_or("nothing".into(), |s| format!("clear {:.2} alike {:.2}", s.clear, s.alike)));
+            println!("{name} ({pw} px): all over {} ({} ms); from the place {} ({} ms)", told(cold), swept.as_millis(), told(near), took.as_millis());
+        }
     }
 
     /// `OW_DATA`, `OW_PICS` (folders of pictures, `;` between), `OW_OUT` (pictures of what was found, when set):

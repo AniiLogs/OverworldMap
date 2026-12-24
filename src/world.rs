@@ -965,6 +965,14 @@ impl Lumin {
     }
 }
 
+/// The Bloom Branch at a place of the world's art, as the game's map writes it when its icon is chosen: that very
+/// place, in whole metres (one who only stands beside it is further off).
+pub fn branch_at(world: &World, at: (f64, f64)) -> Option<usize> {
+    let kind = world.kinds.iter().position(|k| k.name == "Bloom Branches")?;
+    let far = |p: &Pin| (f64::from(p.x) - at.0).hypot(f64::from(p.y) - at.1) / world.region.metre;
+    (0..world.pins.len()).filter(|&i| world.pins[i].kind == kind && far(&world.pins[i]) <= 1.5).min_by(|&a, &b| far(&world.pins[a]).total_cmp(&far(&world.pins[b])))
+}
+
 /// Whether it is a shop or another service, or a Bloom (once a Nurture Point: Aniimo gather there, again and again; a
 /// Bloom Branch, 10406, is a place to travel to and another thing). The game's map marks for them are of sort 16, "Personnel" (Astra's 15: shops,
 /// the claw machine, the vendors), but for the one shop in the Carnival Park. (Who is challenged once, a Pathfinder,
@@ -1507,6 +1515,9 @@ mod tests {
         assert_eq!(pins.iter().map(Pin::stays).collect::<Vec<_>>(), [true, true, false, false, true, false]);
         assert_eq!((&*kinds[pins[4].kind].name, &*kinds[pins[5].kind].name), ("Bloom", "Bloom Branches"));
         let w = World::of(&REGIONS[2], pins, kinds);
+        // (travelled to: the Bloom Branch there, and neither the Bloom nor one a street away)
+        let near = |i: usize, m: f64| (f64::from(w.pins[i].x) + m * w.region.metre, f64::from(w.pins[i].y));
+        assert_eq!((branch_at(&w, near(5, 0.9)), branch_at(&w, near(5, 2.5)), branch_at(&w, near(1, 0.0))), (Some(5), None, None));
         let dir = std::env::temp_dir().join(format!("overworld-shop-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("done.json"), format!(r#"{{"astra":{{"{}":1798007347,"{}":1798007347}}}}"#, w.pins[0].key, w.pins[3].key)).unwrap();
@@ -1516,6 +1527,28 @@ mod tests {
         route.mark(&w, 2, true);
         assert!(!route.is_marked(&w, 1) && route.is_marked(&w, 2));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// By hand (`OW_DATA`): every Bloom Branch of the game's own map marks is found where the game's map writes it, in
+    /// whole metres.
+    #[test]
+    #[ignore]
+    fn every_bloom_branch_is_where_the_map_writes_it() {
+        let data = PathBuf::from(std::env::var("OW_DATA").unwrap());
+        let game: Value = std::fs::read_dir(data.join("maps")).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("game-")).find_map(|e| serde_json::from_slice(&std::fs::read(e.path()).ok()?).ok()).unwrap();
+        for r in &REGIONS[..2] {
+            let w = load(&data, r, &|_| {}).unwrap();
+            let (mut all, mut found) = (0, HashSet::new());
+            for t in game["scenes"][r.scene.to_string()]["things"].as_array().unwrap().iter().filter(|t| t[2] == 10406) {
+                let (x, z) = (t[3].as_f64().unwrap().round(), t[4].as_f64().unwrap().round());
+                all += 1;
+                match branch_at(&w, r.to_art((x, z))) {
+                    Some(i) => { found.insert(i); }
+                    None => println!("  none at {x}, {z}: {}", t[6]),
+                }
+            }
+            println!("{}: {all} Bloom Branches, {} found, {} pins of them", r.name, found.len(), w.pins.iter().filter(|p| w.kinds[p.kind].name == "Bloom Branches").count());
+        }
     }
 
     /// Who can be fought again is told from the site's list; kept on the map by the setting, they can't be marked, and

@@ -89,7 +89,7 @@ pub struct Shared {
     pub renewed: Mutex<Option<World>>,
     /// Pins the player marked on the map (its right-click menu): the map's id, the pin's key, collected or not.
     pub marking: Mutex<Vec<(&'static str, String, bool)>>,
-    /// Seen ticked by the game: the world, its pins, and where ("minimap", "full map").
+    /// Seen ticked by the game: the world, its pins, and by what (for the log). And a Bloom Branch the player travelled to.
     pub ticked: Mutex<Vec<(Arc<World>, Vec<usize>, &'static str)>>,
     /// Picked up by the game's prompt (prompt.rs): the map's id, and what.
     pub picked: Mutex<Vec<(&'static str, crate::prompt::Picked)>>,
@@ -767,15 +767,15 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
         // the player's arrow is on the minimap and on no menu that covers it
         let arrow = facing.arrow();
         // the game's full map open: what part of the world it shows (its own map's, a cave's or a floor's or not)
-        let map_said = said.is_some_and(|s| s.1.elapsed() < Duration::from_secs(3));
+        let written = said.filter(|s| s.1.elapsed() < Duration::from_secs(3)).map(|s| said_at(&top, s.0));
         let now_seen = crate::sight::cells(&mm);
         // (where the player was last, on the world's own art: the game opens its map there)
         let at_last = last_shown.as_ref().filter(|l| Arc::ptr_eq(&l.2, &top) || top.floors.iter().any(|f| Arc::ptr_eq(f, &l.2))).map(|l| top.region.to_art(l.2.region.to_game(l.0)));
-        watch.step(&sh.full, &sh.over, (&sh.near, &sh.stir), sh.dragging.load(Ordering::Relaxed), &data, &top, &game, sh.full_map.load(Ordering::Relaxed), !arrow, map_said, at_last);
+        watch.step(&sh.full, &sh.over, (&sh.near, &sh.stir), sh.dragging.load(Ordering::Relaxed), &data, &top, &game, sh.full_map.load(Ordering::Relaxed), !arrow, written, at_last);
         // (what the game writes on another world's map is no place of the player's)
         let seen = watch.ticked();
         if sh.ticks.load(Ordering::Relaxed) && !seen.is_empty() {
-            sh.ticked.lock().unwrap().extend(seen.into_iter().map(|(w, pins)| (w, pins, "full map")));
+            sh.ticked.lock().unwrap().extend(seen.into_iter().map(|(w, pins)| (w, pins, "the game's own ticks on its full map")));
         }
         if watch.away() {
             said = None;
@@ -820,6 +820,15 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
                 said = None;
             } else if let Some((fit, zoom)) = said_at(&world, at_said).and_then(|p| track.checked(&mm, ui, cone, &world, p)) {
                 let p = fit.at;
+                // Travelled to by the game's map: it wrote the very place of a Bloom Branch, and the player, elsewhere
+                // before, stands there now. Only one unlocked can be travelled to.
+                if sh.ticks.load(Ordering::Relaxed)
+                    && let Some((there, from)) = said_at(&top, at_said).zip(at_last)
+                    && (there.0 - from.0).hypot(there.1 - from.1) > 30.0 * top.region.metre
+                    && let Some(i) = crate::world::branch_at(&top, there)
+                {
+                    sh.ticked.lock().unwrap().push((top.clone(), vec![i], "travelling there"));
+                }
                 Trace::map_checked(&world, at_said, if track.at.is_some_and(|t| (t.0 - p.0).hypot(t.1 - p.1) <= 20.0) { "the place had is right" } else { "the minimap agrees with the map, the place is set there" }, Some(fit));
                 // the map was right: from here on, whatever was followed before
                 if track.at.is_none_or(|t| (t.0 - p.0).hypot(t.1 - p.1) > 20.0) || !track.going(t1) {
@@ -935,7 +944,7 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
                 if let (true, Some(p)) = (sh.ticks.load(Ordering::Relaxed), place) {
                     let seen: Vec<usize> = ticks.look(&mm, ui, track.zoom(), &world, p).iter().filter_map(|key| world.pins.iter().position(|p| p.key == *key)).collect();
                     if !seen.is_empty() {
-                        sh.ticked.lock().unwrap().push((world.clone(), seen, "minimap"));
+                        sh.ticked.lock().unwrap().push((world.clone(), seen, "the game's own ticks on its minimap"));
                     }
                     if ticks.other.len() != sh.other.lock().unwrap().len() {
                         sh.other.lock().unwrap().clone_from(&ticks.other);

@@ -2176,7 +2176,7 @@ mod tests {
             let began = Instant::now();
             game.refresh("Aniimo");
             sh.game.store(game.handle, Ordering::Relaxed);
-            watch.step(&sh.full, &sh.over, (&sh.near, &sh.stir), sh.dragging.load(Ordering::Relaxed), &data, &world, &game, true, true, true, None);
+            watch.step(&sh.full, &sh.over, (&sh.near, &sh.stir), sh.dragging.load(Ordering::Relaxed), &data, &world, &game, true, true, None, None);
             if stir && stirred.elapsed() > Duration::from_millis(500) {
                 sh.stir.store(true, Ordering::Relaxed);
                 stirred = Instant::now();

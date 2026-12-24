@@ -12,8 +12,10 @@ first; group under **New**, **Improved** and **Fixed**. The build fails when plu
 - **Less work for your PC when nothing is going on:** keeping track of your marks, your route and this page takes about two thirds less work while nothing changes, such as when the game is closed or you're in a menu.
 - **Marking is quicker:** a shortcut, a pickup or a right-click on a pin now counts right away, instead of up to a tenth of a second later.
 - **New icons after a game update show by themselves:** pins get them as soon as they're read from your game, without loading the map again.
+- **Teleporting to a Bloom Branch marks it:** you can only teleport to one you've unlocked, so it's marked as completed for you. It follows the setting for reading the game's green check marks.
 
 ### Fixed
+- **Pins stay when you click an icon on the full map:** the game slides its map to that icon, and over plain ground with many icons on it our pins could disappear for several seconds.
 - **Quick taps count:** picking something up with a very short tap of F could go unnoticed, so its pin stayed on the map.
 - **Much less reading from your disk after a game update:** to find a few map icons, 0.5.16 read through every file of the game in the background, and started over if you closed it too soon. It now looks only where the game keeps its icons, which takes about a second.
 
