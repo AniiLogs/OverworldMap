@@ -781,7 +781,8 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
             said = None;
         }
         load_in.minimap(arrow, facing.missed, Instant::now());
-        // the game's map open: its coordinates, about once a second, read on a thread of their own
+        // the game's map open: its coordinates, three times a second, read on a thread of their own (the same picture of
+        // them is not read again; the pins wait for them after an icon is clicked)
         let mut heard = None;
         if let Ok(at) = words_read.try_recv() {
             words_busy = false;
@@ -790,12 +791,12 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
             }
             heard = at;
         }
-        if !arrow && !words_busy && read_at.elapsed() > Duration::from_millis(900) {
+        if !arrow && !words_busy && read_at.elapsed() > Duration::from_millis(300) {
             read_at = Instant::now();
             let (_, _, w, h) = game.client;
             // through a reader of its own (part.rs); not there yet the first time asked: again in a moment
             match words_part.read(game.handle, (w, h), crate::mapcoord::part((w, h), ui)) {
-                None => read_at -= Duration::from_millis(800),
+                None => read_at -= Duration::from_millis(200),
                 // the very same picture as the last one read says the same: nothing is read again
                 Some(words) if words_last.as_ref().is_some_and(|l| l.0 == words.data) => {
                     crate::cost::count("map words unchanged");
@@ -824,8 +825,7 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
                 // before, stands there now. Only one unlocked can be travelled to.
                 if sh.ticks.load(Ordering::Relaxed)
                     && let Some((there, from)) = said_at(&top, at_said).zip(at_last)
-                    && (there.0 - from.0).hypot(there.1 - from.1) > 30.0 * top.region.metre
-                    && let Some(i) = crate::world::branch_at(&top, there)
+                    && let Some(i) = crate::world::travelled(&top, there, from, top.region.to_art(world.region.to_game(p)))
                 {
                     sh.ticked.lock().unwrap().push((top.clone(), vec![i], "travelling there"));
                 }

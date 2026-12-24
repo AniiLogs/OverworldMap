@@ -833,21 +833,28 @@ const WRITTEN: f64 = 4.0;
 fn follow_written(pic: &Picture, keys: &Keys, by: f64, place: (f64, f64), settled: bool) -> Option<Seen> {
     let middle = (pic.size.0 as f64 / 2.0, pic.size.1 as f64 / 2.0);
     let v = View { by, at: (place.0 - by * middle.0, place.1 - by * middle.1) };
-    if let Some(s) = follow_at(pic, keys, v, settled) {
-        return Some(s);
-    }
+    follow_at(pic, keys, v, settled).or_else(|| borne_out(pic, keys, v))
+}
+
+/// A view something else than the picture tells of (the place written, or where the mouse took the map), when the
+/// picture lines up with it to a few pixels and at its zoom: enough with less of the art alike than `follow_at` asks,
+/// as with another program's window over a part of the map.
+fn borne_out(pic: &Picture, keys: &Keys, v: View) -> Option<Seen> {
+    let middle = (pic.size.0 as f64 / 2.0, pic.size.1 as f64 / 2.0);
     let (w, h) = (pic.half.w, pic.half.h);
     let window = cv2::hanning(w, h);
     let raw = art_raw(keys, v, (w, h), pic.per());
     let (clear, view) = line_up_shown(pic, &raw, v, &pic.seen(&pic.half, &window), &window);
-    let at = view.to_screen(place);
+    let at = view.to_screen(v.to_art(middle));
     if clear < 0.2 || (at.0 - middle.0).hypot(at.1 - middle.1) > WRITTEN * pic.size.1 as f64 / 1080.0 {
         return None;
     }
     // (0.3%: 3 px at the edges at 1080p)
-    let zoom = slope(pic, &raw).is_some_and(|s| s.1 >= 40 && s.0.abs() <= ZOOM_OFF / 2.0);
+    // (Sixty windows and more, over half of those asked, saying one zoom and that it is right are proof of their own:
+    // with another program's window over a corner of the map its art was alike in a third of the squares only.)
+    let told = slope(pic, &raw).filter(|s| s.1 >= 40 && s.0.abs() <= ZOOM_OFF / 2.0);
     let (alike, parts) = check(pic, keys, view);
-    (zoom && parts >= 40 && alike >= 0.4).then_some(Seen { view, followed: true, agree: 0, matched: 0, alike, parts, parted: false, clear })
+    (told.is_some_and(|s| alike >= if s.1 >= 60 && s.1 * 2 > s.2 { 0.25 } else { 0.4 }) && parts >= 40).then_some(Seen { view, followed: true, agree: 0, matched: 0, alike, parts, parted: false, clear })
 }
 
 /// `follow` at every zoom of the ladder, four at a time (one after the other they took 200 ms): until `stop` is set.
@@ -2081,7 +2088,7 @@ impl Maps {
         }
         self.home.player = at;
         if self.home.written != written {
-            self.home.written = written;
+            (self.home.written, self.home.anew) = (written, written.is_some());
             // (an icon was clicked: the map stands elsewhere now, and that place is looked at without waiting)
             if written.is_some() && full.lock().unwrap().as_ref().is_some_and(|f| f.blind) {
                 self.home.next = None;
@@ -2283,6 +2290,8 @@ pub struct Watch {
     player: Option<(f64, f64)>,
     /// The place the game writes on its map, on this world's art: the player's, then the icon's clicked last.
     written: Option<(f64, f64)>,
+    /// That place is another since the last look that found nothing: the next one follows at once.
+    anew: bool,
     /// The view each world's map was last seen in, by its id: tried first when it is looked for.
     last: Arc<Mutex<std::collections::HashMap<&'static str, View>>>,
     /// When the picture was last another altogether: the map opened, or turned to another world's. For `COMING` after it
@@ -2643,7 +2652,7 @@ impl Watch {
                     // there costs most of a second
                     // (after many without a view or the map's words it is likely another of the game's screens by now)
                     let wait = if self.sure && !map_said && self.misses > 12 { SELDOM * 3 } else if self.sure { wait_after(self.misses) } else { Duration::from_millis(1500) };
-                    let wait = if self.sure && self.another.is_some_and(|t| t.elapsed() < COMING) { wait.min(SOON) } else { wait };
+                    let wait = if self.sure && (self.another.is_some_and(|t| t.elapsed() < COMING) || std::mem::take(&mut self.anew)) { wait.min(SOON) } else { wait };
                     if !self.hurried {
                         self.next = Some(Instant::now() + wait);
                     }
@@ -2829,7 +2838,9 @@ impl Watch {
             tries.extend(std::iter::once(id).filter(|_| own.is_none()).chain(others.iter().map(|o| o.0.region.id)).filter_map(|i| Some((i, *last.get(i)?))));
         }
         let (deep, went) = (self.deep.clone(), self.went.clone());
-        let written = self.written.filter(|_| !dragging && !by_hand);
+        // (dragged or not: the picture has to bear it out, and "dragged" is also said of a map a glance was just had of,
+        // every two seconds with something moving over it)
+        let written = self.written;
         // (the picture as it was read, kept if the key points tell nothing of it)
         let arts_there = 1 + beside.len() + others.len();
         let to_ask = (thorough && !quick && deep.failed.lock().unwrap().as_ref().is_none_or(|f| f.again(&m, id, arts_there, self.sure, Instant::now()))).then(|| m.clone());
@@ -2886,7 +2897,7 @@ impl Watch {
             };
             let mut there = None;
             // (at its zoom; the other zooms beside the search all over the art, or here where there is none)
-            let followed = had.and_then(|v| follow_at(&pic, art, v, settled).or_else(|| if quick || few { follow_zoomed(&pic, art, v, &AtomicBool::new(false)) } else { None })
+            let followed = had.and_then(|v| follow_at(&pic, art, v, settled).or_else(|| borne_out(&pic, art, v).filter(|_| settled)).or_else(|| if quick || few { follow_zoomed(&pic, art, v, &AtomicBool::new(false)) } else { None })
                 .or_else(|| written.filter(|_| first == 0).and_then(|p| follow_written(&pic, art, v.by, p, settled))));
             let mut got = match followed {
                 // where it was: the view is kept as it was

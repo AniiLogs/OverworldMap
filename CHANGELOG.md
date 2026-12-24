@@ -15,7 +15,8 @@ first; group under **New**, **Improved** and **Fixed**. The build fails when plu
 - **Teleporting to a Bloom Branch marks it:** you can only teleport to one you've unlocked, so it's marked as completed for you. It follows the setting for reading the game's green check marks.
 
 ### Fixed
-- **Pins stay when you click an icon on the full map:** the game slides its map to that icon, and over plain ground with many icons on it our pins could disappear for several seconds.
+- **Pins stay when you click an icon on the full map:** the game slides its map to that icon, and over plain ground with many icons on it our pins could disappear for several seconds. They're now back in about half a second.
+- **Pins stay with another window over the map:** a chat or meter window covering part of the full map could make our pins blink.
 - **Quick taps count:** picking something up with a very short tap of F could go unnoticed, so its pin stayed on the map.
 - **Much less reading from your disk after a game update:** to find a few map icons, 0.5.16 read through every file of the game in the background, and started over if you closed it too soon. It now looks only where the game keeps its icons, which takes about a second.
 

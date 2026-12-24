@@ -965,6 +965,14 @@ impl Lumin {
     }
 }
 
+/// The Bloom Branch travelled to: the one at the place the game's map wrote (`there`), when the player was elsewhere
+/// (`from`) and stands by it now. (Chosen on the map and not travelled to, the map closed again 29 m from it, one was
+/// marked: 24 Dec 2026. The game sets a player down 3 to 4 m from it.)
+pub fn travelled(world: &World, there: (f64, f64), from: (f64, f64), now: (f64, f64)) -> Option<usize> {
+    let far = |a: (f64, f64)| (a.0 - there.0).hypot(a.1 - there.1) / world.region.metre;
+    branch_at(world, there).filter(|_| far(from) > 30.0 && far(now) <= 8.0)
+}
+
 /// The Bloom Branch at a place of the world's art, as the game's map writes it when its icon is chosen: that very
 /// place, in whole metres (one who only stands beside it is further off).
 pub fn branch_at(world: &World, at: (f64, f64)) -> Option<usize> {
@@ -1518,6 +1526,8 @@ mod tests {
         // (travelled to: the Bloom Branch there, and neither the Bloom nor one a street away)
         let near = |i: usize, m: f64| (f64::from(w.pins[i].x) + m * w.region.metre, f64::from(w.pins[i].y));
         assert_eq!((branch_at(&w, near(5, 0.9)), branch_at(&w, near(5, 2.5)), branch_at(&w, near(1, 0.0))), (Some(5), None, None));
+        let went = |from: f64, now: f64| travelled(&w, near(5, 0.0), near(5, from), near(5, now));
+        assert_eq!((went(165.0, 3.5), went(165.0, 29.0), went(29.0, 29.0), went(5.0, 5.0)), (Some(5), None, None, None), "travelled there; only chosen on the map, twice; standing by it all along");
         let dir = std::env::temp_dir().join(format!("overworld-shop-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("done.json"), format!(r#"{{"astra":{{"{}":1798007347,"{}":1798007347}}}}"#, w.pins[0].key, w.pins[3].key)).unwrap();
