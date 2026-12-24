@@ -87,6 +87,21 @@ pub fn spent<T>(what: &'static str, work: impl FnOnce() -> T) -> T {
     out
 }
 
+/// A thread's work counted when it ends, however it ends: the kind, and the thread's time when it began.
+pub struct Counted(pub &'static str, pub u64);
+
+impl Counted {
+    pub fn begin(kind: &'static str) -> Counted {
+        Counted(kind, thread_time())
+    }
+}
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        add(self.0, thread_time().saturating_sub(self.1), 1);
+    }
+}
+
 /// A thread that goes round and round: each turn's processor cycles counted under what the turn did.
 #[derive(Default)]
 pub struct Turns {

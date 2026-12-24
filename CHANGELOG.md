@@ -7,7 +7,8 @@ first; group under **New**, **Improved** and **Fixed**. The build fails when plu
 ## 0.5.17
 
 ### Improved
-- **Pins are there as the full map opens:** they now come up while the map is still fading in, about half a second sooner than before. The plug-in remembers the zoom you left the map at, also after a restart.
+- **Pins are there as the full map opens:** they now come up while the map is still fading in. The plug-in remembers the zoom you left the map at, also after a restart.
+- **Less work while the full map is open:** finding where the map is takes about a quarter less of your processor's time.
 - **A shorter Aniimo list:** on the Collection tab, an Aniimo's forms are now together under its name. Tick the name to pick them all, or open it to pick one form. Alphas and Omegas are marked as such, where some only had the Aniimo's name before.
 - **A Wild Hiding Spot and its Dig Spot count as one:** they're the same spot, so marking one marks the other, on your checklist too. If you had only one of them marked, both now show as collected.
 - **Less work for your PC when nothing is going on:** keeping track of your marks, your route and this page takes about two thirds less work while nothing changes, such as when the game is closed or you're in a menu.
@@ -17,6 +18,7 @@ first; group under **New**, **Improved** and **Fixed**. The build fails when plu
 
 ### Fixed
 - **Pins stay when you click an icon on the full map:** the game slides its map to that icon, and over plain ground with many icons on it our pins could disappear for several seconds. They're now back in about half a second.
+- **Quicker pins on Astra's map zoomed all the way out:** the first time you opened it that way, the pins could take a second or more longer than on other maps.
 - **The small map stays while you move:** where the game's minimap shows too little for a moment, our map could blink off and on as you walked or rode. It now stays, unless a menu or a loading screen comes up.
 - **Pins go when you switch to another world's map:** now and then they stayed for up to a second after the old map had faded out.
 - **Pins stay with another window over the map:** a chat or meter window covering part of the full map could make our pins blink.

@@ -1216,6 +1216,8 @@ fn clear(sh: &Shared) {
     *sh.seen.lock().unwrap() = Seen::default();
 }
 
+use crate::cost::Counted;
+
 fn wait(sh: &Shared, ms: u64) {
     if !sh.quit.load(Ordering::Relaxed) {
         std::thread::sleep(Duration::from_millis(ms));
@@ -1223,15 +1225,6 @@ fn wait(sh: &Shared, ms: u64) {
 }
 
 /// The long work (a whole-map search, unpacking a map) gives way to the game.
-/// A thread's work counted (cost.rs) when it ends, however it ends: the kind, and the thread's time when it began.
-struct Counted(&'static str, u64);
-
-impl Drop for Counted {
-    fn drop(&mut self) {
-        crate::cost::add(self.0, crate::cost::thread_time().saturating_sub(self.1), 1);
-    }
-}
-
 pub fn below_normal() {
     #[cfg(windows)]
     unsafe {
