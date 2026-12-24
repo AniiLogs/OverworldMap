@@ -531,6 +531,8 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
     let (mut log_at, mut log_pos, mut space) = (None::<Instant>, None, None::<String>);
     // just entered another space: its likeliest world (candidates' first) is shown, not the map of the one left
     let mut new_space = false;
+    // the event times (World::turns) seen to already
+    let mut event_seen = None::<i64>;
     // the worlds unnumbered spaces were found in; and whether the player was found yet in the space entered last (until
     // then a search that fails moves on to the next world at once)
     let mut spaces = Spaces::open(&data);
@@ -672,6 +674,12 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
             Map::Failed(r, at) if at.elapsed() > Duration::from_secs(60) => start(&sh, &data, r, "tried again a minute after it could not be loaded"),
             m => m,
         };
+        // an event began or ended: its pins come or go, as what is kept says (once for each such time)
+        if let Map::Ready(w) = &map && w.turns != event_seen && w.turns.is_some_and(|t| t <= chrono::Utc::now().timestamp()) {
+            event_seen = w.turns;
+            crate::proof::line(&format!("an event began or ended: the map of {} is read anew", w.region.name));
+            look_after(&sh, data.clone(), w.region, String::new(), Duration::ZERO);
+        }
         // what the site or the game brought since: taken up while the full map is closed, where the player is stays
         if sh.full.lock().unwrap().is_none() && search.is_none()
             && let Some(new) = sh.renewed.lock().unwrap().take_if(|_| !map.busy())
@@ -1468,7 +1476,7 @@ mod live {
         std::fs::create_dir_all(&home).unwrap();
         art.save(home.join("art.png")).unwrap();
         let art = world::art_of(&home, 3000, (part.width(), part.height())).unwrap();
-        let world = World { region: &world::REGIONS[0], small: place::Small::new(&art), half: None, art, pins: vec![], icons: vec![], kinds: vec![], links: Default::default(), floors: vec![], outline: vec![], within: None, beside: vec![], said: Default::default() };
+        let world = World { region: &world::REGIONS[0], small: place::Small::new(&art), half: None, art, pins: vec![], icons: vec![], kinds: vec![], links: Default::default(), floors: vec![], outline: vec![], within: None, beside: vec![], said: Default::default(), turns: None };
         let mut game = GameWindow::default();
         game.refresh("Aniimo");
         for k in 0..6 {

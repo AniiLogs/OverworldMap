@@ -2990,7 +2990,7 @@ mod tests {
             assert!(!is_tick(tick_at(&m, other)), "{other:?}: {:?}", tick_at(&m, other));
         }
         // two icons nearly at one place, one badge: neither is taken to have it; one the game shows nothing at, never
-        let pin = |x: f32, key: &str| crate::world::Pin { x, y: 200.0, layer: "items".into(), icon: 0, kind: 0, key: format!("chest:treasure@{key}"), respawn: None, check: Some(key.into()), height: None, badge: None, rematch: 0 };
+        let pin = |x: f32, key: &str| crate::world::Pin { x, y: 200.0, layer: "items".into(), icon: 0, kind: 0, key: format!("chest:treasure@{key}"), respawn: None, check: Some(key.into()), height: None, badge: None, rematch: 0, when: vec![] };
         let view = View { by: 1.0, at: (0.0, 0.0) };
         let pic = Picture::of(&m);
         let shown = |pins: &[usize]| Icons { shown: pins.iter().map(|i| (*i, true)).collect(), ..Icons::default() };
@@ -3301,7 +3301,7 @@ mod tests {
         let k = keys(4000, 3000);
         let view = View { by: 1.2, at: (900.0, 700.0) };
         let zoomed = View { by: 1.0, at: (view.at.0 + 0.2 * 960.0, view.at.1 + 0.2 * 540.0) };
-        let pin = |x: f64, y: f64| crate::world::Pin { x: (view.at.0 + view.by * x) as f32, y: (view.at.1 + view.by * y) as f32, layer: "items".into(), icon: 0, kind: 0, key: "chest:treasure@a".into(), respawn: None, check: None, height: None, badge: None, rematch: 0 };
+        let pin = |x: f64, y: f64| crate::world::Pin { x: (view.at.0 + view.by * x) as f32, y: (view.at.1 + view.by * y) as f32, layer: "items".into(), icon: 0, kind: 0, key: "chest:treasure@a".into(), respawn: None, check: None, height: None, badge: None, rematch: 0, when: vec![] };
         let world = World::of(&crate::world::REGIONS[0], vec![pin(700.0, 500.0), pin(1100.0, 700.0)], vec![]);
         let clear = || Picture::of(&picture(zoomed, (1920, 1080)));
         let icon = || {
@@ -3331,7 +3331,7 @@ mod tests {
         let k = keys(4000, 3000);
         let view = View { by: 1.2, at: (900.0, 700.0) };
         let moved = View { by: 1.2, at: (view.at.0 + 1.2 * 300.0, view.at.1) };
-        let pin = |x: f64, y: f64| crate::world::Pin { x: (view.at.0 + view.by * x) as f32, y: (view.at.1 + view.by * y) as f32, layer: "items".into(), icon: 0, kind: 0, key: "chest:treasure@a".into(), respawn: None, check: None, height: None, badge: None, rematch: 0 };
+        let pin = |x: f64, y: f64| crate::world::Pin { x: (view.at.0 + view.by * x) as f32, y: (view.at.1 + view.by * y) as f32, layer: "items".into(), icon: 0, kind: 0, key: "chest:treasure@a".into(), respawn: None, check: None, height: None, badge: None, rematch: 0, when: vec![] };
         let world = World::of(&crate::world::REGIONS[0], vec![pin(700.0, 500.0), pin(1100.0, 700.0), pin(900.0, 300.0), pin(2000.0, 500.0), pin(2050.0, 1070.0)], vec![]);
         let (icons, free) = Icons::default().after("a", &world, &Picture::of(&picture(view, (1920, 1080))), &k, view, &Arc::default(), false, true);
         assert_eq!(*free, HashSet::from([0, 1, 2, 3, 4]), "three told, the rest free by their kind");
@@ -3377,7 +3377,7 @@ mod tests {
     fn pins_are_freed_as_the_pictures_tell() {
         let k = keys(4000, 3000);
         let view = View { by: 1.2, at: (900.0, 700.0) };
-        let pin = |x: f64, y: f64, key: &str| crate::world::Pin { x: (view.at.0 + view.by * x) as f32, y: (view.at.1 + view.by * y) as f32, layer: "items".into(), icon: 0, kind: 0, key: key.into(), respawn: None, check: None, height: None, badge: None, rematch: 0 };
+        let pin = |x: f64, y: f64, key: &str| crate::world::Pin { x: (view.at.0 + view.by * x) as f32, y: (view.at.1 + view.by * y) as f32, layer: "items".into(), icon: 0, kind: 0, key: key.into(), respawn: None, check: None, height: None, badge: None, rematch: 0, when: vec![] };
         let mut world = World::of(&crate::world::REGIONS[0], vec![pin(600.0, 400.0, "chest:treasure@a"), pin(1500.0, 700.0, "source:hollow_stump@b"), pin(700.0, 800.0, "chest:treasure@c")], vec![]);
         world.pins.push(pin(5000.0, 400.0, "chest:treasure@off the picture"));
         let mut m = picture(view, (1920, 1080));

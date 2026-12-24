@@ -142,6 +142,8 @@ pub struct Pin {
     /// A Pathfinder who can be fought again once beaten: 1 once more (a harder fight, won once), 2 as often as the
     /// player likes; 0 for everything else (`rematch`).
     pub rematch: u8,
+    /// An event's: when it is there (UTC seconds, from and until); empty for what always is.
+    pub when: Vec<(i64, i64)>,
 }
 
 impl Pin {
@@ -226,6 +228,8 @@ pub struct World {
     /// The game's own name of what lies at a pin, where it is another than the pin's kind (`name_things`): what its
     /// prompt says there (prompt.rs).
     pub said: HashMap<usize, String>,
+    /// When the next event's pins come or go (UTC seconds): what is kept is read anew then (follow.rs).
+    pub turns: Option<i64>,
 }
 
 impl World {
@@ -283,7 +287,7 @@ fn halved(a: &Mat) -> Mat {
 impl World {
     pub fn of(region: &'static Region, pins: Vec<Pin>, kinds: Vec<Kind>) -> World {
         let art = Arc::new(Mat::filled(64, 64, 3, 90));
-        let mut world = World { region, small: crate::place::Small::new(&art), half: half(region, &art), art, pins, icons: vec![], kinds, links: HashMap::new(), floors: vec![], outline: vec![], within: None, beside: vec![], said: HashMap::new() };
+        let mut world = World { region, small: crate::place::Small::new(&art), half: half(region, &art), art, pins, icons: vec![], kinds, links: HashMap::new(), floors: vec![], outline: vec![], within: None, beside: vec![], said: HashMap::new(), turns: None };
         pair_pages(&mut world);
         world
     }
@@ -603,6 +607,7 @@ fn assemble(data: &Path, region: &'static Region, game: impl FnOnce() -> Value, 
         })).collect();
         runs.into_iter().filter_map(|h| h.join().ok()).collect()
     });
+    world.turns = made.iter().filter_map(|f| f.turns).chain(world.turns).min();
     world.floors = made;
     Ok(world)
 }
@@ -808,7 +813,7 @@ fn build_of(list: &str) -> Option<&str> {
 fn make_pins(home: &Path, region: &Region, game: Option<&Value>, online: bool, anew: bool, said: &dyn Fn(String)) -> Result<(), String> {
     let url = std::fs::read_to_string(home.join("site-url.txt")).map_err(|e| e.to_string())?;
     let data_links: Value = std::fs::read(home.join("lumin-data.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-    let made = key(&format!("8 {url} {} {}", game.map_or("site".to_string(), |g| g["build"].to_string()), if data_links.is_null() { String::new() } else { data_links.to_string() }));
+    let made = key(&format!("9 {url} {} {}", game.map_or("site".to_string(), |g| g["build"].to_string()), if data_links.is_null() { String::new() } else { data_links.to_string() }));
     let kept: Option<Value> = std::fs::read(home.join("pins.json")).ok().and_then(|b| serde_json::from_slice(&b).ok());
     if let Some(k) = kept.filter(|k| !anew && k["made"] == made.as_str()) {
         // (the folder listed once: looking for each of Breezy Plains' 256 icons by itself took 50 to 90 ms beside the game)
@@ -869,7 +874,7 @@ fn make_pins(home: &Path, region: &Region, game: Option<&Value>, online: bool, a
         }
         Ok(())
     }, |n| if n % 10 == 0 { said(format!("Getting the pins of {} ({n} of {})", region.name, lacking.len())) }).into_iter().collect::<Result<(), String>>()?;
-    let kept = serde_json::json!({ "made": made, "pins": pins.iter().map(|p| serde_json::json!([p.x, p.y, p.layer, p.icon, p.kind, p.key, p.respawn, p.check, p.height, p.badge, p.rematch])).collect::<Vec<_>>(), "icons": icons.iter().map(|i| key(i)).collect::<Vec<_>>(),
+    let kept = serde_json::json!({ "made": made, "pins": pins.iter().map(|p| serde_json::json!([p.x, p.y, p.layer, p.icon, p.kind, p.key, p.respawn, p.check, p.height, p.badge, p.rematch, p.when])).collect::<Vec<_>>(), "icons": icons.iter().map(|i| key(i)).collect::<Vec<_>>(),
         "links": lumin.links.iter().filter(|(id, _)| pins.iter().any(|p| p.check.as_ref() == Some(id))).collect::<HashMap<_, _>>(),
         "kinds": kinds.iter().map(|k| serde_json::json!([k.id, k.name, k.layer])).collect::<Vec<_>>() });
     whole(&home.join("pins.json"), kept.to_string().as_bytes())
@@ -1009,6 +1014,25 @@ pub(crate) fn check_id(s: &Value, respawn: Option<u32>, sanctums: &HashSet<Strin
     (!map.is_empty() && !item.is_empty() && !key.is_empty()).then(|| format!("pin:{map}:{item}:{key}:collected"))
 }
 
+/// When an event's pin is there, as the site has it (its app.js, mapEventHasEnded and mapEventIsOutsideWindows): inside
+/// its `event_windows`, and until `event_ends_at`. A time that is missing or can't be read hides nothing.
+fn when(s: &Value) -> Vec<(i64, i64)> {
+    let at = |v: &Value| v.as_str().and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok()).map(|t| t.timestamp());
+    let end = at(&s["event_ends_at"]);
+    let within: Vec<(i64, i64)> = s["event_windows"].as_array().into_iter().flatten().filter_map(|w| Some((at(&w["starts_at"])?, at(&w["ends_at"])?))).collect();
+    match end {
+        Some(end) if within.is_empty() => vec![(i64::MIN, end)],
+        _ => within.into_iter().map(|(from, to)| (from, end.map_or(to, |e| to.min(e)))).collect(),
+    }
+}
+
+/// The pins that are there at `now`, and when that next changes.
+fn there(pins: &mut Vec<Pin>, now: i64) -> Option<i64> {
+    let turns = pins.iter().flat_map(|p| &p.when).flat_map(|w| [w.0, w.1]).filter(|t| *t > now).min();
+    pins.retain(|p| p.when.is_empty() || p.when.iter().any(|w| w.0 <= now && now < w.1));
+    turns
+}
+
 /// The site's spawns as pins on art of this size, with the icons and kinds they use (once each).
 fn take_pins(data: &Value, w: f64, h: f64, sanctums: &HashSet<String>) -> (Vec<Pin>, Vec<String>, Vec<Kind>) {
     let of_item: HashMap<&str, &Value> = data["items"].as_array().into_iter().flatten().filter_map(|i| Some((i["item_id"].as_str()?, i))).collect();
@@ -1027,7 +1051,7 @@ fn take_pins(data: &Value, w: f64, h: f64, sanctums: &HashSet<String>) -> (Vec<P
         let (Some(x), Some(y)) = (s["normalized"]["x"].as_f64(), s["normalized"]["y"].as_f64()) else { continue };
         let Some(layer) = s["layer_id"].as_str().or_else(|| item["layer_id"].as_str()) else { continue };
         let Some(icon) = s["icon"].as_str().or_else(|| item["icon"].as_str()).filter(|i| !i.is_empty() && !i.contains("://")) else { continue };
-        if !(0.0..=1.0).contains(&x) || !(0.0..=1.0).contains(&y) || s["event_ends_at"].is_string() {
+        if !(0.0..=1.0).contains(&x) || !(0.0..=1.0).contains(&y) {
             continue;
         }
         // a field boss ("Alpha Aniimo: Blazen"): the Aniimo itself, not its reward's icon
@@ -1050,9 +1074,11 @@ fn take_pins(data: &Value, w: f64, h: f64, sanctums: &HashSet<String>) -> (Vec<P
         let name = &name.replace(crate::live::unseen, "");
         let id = format!("{layer}|{name}");
         let kind = *kind_at.entry(id.clone()).or_insert_with(|| { kinds.push(Kind { id, name: name.to_string(), layer: layer.to_string() }); kinds.len() - 1 });
-        let respawn = s["respawn_seconds"].as_u64().or_else(|| item["respawn_seconds"].as_u64()).filter(|n| *n > 0).and_then(|n| u32::try_from(n).ok());
+        let respawn = s["respawn_seconds"].as_u64().or_else(|| item["respawn_seconds"].as_u64()).filter(|n| *n > 0).and_then(|n| u32::try_from(n).ok())
+            // an event's chests: new ones each day (the game's event_chest_refresh_data), in some of their places
+            .or_else(|| s["item_id"].as_str().is_some_and(|i| i.starts_with("event_chest:")).then_some(24 * 60 * 60));
         let key = format!("{}@{}", s["item_id"].as_str().unwrap_or(""), s["coordinate_key"].as_str().map_or_else(|| format!("{x:.5},{y:.5}"), str::to_string));
-        pins.push(Pin { x: (x * w) as f32, y: (y * h) as f32, layer: layer.to_string(), icon: n, kind, key, respawn, check: check_id(s, respawn, sanctums), height: s["height_y"].as_f64().map(|h| h as f32), badge, rematch: rematch(s) });
+        pins.push(Pin { x: (x * w) as f32, y: (y * h) as f32, layer: layer.to_string(), icon: n, kind, key, respawn, check: check_id(s, respawn, sanctums), height: s["height_y"].as_f64().map(|h| h as f32), badge, rematch: rematch(s), when: when(s) });
     }
     (pins, icons, kinds)
 }
@@ -1129,10 +1155,11 @@ fn pins_of(home: &Path, region: &'static Region) -> Result<World, String> {
     let kept: Value = serde_json::from_slice(&std::fs::read(home.join("pins.json")).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
     let text = |v: &Value| v.as_str().map(str::to_string);
     let kinds: Vec<Kind> = kept["kinds"].as_array().into_iter().flatten().filter_map(|k| Some(Kind { id: text(&k[0])?, name: text(&k[1])?, layer: text(&k[2])? })).collect();
-    let pins = kept["pins"].as_array().into_iter().flatten().filter_map(|p| {
+    let mut pins: Vec<Pin> = kept["pins"].as_array().into_iter().flatten().filter_map(|p| {
         Some(Pin { x: p[0].as_f64()? as f32, y: p[1].as_f64()? as f32, layer: text(&p[2])?, icon: p[3].as_u64()? as usize,
-            kind: p[4].as_u64().map(|k| k as usize).filter(|k| *k < kinds.len())?, key: text(&p[5])?, respawn: p[6].as_u64().map(|s| s as u32), check: text(&p[7]), height: p[8].as_f64().map(|h| h as f32), badge: p[9].as_u64().map(|b| b as usize), rematch: p[10].as_u64().map_or(0, |r| r as u8) })
+            kind: p[4].as_u64().map(|k| k as usize).filter(|k| *k < kinds.len())?, key: text(&p[5])?, respawn: p[6].as_u64().map(|s| s as u32), check: text(&p[7]), height: p[8].as_f64().map(|h| h as f32), badge: p[9].as_u64().map(|b| b as usize), rematch: p[10].as_u64().map_or(0, |r| r as u8), when: serde_json::from_value(p[11].clone()).unwrap_or_default() })
     }).collect();
+    let turns = there(&mut pins, chrono::Utc::now().timestamp());
     let links = serde_json::from_value(kept["links"].clone()).unwrap_or_default();
     // (eight at a time: Breezy Plains has 256)
     let names: Vec<Option<&str>> = kept["icons"].as_array().into_iter().flatten().map(Value::as_str).collect();
@@ -1141,7 +1168,7 @@ fn pins_of(home: &Path, region: &'static Region) -> Result<World, String> {
         runs.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
     });
     let art = Arc::new(Mat { w: 0, h: 0, c: 3, data: vec![] });
-    Ok(World { region, half: None, art, small: crate::place::Small::of(&Mat { w: 4, h: 4, c: 3, data: vec![0; 48] }), pins, icons, kinds, links, floors: vec![], outline: vec![], within: None, beside: vec![], said: HashMap::new() })
+    Ok(World { region, half: None, art, small: crate::place::Small::of(&Mat { w: 4, h: 4, c: 3, data: vec![0; 48] }), pins, icons, kinds, links, floors: vec![], outline: vec![], within: None, beside: vec![], said: HashMap::new(), turns })
 }
 
 /// The `art.png` kept in `home`, `size` big, as place.rs reads art. Decoding the PNG takes seconds (Whisperwake's about
@@ -1501,7 +1528,7 @@ mod tests {
 
     #[test]
     fn an_alphas_and_an_omegas_pins_look_as_on_the_games_map() {
-        let pin = |layer: &str, icon: usize, key: &str, badge| Pin { x: 1.0, y: 1.0, layer: layer.into(), icon, kind: 0, key: key.into(), respawn: None, check: None, height: None, badge, rematch: 0 };
+        let pin = |layer: &str, icon: usize, key: &str, badge| Pin { x: 1.0, y: 1.0, layer: layer.into(), icon, kind: 0, key: key.into(), respawn: None, check: None, height: None, badge, rematch: 0, when: vec![] };
         let mut w = World::of(&REGIONS[0], vec![pin("aniimo", 0, "aniimo:1:special:alpha@A", Some(1)), pin("ambers", 0, "current-field-boss-lumin-rewards@A", Some(1)),
             pin("aniimo", 0, "aniimo:1:base@B", None), pin("ambers", 0, "current-field-boss-lumin-rewards@C", Some(2)),
             Pin { x: 30.0, y: 1.0, ..pin("misc", 1, "current-poi-10304@D", None) }, Pin { x: 90.0, y: 1.0, ..pin("misc", 1, "current-poi-10304@E", None) }],
@@ -1516,7 +1543,7 @@ mod tests {
     #[test]
     fn a_journal_page_the_sites_map_lists_is_that_pin_and_not_a_second_one() {
         let site = Pin { x: 5.0, y: 5.0, layer: "misc".into(), icon: 0, kind: 0, key: "journal_curio@CURRENT_N10_00_20_00".into(), respawn: None,
-            check: Some("pin:country-of-time:journal_curio:CURRENT_N10_00_20_00:collected".into()), height: None, badge: None, rematch: 0 };
+            check: Some("pin:country-of-time:journal_curio:CURRENT_N10_00_20_00:collected".into()), height: None, badge: None, rematch: 0, when: vec![] };
         let mut w = World::of(&REGIONS[0], vec![site], vec![Kind { id: "misc|Journal: Curio".into(), name: "Journal: Curio".into(), layer: "misc".into() }]);
         // a Curio the site lists, another quest's Curio at the very same place (one pin on the site), and a Writing it doesn't list
         let game = serde_json::json!({ "journal": [["Curio", "chest", 3000, 5, -10.0, 20.0, 3.0, [100], 0, null], ["Curio", "quest", 3000, 6, -10.0, 20.0, 3.0, [101], 9, null],
@@ -1535,7 +1562,7 @@ mod tests {
 
     #[test]
     fn the_log_says_which_kind_is_drawn_with_which_picture() {
-        let pin = |layer: &str, icon: usize, kind: usize| Pin { x: 1.0, y: 1.0, layer: layer.into(), icon, kind, key: format!("{kind}@{icon}"), respawn: None, check: None, height: None, badge: None, rematch: 0 };
+        let pin = |layer: &str, icon: usize, kind: usize| Pin { x: 1.0, y: 1.0, layer: layer.into(), icon, kind, key: format!("{kind}@{icon}"), respawn: None, check: None, height: None, badge: None, rematch: 0, when: vec![] };
         let kind = |layer: &str, name: &str| Kind { id: format!("{layer}|{name}"), name: name.into(), layer: layer.into() };
         let mut w = World::of(&REGIONS[0], vec![pin("ambers", 0, 0), pin("ambers", 0, 0), pin("ambers", 1, 1), pin("misc", 2, 2)], vec![kind("ambers", "Lumin Amber"), kind("ambers", "Lumin Marking"), kind("misc", "Journal: Curio")]);
         // the Marking's picture could not be had; the Journal's is drawn here
@@ -1556,10 +1583,43 @@ mod tests {
             { "item_id": "1", "layer_id": "items", "normalized": { "x": 1.5, "y": 0.2 } },
             { "item_id": "2", "layer_id": "misc", "icon": "b.png", "event_ends_at": "2026-12-20T00:00:00Z", "normalized": { "x": 0.1, "y": 0.2 } }] });
         let (pins, icons, kinds) = take_pins(&data, 200.0, 100.0, &HashSet::new());
-        assert_eq!(kinds.iter().map(|k| k.id.as_str()).collect::<Vec<_>>(), ["items|Other", "eggs|Lumin Marking"]);
+        assert_eq!(kinds.iter().map(|k| k.id.as_str()).collect::<Vec<_>>(), ["items|Other", "eggs|Lumin Marking", "misc|Other"]);
         assert_eq!((pins[0].key.as_str(), pins[0].respawn, pins[1].respawn), ("1@C1", Some(900), None));
-        assert_eq!(icons, ["a.png"]);
-        assert_eq!(pins.iter().map(|p| (p.x, p.y, p.layer.as_str(), p.icon)).collect::<Vec<_>>(), [(100.0, 25.0, "items", 0), (200.0, 100.0, "eggs", 0)]);
+        assert_eq!(icons, ["a.png", "b.png"]);
+        assert_eq!(pins.iter().map(|p| (p.x, p.y, p.layer.as_str(), p.icon)).collect::<Vec<_>>(), [(100.0, 25.0, "items", 0), (200.0, 100.0, "eggs", 0), (20.0, 20.0, "misc", 1)]);
+    }
+
+    #[test]
+    fn an_events_pins_come_and_go_on_the_sites_days() {
+        let t = |s: &str| chrono::DateTime::parse_from_rfc3339(s).unwrap().timestamp();
+        let pin = |key: &str, more: Value| {
+            let mut s = serde_json::json!({ "item_id": "current-poi-10510", "layer_id": "misc", "marker_type": "misc", "map_id": "astra", "display_name": "Duel", "icon": "a.png", "coordinate_key": key, "normalized": { "x": 0.5, "y": 0.5 } });
+            s.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            s
+        };
+        let week = |a: &str, b: &str| serde_json::json!({ "starts_at": a, "ends_at": b });
+        let (w1, w2) = (week("2026-12-20T20:00:00Z", "2026-12-28T07:59:59Z"), week("2027-01-10T20:00:00Z", "2027-01-18T07:59:59Z"));
+        let data = serde_json::json!({ "spawns": [
+            pin("always", serde_json::json!({})),
+            pin("until", serde_json::json!({ "event_ends_at": "2026-12-28T07:59:59Z" })),
+            pin("weeks", serde_json::json!({ "event_ends_at": "2027-01-18T07:59:59Z", "event_windows": [w1, w2] })),
+            // times that can't be read hide nothing
+            pin("unread", serde_json::json!({ "event_ends_at": "soon", "event_windows": [{ "starts_at": "soon" }, null] })),
+            pin("box", serde_json::json!({ "item_id": "event_chest:30041", "event_ends_at": "2027-01-18T07:59:59Z" }))] });
+        let (all, ..) = take_pins(&data, 100.0, 100.0, &HashSet::new());
+        let at = |now: &str| {
+            let mut pins = all.clone();
+            let turns = there(&mut pins, t(now));
+            (pins.iter().map(|p| p.key.split('@').nth(1).unwrap().to_string()).collect::<Vec<_>>().join(" "), turns)
+        };
+        assert_eq!(at("2026-12-20T19:59:59Z"), ("always until unread box".into(), Some(t("2026-12-20T20:00:00Z"))));
+        assert_eq!(at("2026-12-20T20:00:00Z"), ("always until weeks unread box".into(), Some(t("2026-12-28T07:59:59Z"))));
+        assert_eq!(at("2026-12-28T07:59:59Z"), ("always unread box".into(), Some(t("2027-01-10T20:00:00Z"))));
+        assert_eq!(at("2027-01-15T00:00:00Z"), ("always weeks unread box".into(), Some(t("2027-01-18T07:59:59Z"))));
+        assert_eq!(at("2027-01-18T07:59:59Z"), ("always unread".into(), None));
+        // a gift box is there again the next day, so it is nothing for the checklist; a challenger is
+        assert_eq!((all[4].respawn, all[4].check.as_deref()), (Some(86_400), None));
+        assert_eq!(all[2].check.as_deref(), Some("pin:astra:current-poi-10510:weeks:collected"));
     }
 
     #[test]
@@ -1757,7 +1817,7 @@ fn spots(world: &mut World, all: &Value, scene: i64, inside: &dyn Fn(&World, (f6
             (kind, world.icons.len() - 1)
         });
         listed.insert(check.clone(), world.pins.len());
-        world.pins.push(Pin { x: ax as f32, y: ay as f32, layer: "items".into(), icon, kind, key, respawn: Some(NEVER), check: Some(check), height: Some(h as f32), badge: None, rematch: 0 });
+        world.pins.push(Pin { x: ax as f32, y: ay as f32, layer: "items".into(), icon, kind, key, respawn: Some(NEVER), check: Some(check), height: Some(h as f32), badge: None, rematch: 0, when: vec![] });
     }
 }
 
@@ -1808,7 +1868,7 @@ fn journal_pins(world: &mut World, all: &Value, scene: i64, pictures: &Path) {
         };
         let (ax, ay) = world.region.to_art((x, z));
         listed.insert(check.clone(), world.pins.len());
-        world.pins.push(Pin { x: ax as f32, y: ay as f32, layer: "misc".into(), icon, kind, key, respawn: Some(NEVER), check: Some(check), height: Some(h as f32), badge: None, rematch: 0 });
+        world.pins.push(Pin { x: ax as f32, y: ay as f32, layer: "misc".into(), icon, kind, key, respawn: Some(NEVER), check: Some(check), height: Some(h as f32), badge: None, rematch: 0, when: vec![] });
     }
 }
 

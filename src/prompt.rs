@@ -403,7 +403,7 @@ mod tests {
     fn the_pin_is_one_beside_the_player() {
         use crate::world::{Kind, Pin, REGIONS, World};
         let kind = |n: &str| Kind { id: format!("items|{n}"), name: n.into(), layer: "items".into() };
-        let pin = |x: f32, kind: usize| Pin { x, y: 0.0, layer: "items".into(), icon: 0, kind, key: format!("{x}"), respawn: Some(900), check: None, height: None, badge: None, rematch: 0 };
+        let pin = |x: f32, kind: usize| Pin { x, y: 0.0, layer: "items".into(), icon: 0, kind, key: format!("{x}"), respawn: Some(900), check: None, height: None, badge: None, rematch: 0, when: vec![] };
         let once = |x: f32, kind: usize, key: &str| Pin { respawn: None, key: key.into(), ..pin(x, kind) };
         let kinds = ["Shell", "Coral Branch", "Greenleaf Algae", "Incredible Egg", "Chest", "Journal: Curio"].map(kind).to_vec();
         let mut w = World::of(&REGIONS[1], vec![pin(0.0, 0), pin(3.0, 1), pin(5.0, 1), pin(400.0, 2), once(6.0, 3, "egg"), once(7.0, 4, "chest"), once(7.0, 5, "journal@1")], kinds);
@@ -436,7 +436,7 @@ mod tests {
     fn the_shortcut_marks_what_the_player_is_at() {
         use crate::world::{Kind, Pin, REGIONS, World};
         let kinds = ["Coral Branch", "Chest", "Journal: Curio", "Aniimo"].map(|n| Kind { id: n.into(), name: n.into(), layer: "items".into() }).to_vec();
-        let pin = |x: f32, kind: usize, respawn: Option<u32>| Pin { x, y: 0.0, layer: "items".into(), icon: 0, kind, key: format!("{x}/{kind}"), respawn, check: None, height: None, badge: None, rematch: 0 };
+        let pin = |x: f32, kind: usize, respawn: Option<u32>| Pin { x, y: 0.0, layer: "items".into(), icon: 0, kind, key: format!("{x}/{kind}"), respawn, check: None, height: None, badge: None, rematch: 0, when: vec![] };
         let mut w = World::of(&REGIONS[1], vec![pin(0.0, 3, None), pin(2.0, 0, Some(900)), pin(5.0, 1, Some(1)), pin(5.0, 2, Some(1)), pin(90.0, 0, Some(900))], kinds);
         w.said = [(2, "Gift"), (3, "Gift")].map(|(i, n)| (i, n.to_string())).into();
         let at = (0.0, 0.0);

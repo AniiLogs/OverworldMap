@@ -273,6 +273,10 @@ pub fn merge(data: &mut Value, things: &[Value], region: &Region, w: f64, h: f64
         if !LIVE.contains(&t) || s["scene_id"].as_str().is_some_and(|sc| sc != scene) {
             return None;
         }
+        // an event's chests are put there by the server: no thing of the game's data is one
+        if s["item_id"].as_str().is_some_and(|i| i.starts_with("event_chest:")) {
+            return None;
+        }
         // Aniimo: those the site places by their entity only (its seasonal and boss ones are its own)
         if t == "aniimo_spawn" && !s["coordinate_key"].as_str().is_some_and(|k| k.starts_with("ENTITY_")) {
             return None;

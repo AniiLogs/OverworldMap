@@ -489,7 +489,7 @@ mod tests {
             }
         }
         let art = Arc::new(art);
-        World { region: &REGIONS[0], small: place::Small::new(&art), half: None, art, pins: vec![], icons: vec![], kinds: vec![], links: Default::default(), floors: vec![], outline: vec![], within: None, beside: vec![], said: Default::default() }
+        World { region: &REGIONS[0], small: place::Small::new(&art), half: None, art, pins: vec![], icons: vec![], kinds: vec![], links: Default::default(), floors: vec![], outline: vec![], within: None, beside: vec![], said: Default::default(), turns: None }
     }
 
     /// The place the game's map said is taken where the minimap shows that very ground, and not where it shows ground
@@ -621,7 +621,7 @@ mod tests {
     fn followed_while_the_minimap_zooms_out_and_back() {
         let art = Arc::new(world());
         let region = &REGIONS[2];
-        let world = World { region, small: place::Small::new(&art), half: crate::world::half(region, &art), art, pins: vec![], icons: vec![], kinds: vec![], links: Default::default(), floors: vec![], outline: vec![], within: None, beside: vec![], said: Default::default() };
+        let world = World { region, small: place::Small::new(&art), half: crate::world::half(region, &art), art, pins: vec![], icons: vec![], kinds: vec![], links: Default::default(), floors: vec![], outline: vec![], within: None, beside: vec![], said: Default::default(), turns: None };
         let far = region.far.unwrap();
         let tone = Tone::default();
         // drawn at a size: the art resized to it, as the test's own minimap draws one art pixel at DRAWN
