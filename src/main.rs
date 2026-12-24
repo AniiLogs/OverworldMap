@@ -10,6 +10,7 @@ mod build;
 mod card;
 mod cost;
 mod draw;
+mod filter;
 mod follow;
 mod ground;
 mod journal;
@@ -188,6 +189,7 @@ fn main() {
         shared.placing.store(placing.is_some(), Ordering::Relaxed);
         shared.ticks.store(file.now.ticks, Ordering::Relaxed);
         shared.full_map.store(file.now.full_map, Ordering::Relaxed);
+        filter::want(file.now.full_map && file.now.full_map_other);
         let before = file.now.clone();
         if file.reload() {
             proof::line(&format!("settings changed: {}", settings::changes(&before, &file.now)));

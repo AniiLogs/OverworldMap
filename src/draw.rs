@@ -1649,7 +1649,7 @@ impl Over {
         // this is only for a follower that has stopped. (700 ms took the pins off a map that stood whenever one look
         // ran long.)
         let fresh = Duration::from_millis(2000);
-        let (Some(f), Some(client), true) = (full.filter(|f| f.alive.elapsed() < fresh), window, s.show && s.full_map) else {
+        let (Some(f), Some(client), true) = (full.filter(|f| f.alive.elapsed() < fresh), window, s.show && s.full_map && !crate::filter::hides()) else {
             self.gone.rest();
             self.park(sh);
             return;
