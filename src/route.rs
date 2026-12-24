@@ -413,7 +413,7 @@ mod tests {
 
     fn world() -> World {
         let kind = |id: &str| Kind { id: id.into(), name: id.to_uppercase(), layer: "items".into() };
-        let pin = |x: f32, kind: usize, respawn: Option<u32>| Pin { x, y: 0.0, layer: "items".into(), icon: 0, kind, key: format!("k{x}"), respawn, check: respawn.is_none().then(|| format!("pin:w:{x}:collected")), height: None, badge: None, rematch: 0 };
+        let pin = |x: f32, kind: usize, respawn: Option<u32>| Pin { x, y: 0.0, layer: "items".into(), icon: 0, kind, key: format!("k{x}"), respawn, check: respawn.is_none().then(|| format!("pin:w:{x}:collected")), height: None, badge: None, rematch: 0, when: vec![] };
         World::of(&REGIONS[0], vec![pin(10.0, 0, None), pin(20.0, 0, Some(900)), pin(-15.0, 0, None), pin(5.0, 1, None)], vec![kind("egg"), kind("daisy")])
     }
 

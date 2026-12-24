@@ -391,7 +391,7 @@ fn candidates(space: Option<&str>, instance: bool, found: Option<&'static Region
         return vec![];
     }
     if let Some(s) = scene {
-        return world::region(s).into_iter().collect();
+        return world::region_of_space(s).into_iter().collect();
     }
     // the game's own bundle of scenes for this space (scenes.rs): that world and no other
     if let Some(r) = told {
@@ -531,6 +531,8 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
     let (mut log_at, mut log_pos, mut space) = (None::<Instant>, None, None::<String>);
     // just entered another space: its likeliest world (candidates' first) is shown, not the map of the one left
     let mut new_space = false;
+    // the event times (World::turns) seen to already
+    let mut event_seen = None::<i64>;
     // the worlds unnumbered spaces were found in; and whether the player was found yet in the space entered last (until
     // then a search that fails moves on to the next world at once)
     let mut spaces = Spaces::open(&data);
@@ -583,7 +585,7 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
     // what the player picks up (prompt.rs): its prompts read on a thread of their own, one picture at a time
     let mut pickups = crate::prompt::Pickups::default();
     let mut pick_up = crate::prompt::Button::default();
-    let (to_read, prompts) = prompt_reader();
+    let (to_read, prompts) = prompt_reader(data.clone());
     let (mut prompt_asked, mut prompt_looked, mut prompts_unread) = (Instant::now(), Instant::now(), 0usize);
     // the prompts' latest picture not read yet, and when it was taken
     let mut prompt_pic: Option<(Mat, Instant)> = None;
@@ -672,6 +674,12 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
             Map::Failed(r, at) if at.elapsed() > Duration::from_secs(60) => start(&sh, &data, r, "tried again a minute after it could not be loaded"),
             m => m,
         };
+        // an event began or ended: its pins come or go, as what is kept says (once for each such time)
+        if let Map::Ready(w) = &map && w.turns != event_seen && w.turns.is_some_and(|t| t <= chrono::Utc::now().timestamp()) {
+            event_seen = w.turns;
+            crate::proof::line(&format!("an event began or ended: the map of {} is read anew", w.region.name));
+            look_after(&sh, data.clone(), w.region, String::new(), Duration::ZERO);
+        }
         // what the site or the game brought since: taken up while the full map is closed, where the player is stays
         if sh.full.lock().unwrap().is_none() && search.is_none()
             && let Some(new) = sh.renewed.lock().unwrap().take_if(|_| !map.busy())
@@ -1381,6 +1389,13 @@ mod live {
         assert_eq!(scenes(candidates(Some("100-302000000001-3000"), false, None, None, world::region(501))), [3000]);
         assert!(candidates(room, true, None, None, world::region(3003)).is_empty());
         assert!(candidates(Some("100-302000000001-550"), false, None, None, None).is_empty());
+        // a part of a world played by itself is on that world's map; a race or a duel elsewhere is none of ours
+        for (space, world) in [(5010007, 501), (5010001, 501), (3000001, 3000), (3003001, 3003)] {
+            assert_eq!(scenes(candidates(Some(&format!("100-302000000001-{space}")), false, None, None, None)), [world]);
+        }
+        for space in [4000, 30001, 430001] {
+            assert!(candidates(Some(&format!("100-302000000001-{space}")), false, None, None, None).is_empty());
+        }
     }
 
     #[test]
@@ -1461,7 +1476,7 @@ mod live {
         std::fs::create_dir_all(&home).unwrap();
         art.save(home.join("art.png")).unwrap();
         let art = world::art_of(&home, 3000, (part.width(), part.height())).unwrap();
-        let world = World { region: &world::REGIONS[0], small: place::Small::new(&art), half: None, art, pins: vec![], icons: vec![], kinds: vec![], links: Default::default(), floors: vec![], outline: vec![], within: None, beside: vec![], said: Default::default() };
+        let world = World { region: &world::REGIONS[0], small: place::Small::new(&art), half: None, art, pins: vec![], icons: vec![], kinds: vec![], links: Default::default(), floors: vec![], outline: vec![], within: None, beside: vec![], said: Default::default(), turns: None };
         let mut game = GameWindow::default();
         game.refresh("Aniimo");
         for k in 0..6 {
@@ -2021,22 +2036,39 @@ fn asks((picture, taken): (Mat, Instant), world: &World, at: Option<P2>, ui: f64
 }
 
 /// Reads the prompts' pictures (prompt.rs) on a thread of its own: which of the names that may be there are, drawn with
-/// the game's own font (words.rs); by Windows' OCR where that font can't be had.
+/// the game's own font in the game's own language (tongue.rs, words.rs); by Windows' OCR where that font can't be had.
 #[allow(clippy::type_complexity)]
-fn prompt_reader() -> (std::sync::mpsc::Sender<Prompts>, std::sync::mpsc::Receiver<(Vec<String>, Instant)>) {
+fn prompt_reader(data: PathBuf) -> (std::sync::mpsc::Sender<Prompts>, std::sync::mpsc::Receiver<(Vec<String>, Instant)>) {
     let (ask, asks) = std::sync::mpsc::channel::<Prompts>();
     let (tell, told) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         below_normal();
         // (not beside the map's own loading: read once that is up, or when there is something to read)
         let first = asks.recv_timeout(AFTER_FIRST / 2).ok();
-        let font = alogs_gamedata::gamedata::find_game_data(Some(&player_log())).and_then(|pm| crate::scenes::Bundles::game_data(&pm)).and_then(|d| crate::words::Font::load(&d));
-        crate::proof::line(if font.is_some() { "prompts are told by the game's own font" } else { "the game's font could not be read: prompts are read by Windows" });
+        let in_the_game = || {
+            let t = Instant::now();
+            let tongue = crate::tongue::Tongue::new(&crate::tongue::now(), alogs_gamedata::gamedata::find_game_data(Some(&player_log())), &crate::tongue::names(&data));
+            crate::proof::line(&if tongue.font.is_none() { format!("the game's font could not be read ({}): prompts are read by Windows", tongue.code) }
+                else if tongue.english() { "prompts are told by the game's own font".into() }
+                else { let (all, said, written) = tongue.knows(); format!("prompts are told by the game's own font in {}: {said} of {all} names in its words, {written} of them can be written, ready in {:.0} ms", tongue.code, t.elapsed().as_secs_f64() * 1e3) });
+            tongue
+        };
+        let mut tongue = in_the_game();
+        let mut asked = Instant::now();
         let mut ocr = None;
         // each picture's names go back with when it was taken
         for p in first.into_iter().chain(asks.iter()) {
-            let names = crate::cost::spent("prompts", || font.as_ref().and_then(|f| crate::prompt::shown(f, &p.picture, p.ui, &p.names)).unwrap_or_else(|| {
-                crate::prompt::names(&ocr.get_or_insert_with(|| alogs_sanctum::ocr::OcrService::new(Some("en-US"))).read(&p.picture))
+            // (the player may set the game to another language as it runs)
+            if asked.elapsed() > Duration::from_secs(10) {
+                asked = Instant::now();
+                if crate::tongue::now() != tongue.code {
+                    (tongue, ocr) = (in_the_game(), None);
+                }
+            }
+            tongue.learn(&p.names.iter().cloned().collect());
+            let names = crate::cost::spent("prompts", || crate::prompt::shown(&tongue, &p.picture, p.ui, &p.names).unwrap_or_else(|| {
+                let reader = ocr.get_or_insert_with(|| alogs_sanctum::ocr::OcrService::new(Some(alogs_gamedata::gamewords::ocr_language(&tongue.code))));
+                crate::prompt::in_english(&tongue, crate::prompt::names(&reader.read(&p.picture)), &p.names)
             }));
             if tell.send((names, p.taken)).is_err() {
                 break;

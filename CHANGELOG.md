@@ -4,6 +4,15 @@ Each `## x.y.z` section is that version's patch notes: aLogs shows them (General
 the build puts them on the GitHub release. Write for players: what is different for them, not how it was done. Newest
 first; group under **New**, **Improved** and **Fixed**. The build fails when plugin.json's version has no section.
 
+## 0.5.15
+
+### New
+- **Pickups are marked in all 13 of the game's languages:** what you pick up is now recognised whichever language Aniimo is set to, not only in English. If you change the game's language while playing, Idyll Helper follows.
+- **Limited-time events are on the map:** pins such as Vein Abundance, Resonance Fantasia, Starfrost Gifts and event eggs now show while their event runs, and leave the map by themselves when it ends. They were left out before. A gift box you marked is back the next day, as in the game.
+
+### Fixed
+- **The small map in Astra's "Guess That Aniimo" and other set-apart places:** it could stay away in places the game treats as a space of their own, such as the new quiz stage. It now shows the map of the world they're in.
+
 ## 0.5.14
 
 ### New

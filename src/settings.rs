@@ -342,7 +342,7 @@ mod tests {
     /// A done Alpha's or Omega's reward stays or goes by its own switch, not by Lumin's, though it is on Lumin's layer.
     #[test]
     fn an_alphas_reward_done_is_kept_by_its_own_switch() {
-        let pin = |key: &str| crate::world::Pin { x: 0.0, y: 0.0, layer: "ambers".into(), icon: 0, kind: 0, key: key.into(), respawn: None, check: None, height: None, badge: None, rematch: 0 };
+        let pin = |key: &str| crate::world::Pin { x: 0.0, y: 0.0, layer: "ambers".into(), icon: 0, kind: 0, key: key.into(), respawn: None, check: None, height: None, badge: None, rematch: 0, when: vec![] };
         let (alpha, amber) = (pin("current-field-boss-lumin-rewards@CURRENT_1_2"), pin("current-poi-10505@CURRENT_3_4"));
         let all = Settings::default();
         assert!(all.keeps(&alpha) && all.keeps(&amber), "all kept as it starts");
@@ -405,7 +405,7 @@ mod tests {
     #[test]
     fn alphas_and_omegas_show_where_they_roam_with_the_aniimo_layer_off() {
         use crate::world::Pin;
-        let pin = |layer: &str, badge: Option<usize>| Pin { x: 0.0, y: 0.0, layer: layer.into(), icon: 0, kind: 0, key: "k".into(), respawn: None, check: None, height: None, badge, rematch: 0 };
+        let pin = |layer: &str, badge: Option<usize>| Pin { x: 0.0, y: 0.0, layer: layer.into(), icon: 0, kind: 0, key: "k".into(), respawn: None, check: None, height: None, badge, rematch: 0, when: vec![] };
         let s = Settings::default();
         assert!(!s.aniimo && s.alphas);
         // the Alpha itself, not every Aniimo; and its reward's pin goes by the Lumin layer as before

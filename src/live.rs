@@ -90,17 +90,28 @@ pub fn shops(pm: &mut alogs_gamedata::pmdata::PmData, scene: i64) -> Vec<Value> 
     }).collect()
 }
 
-/// The game's text without its style tags.
-fn plain(s: &str) -> String {
+/// Letters that take no room and show nothing: where a word may or may not break, how letters join. The game puts them
+/// into its texts (2,700 English ones since 24 Dec 2026, "CP" + U+2060 + ":"), and a name with one in it is not the name
+/// a prompt is read as.
+pub fn unseen(c: char) -> bool {
+    matches!(c, '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{2060}' | '\u{feff}' | '\u{ad}')
+}
+
+/// The game's text without its style tags and the letters nobody sees. (Korean writes titles in the same brackets,
+/// "<별밤의 싹크랩>": what is in them is no tag when it doesn't begin as one.)
+pub fn plain(s: &str) -> String {
     let mut out = String::new();
-    let mut tag = false;
-    for c in s.chars() {
-        match c {
-            '<' => tag = true,
-            '>' if tag => tag = false,
-            _ if !tag => out.push(c),
-            _ => {}
+    let mut rest = s;
+    while let Some(c) = rest.chars().next() {
+        let after = &rest[c.len_utf8()..];
+        if c == '<' && after.starts_with(|c: char| c.is_ascii_alphabetic() || c == '/' || c == '#') && let Some(end) = after.find('>') {
+            rest = &after[end + 1..];
+            continue;
         }
+        if !unseen(c) {
+            out.push(c);
+        }
+        rest = after;
     }
     out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -260,6 +271,10 @@ pub fn merge(data: &mut Value, things: &[Value], region: &Region, w: f64, h: f64
     let live_kind = |s: &Value| -> Option<String> {
         let t = s["marker_type"].as_str()?;
         if !LIVE.contains(&t) || s["scene_id"].as_str().is_some_and(|sc| sc != scene) {
+            return None;
+        }
+        // an event's chests are put there by the server: no thing of the game's data is one
+        if s["item_id"].as_str().is_some_and(|i| i.starts_with("event_chest:")) {
             return None;
         }
         // Aniimo: those the site places by their entity only (its seasonal and boss ones are its own)
@@ -518,6 +533,15 @@ fn row_id(t: &Thing) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn letters_nobody_sees_are_no_part_of_a_name() {
+        for c in ['\u{200b}', '\u{200c}', '\u{200d}', '\u{2060}', '\u{feff}', '\u{ad}'] {
+            assert_eq!(plain(&format!("{c}<b>Coral{c}</b> Br{c}anch{c}")), "Coral Branch", "U+{:04X}", c as u32);
+        }
+        assert_eq!(plain("<별밤의 싹크랩> <color=#fff>전시</color>하기 < 3"), "<별밤의 싹크랩> 전시하기 < 3");
+        assert_eq!(plain("Pathfinder's Caf\u{e9} - 2"), "Pathfinder's Caf\u{e9} - 2");
+    }
 
     /// Two gatherables at one rounded place each keep their own row (not the other's place), and a site name stays.
     #[test]
