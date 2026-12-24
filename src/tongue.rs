@@ -75,6 +75,12 @@ impl Tongue {
         self.wordings.get(name).filter(|w| !w.is_empty()).cloned().unwrap_or_else(|| vec![name.to_string()])
     }
 
+    /// The names it met that the game has no words for.
+    #[cfg(test)]
+    pub fn lacks(&self) -> Vec<&String> {
+        self.wordings.iter().filter(|w| w.1.is_empty()).map(|w| w.0).collect()
+    }
+
     /// How many of the names it met it has the game's own words for, and how many of those it can write.
     pub fn knows(&self) -> (usize, usize, usize) {
         let writes = |w: &&Vec<String>| self.font.as_ref().is_some_and(|f| w.iter().any(|t| f.line(t, 20.0, (0, 0)).is_some()));
@@ -85,14 +91,20 @@ impl Tongue {
 /// These English names in another language: the texts of the ids whose English they are, each wording once, the one most
 /// ids have first.
 fn wordings(en: &GameText, own: &GameText, names: &BTreeSet<String>) -> HashMap<String, Vec<String>> {
-    let lower: HashMap<String, &String> = names.iter().map(|n| (n.to_lowercase(), n)).collect();
+    // ("Pick up" and "Pick Up" are two of them)
+    let mut lower: HashMap<String, Vec<&String>> = HashMap::new();
+    for n in names {
+        lower.entry(n.to_lowercase()).or_default().push(n);
+    }
     let longest = lower.keys().map(String::len).max().unwrap_or(0);
     let mut found: HashMap<&String, HashMap<String, usize>> = HashMap::new();
     // (a text with its tags may be longer than the name in it, though not by much: few are looked at closely)
     for (id, text) in en.iter().filter(|(_, t)| t.len() <= longest + 80) {
-        let Some(name) = lower.get(&plain(text).to_lowercase()) else { continue };
+        let Some(same) = lower.get(&plain(text).to_lowercase()) else { continue };
         let Some(word) = own.get(id).map(plain).filter(|w| !w.is_empty()) else { continue };
-        *found.entry(name).or_default().entry(word).or_default() += 1;
+        for name in same {
+            *found.entry(name).or_default().entry(word.clone()).or_default() += 1;
+        }
     }
     found.into_iter().map(|(name, words)| {
         let mut words: Vec<(String, usize)> = words.into_iter().collect();
@@ -134,10 +146,10 @@ mod tests {
     fn a_name_is_what_the_game_says_in_its_language() {
         let en = text("en", serde_json::json!({ "1": "Dig", "2": "Dig", "3": "<color=#fff>DIG</color>", "4": "Dig here", "5": "Coral\u{2060} Branch", "6": "Chest" }));
         let ko = text("ko", serde_json::json!({ "1": "파기", "2": "파내기", "3": "<b>파\u{200b}기</b>", "4": "여기를 파세요", "5": "<산호> 가지", "6": "" }));
-        let names: BTreeSet<String> = ["Dig", "Coral Branch", "Chest", "Dig Spot"].map(String::from).into();
+        let names: BTreeSet<String> = ["Dig", "DIG", "Coral Branch", "Chest", "Dig Spot"].map(String::from).into();
         let found = wordings(&en, &ko, &names);
         // every wording, the usual one first; the brackets Korean writes are no tag; none for an empty text or no text
-        assert_eq!(found["Dig"], ["파기", "파내기"]);
+        assert_eq!((&found["Dig"], &found["DIG"]), (&vec!["파기".to_string(), "파내기".into()], &found["Dig"]), "however it is written in English");
         assert_eq!(found["Coral Branch"], ["<산호> 가지"]);
         assert!(!found.contains_key("Chest") && !found.contains_key("Dig Spot"));
         let t = Tongue { code: "ko_KR".into(), pm: None, font: None, wordings: found };

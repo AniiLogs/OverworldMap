@@ -621,7 +621,7 @@ mod tests {
         // (`OW_LANG`: the game in another language than English, by its code)
         let t = Instant::now();
         let tongue = crate::tongue::Tongue::new(&std::env::var("OW_LANG").unwrap_or("en".into()), Some(pm), &crate::tongue::names(&data));
-        println!("LANG {}: (names, with a wording, that can be written) {:?}, ready in {:.0} ms", tongue.code, tongue.knows(), t.elapsed().as_secs_f64() * 1e3);
+        println!("LANG {}: (names, with a wording, that can be written) {:?}, none for {:?}, ready in {:.0} ms", tongue.code, tongue.knows(), tongue.lacks(), t.elapsed().as_secs_f64() * 1e3);
         let font = tongue.font.as_ref().unwrap();
         let pic = image::imageops::resize(&image::open(std::env::var("OW_PIC").unwrap()).unwrap().to_rgb8(), 1920, 1080, image::imageops::FilterType::CatmullRom);
         let real = |dy: i32| { let (x, y, w, h) = part((1920, 1080), 1.0); alogs_sanctum::cv::Mat { w: w as usize, h: h as usize, c: 3, data: (0..h).flat_map(|r| (0..w).map(move |c| (r, c))).flat_map(|(r, c)| { let q = pic.get_pixel((x + c) as u32, (y + r + dy) as u32).0; [q[2], q[1], q[0]] }).collect() } };
