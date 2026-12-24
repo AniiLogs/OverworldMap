@@ -93,8 +93,8 @@ pub struct Shared {
     pub ticked: Mutex<Vec<(Arc<World>, Vec<usize>, &'static str)>>,
     /// Picked up by the game's prompt (prompt.rs): the map's id, and what.
     pub picked: Mutex<Vec<(&'static str, crate::prompt::Picked)>>,
-    /// How high the player was by a prompt (prompt.rs height): the map's id, where, how high, and when.
-    pub stood: Mutex<Option<(&'static str, P2, f32, Instant)>>,
+    /// What the prompts named, for the main loop, which knows what is marked: it says how high the player is (prompt.rs height).
+    pub offered: Mutex<Vec<Offered>>,
     /// Pins the game's minimap shows as on another level (ticks.rs): the map's id and the pin's key.
     pub other: Mutex<std::collections::HashSet<(&'static str, String)>>,
     /// The game's ticks on its minimap mark what was collected (the settings' switch).
@@ -1018,9 +1018,9 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
             while let Ok((names, taken)) = prompts.try_recv() {
                 prompts_unread = prompts_unread.saturating_sub(1);
                 if let Some(at) = here.filter(|_| taken.elapsed() < Duration::from_secs(1))
-                    && let Some(h) = crate::prompt::height(&world, &names, at)
+                    && !names.is_empty()
                 {
-                    *sh.stood.lock().unwrap() = Some((world.region.id, at, h, taken));
+                    sh.offered.lock().unwrap().push((world.region.id, names.clone(), at, taken));
                 }
                 picked.extend(pickups.read(&names, taken, here, metre));
             }
@@ -2022,6 +2022,9 @@ fn words_reader() -> (std::sync::mpsc::Sender<(Mat, f64)>, std::sync::mpsc::Rece
     });
     (ask, told)
 }
+
+/// What the prompts named: on which map, where the player was, and when the picture was taken.
+pub type Offered = (&'static str, Vec<String>, P2, Instant);
 
 /// A picture of the prompts to be read: when it was taken, the interface's scale, and the names that may be on it.
 struct Prompts {

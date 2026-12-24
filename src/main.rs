@@ -117,6 +117,8 @@ fn main() {
     }
     let mut walker = ground::Walker::new();
     let mut heights = height::Heights::new();
+    // how high the player was by a prompt or a pickup (prompt.rs)
+    let mut stood: Option<height::Stood> = None;
     let mut level_said: Option<f32> = None;
     let mut sync = sync::Sync::new(&data);
     let mut route = route::Route::new(route::Done::open(data.join("done.json")));
@@ -204,12 +206,25 @@ fn main() {
                     _ => {}
                 }
             }
+            // what the game offers says how high the player is (before a pickup of it is marked: marked things count as
+            // less likely)
+            let sure = heights.now.me.filter(|_| heights.now.sure && heights.now.map == world.region.id);
+            let known = |stood: &Option<height::Stood>, at: (f64, f64)| stood.filter(|s| s.0 == world.region.id && s.3.elapsed() < Duration::from_secs(8) && (s.1.0 - at.0).hypot(s.1.1 - at.1) <= 8.0 * world.region.metre).map(|s| s.2).or(sure);
+            for (map, names, at, taken) in std::mem::take(&mut *shared.offered.lock().unwrap()) {
+                if map == world.region.id && let Some(h) = prompt::height(world, &names, at, known(&stood, at), |i| route.is_marked(world, i)) {
+                    stood = Some((map, at, h, taken));
+                }
+            }
             // picked up in the game (prompt.rs)
             for (map, p) in std::mem::take(&mut *shared.picked.lock().unwrap()) {
-                let taken = if map == world.region.id { prompt::picked(world, &p.names, p.at, p.went, |i| route.is_marked(world, i) || !route.done.can(&world.pins[i])) } else { vec![] };
+                let taken = if map == world.region.id { prompt::picked(world, &p.names, p.at, p.went, known(&stood, p.at), |i| route.is_marked(world, i) || !route.done.can(&world.pins[i])) } else { vec![] };
                 // (what the prompt said is in the log only when it is a pin's name: it may be a player's else)
                 if taken.is_empty() {
                     crate::proof::line(&format!("F or Y on a prompt, gone since ({:.0} m on): no pin beside the player to mark", p.went));
+                }
+                // (they stood by it: as high as it, though its prompt was never read before)
+                if let Some(h) = taken.first().and_then(|i| world.pins[*i].height) {
+                    stood = Some((map, p.at, h, Instant::now()));
                 }
                 for i in taken {
                     route.mark(world, i, true);
@@ -280,7 +295,7 @@ fn main() {
                     hs.get(hs.len() / 2).copied()
                 }));
             // what the player can walk to, worked out for this very map (a newer one is on its way otherwise)
-            let lv = heights.step(world, found, hint, *shared.stood.lock().unwrap()).clone();
+            let lv = heights.step(world, found, hint, stood).clone();
             let (me, mut marks, mut version) = if lv.map == world.region.id { (lv.me, lv.marks, lv.version) } else { (None, Arc::default(), 0) };
             // what the game's own minimap shows as on another level is (ticks.rs): up or down by its height
             let other = shared.other.lock().unwrap().clone();

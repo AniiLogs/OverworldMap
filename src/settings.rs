@@ -46,6 +46,8 @@ pub struct Settings {
     /// Collecting (route.rs): on, and the kinds chosen (world.rs Kind::id).
     pub collecting: bool,
     pub collect: Vec<String>,
+    /// The page's lists of what can be collected that are open, by layer (all closed at first: Breezy Plains has some 200 rows).
+    pub lists_open: Vec<String>,
     /// The way through the next few drawn on the map.
     pub way: bool,
     /// The way to the target over the ground, not as the crow flies (ground.rs).
@@ -99,7 +101,7 @@ impl Default for Settings {
         Settings {
             show: true, shape: "square".into(), size: 320.0, x: 3.0, y: 67.0, zoom: 0.5, opacity: 0.95, turn: false, cone: true, fps: 60,
             recordable: true, travel: true, lumin: true, eggs: true, explore: true, items: false, aniimo: false, alphas: true, pin_size: 16.0,
-            collecting: false, collect: vec![], way: true, walk: true, sync: true, key_done: 0xDD, key_skip: 0xDB, key_hold: 0, key_skip_hold: 0, pad_hold: 0, pad_press: crate::pads::LS, pad_skip_hold: 0, pad_skip: crate::pads::RS,
+            collecting: false, collect: vec![], lists_open: vec![], way: true, walk: true, sync: true, key_done: 0xDD, key_skip: 0xDB, key_hold: 0, key_skip_hold: 0, pad_hold: 0, pad_press: crate::pads::LS, pad_skip_hold: 0, pad_skip: crate::pads::RS,
             key_how: "press".into(), key_skip_how: "press".into(), pad_how: "double_hold".into(), pad_skip_how: "double_hold".into(), pad_icons: "auto".into(), hint: true, locked: false, menu: true, ticks: true, keep_travel: true, keep_lumin: true, keep_alphas: true, keep_eggs: true, keep_explore: true, keep_items: true,
             rematches: "none".into(), full_map: true,
         }
@@ -118,6 +120,7 @@ impl Settings {
         self.pin_size = c(self.pin_size, 10.0, 48.0, 16.0);
         self.fps = self.fps.clamp(15, 60);
         self.collect.truncate(300);
+        self.lists_open.truncate(20);
         // never a mouse button, and not one key for both
         for k in [&mut self.key_done, &mut self.key_skip] {
             if !(8..=254).contains(k) {

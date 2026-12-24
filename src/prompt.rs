@@ -240,21 +240,34 @@ pub fn says(world: &crate::world::World, i: usize) -> Option<&str> {
     world.said.get(&i).map(String::as_str).or_else(|| ["items", "eggs", "ambers"].contains(&p.layer.as_str()).then_some(if kind == crate::world::DIG { "Dig" } else { kind }))
 }
 
+/// Things this near in height (metres) can be offered together: they are on one level.
+const LEVEL: f32 = 3.0;
+/// Counted as so many metres further off: a pin marked already (the game offers nothing twice, but a mark may be wrong),
+/// and one on another level than the player was last known on (they may have dropped to it).
+const MARKED: f64 = 4.0;
+const ELSEWHERE: f64 = 3.0;
+
 /// How high the player is by what the prompts name (the owner's idea, 22 Dec 2026): the game offers only what is beside
-/// them, so they are as high as it. None where things of that name within reach lie at different heights, or two names
-/// say different ones. ("Pick up" says as much as any, where one thing alone within reach says it.)
-pub fn height(world: &crate::world::World, names: &[String], at: P2) -> Option<f32> {
-    let near: Vec<(&str, f32)> = world.pins.iter().enumerate().filter(|(_, p)| (f64::from(p.x) - at.0).hypot(f64::from(p.y) - at.1) <= (REACH + 3.0) * world.region.metre)
-        .filter_map(|(i, p)| Some((says(world, i)?, p.height?))).collect();
-    let (mut low, mut high) = (f32::MAX, f32::MIN);
-    for name in names {
-        let of = near.iter().filter(|n| alike(name, n.0) > 0.0).map(|n| n.1);
-        let (l, h) = of.fold((f32::MAX, f32::MIN), |(l, h), v| (l.min(v), h.max(v)));
-        if l <= h && h - l <= 3.0 {
-            (low, high) = (low.min(l), high.max(h));
-        }
-    }
-    (low <= high && high - low <= 4.0).then(|| (low + high) / 2.0)
+/// them, so they are as high as it. Where things of these names lie at different heights within reach, it is the
+/// nearest match (the owner's word, 24 Dec 2026): the level on which all that is offered lies nearest to the player, what
+/// is `marked` already and what is not as high as they were (`known`) counted as further off. None where nothing within
+/// reach has any of the names.
+pub fn height(world: &crate::world::World, names: &[String], at: P2, known: Option<f32>, marked: impl Fn(usize) -> bool) -> Option<f32> {
+    let reach = REACH + 3.0;
+    let near: Vec<(&str, f32, f64)> = world.pins.iter().enumerate()
+        .map(|(i, p)| (i, p, (f64::from(p.x) - at.0).hypot(f64::from(p.y) - at.1) / world.region.metre)).filter(|n| n.2 <= reach)
+        .filter_map(|(i, p, far)| Some((says(world, i)?, p.height?, far + if marked(i) { MARKED } else { 0.0 }))).collect();
+    // each name's: those it is likest to
+    let of: Vec<Vec<(f32, f64)>> = names.iter().map(|name| {
+        let best = near.iter().map(|n| alike(name, n.0)).fold(0.0, f64::max);
+        near.iter().filter(|n| best > 0.0 && alike(name, n.0) >= best).map(|n| (n.1, n.2)).collect()
+    }).filter(|c: &Vec<_>| !c.is_empty()).collect();
+    of.iter().flatten().map(|&(h, _)| {
+        let far: f64 = of.iter().map(|c| c.iter().filter(|o| (o.0 - h).abs() <= LEVEL).map(|o| o.1).fold(reach + MARKED, f64::min)).sum();
+        // (of those on one level the nearest one's own height)
+        let own = of.iter().flatten().filter(|o| o.0 == h).map(|o| o.1).fold(f64::MAX, f64::min);
+        (far + if known.is_some_and(|k| (k - h).abs() > LEVEL * 2.0) { ELSEWHERE } else { 0.0 }, own, h)
+    }).min_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1))).map(|b| b.2)
 }
 
 /// The names the game's prompts may show a player at `at`: of what lies within reach, and a little further (the place
@@ -329,15 +342,16 @@ pub fn shown(tongue: &crate::tongue::Tongue, m: &alogs_sanctum::cv::Mat, ui: f64
 /// Which pins were picked up, of those not `marked` yet: of the first of these names that any pin within reach has, the
 /// nearest to where F was pressed; and with it a pin of another kind for the very same thing (a Journal's page and the
 /// chest that gives it, a hiding spot and its dig spot). What is found once only for a player who stayed by it (`went`,
-/// metres).
-pub fn picked(world: &crate::world::World, names: &[String], at: P2, went: f64, marked: impl Fn(usize) -> bool) -> Vec<usize> {
+/// metres). `known`: how high they were; what lies on another level is taken only where it is that much nearer.
+pub fn picked(world: &crate::world::World, names: &[String], at: P2, went: f64, known: Option<f32>, marked: impl Fn(usize) -> bool) -> Vec<usize> {
     let far = |i: usize| (f64::from(world.pins[i].x) - at.0).hypot(f64::from(world.pins[i].y) - at.1);
+    let by = |i: usize| far(i) + if known.zip(world.pins[i].height).is_some_and(|(k, h)| (k - h).abs() > LEVEL * 2.0) { ELSEWHERE * world.region.metre } else { 0.0 };
     let near: Vec<usize> = (0..world.pins.len()).filter(|&i| far(i) <= REACH * world.region.metre && !marked(i)
         && (went <= STOOD || world.pins[i].respawn.is_some_and(|s| s < crate::world::NEVER))).collect();
     names.iter().find_map(|name| {
         let fits = |i: usize| says(world, i).map_or(0.0, |s| alike(name, s));
         let best = near.iter().map(|&i| fits(i)).fold(0.0, f64::max);
-        let first = near.iter().copied().filter(|&i| best > 0.0 && fits(i) >= best).min_by(|a, b| far(*a).total_cmp(&far(*b)))?;
+        let first = near.iter().copied().filter(|&i| best > 0.0 && fits(i) >= best).min_by(|a, b| by(*a).total_cmp(&by(*b)))?;
         Some(with(world, first, &near))
     }).unwrap_or_default()
 }
@@ -408,7 +422,7 @@ mod tests {
         let kinds = ["Shell", "Coral Branch", "Greenleaf Algae", "Incredible Egg", "Chest", "Journal: Curio"].map(kind).to_vec();
         let mut w = World::of(&REGIONS[1], vec![pin(0.0, 0), pin(3.0, 1), pin(5.0, 1), pin(400.0, 2), once(6.0, 3, "egg"), once(7.0, 4, "chest"), once(7.0, 5, "journal@1")], kinds);
         w.said = [(4, "Elite Egg"), (5, "Helmut’s Gift of Thanks"), (6, "Helmut’s Gift of Thanks")].map(|(i, n)| (i, n.to_string())).into();
-        let take = |names: &[&str], went: f64, marked: &[usize]| picked(&w, &said(names), (2.0, 0.0), went, |i| marked.contains(&i));
+        let take = |names: &[&str], went: f64, marked: &[usize]| picked(&w, &said(names), (2.0, 0.0), went, None, |i| marked.contains(&i));
         assert_eq!(take(&["a Coral Branch"], 0.0, &[]), [1], "the nearest");
         assert_eq!(take(&["Coral Branch"], 0.0, &[1]), [2], "not collected yet");
         assert_eq!(take(&["Shell"], 12.0, &[]), [0], "a plant, on the run");
@@ -418,16 +432,22 @@ mod tests {
         assert_eq!(take(&["Helmut’s Gift of Thanks"], 1.0, &[]), [5, 6], "and the page that chest gives");
         assert!(take(&["Helmut’s Gift of Thanks"], 12.0, &[]).is_empty(), "found once: not by one who ran on");
         assert_eq!(around(&w, (2.0, 0.0)), ["Coral Branch", "Shell", "Elite Egg", "Helmut’s Gift of Thanks"]);
-        // and how high the player is by it: two corals at one height say, at two they don't
+        // and how high the player is by it: as the nearest coral
         for (i, h) in [(0, 113.0), (1, 98.0), (2, 98.5)] {
             w.pins[i].height = Some(h);
         }
-        assert_eq!(height(&w, &said(&["Coral Branch"]), (2.0, 0.0)), Some(98.25));
-        assert_eq!(height(&w, &said(&["Shell"]), (2.0, 0.0)), Some(113.0));
-        assert_eq!(height(&w, &said(&["Shell", "Coral Branch"]), (2.0, 0.0)), None);
-        w.pins[2].height = Some(110.0);
-        assert_eq!(height(&w, &said(&["Coral Branch"]), (2.0, 0.0)), None);
-        assert_eq!(height(&w, &[], (2.0, 0.0)), None);
+        let high = |w: &World, names: &[&str], known, marked: &[usize]| height(w, &said(names), (2.0, 0.0), known, |i| marked.contains(&i));
+        assert_eq!(high(&w, &["Coral Branch"], None, &[]), Some(98.0));
+        assert_eq!(high(&w, &["Shell"], None, &[]), Some(113.0));
+        w.pins[2].height = Some(110.5);
+        assert_eq!(high(&w, &["Coral Branch"], None, &[]), Some(98.0), "the nearest of two at different heights");
+        assert_eq!(high(&w, &["Coral Branch"], None, &[1]), Some(110.5), "that one collected: the other");
+        assert_eq!(high(&w, &["Coral Branch"], Some(111.0), &[]), Some(110.5), "as high as they were");
+        assert_eq!(high(&w, &["Shell", "Coral Branch"], None, &[]), Some(113.0), "the level that has both");
+        assert_eq!(high(&w, &[], None, &[]), None);
+        assert_eq!(high(&w, &["Greenleaf Algae"], None, &[]), None, "none is near");
+        // the pickup too: the coral as high as the player, though the other is a little nearer
+        assert_eq!(picked(&w, &said(&["Coral Branch"]), (2.0, 0.0), 0.0, Some(111.0), |_| false), [2]);
     }
 
     /// The shortcut marks what the player is at: the route's target first, then the nearest, never what is out of reach,
@@ -655,7 +675,7 @@ mod tests {
                 k.step(true, Some(at), region.metre, t0);
                 k.read(&read.clone().unwrap_or_default(), t0, Some(at), region.metre);
                 let got = k.read(&[], t0 + Duration::from_millis(400), Some(at), region.metre);
-                let marked = got.first().map(|g| picked(&w, &g.names, g.at, g.went, |_| false)).unwrap_or_default();
+                let marked = got.first().map(|g| picked(&w, &g.names, g.at, g.went, None, |_| false)).unwrap_or_default();
                 // (right: this pin, or another the game's prompt says the same of that is no further off)
                 let right = marked.first().is_some_and(|&m| m == i || says(&w, m) == says(&w, i) && (w.pins[m].x - p.x).hypot(w.pins[m].y - p.y) <= 6.0 * region.metre as f32);
                 let e = by.entry((w.kinds[p.kind].name.clone(), name.clone())).or_default();
@@ -668,6 +688,65 @@ mod tests {
             println!("== {}", region.name);
             for ((kind, name), (n, right, back, wrong)) in by {
                 println!("{} {kind}{}: {right} of {n}; back {back:?} {}", if right == n { "ok   " } else { "WRONG" }, if name == kind { String::new() } else { format!(" (its prompt: {name})") }, wrong.join(" | "));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod by_hand {
+    use super::*;
+
+    /// By hand (`OW_DATA`): a player at every thing of the two worlds that a prompt names, off it by up to 2 m and their
+    /// place told wrong by up to 1.5 m, offered all that is within 2.5 m of them on their level: is the height the prompt
+    /// gives theirs, and is what they pick up marked? By the rules up to 0.5.15 and now, with nothing known and with the
+    /// height they came at; told for all, and for those with another of the name at another height within reach.
+    #[test]
+    #[ignore]
+    fn heights_and_pickups_at_every_pin() {
+        let old_height = |w: &crate::world::World, names: &[String], at: P2| {
+            let near: Vec<(&str, f32)> = w.pins.iter().enumerate().filter(|(_, p)| (f64::from(p.x) - at.0).hypot(f64::from(p.y) - at.1) <= (REACH + 3.0) * w.region.metre).filter_map(|(i, p)| Some((says(w, i)?, p.height?))).collect();
+            let (mut low, mut high) = (f32::MAX, f32::MIN);
+            for name in names {
+                let (l, h) = near.iter().filter(|n| alike(name, n.0) > 0.0).fold((f32::MAX, f32::MIN), |(l, h), v| (l.min(v.1), h.max(v.1)));
+                if l <= h && h - l <= 3.0 { (low, high) = (low.min(l), high.max(h)); }
+            }
+            (low <= high && high - low <= 4.0).then(|| (low + high) / 2.0)
+        };
+        let mut seed = 7u64;
+        let mut chance = || { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; (seed % 10_000) as f64 / 10_000.0 };
+        for region in &crate::world::REGIONS[..2] {
+            let top = crate::world::kept(std::path::Path::new(&std::env::var("OW_DATA").unwrap()), region).unwrap();
+            let mut worlds = vec![&top];
+            worlds.extend(top.floors.iter().map(|f| &**f));
+            // [right, wrong, nothing] of: height before, now, now with the height known; [right, wrong] pickups before, now
+            let mut told = [[[0usize; 3]; 5]; 2];
+            for w in worlds {
+                let m = w.region.metre;
+                for i in 0..w.pins.len() {
+                    let (Some(_), Some(h)) = (says(w, i), w.pins[i].height) else { continue };
+                    let mut off = |most: f64| { let (a, d) = (chance() * std::f64::consts::TAU, chance().sqrt() * most * m); (a.cos() * d, a.sin() * d) };
+                    let (a, b) = (off(2.0), off(1.5));
+                    let stands = (f64::from(w.pins[i].x) + a.0, f64::from(w.pins[i].y) + a.1);
+                    let at = (stands.0 + b.0, stands.1 + b.1);
+                    let far = |j: usize, p: P2| (f64::from(w.pins[j].x) - p.0).hypot(f64::from(w.pins[j].y) - p.1);
+                    let within: Vec<usize> = (0..w.pins.len()).filter(|&j| says(w, j).is_some() && far(j, stands) <= 9.0 * m + 2.0 * m).collect();
+                    let mut offered: Vec<usize> = within.iter().copied().filter(|&j| far(j, stands) <= 2.5 * m && w.pins[j].height.is_some_and(|o| (o - h).abs() <= 2.0)).collect();
+                    offered.sort_by(|a, b| (*b == i).cmp(&(*a == i)));
+                    let names: Vec<String> = offered.iter().filter_map(|&j| says(w, j).map(str::to_string)).collect();
+                    let two = within.iter().any(|&j| says(w, j) == says(w, i) && far(j, at) <= 9.0 * m && w.pins[j].height.is_some_and(|o| (o - h).abs() > 3.0));
+                    let high = |g: Option<f32>| match g { Some(g) if (g - h).abs() <= 3.0 => 0, Some(_) => 1, None => 2 };
+                    let had = |v: Vec<usize>| match v.first() { Some(&j) if j == i || far(j, (f64::from(w.pins[i].x), f64::from(w.pins[i].y))) <= m && (w.pins[j].height.unwrap_or(h) - h).abs() <= 3.0 => 0, Some(_) => 1, None => 2 };
+                    let now = height(w, &names, at, None, |_| false);
+                    let is = [high(old_height(w, &names, at)), high(now), high(height(w, &names, at, Some(h + 1.0), |_| false)), had(picked(w, &names, at, 0.0, None, |_| false)), had(picked(w, &names, at, 0.0, Some(h + 1.0), |_| false))];
+                    for (k, r) in is.into_iter().enumerate() {
+                        told[0][k][r] += 1;
+                        if two { told[1][k][r] += 1; }
+                    }
+                }
+            }
+            for (of, t) in ["all", "with its like at another height"].iter().zip(told) {
+                println!("{} {of}: [right, wrong, nothing] height before {:?}, now {:?}, now and known before {:?}; picked before {:?}, now {:?}", region.name, t[0], t[1], t[2], t[3], t[4]);
             }
         }
     }
