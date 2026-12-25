@@ -1120,6 +1120,12 @@ impl Face {
     }
 }
 
+/// How strongly the map's own window shows, of 255: as the player set it, or, with the map in `Face`, as faint as
+/// Windows has it (still there for the mouse).
+fn strength(face_on: bool, opacity: f64) -> i32 {
+    if face_on { 1 } else { (opacity.clamp(0.0, 1.0) * 255.0) as i32 }
+}
+
 /// The thread that draws: while nothing is shown it waits, and the follower wakes it with the first place (follow.rs).
 pub static DRAWING: std::sync::OnceLock<std::thread::Thread> = std::sync::OnceLock::new();
 
@@ -1371,7 +1377,8 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
                 // through one kept bitmap (surface.rs), not a new one a frame
                 let place = (x, y, look.side as i32, high as i32);
                 if !face_on || face.under != Some(place) {
-                    surface.show(win.hwnd, &out, look.side as i32, high as i32, x, y);
+                    alpha = strength(face_on, s.opacity);
+                    surface.show(win.hwnd, &out, (place.2, place.3), (x, y), alpha as u8);
                 }
                 if face_on {
                     face.under = Some(place);
@@ -1392,8 +1399,8 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
             } else {
                 did = "drawing: nothing moved";
             }
-            // (as faint as Windows has it: still there for the mouse)
-            let a = if face_on { 1 } else { (s.opacity * 255.0) as i32 };
+            // (changed with no new picture)
+            let a = strength(face_on, s.opacity);
             if a != alpha {
                 win.set_alpha(a);
                 alpha = a;
@@ -3032,7 +3039,7 @@ mod cost_by_hand {
                 }
                 let shown = Instant::now();
                 if case == "60kept" {
-                    kept.show(win.hwnd, &out, w as i32, h as i32, gx + 96, gy + gh * 55 / 100);
+                    kept.show(win.hwnd, &out, (w as i32, h as i32), (gx + 96, gy + gh * 55 / 100), 255);
                 } else {
                     win.show_premultiplied(&out, w as i32, h as i32, gx + 96, gy + gh * 55 / 100);
                 }

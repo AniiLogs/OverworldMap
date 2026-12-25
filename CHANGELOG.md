@@ -4,6 +4,12 @@ Each `## x.y.z` section is that version's patch notes: aLogs shows them (General
 the build puts them on the GitHub release. Write for players: what is different for them, not how it was done. Newest
 first; group under **New**, **Improved** and **Fixed**. The build fails when plugin.json's version has no section.
 
+## 0.5.20
+
+### Fixed
+- **Loot messages beside the map, on Windows 10:** they stopped being copied after the map had been away for a moment (a menu, the full map), because the map was back in the picture they are read from.
+- **The small map's Opacity setting** was forgotten as soon as the map moved. It now holds.
+
 ## 0.5.19
 
 ### New

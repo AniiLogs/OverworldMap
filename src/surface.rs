@@ -69,15 +69,16 @@ mod imp {
             true
         }
 
-        /// The premultiplied RGBA picture (tiny-skia's) as the whole of the window `hwnd` at screen (x, y).
-        pub fn show(&mut self, hwnd: usize, rgba: &[u8], w: i32, h: i32, x: i32, y: i32) -> bool {
+        /// The premultiplied RGBA picture (tiny-skia's) as the whole of the window `hwnd` at screen (x, y), at this
+        /// strength (255: as it is). A new picture replaces the strength the window had, so it comes along each time.
+        pub fn show(&mut self, hwnd: usize, rgba: &[u8], (w, h): (i32, i32), (x, y): (i32, i32), strength: u8) -> bool {
             if w <= 0 || h <= 0 || rgba.len() != (w * h * 4) as usize || !self.sized(w, h) {
                 return false;
             }
             unsafe {
                 let out = std::slice::from_raw_parts_mut(self.bits, rgba.len());
                 super::swapped(rgba, out);
-                let blend = BLENDFUNCTION { BlendOp: 0, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
+                let blend = BLENDFUNCTION { BlendOp: 0, BlendFlags: 0, SourceConstantAlpha: strength, AlphaFormat: AC_SRC_ALPHA as u8 };
                 let (pt, sz, src) = (POINT { x, y }, SIZE { cx: w, cy: h }, POINT { x: 0, y: 0 });
                 UpdateLayeredWindow(hwnd as HWND, std::ptr::null_mut(), &pt, &sz, self.mem, &src, 0, &blend, ULW_ALPHA) != 0
             }
@@ -100,7 +101,7 @@ mod imp {
             Surface
         }
 
-        pub fn show(&mut self, _: usize, _: &[u8], _: i32, _: i32, _: i32, _: i32) -> bool {
+        pub fn show(&mut self, _: usize, _: &[u8], _: (i32, i32), _: (i32, i32), _: u8) -> bool {
             false
         }
     }
@@ -137,9 +138,9 @@ mod tests {
         let mut s = Surface::new();
         for (w, h) in [(64, 48), (64, 48), (120, 90), (64, 48)] {
             let pic: Vec<u8> = (0..w * h * 4).map(|i| (i * 7 % 256) as u8).collect();
-            assert!(s.show(win.hwnd, &pic, w, h, -32000, -32000), "{w}x{h}");
+            assert!(s.show(win.hwnd, &pic, (w, h), (-32000, -32000), 255), "{w}x{h}");
         }
-        assert!(!s.show(win.hwnd, &[0; 16], 64, 48, 0, 0), "a picture of another size than said");
+        assert!(!s.show(win.hwnd, &[0; 16], (64, 48), (0, 0), 255), "a picture of another size than said");
         win.park();
     }
 
@@ -166,7 +167,7 @@ mod tests {
         let mut seen = vec![];
         for kept in [false, true] {
             if kept {
-                assert!(Surface::new().show(win.hwnd, &pic, w, h, 200, 200));
+                assert!(Surface::new().show(win.hwnd, &pic, (w, h), (200, 200), 255));
             } else {
                 assert!(win.show_premultiplied(&pic, w, h, 200, 200));
             }
@@ -182,5 +183,17 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(200));
         }
         assert_eq!(seen[0], seen[1]);
+        // a new picture at strength 1 is as good as unseen, also where one at full strength was before
+        let before: Vec<[u8; 3]> = spots.iter().map(|&(x, y)| on_screen(x, y)).collect();
+        let mut s = Surface::new();
+        for strength in [255, 1] {
+            assert!(s.show(win.hwnd, &pic, (w, h), (200, 200), strength));
+        }
+        alogs_capture::layered::pump();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        for (&(x, y), b) in spots.iter().zip(&before) {
+            assert!(on_screen(x, y).iter().zip(b).all(|(a, b)| a.abs_diff(*b) <= 2), "seen at {x},{y}");
+        }
+        win.park();
     }
 }
