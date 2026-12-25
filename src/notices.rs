@@ -17,8 +17,11 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// All of this in 1080p pixels of the game's picture. Where rows are looked for, from top to bottom.
-const ROWS: (f64, f64) = (585.0, 900.0);
+/// All of this in 1080p pixels of the game's picture. Where rows are looked for, from top to bottom: room for seven of
+/// them, down to the game's own buttons (how many it shows at once at most is not known; two were seen).
+const ROWS: (f64, f64) = (585.0, 970.0);
+/// The map lies over the rows when it covers some of the first four, down to here.
+const OVER: f64 = 795.0;
 /// The column of the bars that is looked at all the time, and what is copied once a bar is there: left and right.
 const COLUMN: (f64, f64) = (44.0, 72.0);
 const WIDE: (f64, f64) = (44.0, 470.0);
@@ -208,9 +211,10 @@ impl Picture for Copied {
 
 /// Whether the map (on the screen) lies over where the rows come up, on the game's picture at `client`.
 fn over(map: Box4, client: Box4, k: f64) -> bool {
-    let (x, y, w, h) = part((STRIP.0, 300.0), k);
+    let (x, y, w, _) = part((STRIP.0, 300.0), k);
+    let h = ((OVER - ROWS.0) * k).round() as i32;
     let (x, y) = (x + client.0, y + client.1);
-    map.0 < x + w && x < map.0 + map.2 && map.1 < y + h * 2 / 3 && y < map.1 + map.3
+    map.0 < x + w && x < map.0 + map.2 && map.1 < y + h && y < map.1 + map.3
 }
 
 /// Where the copy's left edge goes on the screen: right of the map, or left of it where there is no room; None for none.
@@ -357,6 +361,21 @@ mod tests {
                 assert!(px(129.0, 617.5)[0] < 40, "{k} {ground}: {:?}", px(129.0, 617.5));
                 assert!(px(85.0, 617.5)[0] > 200 && px(85.0, 617.5)[2] < 70);
                 assert_eq!(px(123.0, 645.0), [0; 4]);
+            }
+        }
+    }
+
+    /// As many as there is room for, each copied at its own height.
+    #[test]
+    fn seven_rows_at_once_are_all_copied() {
+        let colours = [[255, 114, 222], [230, 170, 70], [70, 190, 250], [205, 205, 205], [90, 220, 120], [170, 110, 250], [250, 90, 70]];
+        for k in [720.0 / 1080.0, 1.0, 4.0 / 3.0, 2.0] {
+            let m = drawn(k, &colours, 60, 1.0);
+            let c = copy(&m, k, &bars(&m, k));
+            assert_eq!(c.boxes.len(), 7, "{k}");
+            for (i, b) in c.boxes.iter().enumerate() {
+                let mid = (b[1] + b[3]) as f64 / 2.0 / k + ROWS.0;
+                assert!((mid - 617.5 - 55.0 * i as f64).abs() < 1.5, "{k} {i}: {mid}");
             }
         }
     }
