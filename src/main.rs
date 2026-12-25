@@ -39,6 +39,7 @@ mod scenes;
 mod settings;
 #[cfg(all(test, windows))]
 mod shake;
+mod stick;
 mod surface;
 mod sync;
 mod ticks;

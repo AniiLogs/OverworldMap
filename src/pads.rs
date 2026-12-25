@@ -109,10 +109,10 @@ impl Pads {
     }
 }
 
-/// What is held on a controller, None where there is none. The Xbox button comes only from XInput's unnamed function
+/// A controller as it is held, None where there is none. The Xbox button comes only from XInput's unnamed function
 /// (xinput1_4.dll, number 100: XInputGetState, and that button too), as aLogs reads it; without it the rest still works.
 #[cfg(windows)]
-pub fn pad(i: u32) -> Option<Held> {
+fn state(i: u32) -> Option<windows_sys::Win32::UI::Input::XboxController::XINPUT_GAMEPAD> {
     use std::sync::OnceLock;
     use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryA};
     use windows_sys::Win32::UI::Input::XboxController::{XINPUT_STATE, XInputGetState};
@@ -127,13 +127,27 @@ pub fn pad(i: u32) -> Option<Held> {
     #[repr(C)]
     struct Room(XINPUT_STATE, u32);
     let mut s: Room = unsafe { std::mem::zeroed() };
-    if unsafe { get(i, &raw mut s.0) } != 0 {
-        return None;
-    }
-    let g = s.0.Gamepad;
+    (unsafe { get(i, &raw mut s.0) } == 0).then_some(s.0.Gamepad)
+}
+
+/// What is held on a controller, None where there is none.
+#[cfg(windows)]
+pub fn pad(i: u32) -> Option<Held> {
+    let g = state(i)?;
     let buttons = u32::from(g.wButtons) | if g.bLeftTrigger > 128 { LT } else { 0 } | if g.bRightTrigger > 128 { RT } else { 0 };
     let stick = [g.sThumbLX, g.sThumbLY, g.sThumbRX, g.sThumbRY].iter().any(|v| v.unsigned_abs() > 12_000);
     Some(Held { buttons, used: buttons != 0 || stick })
+}
+
+/// Where its sticks are, as Windows has them: the left one's way right and up, then the right one's (stick.rs).
+#[cfg(windows)]
+pub fn sticks(i: u32) -> Option<[i16; 4]> {
+    state(i).map(|g| [g.sThumbLX, g.sThumbLY, g.sThumbRX, g.sThumbRY])
+}
+
+#[cfg(not(windows))]
+pub fn sticks(_: u32) -> Option<[i16; 4]> {
+    None
 }
 
 #[cfg(not(windows))]

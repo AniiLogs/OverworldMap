@@ -1505,6 +1505,8 @@ struct Over {
     /// The mouse, event by event (mouse.rs), while the pins are shown; and whether listening was tried.
     hand: Option<crate::mouse::Hand>,
     hand_tried: bool,
+    /// The controller's sticks (stick.rs), while the pins are shown.
+    sticks: Option<crate::stick::Sticks>,
     /// For the trace: the wheel's turn since its last line, whether a new drawing was put on the screen (1 made on
     /// the side, 2 at once), and how many things the mouse was heard to do.
     wheel: i32,
@@ -1726,7 +1728,7 @@ impl Over {
             w.park();
         }
         (self.parked, self.drawn, self.drawn_at, self.popup, self.seen, self.glanced, self.empty) = (true, None, None, None, None, None, None);
-        (self.job, self.hand, self.hand_tried, self.glancer) = (None, None, false, None);
+        (self.job, self.hand, self.hand_tried, self.sticks, self.glancer) = (None, None, false, None, None);
         self.track.forget();
         sh.near.lock().unwrap().clear();
         CANVAS.lock().unwrap().take();
@@ -1820,6 +1822,10 @@ impl Over {
         let held = crate::mouse::drags(u8::from(button(0x01)) | u8::from(button(0x02)) << 1, swapped);
         let pointer = cursor();
         self.track.mouse(at, pointer, held && self.popup.is_none(), on_interface(pointer));
+        // and what the controller's sticks did
+        for (when, left, _) in self.sticks.as_ref().map(crate::stick::Sticks::take).unwrap_or_default() {
+            self.track.stick(when, left);
+        }
         // the map going with the hand, at a speed of its own, or followed by glances: the watch keeps the view it has
         // through a look that finds none (the pins know where the map is)
         let dragging = self.track.dragging() || self.track.going() || self.glanced.is_some_and(|t| t.elapsed() < Duration::from_millis(300));
@@ -1840,7 +1846,7 @@ impl Over {
             f.blind = self.gone.look(&sh.full, &sh.went, sh.game.load(Ordering::Relaxed), (client.2, client.3), f.taken);
         }
         if !self.hand_tried {
-            (self.hand, self.hand_tried) = (crate::mouse::Hand::start(), true);
+            (self.hand, self.hand_tried, self.sticks) = (crate::mouse::Hand::start(), true, Some(crate::stick::Sticks::start()));
             crate::proof::line(if self.hand.is_some() { "the pins over the full map go with the mouse as it moves, event by event" } else { "the mouse's events could not be listened to: the pins over the full map go by where it is each frame" });
         }
         // Where the map is now (tracker.rs): told of the game's picture and its map's ends, of each new look, of the
