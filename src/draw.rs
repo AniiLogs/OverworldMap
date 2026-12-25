@@ -1047,6 +1047,8 @@ struct Face {
     no: Option<(Instant, u32)>,
     /// A frame is with it that it has not shown yet; and where the map's own window was last put, and how large.
     asked: bool,
+    /// The map is seen in it.
+    seen: bool,
     /// (none: the map's own window is to get the next picture too)
     under: Option<(i32, i32, i32, i32)>,
 }
@@ -1077,11 +1079,11 @@ impl Face {
             if self.win.take().is_some() {
                 crate::proof::line("the map is drawn in its own window again");
             }
-            (self.no, self.asked, self.under) = (None, false, None);
+            (self.no, self.asked, self.seen, self.under) = (None, false, false, None);
             return false;
         }
         if self.win.as_ref().is_some_and(crate::card::Window::gone) {
-            (self.win, self.asked, self.under) = (None, false, None);
+            (self.win, self.asked, self.seen, self.under) = (None, false, false, None);
         }
         if self.win.is_none() && self.no.is_none_or(|(since, times)| since.elapsed() >= Face::pause(times)) {
             self.win = crate::card::Window::new().filter(|w| w.card() && w.hide_from_capture(true));
@@ -1102,6 +1104,7 @@ impl Face {
     fn turn(&mut self) -> bool {
         if self.asked && let Some(w) = &self.win {
             self.asked = !w.turn((0, 0, 0, 0), crate::card::Lies { by: 1.0, at: (0.0, 0.0) });
+            self.seen |= !self.asked;
         }
         self.asked
     }
@@ -1123,7 +1126,7 @@ impl Face {
         if let Some(w) = &self.win {
             w.park();
         }
-        (self.asked, self.under) = (false, None);
+        (self.asked, self.seen, self.under) = (false, false, None);
     }
 }
 
@@ -1418,7 +1421,7 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
                     face.show(&out, place, s.opacity);
                 }
                 if !face_on || face.under != Some(place) {
-                    alpha = strength(face_on, s.opacity);
+                    alpha = strength(face_on && face.seen, s.opacity);
                     surface.show(win.hwnd, &out, (place.2, place.3), (x, y), alpha as u8);
                     face.under = face_on.then_some(place);
                 }
@@ -1437,7 +1440,7 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
                 did = "drawing: nothing moved";
             }
             // (changed with no new picture)
-            let a = strength(face_on, s.opacity);
+            let a = strength(face_on && face.seen, s.opacity);
             if a != alpha {
                 win.set_alpha(a);
                 alpha = a;

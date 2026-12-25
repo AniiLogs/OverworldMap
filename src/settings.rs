@@ -282,7 +282,7 @@ pub fn changes(was: &Settings, now: &Settings) -> String {
 /// 2 (0.5.14): the controller's shortcuts are on the sticks' buttons, where the player had left them on RB and RT with
 /// the Xbox button: those two do something of the game's as soon as they are pressed. Any others stay as they are.
 /// 3 (0.5.20): the controller marks with View held, where the player had left it on the left stick's button, tapped and
-/// then held. Any other stays, and so does that one where View held is the player's own way to skip.
+/// then held. Any other stays, and so does that one where the player's own way to skip has View in it.
 const VERSION: u64 = 3;
 
 /// Brings a settings file written for an older version up to this one, once; a new install's is marked as this one's.
@@ -311,7 +311,7 @@ fn migrate(path: &Path) {
         }
     }
     let number = |k: &str| all.get(k).and_then(serde_json::Value::as_u64);
-    let skips = number("pad_skip_hold").unwrap_or(0) == 0 && number("pad_skip") == Some(u64::from(crate::pads::VIEW)) && all.get("pad_skip_how").is_some_and(|h| h == "hold");
+    let skips = [number("pad_skip_hold"), number("pad_skip")].contains(&Some(u64::from(crate::pads::VIEW)));
     let before: [(&str, serde_json::Value); 3] = [("pad_hold", 0.into()), ("pad_press", crate::pads::LS.into()), ("pad_how", "double_hold".into())];
     if !skips && before.iter().all(|(k, was)| all.get(*k).is_none_or(|v| v == was)) {
         before.iter().for_each(|(k, _)| drop(all.remove(*k)));
@@ -501,6 +501,11 @@ mod tests {
         // View held skips already: the mark stays where it was, and the skip isn't lost
         let s = read(r#"{"settings_version": 2, "pad_skip": 32, "pad_skip_how": "hold"}"#);
         assert_eq!(pad(&s), (0, 64, "double_hold".into(), 0, 32, "hold".into()));
+        // with another button too: held down together they would mark as well
+        let s = read(r#"{"settings_version": 2, "pad_skip_hold": 32, "pad_skip": 2, "pad_skip_how": "press"}"#);
+        assert_eq!(pad(&s), (0, 64, "double_hold".into(), 32, 2, "press".into()));
+        // chosen on the page before the first start: it says the version itself (page/settings.js)
+        assert!(include_str!("../page/settings.js").contains(&format!("const VERSION = {VERSION},")));
         // chosen again on this version: kept
         let s = read(r#"{"settings_version": 3, "pad_press": 64, "pad_how": "double_hold"}"#);
         assert_eq!((s.pad_press, &*s.pad_how), (64, "double_hold"));

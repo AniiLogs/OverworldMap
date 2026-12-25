@@ -482,8 +482,10 @@ pub mod imp {
                     return Err(e);
                 }
             };
-            if let Some(tx) = told.take() {
-                let _ = tx.send(Ok((hwnd.0 as usize, GetCurrentThreadId(), Handed(stage))));
+            // (nobody waits for it any more: it took too long, and another is asked for)
+            if told.take().is_some_and(|tx| tx.send(Ok((hwnd.0 as usize, GetCurrentThreadId(), Handed(stage)))).is_err()) {
+                let _ = DestroyWindow(hwnd);
+                return Ok(());
             }
             // which of the two was painted last and not shown since (its drawing was not wanted any more)
             let mut waiting: Option<usize> = None;

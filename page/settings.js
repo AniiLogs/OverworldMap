@@ -93,8 +93,19 @@ function keyName(code) {
 }
 const value = (f) => f.type === "checkbox" ? f.checked : f.type === "range" || "number" in f.dataset ? Number(f.value) : f.value;
 let waiting = {}, timer = 0;
+// The file as last read (null: not yet). One the program has not brought up to this version (VERSION in src/settings.rs)
+// would have its controller shortcut taken for the old default at the next start: chosen here, all three parts of it
+// go in with the version. (Files older than 2 have more to be brought up; they are left to the program.)
+const VERSION = 3, MARK = ["pad_hold", "pad_press", "pad_how"];
+let stored = null;
+function whole(changes) {
+  const early = stored && (stored.settings_version === 2 || !Object.keys(stored).length);
+  if (!early || !MARK.some((k) => k in changes)) return changes;
+  return { ...Object.fromEntries(MARK.map((k) => [k, value(fields.find((f) => f.dataset.key === k))])), ...changes, settings_version: VERSION };
+}
 async function save(changes) {
   touched = Date.now();
+  changes = whole(changes);
   try { await alogs.save(changes); said.textContent = "Saved."; } catch (e) { said.textContent = String(e.message || e); }
 }
 // sliders save while they move, a few times a second, so the map over the game follows
@@ -111,5 +122,5 @@ window.controls_of = (s) => {
   const c = s.status?.controls; if (c?.keys) game = c;
   const p = s.status?.performance; document.getElementById("level").textContent = p && value(document.querySelector('[data-key="performance"]')) === "auto" ? ` (now: ${p})` : "";
 };
-window.settings_of = (s) => { if (Date.now() - touched > 2500) fill(s); };
+window.settings_of = (s) => { stored = s || {}; if (Date.now() - touched > 2500) fill(s); };
 })();
