@@ -275,7 +275,8 @@ fn main() {
                     proof::line(&format!("marked by {on} ({}): {}", world.region.name, kinds.iter().map(|(k, n)| format!("{n} {k}")).collect::<Vec<_>>().join(", ")));
                 }
             }
-            // the shortcut: what the player is at, else what the route leads to
+            // the shortcuts: only for what the player is at (pressed by accident they did away with things far off; the
+            // page's buttons are for those)
             let open = |route: &route::Route, i: usize| { let p = &world.pins[i]; (file.now.shows(p) || file.now.kinds().contains(&world.kinds[p.kind].id)) && file.now.markable(p) && !route.is_marked(world, i) };
             if away && pressed.done.swap(0, Ordering::Relaxed) + pressed.skip.swap(0, Ordering::Relaxed) > 0 {
                 proof::line("a shortcut pressed with another world's map open: nothing done");
@@ -283,20 +284,25 @@ fn main() {
             if pressed.done.swap(0, Ordering::Relaxed) > 0 {
                 let levels = heights_of(&way, world);
                 let at = found.map_or(vec![], |at| prompt::beside(world, at, route.target(world), &levels, |i| open(&route, i)));
-                let said = at.first().or(route.target(world).as_ref()).map(|&i| world.kinds[world.pins[i].kind].name.clone());
-                if at.is_empty() {
-                    route.collect(world);
-                }
+                let said = at.first().map(|&i| world.kinds[world.pins[i].kind].name.clone());
                 for &i in &at {
                     route.mark(world, i, true);
                 }
                 proof::line(&match said {
-                    Some(name) => format!("marked by the shortcut: {name}{}", if at.is_empty() { ", what the route leads to" } else { "" }),
+                    Some(name) => format!("marked by the shortcut: {name}"),
                     None => "the shortcut pressed: nothing beside the player to mark".into(),
                 });
             }
             if pressed.skip.swap(0, Ordering::Relaxed) > 0 {
-                route.skip(world);
+                let name = |i: usize| &world.kinds[world.pins[i].kind].name;
+                proof::line(&match route.target(world) {
+                    Some(i) if found.is_some_and(|at| prompt::by(world, at, i)) => {
+                        route.skip(world);
+                        format!("skipped by the shortcut: {}", name(i))
+                    }
+                    Some(i) => format!("the shortcut to skip pressed: nothing done, the player isn't by the {} the route leads to", name(i)),
+                    None => "the shortcut to skip pressed: the route leads to nothing".into(),
+                });
             }
             sync.step(file.now.sync, &mut route.done.site);
             if file.now.sync && sync.wants(world.region.id) {

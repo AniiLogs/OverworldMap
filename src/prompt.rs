@@ -385,12 +385,17 @@ fn with(world: &crate::world::World, first: usize, near: &[usize]) -> Vec<usize>
     std::iter::once(first).chain(same).collect()
 }
 
+/// Whether the player at `at` is by this pin: as near as the shortcuts ask, to mark it or to skip it.
+pub fn by(world: &crate::world::World, at: P2, i: usize) -> bool {
+    world.pins.get(i).is_some_and(|p| (f64::from(p.x) - at.0).hypot(f64::from(p.y) - at.1) <= REACH * world.region.metre)
+}
+
 /// What the player at `at` is at, to mark by the shortcut: the pins `open` to it (on the map, not marked yet) within
 /// reach, the route's `target` before the others, what is on another level (`marks`, height.rs) last, else the nearest.
 /// With it what is the very same thing.
 pub fn beside(world: &crate::world::World, at: P2, target: Option<usize>, marks: &[i8], open: impl Fn(usize) -> bool) -> Vec<usize> {
     let far = |i: usize| (f64::from(world.pins[i].x) - at.0).hypot(f64::from(world.pins[i].y) - at.1);
-    let near: Vec<usize> = (0..world.pins.len()).filter(|&i| far(i) <= REACH * world.region.metre && (world.pins[i].check.is_some() || world.pins[i].respawn.is_some()) && open(i)).collect();
+    let near: Vec<usize> = (0..world.pins.len()).filter(|&i| by(world, at, i) && (world.pins[i].check.is_some() || world.pins[i].respawn.is_some()) && open(i)).collect();
     let away = |i: usize| marks.get(i).is_some_and(|m| *m != 0);
     let first = near.iter().copied().min_by(|&a, &b| (away(a), target != Some(a)).cmp(&(away(b), target != Some(b))).then(far(a).total_cmp(&far(b))));
     first.map_or(vec![], |f| with(world, f, &near))
@@ -487,6 +492,8 @@ mod tests {
         assert_eq!(beside(&w, at, None, &[0, 1, 0, 0, 0], |_| true), [2, 3], "what is above comes last");
         assert_eq!(beside(&w, at, None, &[0, 1, 0, 0, 0], |i| i == 1), [1]);
         assert!(beside(&w, (40.0, 0.0), None, &[], |_| true).is_empty());
+        // the route's is skipped only by it, as it is marked only there
+        assert!(by(&w, at, 2) && !by(&w, at, 4) && !by(&w, (40.0, 0.0), 2) && !by(&w, at, 99));
     }
 
     const M: f64 = 1.5;
