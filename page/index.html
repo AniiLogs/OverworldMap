@@ -318,7 +318,7 @@
     }
     async function keep(changes) {
       saving = Date.now();
-      try { await alogs.save(changes); } catch (e) { $("more").textContent = String(e.message || e); }
+      try { await alogs.save(whole(changes)); } catch (e) { $("more").textContent = String(e.message || e); }
     }
     $("kinds").addEventListener("change", (e) => {
       const ids = e.target.dataset.id ? [e.target.dataset.id] : e.target.ids;
@@ -467,12 +467,12 @@
       $("places").textContent = now?.places ? `${now.places} per second (${now.place_ms} ms each)` : "–";
       $("score").textContent = now?.state === "following" ? `${Math.round(now.score * 100)}%` : "–";
     }
-    $("show").addEventListener("change", () => alogs.save({ show: $("show").checked }).catch((e) => { $("more").textContent = String(e.message || e); }));
+    $("show").addEventListener("change", () => alogs.save(whole({ show: $("show").checked })).catch((e) => { $("more").textContent = String(e.message || e); }));
     // look and place
     let placing = 0;
     function look_of(s) {
       if (Date.now() - saving < 2500) return;
-      const now = { shape: "square", size: 320, zoom: 0.5, ...(s.settings || {}) };
+      const now = { shape: "square", size: 400, zoom: 0.5, ...(s.settings || {}) };
       for (const b of document.querySelectorAll("[data-shape]")) b.setAttribute("aria-pressed", String(b.dataset.shape === now.shape));
       for (const id of ["size", "zoom"]) if (document.activeElement !== $(id)) { $(id).value = now[id]; said_of(id); }
     }

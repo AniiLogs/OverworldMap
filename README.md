@@ -8,8 +8,10 @@ Plains, Whisperwake Isles and Astra.
 > belong to their owners.
 
 **Install:** aLogs › General Settings › Plug-ins › Idyll Helper › Install. Its switch is in aLogs' sidebar, its options on its own
-page there, under Settings. Move the map shows it over the game to be dragged; in the game it can be dragged any time the
-cursor shows (Alt). Scroll on it to zoom, Shift and scroll to resize it.
+page there, under Settings. The map starts at the lower left of the game, as large as suits your screen. Move the map shows
+it over the game to be dragged; in the game it can be dragged any time the cursor shows (Alt). Scroll on it to zoom, Shift
+and scroll to resize it. Restore default settings (More tab) puts it back where it started, with all other settings as
+they came.
 
 **On the game's full map (M)** the same pins show where you look, dragged and zoomed with it, with the same switches and
 the right-click menu. They show only once the part of the world on screen is found for sure, never under the game's

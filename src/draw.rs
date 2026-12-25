@@ -4,7 +4,7 @@
 
 use crate::follow::{Seen, Shared, below_normal};
 use crate::route::Shown;
-use crate::settings::Settings;
+use crate::settings::{START, Settings};
 use crate::world::{Pin, World};
 use alogs_capture::layered::{self, Layered, Mouse};
 use alogs_sanctum::cv::Mat;
@@ -127,8 +127,7 @@ struct Look {
 
 impl Look {
     fn new(s: &Settings, world: &World, client: (i32, i32, i32, i32), route: u64, marks: u64) -> Look {
-        let ui = ui_scale(client.2.max(1) as usize, client.3.max(1) as usize);
-        let side = (s.size * ui).round().clamp(80.0, 1600.0) as usize;
+        let (ui, side) = (ui_scale(client.2.max(1) as usize, client.3.max(1) as usize), side_of(s, client));
         // a smaller art (Astra's) covers more world a pixel: the same zoom shows as much of each world as its own minimap
         Look { scene: world.region.scene, side, scale: s.zoom * ui, pin: s.pin_size * ui, settings: s.clone(), route, marks, party: world.region.scene == crate::party::SCENE && crate::party::on() }
     }
@@ -902,7 +901,7 @@ impl Hand {
             self.through = Some(through);
         }
         for &(hwnd, what, x, y) in events {
-            let (true, Some((sx, sy, side))) = (hwnd == win.hwnd, spot) else { continue };
+            let (true, Some((sx, sy, _))) = (hwnd == win.hwnd, spot) else { continue };
             match what {
                 _ if locked => {}
                 // the pin menu open: a click on it chooses, one anywhere else closes it
@@ -913,23 +912,16 @@ impl Hand {
                 Mouse::Down => self.held = Some((x - sx, y - sy)),
                 Mouse::Move if self.held.is_some() => {
                     let (hx, hy) = self.held.unwrap();
-                    let share = |at: i32, from: i32, all: i32| (f64::from(at - from) / f64::from((all - side).max(1)) * 100.0).clamp(0.0, 100.0);
-                    (s.x, s.y) = (share(x - hx, client.0, client.2), share(y - hy, client.1, client.3));
-                    self.changed = Some(Instant::now());
+                    if drag(s, client, (x - hx, y - hy)) {
+                        self.changed = Some(Instant::now());
+                    }
                 }
                 Mouse::Up => self.held = None,
                 Mouse::Right if s.menu => self.right = Some((x, y)),
                 Mouse::WheelUp | Mouse::WheelDown => {
                     let up = what == Mouse::WheelUp;
                     if shift() {
-                        let (size, by) = (s.size, if up { 20.0 } else { -20.0 });
-                        s.size = (size + by).clamp(120.0, 640.0);
-                        // about its middle
-                        let grown = f64::from(side) * (s.size / size - 1.0);
-                        for (v, all) in [(&mut s.x, client.2), (&mut s.y, client.3)] {
-                            let at = *v / 100.0 * f64::from(all - side) - grown / 2.0;
-                            *v = (at / (f64::from(all - side) - grown).max(1.0) * 100.0).clamp(0.0, 100.0);
-                        }
+                        resize(s, client, up);
                     } else {
                         // to the hundredth the file keeps (settings::keep_hand): read back from it, the zoom is the same, and
                         // the map doesn't shift a hair a moment after the wheel stopped
@@ -983,12 +975,56 @@ fn pin_under(world: &World, look: &Look, way: &Shown, at: P2, turn: f64, (sx, sy
         .map(|(i, _, _)| i)
 }
 
+/// The map's side on the screen, in pixels.
+fn side_of(s: &Settings, client: (i32, i32, i32, i32)) -> usize {
+    (s.size * ui_scale(client.2.max(1) as usize, client.3.max(1) as usize)).round().clamp(80.0, 1600.0) as usize
+}
 
-/// Where the map's corner goes: its place in percent of the room there is.
+/// The map's corner, from the picture's: where the player put it, in percent of the room it leaves in the picture; else
+/// where it starts (`START`), in percent of the room it leaves in the game's interface. That is a 16:9 box as large as
+/// the picture has room for (`ui_scale`), at the picture's lower left corner: what the game says there hangs at that
+/// corner on a wider or a taller picture too, and the map starts at the same place to it on them all.
+fn corner(s: &Settings, client: (i32, i32, i32, i32), side: usize) -> P2 {
+    let share = |percent: f64, all: f64| percent / 100.0 * (all - side as f64).max(0.0);
+    let Some((x, y)) = s.x.zip(s.y) else {
+        let ui = ui_scale(client.2.max(1) as usize, client.3.max(1) as usize);
+        return (share(START.0, 1920.0 * ui), f64::from(client.3) - 1080.0 * ui + share(START.1, 1080.0 * ui));
+    };
+    (share(x, client.2.into()), share(y, client.3.into()))
+}
+
+/// Where the map goes on the screen, `high` with the words' room under it.
 fn place_of(s: &Settings, client: (i32, i32, i32, i32), side: usize, high: usize) -> (i32, i32) {
-    let room = |all: i32| f64::from((all - side as i32).max(0));
-    let x = client.0 + (s.x / 100.0 * room(client.2)).round() as i32;
-    (x, client.1 + ((s.y / 100.0 * room(client.3)).round() as i32).min((client.3 - high as i32).max(0)))
+    let (x, y) = corner(s, client, side);
+    (client.0 + x.round() as i32, client.1 + (y.round() as i32).min((client.3 - high as i32).max(0)))
+}
+
+/// The map dragged until its corner is `to` on the screen: that is the player's place for it from then on. False: it is
+/// there already. (Windows tells of moves of a mouse that stands, too: a click on the map doesn't take it from where it
+/// starts.)
+fn drag(s: &mut Settings, client: (i32, i32, i32, i32), to: (i32, i32)) -> bool {
+    let side = side_of(s, client);
+    if to == place_of(s, client, side, side) {
+        return false;
+    }
+    let share = |at: i32, all: i32| Some((f64::from(at) / f64::from((all - side as i32).max(1)) * 100.0).clamp(0.0, 100.0));
+    (s.x, s.y) = (share(to.0 - client.0, client.2), share(to.1 - client.1, client.3));
+    true
+}
+
+/// Shift and the wheel: the map a step bigger or smaller about its middle, from where it stands, and that is the player's
+/// place for it from then on. As large or small as it gets, it stays where it is.
+fn resize(s: &mut Settings, client: (i32, i32, i32, i32), up: bool) {
+    // (its side by its size now, not by the frame shown last: the wheel may turn twice before the next one)
+    let was = side_of(s, client);
+    let at = corner(s, client, was);
+    s.size = (s.size + if up { 20.0 } else { -20.0 }).clamp(120.0, 640.0);
+    let now = side_of(s, client);
+    if now != was {
+        let grown = now as f64 - was as f64;
+        let share = |at: f64, all: i32| Some(((at - grown / 2.0) / (f64::from(all) - now as f64).max(1.0) * 100.0).clamp(0.0, 100.0));
+        (s.x, s.y) = (share(at.0, client.2), share(at.1, client.3));
+    }
 }
 
 /// Where the cursor is, while it shows.
@@ -1218,7 +1254,7 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
         let (window, unlocked) = (*sh.window.lock().unwrap(), sh.placing.load(Ordering::Relaxed));
         if let Some(client) = window {
             let mut s = settings.lock().unwrap();
-            let side = (s.size * ui_scale(client.2.max(1) as usize, client.3.max(1) as usize)).round() as i32;
+            let side = side_of(&s, client) as i32;
             let locked = s.locked && !unlocked;
             hand.step(&win, &events, &mut s, client, (!parked).then_some((spot.0, spot.1, side)), locked, &save);
         }
@@ -1266,8 +1302,7 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
         moved |= shots.1.is_some();
         let (Some(client), Some(world), Some(at), true) = (seen.client, &seen.world, glide.at, s.show) else {
             if let (true, Some(client)) = (unlocked, window) {
-                let ui = ui_scale(client.2.max(1) as usize, client.3.max(1) as usize);
-                let side = (s.size * ui).round().clamp(80.0, 1600.0) as usize;
+                let (ui, side) = (ui_scale(client.2.max(1) as usize, client.3.max(1) as usize), side_of(&s, client));
                 let circle = s.shape != "square";
                 let (x, y) = place_of(&s, client, side, side);
                 let new = (mask.0, mask.1) != (side, circle);
@@ -2622,20 +2657,97 @@ mod tests {
         assert_eq!(way(350.0, 10.0), -20.0);
     }
 
+    /// Where a map with these settings goes on such a picture: its corner and its side.
+    fn lies(s: &Settings, client: (i32, i32, i32, i32)) -> (i32, i32, i32) {
+        let side = side_of(s, client);
+        let (x, y) = place_of(s, client, side, side);
+        (x, y, side as i32)
+    }
+
+    /// The map starts where the owner has it on their 4K screen, at the same place in the game's interface on every
+    /// screen: on a wider and a taller one too it is as far from the lower left corner, where the interface hangs.
     #[test]
     fn the_map_keeps_its_place_on_every_screen() {
         let s = Settings::default();
-        // under the quest text on the left, the same share of a 1080p, 1440p and 4K screen
-        for (w, h) in [(1920, 1080), (2560, 1440), (3840, 2160)] {
-            let k = f64::from(h) / 1080.0;
-            let side = (s.size * ui_scale(w as usize, h as usize)).round() as usize;
-            let (x, y) = place_of(&s, (0, 0, w, h), side, side);
-            assert!((f64::from(x) / k - 48.0).abs() < 1.5 && (f64::from(y) / k - 509.0).abs() < 1.5 && (side as f64 / k - 320.0).abs() < 1.0, "{w}x{h}: {x} {y} {side}");
+        for (w, h, place) in [
+            (1280, 720, (27, 312, 267)), (1920, 1080, (41, 468, 400)), (2560, 1440, (55, 624, 533)), (3840, 2160, (82, 936, 800)),
+            (1920, 1200, (41, 588, 400)), (1280, 1024, (27, 616, 267)), (1024, 768, (22, 442, 213)),
+            (3440, 1440, (55, 624, 533)), (2560, 1080, (41, 468, 400)), (5120, 1440, (55, 624, 533)),
+        ] {
+            assert_eq!(lies(&s, (0, 0, w, h)), place, "{w}x{h}");
+            assert_eq!(lies(&s, (-7, 31, w, h)), (place.0 - 7, place.1 + 31, place.2), "{w}x{h}, not at the screen's corner");
+            // the interface's own unit, 2700 to a 16:9 picture's height: 102.6 from the left, 1530.4 above the foot, 1000 a side
+            let k = (f64::from(w) / 4800.0).min(f64::from(h) / 2700.0);
+            let off = [f64::from(place.0) - 102.6 * k, f64::from(h - place.1) - 1530.4 * k, f64::from(place.2) - 1000.0 * k];
+            assert!(off.iter().all(|o| o.abs() <= 1.0), "{w}x{h}: {off:?} px off");
+            // the words under it have their room: it isn't pushed up for them
+            let words = strip(&Shown { stops: vec![(0.0, 0.0)], room: true, ..Shown::default() }, ui_scale(w as usize, h as usize));
+            assert!(words > 0 && place_of(&s, (0, 0, w, h), place.2 as usize, place.2 as usize + words) == (place.0, place.1), "{w}x{h}");
+            // at 16:9 it is where the same numbers put it as the player's, and so is one of another size (set on the page)
+            if w * 9 == h * 16 {
+                for size in [120.0, 400.0, 640.0] {
+                    let (starts, put) = (Settings { size, ..s.clone() }, Settings { size, x: Some(START.0), y: Some(START.1), ..s.clone() });
+                    assert_eq!(lies(&starts, (0, 0, w, h)), lies(&put, (0, 0, w, h)), "{w}x{h}, {size}");
+                }
+            }
         }
-        // an ultrawide: still at the left edge, and whole
-        let side = (s.size * ui_scale(3440, 1440)).round() as usize;
-        let (x, y) = place_of(&s, (0, 0, 3440, 1440), side, side + 40);
-        assert!((0..120).contains(&x) && y + side as i32 + 40 <= 1440);
+        // the player's own place is in percent of the whole picture on every screen: at a wide one's middle and right edge
+        let put = |x: f64| lies(&Settings { size: 320.0, x: Some(x), y: Some(100.0), ..s.clone() }, (0, 0, 3440, 1440));
+        assert_eq!([put(0.0), put(50.0), put(100.0)], [(0, 1013, 427), (1507, 1013, 427), (3013, 1013, 427)]);
+    }
+
+    /// Dragged or resized from where it starts, the map goes on from where it stands, and the file has that place after. A
+    /// click on it, and a turn of the wheel when it gets no bigger or smaller, leave it where it starts.
+    #[test]
+    fn a_map_moved_from_where_it_starts_goes_on_from_there() {
+        let data = std::env::temp_dir().join(format!("overworld-moved-{}", std::process::id()));
+        std::fs::create_dir_all(&data).unwrap();
+        let start = crate::settings::File::open(&data).now;
+        assert_eq!(start, Settings::default());
+        for (w, h) in [(1280, 720), (1920, 1080), (3840, 2160), (1920, 1200), (1024, 768), (3440, 1440), (5120, 1440)] {
+            let client = (100, 50, w, h);
+            let (x, y, side) = lies(&start, client);
+            let kept = |s: &Settings| {
+                crate::settings::keep_hand(&data, s).unwrap();
+                let (now, then) = (lies(s, client), lies(&crate::settings::File::open(&data).now, client));
+                // (the file has tenths of a percent)
+                assert!((now.0 - then.0).abs() <= 1 + w / 2000 && (now.1 - then.1).abs() <= 1 + h / 2000 && now.2 == then.2, "{w}x{h}: {now:?}, from the file {then:?}");
+            };
+            let mut s = start.clone();
+            assert!(!drag(&mut s, client, (x, y)) && s == start, "{w}x{h}: a click");
+            for (dx, dy) in [(1, 0), (0, -1), (37, -113), (200, 50)] {
+                let mut s = start.clone();
+                assert!(drag(&mut s, client, (x + dx, y + dy)) && s.x.is_some() && s.y.is_some());
+                assert_eq!(lies(&s, client), (x + dx, y + dy, side), "{w}x{h}");
+                kept(&s);
+                // back again with the button still held: from now on it is there because the player put it there
+                assert!(!drag(&mut s, client, (x + dx, y + dy)) && drag(&mut s, client, (x, y)));
+                assert_eq!((lies(&s, client), s.x.is_some()), ((x, y, side), true), "{w}x{h}");
+            }
+            // about its middle, turn after turn before the next frame (half pixels of the corner and of the side); a fifth
+            // turn up would bring it against the picture's edge
+            let middle = |s: &Settings| { let (x, y, side) = lies(s, client); (2 * x + side, 2 * y + side) };
+            for up in [true, false] {
+                let mut s = start.clone();
+                for turns in 1..=4 {
+                    resize(&mut s, client, up);
+                    assert_eq!(s.size, 400.0 + f64::from(turns) * if up { 20.0 } else { -20.0 });
+                    let (is, was) = (middle(&s), middle(&start));
+                    assert!(s.x.is_some() && s.y.is_some() && (is.0 - was.0).abs() <= 2 && (is.1 - was.1).abs() <= 2, "{w}x{h}, {turns} turns: {is:?}, not {was:?}");
+                }
+                kept(&s);
+            }
+            for (size, up) in [(640.0, true), (120.0, false)] {
+                let mut s = Settings { size, ..start.clone() };
+                resize(&mut s, client, up);
+                assert_eq!(s, Settings { size, ..start.clone() }, "{w}x{h}");
+            }
+        }
+        // on a small screen the smallest sizes are as large (80 px): the wheel still gets past them
+        let mut s = Settings { size: 120.0, ..start };
+        (0..3).for_each(|_| resize(&mut s, (0, 0, 1024, 768), true));
+        assert_eq!((s.size, side_of(&s, (0, 0, 1024, 768))), (180.0, 96));
+        let _ = std::fs::remove_dir_all(&data);
     }
 
     fn sheet(turn: bool) -> Sheet {

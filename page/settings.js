@@ -1,8 +1,8 @@
 // The page's Settings tab. (Shape, size, zoom and moving the map are in index.html.)
 "use strict";
 (() => {
-// the same as Settings::default() in src/settings.rs (a test there compares them)
-const DEFAULTS = { "show": true, "shape": "square", "size": 320, "x": 3, "y": 67, "zoom": 0.5, "opacity": 0.95, "turn": false, "cone": true, "fps": 60, "performance": "auto", "recordable": true, "travel": true, "lumin": true, "eggs": true, "explore": true, "items": false, "aniimo": false, "alphas": true, "rematches": "none", "pin_size": 16, "collecting": false, "collect": [], "lists_open": [], "way": true, "walk": true, "sync": true, "key_done": 221, "key_skip": 219, "key_hold": 0, "key_skip_hold": 0, "pad_hold": 0, "pad_press": 1, "pad_skip_hold": 0, "pad_skip": 2, "key_how": "press", "key_skip_how": "press", "pad_how": "double", "pad_skip_how": "double", "pad_icons": "auto", "hint": true, "locked": false, "menu": true, "ticks": true, "keep_travel": true, "keep_lumin": true, "keep_alphas": true, "keep_eggs": true, "keep_explore": true, "keep_items": true, "full_map": true, "full_map_other": false };
+// the same as Settings::default() in src/settings.rs (a test there compares them); x and y null: where the map starts
+const DEFAULTS = { "show": true, "shape": "square", "size": 400, "x": null, "y": null, "zoom": 0.5, "opacity": 0.95, "turn": false, "cone": true, "fps": 60, "performance": "auto", "recordable": true, "travel": true, "lumin": true, "eggs": true, "explore": true, "items": false, "aniimo": false, "alphas": true, "rematches": "none", "pin_size": 16, "collecting": false, "collect": [], "lists_open": [], "way": true, "walk": true, "sync": true, "key_done": 221, "key_skip": 219, "key_hold": 0, "key_skip_hold": 0, "pad_hold": 0, "pad_press": 1, "pad_skip_hold": 0, "pad_skip": 2, "key_how": "press", "key_skip_how": "press", "pad_how": "double", "pad_skip_how": "double", "pad_icons": "auto", "hint": true, "locked": false, "menu": true, "ticks": true, "keep_travel": true, "keep_lumin": true, "keep_alphas": true, "keep_eggs": true, "keep_explore": true, "keep_items": true, "full_map": true, "full_map_other": false };
 const fields = [...document.querySelectorAll("[data-key]:not(.key)")];
 const keys = [...document.querySelectorAll(".key")];
 let picking = null, touched = 0;
@@ -93,16 +93,26 @@ function keyName(code) {
 }
 const value = (f) => f.type === "checkbox" ? f.checked : f.type === "range" || "number" in f.dataset ? Number(f.value) : f.value;
 let waiting = {}, timer = 0;
-// The file as last read (null: not yet). One the program has not brought up to this version (VERSION in src/settings.rs)
-// would have its controller shortcuts taken for the old defaults at the next start: chosen here, all parts of both
-// go in as they are shown, with the version. (Files older than 2 have more to be brought up; they are left to the program.)
-const VERSION = 3, PAD = ["pad_hold", "pad_press", "pad_how", "pad_skip_hold", "pad_skip", "pad_skip_how"];
+// The file as last read (null: not yet). The program brings one of an older version up to this one (VERSION in
+// src/settings.rs) when it next starts, and by then it can't tell what was chosen here from what was left as it came. So
+// what is saved before that says it (index.html saves by this too):
+// - Into an empty file, a new install's: with the version. All that isn't in it is as it comes now.
+// - The map's size, where size and place are as they came before version 4 (WAS): with the place, null, where it starts
+//   now. With the size alone changed the map would stay where it started then.
+// - A controller shortcut into a file of version 2: with all parts of both, as they are shown, and the version that was
+//   about them (PADS). Not this one: the program would leave out the steps after that, for the map's size and place.
+//   (Files older than 2 have more to be brought up; they are left to the program.)
+const VERSION = 4, PADS = 3, PAD = ["pad_hold", "pad_press", "pad_how", "pad_skip_hold", "pad_skip", "pad_skip_how"], WAS = { size: 320, x: 3, y: 67 };
 let stored = null;
 function whole(changes) {
-  const early = stored && (stored.settings_version === 2 || !Object.keys(stored).length);
-  if (!early || !PAD.some((k) => k in changes)) return changes;
-  return { ...Object.fromEntries(PAD.map((k) => [k, value(fields.find((f) => f.dataset.key === k))])), ...changes, settings_version: VERSION };
+  if (!stored) return changes;
+  if (!Object.keys(stored).length) return { settings_version: VERSION, ...changes };
+  const version = stored.settings_version || 0;
+  if (version < 4 && "size" in changes && Object.keys(WAS).every((k) => (stored[k] ?? WAS[k]) === WAS[k])) changes = { x: null, y: null, ...changes };
+  if (version === 2 && PAD.some((k) => k in changes)) changes = { settings_version: PADS, ...Object.fromEntries(PAD.map((k) => [k, value(fields.find((f) => f.dataset.key === k))])), ...changes };
+  return changes;
 }
+window.whole = whole;
 async function save(changes) {
   touched = Date.now();
   changes = whole(changes);
@@ -115,7 +125,8 @@ function soon(key, v) {
   if (!timer) timer = setTimeout(() => { const all = waiting; waiting = {}; timer = 0; save(all); }, 150);
 }
 for (const f of fields) f.addEventListener("input", () => { shown(f); pairs(); soon(f.dataset.key, value(f)); held(f); });
-document.getElementById("reset").addEventListener("click", () => { const { collect, collecting, ...look } = DEFAULTS; fill({}); save(look); });      // what is being collected stays
+// what is being collected stays; with the version, as nothing in the file is an older one's then
+document.getElementById("reset").addEventListener("click", () => { const { collect, collecting, ...look } = DEFAULTS; fill({}); save({ ...look, settings_version: VERSION }); });
 fill({});
 // with each look of the page, unless something was changed here a moment ago
 window.controls_of = (s) => {

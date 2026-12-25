@@ -7,6 +7,7 @@ first; group under **New**, **Improved** and **Fixed**. The build fails when plu
 ## 0.5.20
 
 ### Improved
+- **The small map starts larger, and in a better place.** If you've never moved or resized it, it moves there once, by itself. One you placed or resized yourself stays as it is.
 - **Loot messages have moved to a plug-in of their own, Pickup Feed.** The option for them on the Map tab is gone; get Pickup Feed in aLogs to keep seeing them. It works without Idyll Helper too.
 - **Made to work with Pickup Feed on Windows 10:** while Pickup Feed is running, the map is left out of screenshots and recordings, so it can read the messages behind the map. Without Pickup Feed the map shows in them as before.
 - **No more marking or skipping by accident:** both shortcuts now work only when you're next to the thing and the game's minimap is showing, so not in menus or on the full map. The buttons on the Collection tab still work from anywhere.

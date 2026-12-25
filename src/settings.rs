@@ -14,9 +14,10 @@ pub struct Settings {
     pub shape: String,
     /// The map's side on a 1080p screen; it grows with the game's interface.
     pub size: f64,
-    /// Where its middle is, in percent of the game's picture.
-    pub x: f64,
-    pub y: f64,
+    /// Where the player put it (dragged, or resized with the mouse): its corner, in percent of the room it leaves in the
+    /// game's picture. Both or neither; neither: it is where it starts (`START`).
+    pub x: Option<f64>,
+    pub y: Option<f64>,
     /// How close: screen pixels (at 1080p) per map pixel. The game's own minimap is 1.2.
     pub zoom: f64,
     pub opacity: f64,
@@ -100,10 +101,16 @@ pub struct Settings {
     pub full_map_other: bool,
 }
 
+/// Where the map starts, until the player puts it somewhere: its corner, in percent of the room it leaves in the game's
+/// interface, not in the whole picture (draw.rs `corner`). With the default size this is the place the owner chose on
+/// their 4K screen (25 Dec 2026: 82 px from the left, 936 from the top, 800 px a side), with Pickup Feed's copies of the
+/// game's messages beside it: those go by the game's interface too, and the two keep their places to one another.
+pub const START: (f64, f64) = (2.7, 68.8);
+
 impl Default for Settings {
     fn default() -> Settings {
         Settings {
-            show: true, shape: "square".into(), size: 320.0, x: 3.0, y: 67.0, zoom: 0.5, opacity: 0.95, turn: false, cone: true, fps: 60, performance: "auto".into(),
+            show: true, shape: "square".into(), size: 400.0, x: None, y: None, zoom: 0.5, opacity: 0.95, turn: false, cone: true, fps: 60, performance: "auto".into(),
             recordable: true, travel: true, lumin: true, eggs: true, explore: true, items: false, aniimo: false, alphas: true, pin_size: 16.0,
             collecting: false, collect: vec![], lists_open: vec![], way: true, walk: true, sync: true, key_done: 0xDD, key_skip: 0xDB, key_hold: 0, key_skip_hold: 0, pad_hold: 0, pad_press: crate::pads::UP, pad_skip_hold: 0, pad_skip: crate::pads::DOWN,
             key_how: "press".into(), key_skip_how: "press".into(), pad_how: "double".into(), pad_skip_how: "double".into(), pad_icons: "auto".into(), hint: true, locked: false, menu: true, ticks: true, keep_travel: true, keep_lumin: true, keep_alphas: true, keep_eggs: true, keep_explore: true, keep_items: true,
@@ -116,9 +123,12 @@ impl Settings {
     /// Every number inside what the drawing can take, whatever the file says.
     fn checked(mut self) -> Settings {
         let c = |v: f64, lo: f64, hi: f64, d: f64| if v.is_finite() { v.clamp(lo, hi) } else { d };
-        self.size = c(self.size, 120.0, 640.0, 320.0);
-        self.x = c(self.x, 0.0, 100.0, 3.0);
-        self.y = c(self.y, 0.0, 100.0, 67.0);
+        self.size = c(self.size, 120.0, 640.0, 400.0);
+        // both or neither: beside one alone the other is as the map starts
+        if self.x.is_some() || self.y.is_some() {
+            let put = |v: Option<f64>, start: f64| Some(c(v.unwrap_or(start), 0.0, 100.0, start));
+            (self.x, self.y) = (put(self.x, START.0), put(self.y, START.1));
+        }
         self.zoom = c(self.zoom, 0.3, 4.0, 0.5);
         self.opacity = c(self.opacity, 0.2, 1.0, 0.95);
         self.pin_size = c(self.pin_size, 10.0, 48.0, 16.0);
@@ -284,7 +294,10 @@ pub fn changes(was: &Settings, now: &Settings) -> String {
 /// 3 (0.5.20): the controller marks with up on the D-pad pressed twice and skips with down, each where the player had
 /// left it on its stick's button, tapped and then held. Any other stays, and so does one whose new button the player
 /// has in the other shortcut. (Not View held, tried first: in a team that is the game's voice chat.)
-const VERSION: u64 = 3;
+/// 4 (0.5.20): the map starts larger and in another place (`START`), where the player had left its size and its place as
+/// they came: all three go from the file. With one of them changed the map stays as it is, and what the file did not
+/// have of the three goes into it, as it came then.
+const VERSION: u64 = 4;
 
 /// Brings a settings file written for an older version up to this one, once; a new install's is marked as this one's.
 fn migrate(path: &Path) {
@@ -311,20 +324,34 @@ fn migrate(path: &Path) {
             all.insert(k.into(), "press".into());
         }
     }
-    let had = all.clone();
-    let has = |k: &str, button: u32| had.get(k).and_then(serde_json::Value::as_u64) == Some(u64::from(button));
-    for (keys, was, now, others) in [
-        (["pad_hold", "pad_press", "pad_how"], crate::pads::LS, crate::pads::UP, ["pad_skip_hold", "pad_skip"]),
-        (["pad_skip_hold", "pad_skip", "pad_skip_how"], crate::pads::RS, crate::pads::DOWN, ["pad_hold", "pad_press"]),
-    ] {
-        let was: [serde_json::Value; 3] = [0.into(), was.into(), "double_hold".into()];
-        let left = keys.iter().zip(&was).all(|(k, w)| had.get(*k).is_none_or(|v| v == w));
-        for (k, w) in keys.into_iter().zip(was) {
-            if left && !others.iter().any(|o| has(o, now)) {
+    if version < 3 {
+        let had = all.clone();
+        let has = |k: &str, button: u32| had.get(k).and_then(serde_json::Value::as_u64) == Some(u64::from(button));
+        for (keys, was, now, others) in [
+            (["pad_hold", "pad_press", "pad_how"], crate::pads::LS, crate::pads::UP, ["pad_skip_hold", "pad_skip"]),
+            (["pad_skip_hold", "pad_skip", "pad_skip_how"], crate::pads::RS, crate::pads::DOWN, ["pad_hold", "pad_press"]),
+        ] {
+            let was: [serde_json::Value; 3] = [0.into(), was.into(), "double_hold".into()];
+            let left = keys.iter().zip(&was).all(|(k, w)| had.get(*k).is_none_or(|v| v == w));
+            for (k, w) in keys.into_iter().zip(was) {
+                if left && !others.iter().any(|o| has(o, now)) {
+                    all.remove(k);
+                } else {
+                    // (what isn't in the file was the default of then)
+                    all.entry(k).or_insert(w);
+                }
+            }
+        }
+    }
+    if version < 4 {
+        let before: [(&str, f64); 3] = [("size", 320.0), ("x", 3.0), ("y", 67.0)];
+        let left = before.iter().all(|(k, was)| all.get(*k).is_none_or(|v| v.as_f64() == Some(*was)));
+        for (k, was) in before {
+            if left {
                 all.remove(k);
             } else {
-                // (what isn't in the file was the default of then)
-                all.entry(k).or_insert(w);
+                // (null in it is from the page of now, which knows where the map starts: it stays)
+                all.entry(k).or_insert(was.into());
             }
         }
     }
@@ -338,13 +365,15 @@ fn migrate(path: &Path) {
 }
 
 /// What was changed with the mouse on the map itself, put into the file beside everything else there (aLogs does the
-/// same with what the page saves).
+/// same with what the page saves). The place only once it is the player's: a map that was only zoomed is still where it
+/// starts, on another screen too.
 pub fn keep_hand(data: &Path, s: &Settings) -> std::io::Result<()> {
     let path = data.join("settings.json");
     let mut all = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(t.trim_start_matches('\u{feff}')).ok())
         .and_then(|v| v.as_object().cloned()).unwrap_or_default();
     let round = |v: f64, by: f64| serde_json::json!((v * by).round() / by);
-    for (key, value) in [("x", round(s.x, 10.0)), ("y", round(s.y, 10.0)), ("zoom", round(s.zoom, 100.0)), ("size", round(s.size, 1.0))] {
+    let place = s.x.zip(s.y).map(|(x, y)| [("x", round(x, 10.0)), ("y", round(y, 10.0))]);
+    for (key, value) in place.into_iter().flatten().chain([("zoom", round(s.zoom, 100.0)), ("size", round(s.size, 1.0))]) {
         all.insert(key.into(), value);
     }
     let tmp = path.with_extension("hand.tmp");
@@ -386,7 +415,7 @@ mod tests {
     #[test]
     fn a_wrong_value_keeps_the_others() {
         let s = parse(r#"{"size": "big", "zoom": 99, "turn": true, "unknown": 1}"#).unwrap();
-        assert_eq!((s.size, s.zoom, s.turn), (320.0, 4.0, true));
+        assert_eq!((s.size, s.zoom, s.turn), (400.0, 4.0, true));
         assert_eq!(parse("{}").unwrap(), Settings::default());
         assert!(parse("{\"size\":").is_none());
         let s = parse(r#"{"key_done": 1, "key_skip": 219, "collect": ["eggs|Alpha Egg"]}"#).unwrap();
@@ -410,6 +439,16 @@ mod tests {
         assert_eq!(parse(r#"{"key_skip": 221}"#).unwrap().key_skip, 0);
     }
 
+    /// The map's place is the player's with both its numbers. None of them, or null as the page puts it back, is where it
+    /// starts; beside one alone the other is as it starts.
+    #[test]
+    fn the_maps_place_is_both_numbers_or_none() {
+        let at = |text: &str| { let s = parse(text).unwrap(); (s.x, s.y) };
+        assert_eq!((at("{}"), at(r#"{"x": null, "y": null}"#)), ((None, None), (None, None)));
+        assert_eq!(at(r#"{"x": 12.5, "y": 140}"#), (Some(12.5), Some(100.0)));
+        assert_eq!((at(r#"{"x": 12.5}"#), at(r#"{"x": null, "y": 40}"#), at(r#"{"x": "left", "y": 40}"#)), ((Some(12.5), Some(68.8)), (Some(2.7), Some(40.0)), (Some(2.7), Some(40.0))));
+    }
+
     /// The hint names what the player uses now, and the other where that has no shortcut.
     #[test]
     fn the_shortcut_as_it_is_told() {
@@ -426,10 +465,17 @@ mod tests {
     fn the_hands_changes_leave_the_rest_of_the_file() {
         let data = std::env::temp_dir().join(format!("overworld-hand-{}", std::process::id()));
         std::fs::create_dir_all(&data).unwrap();
-        std::fs::write(data.join("settings.json"), r#"{"collect": ["eggs|Alpha Egg"], "x": 1}"#).unwrap();
-        keep_hand(&data, &Settings { x: 42.123, size: 400.0, ..Settings::default() }).unwrap();
+        let file = data.join("settings.json");
+        std::fs::write(&file, r#"{"collect": ["eggs|Alpha Egg"], "x": 1}"#).unwrap();
+        keep_hand(&data, &Settings { x: Some(42.123), y: Some(7.0), size: 500.0, ..Settings::default() }).unwrap();
         let f = File::open(&data);
-        assert_eq!((f.now.x, f.now.size, f.now.collect.len()), (42.1, 400.0, 1));
+        assert_eq!((f.now.x, f.now.y, f.now.size, f.now.collect.len()), (Some(42.1), Some(7.0), 500.0, 1));
+        // only zoomed: no place of the player's goes into the file, and the map is still where it starts
+        std::fs::write(&file, r#"{"settings_version": 4, "lumin": false}"#).unwrap();
+        keep_hand(&data, &Settings { zoom: 1.5, ..Settings::default() }).unwrap();
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(!text.contains("\"x\"") && !text.contains("\"y\""), "{text}");
+        assert_eq!(File::open(&data).now, Settings { zoom: 1.5, lumin: false, ..Settings::default() });
         let _ = std::fs::remove_dir_all(&data);
     }
 
@@ -453,6 +499,10 @@ mod tests {
         assert_eq!(changes(&was, &now), "collect 0 -> 1 kinds, lumin true -> false, zoom 0.5 -> 0.58");
         assert_eq!(changes(&now, &now), "");
         assert!(told(&now).contains("\"collect\":1") && told(&now).contains("\"zoom\":0.58"));
+        // (null: where the map starts)
+        let put = Settings { x: Some(42.1), y: Some(7.0), ..Settings::default() };
+        assert_eq!([changes(&was, &put), changes(&put, &was)], ["x null -> 42.1, y null -> 7.0", "x 42.1 -> null, y 7.0 -> null"]);
+        assert!(told(&was).contains("\"x\":null,\"y\":null"), "{}", told(&was));
     }
 
     #[test]
@@ -466,13 +516,13 @@ mod tests {
         assert!(f.now.recordable && f.now.zoom == 0.8 && !f.now.lumin && f.now.alphas, "{:?}", f.now);
         // the player switches it off: it stays off at every later start
         let kept = std::fs::read_to_string(&file).unwrap().replace("\"recordable\": true", "\"recordable\": false");
-        assert!(kept.contains("\"settings_version\": 3") && kept.contains("\"recordable\": false"));
+        assert!(kept.contains("\"settings_version\": 4") && kept.contains("\"recordable\": false"));
         std::fs::write(&file, kept).unwrap();
         assert!(!File::open(&data).now.recordable);
         // no file yet: marked, so that what the page saves first is not taken for an old file's
         std::fs::remove_file(&file).unwrap();
         assert!(File::open(&data).now.recordable);
-        assert!(std::fs::read_to_string(&file).unwrap().contains("\"settings_version\": 3"));
+        assert!(std::fs::read_to_string(&file).unwrap().contains("\"settings_version\": 4"));
         // a file that can't be read (half written) is left as it is
         std::fs::write(&file, "{\"recordable\": fal").unwrap();
         let _ = File::open(&data);
@@ -514,11 +564,72 @@ mod tests {
         assert_eq!(pad(&s), (0, 64, "double_hold".into(), 0, 1, "double".into()));
         let s = read(r#"{"settings_version": 2, "pad_hold": 2, "pad_press": 256, "pad_how": "press"}"#);
         assert_eq!(pad(&s), (2, 256, "press".into(), 0, 128, "double_hold".into()));
-        // chosen on the page before the first start: it says the version itself (page/settings.js)
-        assert!(include_str!("../page/settings.js").contains(&format!("const VERSION = {VERSION},")));
+        // chosen on the page before the program brought the file up: it says so itself (page/settings.js), with the version
+        // that was about them, so that the steps after it are still taken
+        assert!(include_str!("../page/settings.js").contains(&format!("const VERSION = {VERSION}, PADS = 3,")));
+        let s = read(r#"{"settings_version": 3, "pad_hold": 0, "pad_press": 64, "pad_how": "double_hold", "pad_skip_hold": 0, "pad_skip": 2, "pad_skip_how": "double", "size": 320, "x": 3, "y": 67}"#);
+        assert_eq!((pad(&s), s.size, s.x, s.y), ((0, 64, "double_hold".into(), 0, 2, "double".into()), 400.0, None, None));
         // chosen again on this version: kept
         let s = read(r#"{"settings_version": 3, "pad_press": 64, "pad_how": "double_hold"}"#);
         assert_eq!((s.pad_press, &*s.pad_how), (64, "double_hold"));
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    /// The map's size and place as they came up to 0.5.19 make way, once, for those it starts with now, where the player
+    /// had left all three; with one of them changed the map stays as it was.
+    #[test]
+    fn the_maps_old_size_and_place_make_way_for_the_new_ones() {
+        let data = std::env::temp_dir().join(format!("overworld-start-{}", std::process::id()));
+        std::fs::create_dir_all(&data).unwrap();
+        let file = data.join("settings.json");
+        let open = || { let s = File::open(&data).now; assert_eq!(File::open(&data).now, s, "the start after changes nothing more"); s };
+        let read = |text: &str| { std::fs::write(&file, text).unwrap(); open() };
+        let map = |s: &Settings| (s.size, s.x, s.y);
+        let (new, old) = ((400.0, None, None), (320.0, Some(3.0), Some(67.0)));
+        assert_eq!((map(&open()), map(&Settings::default())), (new, new), "no file");
+        // every key in it as it came: the page's button for the default settings wrote them so
+        let mut all = serde_json::to_value(Settings::default()).unwrap();
+        for (k, v) in [("size", 320), ("x", 3), ("y", 67), ("settings_version", 3)] {
+            all[k] = v.into();
+        }
+        assert_eq!(read(&all.to_string()), Settings::default());
+        // only something else changed: on the page, and with the wheel on the map, which writes all three too
+        let s = read(r#"{"settings_version": 3, "lumin": false}"#);
+        assert_eq!((map(&s), s.lumin), (new, false));
+        let s = read(r#"{"settings_version": 3, "size": 320.0, "x": 3.0, "y": 67.0, "zoom": 0.8}"#);
+        assert_eq!((map(&s), s.zoom), (new, 0.8));
+        // one of them changed: nothing moves, and what wasn't in the file is as it was then
+        assert_eq!(map(&read(r#"{"settings_version": 3, "size": 500}"#)), (500.0, old.1, old.2));
+        assert_eq!(map(&read(r#"{"settings_version": 3, "size": 320, "x": 3, "y": 12.5}"#)), (old.0, old.1, Some(12.5)));
+        assert_eq!(map(&read(r#"{"settings_version": 3, "x": 50}"#)), (old.0, Some(50.0), old.2));
+        assert_eq!(map(&read(r#"{"settings_version": 3, "size": 400.0, "x": 2.7, "y": 68.8}"#)), (400.0, Some(2.7), Some(68.8)), "put there by the player");
+        // files of the versions before, which have other steps to take besides
+        for version in ["", r#""settings_version": 1, "#, r#""settings_version": 2, "#] {
+            assert_eq!(read(&format!(r#"{{{version}"size": 320, "x": 3, "y": 67}}"#)), Settings::default(), "{version}");
+            assert_eq!(map(&read(&format!(r#"{{{version}"lumin": false}}"#))), new, "{version}");
+            assert_eq!(map(&read(&format!(r#"{{{version}"size": 200}}"#))), (200.0, old.1, old.2), "{version}");
+        }
+        // what the page saves before the program has brought the file up (page/settings.js `whole`): into a new install's the
+        // version, with whatever comes first; into an older one the place as null beside a size chosen there, the old one
+        // too. The map is where it starts now, with the player's size
+        let page = include_str!("../page/settings.js");
+        assert!(page.contains("return { settings_version: VERSION, ...changes }") && page.contains("WAS = { size: 320, x: 3, y: 67 }"));
+        let s = read(r#"{"settings_version": 4, "size": 500, "recordable": false}"#);
+        assert_eq!((map(&s), s.recordable), ((500.0, None, None), false));
+        for version in 1..=3 {
+            for size in [320.0, 500.0] {
+                assert_eq!(map(&read(&format!(r#"{{"settings_version": {version}, "zoom": 0.8, "size": {size}, "x": null, "y": null}}"#))), (size, None, None), "{version}");
+            }
+        }
+        // the page's button for the default settings, over a file of the version before with a place of the player's (put
+        // together as aLogs does): the map is back where it starts
+        assert!(page.contains("save({ ...look, settings_version: VERSION })"));
+        let defaults = page.split("const DEFAULTS = ").nth(1).and_then(|t| t.split(';').next()).unwrap();
+        let of = |text: &str| serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(text).unwrap();
+        let mut all = of(r#"{"settings_version": 2, "size": 500, "x": 50, "y": 12.5, "zoom": 2, "pad_press": 64, "recordable": false}"#);
+        all.extend(of(defaults));
+        all.insert("settings_version".into(), VERSION.into());
+        assert_eq!(read(&serde_json::Value::Object(all).to_string()), Settings::default());
         let _ = std::fs::remove_dir_all(&data);
     }
 
