@@ -1043,10 +1043,11 @@ fn example(s: &Settings, side: usize, mask: &[u8], ui: f32, out: &mut [u8]) {
 #[derive(Default)]
 struct Face {
     win: Option<crate::card::Window>,
-    /// It could not be had: not tried again.
-    no: bool,
+    /// It could not be had: when that was, and how often in a row.
+    no: Option<(Instant, u32)>,
     /// A frame is with it that it has not shown yet; and where the map's own window was last put, and how large.
     asked: bool,
+    /// (none: the map's own window is to get the next picture too)
     under: Option<(i32, i32, i32, i32)>,
 }
 
@@ -1076,19 +1077,25 @@ impl Face {
             if self.win.take().is_some() {
                 crate::proof::line("the map is drawn in its own window again");
             }
-            (self.no, self.asked, self.under) = (false, false, None);
+            (self.no, self.asked, self.under) = (None, false, None);
             return false;
         }
         if self.win.as_ref().is_some_and(crate::card::Window::gone) {
             (self.win, self.asked, self.under) = (None, false, None);
         }
-        if self.win.is_none() && !self.no {
+        if self.win.is_none() && self.no.is_none_or(|(since, times)| since.elapsed() >= Face::pause(times)) {
             self.win = crate::card::Window::new().filter(|w| w.card() && w.hide_from_capture(true));
-            self.no = self.win.is_none();
-            crate::proof::line(if self.no { "Pickup Feed can't read behind the map: Windows keeps no window of ours out of copies of the screen here" } else {
+            self.no = if self.win.is_some() { None } else { Some((Instant::now(), self.no.map_or(1, |n| n.1 + 1))) };
+            crate::proof::line(if self.no.is_some() { "Pickup Feed can't read behind the map for now: Windows gave no window that it keeps out of copies of the screen (tried again later)" } else {
                 "the map is drawn in a window that copies of the screen leave out: Pickup Feed reads behind it" });
         }
         self.win.is_some()
+    }
+
+    /// How long until it is tried again after so many refusals in a row: Windows may only have been slow (a loading
+    /// screen), but a PC that never has one isn't asked all the time.
+    fn pause(times: u32) -> Duration {
+        Duration::from_secs(10 << times.saturating_sub(1).min(5))
     }
 
     /// The last frame asked for, seen as soon as it is painted; true while one is still being painted.
@@ -1245,6 +1252,8 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
         if face_on != faced {
             (faced, moved, alpha) = (face_on, true, -1);
         }
+        // (its window was lost and made anew: nothing is in it yet)
+        moved |= face_on && face.under.is_none();
         let painting = face.turn();
         if shots.0.elapsed() >= Duration::from_secs(1) {
             shots = (now, shot_asked("shot-small-map"));
@@ -1356,7 +1365,7 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
             let circle = s.shape != "square";
             if (mask.0, mask.1) != (look.side, circle) {
                 mask = (look.side, circle, shape(look.side, circle));
-                moved = true;
+                (moved, face.under) = (true, None);
             }
             // the words' room hangs under the map: the map itself stays where it is, unless it would push them off
             let high = look.side + strip(&way, ui_scale(client.2.max(1) as usize, client.3.max(1) as usize));
@@ -1373,7 +1382,8 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
                     let words = if done { format!("{name}: mark as not {what}") } else { format!("{name}: mark as {what}") };
                     Popup::new(world.region.id, p.key.clone(), !done, words, (cx - spot.0, cy - spot.1), look.side, ui)
                 });
-                moved = true;
+                // (the map's own window takes the clicks, and only where its picture has something: it gets the menu too)
+                (moved, face.under) = (true, None);
                 front(sh.game.load(Ordering::Relaxed));
             }
             if let Some(chosen) = hand.pick.take() {
@@ -1381,12 +1391,12 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
                     sh.marking.lock().unwrap().push((m.map, m.key, m.on));
                 }
                 popup = None;
-                moved = true;
+                (moved, face.under) = (true, None);
                 front(sh.game.load(Ordering::Relaxed));
             }
             if popup.as_ref().is_some_and(|m| m.since.elapsed() > Duration::from_secs(8) || m.map != world.region.id) {
                 popup = None;
-                moved = true;
+                (moved, face.under) = (true, None);
             }
             hand.popup = popup.as_ref().map(|m| (spot.0 + m.rect.0, spot.1 + m.rect.1, m.rect.2, m.rect.3));
             late |= moved;
@@ -1403,13 +1413,14 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
                 }
                 // through one kept bitmap (surface.rs), not a new one a frame
                 let place = (x, y, look.side as i32, high as i32);
+                // (the window copies leave out first: the map's own turns faint only once the map is seen there)
+                if face_on {
+                    face.show(&out, place, s.opacity);
+                }
                 if !face_on || face.under != Some(place) {
                     alpha = strength(face_on, s.opacity);
                     surface.show(win.hwnd, &out, (place.2, place.3), (x, y), alpha as u8);
-                }
-                if face_on {
-                    face.under = Some(place);
-                    face.show(&out, place, s.opacity);
+                    face.under = face_on.then_some(place);
                 }
                 if parked {
                     crate::proof::line(&format!("the map is shown: {} at zoom {:.2}, {} px, at {x},{y} of the screen", world.region.name, s.zoom, look.side));
@@ -3108,6 +3119,12 @@ mod feed_tests {
         assert!(super::feed_runs(&name) && super::feed_runs(&name));
         unsafe { CloseHandle(held) };
         assert!(!super::feed_runs(&name));
+    }
+
+    /// A window that Windows did not give is asked for again, later each time.
+    #[test]
+    fn a_window_refused_is_asked_for_again() {
+        assert_eq!([1, 2, 3, 6, 40].map(|n| super::Face::pause(n).as_secs()), [10, 20, 40, 320, 320]);
     }
 
     /// Faint under the window that copies leave out, else as the player set it.

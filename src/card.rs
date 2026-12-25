@@ -21,7 +21,7 @@ pub trait Picture: Send {
     fn bits(self: Box<Self>) -> Bits;
     /// As it is drawn.
     fn hand(self: Box<Self>, to: Take);
-    /// Its window is put in front of the others again with it, even where it stays in its place.
+    /// Its window is put in front of the others again with it (else it keeps its place among them, moved or not).
     fn in_front(&self) -> bool {
         true
     }
@@ -505,16 +505,16 @@ pub mod imp {
                             if painted.lock().unwrap().take().is_some() && waiting == Some(side) {
                                 painter.sides[side] = None;
                             }
-                            if place != client {
-                                SetWindowPos(hwnd, Some(HWND_TOPMOST), client.0, client.1, client.2, client.3, SWP_NOACTIVATE)?;
-                                place = client;
-                            } else if picture.in_front() {
-                                SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE)?;
-                            }
+                            let order = if picture.in_front() { SWP_NOACTIVATE } else { SWP_NOACTIVATE | SWP_NOZORDER };
                             let mut did = Ok(());
                             picture.hand(&mut |rgba, w, h, boxes| {
                                 did = painter.side(side, (w, h)).and_then(|chain| {
                                     painter.paint(&chain, rgba, w, h, boxes)?;
+                                    // (only now: until the new picture is put in it the window shows the one before)
+                                    if place != client || order == SWP_NOACTIVATE {
+                                        SetWindowPos(hwnd, Some(HWND_TOPMOST), client.0, client.1, client.2, client.3, order)?;
+                                        place = client;
+                                    }
                                     *painted.lock().unwrap() = Some((n, Handed(chain)));
                                     Ok(())
                                 });
