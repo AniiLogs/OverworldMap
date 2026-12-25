@@ -105,8 +105,8 @@ impl Default for Settings {
         Settings {
             show: true, shape: "square".into(), size: 320.0, x: 3.0, y: 67.0, zoom: 0.5, opacity: 0.95, turn: false, cone: true, fps: 60, performance: "auto".into(),
             recordable: true, travel: true, lumin: true, eggs: true, explore: true, items: false, aniimo: false, alphas: true, pin_size: 16.0,
-            collecting: false, collect: vec![], lists_open: vec![], way: true, walk: true, sync: true, key_done: 0xDD, key_skip: 0xDB, key_hold: 0, key_skip_hold: 0, pad_hold: 0, pad_press: crate::pads::LS, pad_skip_hold: 0, pad_skip: crate::pads::RS,
-            key_how: "press".into(), key_skip_how: "press".into(), pad_how: "double_hold".into(), pad_skip_how: "double_hold".into(), pad_icons: "auto".into(), hint: true, locked: false, menu: true, ticks: true, keep_travel: true, keep_lumin: true, keep_alphas: true, keep_eggs: true, keep_explore: true, keep_items: true,
+            collecting: false, collect: vec![], lists_open: vec![], way: true, walk: true, sync: true, key_done: 0xDD, key_skip: 0xDB, key_hold: 0, key_skip_hold: 0, pad_hold: 0, pad_press: crate::pads::VIEW, pad_skip_hold: 0, pad_skip: crate::pads::RS,
+            key_how: "press".into(), key_skip_how: "press".into(), pad_how: "hold".into(), pad_skip_how: "double_hold".into(), pad_icons: "auto".into(), hint: true, locked: false, menu: true, ticks: true, keep_travel: true, keep_lumin: true, keep_alphas: true, keep_eggs: true, keep_explore: true, keep_items: true,
             rematches: "none".into(), full_map: true, full_map_other: false,
         }
     }
@@ -147,7 +147,7 @@ impl Settings {
         }
         if self.pad_hold | self.pad_press == crate::pads::LB | crate::pads::XBOX {
             // (Steam's own; the test copies before 0.5.10 had it)
-            (self.pad_hold, self.pad_press, self.pad_how) = (0, crate::pads::LS, "double_hold".into());
+            (self.pad_hold, self.pad_press, self.pad_how) = (0, crate::pads::VIEW, "hold".into());
         }
         for h in [&mut self.key_how, &mut self.key_skip_how, &mut self.pad_how, &mut self.pad_skip_how] {
             if !crate::pads::HOWS.iter().any(|w| w.0 == h) {
@@ -281,7 +281,9 @@ pub fn changes(was: &Settings, now: &Settings) -> String {
 /// 1 (0.5.7): the map shows in screenshots and recordings, on every install once; switched off after, it stays off.
 /// 2 (0.5.14): the controller's shortcuts are on the sticks' buttons, where the player had left them on RB and RT with
 /// the Xbox button: those two do something of the game's as soon as they are pressed. Any others stay as they are.
-const VERSION: u64 = 2;
+/// 3 (0.5.20): the controller marks with View held, where the player had left it on the left stick's button, tapped and
+/// then held. Any other stays, and so does that one where View held is the player's own way to skip.
+const VERSION: u64 = 3;
 
 /// Brings a settings file written for an older version up to this one, once; a new install's is marked as this one's.
 fn migrate(path: &Path) {
@@ -297,14 +299,26 @@ fn migrate(path: &Path) {
         all.insert("recordable".into(), true.into());
     }
     let before: [(&str, u32); 4] = [("pad_hold", crate::pads::RB), ("pad_press", crate::pads::XBOX), ("pad_skip_hold", crate::pads::RT), ("pad_skip", crate::pads::XBOX)];
-    if before.iter().all(|(k, was)| all.get(*k).is_none_or(|v| v.as_u64() == Some(u64::from(*was)))) {
+    let left = before.iter().all(|(k, was)| all.get(*k).is_none_or(|v| v.as_u64() == Some(u64::from(*was))));
+    if version < 2 && left {
         before.iter().for_each(|(k, _)| drop(all.remove(*k)));
-    } else {
+    } else if version < 2 {
         for (k, was) in before {
             all.entry(k).or_insert(was.into());
         }
         for k in ["pad_how", "pad_skip_how"] {
             all.insert(k.into(), "press".into());
+        }
+    }
+    let number = |k: &str| all.get(k).and_then(serde_json::Value::as_u64);
+    let skips = number("pad_skip_hold").unwrap_or(0) == 0 && number("pad_skip") == Some(u64::from(crate::pads::VIEW)) && all.get("pad_skip_how").is_some_and(|h| h == "hold");
+    let before: [(&str, serde_json::Value); 3] = [("pad_hold", 0.into()), ("pad_press", crate::pads::LS.into()), ("pad_how", "double_hold".into())];
+    if !skips && before.iter().all(|(k, was)| all.get(*k).is_none_or(|v| v == was)) {
+        before.iter().for_each(|(k, _)| drop(all.remove(*k)));
+    } else {
+        // (what isn't in the file was the default of then)
+        for (k, was) in before {
+            all.entry(k).or_insert(was);
         }
     }
     all.insert("settings_version".into(), VERSION.into());
@@ -374,8 +388,8 @@ mod tests {
         assert_eq!((s.key_hold, s.pad_press), (0, 0));
         // LB and Xbox is Steam's, either way round; the two shortcuts are never the same pair
         let s = parse(r#"{"pad_hold": 1024, "pad_press": 256, "pad_skip_hold": 256, "pad_skip": 1024}"#).unwrap();
-        assert_eq!((s.pad_hold, s.pad_press, s.pad_skip), (0, 64, 0));
-        let s = parse(r#"{"pad_hold": 512, "pad_press": 1024, "pad_skip_hold": 1024, "pad_skip": 512}"#).unwrap();
+        assert_eq!((s.pad_hold, s.pad_press, s.pad_skip), (0, 32, 0));
+        let s = parse(r#"{"pad_hold": 512, "pad_press": 1024, "pad_how": "double_hold", "pad_skip_hold": 1024, "pad_skip": 512}"#).unwrap();
         assert_eq!((s.pad_press, s.pad_skip), (1024, 0));
         // but pressed another way each they are two
         let s = parse(r#"{"pad_press": 32, "pad_skip": 32, "pad_skip_how": "four", "key_skip": 221, "key_skip_how": "hold", "key_how": "often"}"#).unwrap();
@@ -393,7 +407,7 @@ mod tests {
     #[test]
     fn the_shortcut_as_it_is_told() {
         let s = Settings::default();
-        assert_eq!((s.shortcut(true).unwrap(), s.shortcut(false).unwrap()), ("Tap \u{E006}, then hold it".to_string(), "]".to_string()));
+        assert_eq!((s.shortcut(true).unwrap(), s.shortcut(false).unwrap()), (format!("Hold {}", crate::icons::letter(crate::pads::VIEW).unwrap()), "]".to_string()));
         let s = Settings { pad_hold: 512, pad_press: 1024, pad_how: "four".into(), key_how: "hold".into(), ..Settings::default() };
         assert_eq!((s.shortcut(true).unwrap(), s.shortcut(false).unwrap()), ("\u{E009} + \u{E00A} 4 times".to_string(), "Hold ]".to_string()));
         let s = Settings { key_hold: 17, key_done: 0x4B, pad_press: 0, ..Settings::default() };
@@ -445,13 +459,13 @@ mod tests {
         assert!(f.now.recordable && f.now.zoom == 0.8 && !f.now.lumin && f.now.alphas, "{:?}", f.now);
         // the player switches it off: it stays off at every later start
         let kept = std::fs::read_to_string(&file).unwrap().replace("\"recordable\": true", "\"recordable\": false");
-        assert!(kept.contains("\"settings_version\": 2") && kept.contains("\"recordable\": false"));
+        assert!(kept.contains("\"settings_version\": 3") && kept.contains("\"recordable\": false"));
         std::fs::write(&file, kept).unwrap();
         assert!(!File::open(&data).now.recordable);
         // no file yet: marked, so that what the page saves first is not taken for an old file's
         std::fs::remove_file(&file).unwrap();
         assert!(File::open(&data).now.recordable);
-        assert!(std::fs::read_to_string(&file).unwrap().contains("\"settings_version\": 2"));
+        assert!(std::fs::read_to_string(&file).unwrap().contains("\"settings_version\": 3"));
         // a file that can't be read (half written) is left as it is
         std::fs::write(&file, "{\"recordable\": fal").unwrap();
         let _ = File::open(&data);
@@ -475,6 +489,21 @@ mod tests {
         // chosen again after: kept
         let s = read(r#"{"settings_version": 2, "pad_hold": 512, "pad_press": 1024, "pad_how": "press"}"#);
         assert_eq!((s.pad_hold, s.pad_press, &*s.pad_how), (512, 1024, "press"));
+        // the left stick's button, as it came from 0.5.14 on, is View held; the skip beside it stays as it is
+        assert_eq!(new, (0, 32, "hold".into(), 0, 128, "double_hold".into()));
+        assert_eq!(pad(&read(r#"{"settings_version": 2, "zoom": 1}"#)), new);
+        assert_eq!(pad(&read(r#"{"settings_version": 2, "pad_hold": 0, "pad_press": 64, "pad_how": "double_hold", "pad_skip": 128}"#)), new);
+        let s = read(r#"{"settings_version": 2, "pad_skip": 16, "pad_skip_how": "triple"}"#);
+        assert_eq!(pad(&s), (0, 32, "hold".into(), 0, 16, "triple".into()));
+        // changed in any part: the player's own, with what was the default of the rest
+        assert_eq!(pad(&read(r#"{"settings_version": 2, "pad_how": "triple"}"#)).1, 64);
+        assert_eq!(pad(&read(r#"{"settings_version": 2, "pad_press": 128}"#)).2, "double_hold");
+        // View held skips already: the mark stays where it was, and the skip isn't lost
+        let s = read(r#"{"settings_version": 2, "pad_skip": 32, "pad_skip_how": "hold"}"#);
+        assert_eq!(pad(&s), (0, 64, "double_hold".into(), 0, 32, "hold".into()));
+        // chosen again on this version: kept
+        let s = read(r#"{"settings_version": 3, "pad_press": 64, "pad_how": "double_hold"}"#);
+        assert_eq!((s.pad_press, &*s.pad_how), (64, "double_hold"));
         let _ = std::fs::remove_dir_all(&data);
     }
 

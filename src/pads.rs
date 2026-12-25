@@ -8,6 +8,7 @@ pub const LB: u32 = 0x100;
 pub const RB: u32 = 0x200;
 pub const XBOX: u32 = 0x400;
 pub const LS: u32 = 0x40;
+pub const VIEW: u32 = 0x20;
 pub const RS: u32 = 0x80;
 pub const Y: u32 = 0x8000;
 pub const LT: u32 = 0x1_0000;

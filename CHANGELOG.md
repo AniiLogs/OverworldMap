@@ -9,6 +9,7 @@ first; group under **New**, **Improved** and **Fixed**. The build fails when plu
 ### Improved
 - **Loot messages have moved to a plug-in of their own, Pickup Feed.** The option for them on the Map tab is gone; get Pickup Feed in aLogs to keep seeing them. It works without Idyll Helper too.
 - **Made to work with Pickup Feed on Windows 10:** while Pickup Feed is running, the map is left out of screenshots and recordings, so it can read the messages behind the map. Without Pickup Feed the map shows in them as before.
+- **New default controller shortcut to mark as collected: hold View.** It was tapping the left stick's button and then holding it. If you had chosen your own, it stays as it is, and the skip shortcut hasn't changed.
 
 ### Fixed
 - **The small map's Opacity setting** was forgotten as soon as the map moved. It now holds.

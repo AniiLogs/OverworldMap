@@ -207,7 +207,8 @@ mod tests {
         assert!(c.pairs.contains(&(LB, LT)) && c.pairs.contains(&(RB, 0x4000)) && c.pairs.contains(&(0x1000, RT)) && !c.pairs.contains(&(0x10, RT)));
     }
 
-    /// By hand: what the installed game uses. The shortcuts a new player has aren't among it.
+    /// By hand: what the installed game uses. The shortcuts a new player has aren't among it, but
+    /// for View: the owner's choice, held, though the game does something of its own with it.
     #[test]
     #[ignore]
     fn what_the_installed_game_uses() {
@@ -219,8 +220,8 @@ mod tests {
         println!("alone {}", c.alone.iter().map(name).collect::<Vec<_>>().join(", "));
         println!("pairs {}", c.pairs.iter().map(|(a, b)| format!("{}+{}", name(a), name(b))).collect::<Vec<_>>().join(", "));
         let s = crate::settings::Settings::default();
-        // (the controller's are on buttons the game has: tapped and then held, which it has nothing for)
-        assert!(!c.keys.contains(&s.key_done) && !c.keys.contains(&s.key_skip) && !c.alone.contains(&XBOX) && [&s.pad_how, &s.pad_skip_how].iter().all(|h| *h == "double_hold"));
+        // (the skip is on a button the game has: tapped and then held, which it has nothing for)
+        assert!(!c.keys.contains(&s.key_done) && !c.keys.contains(&s.key_skip) && !c.alone.contains(&XBOX) && (s.pad_press, &*s.pad_how, &*s.pad_skip_how) == (crate::pads::VIEW, "hold", "double_hold"));
         std::fs::write(std::env::var("OW_OUT").unwrap(), c.told().to_string()).unwrap();
     }
 }
