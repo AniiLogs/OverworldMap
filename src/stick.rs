@@ -1,12 +1,13 @@
 //! The controller's sticks as they go, while our pins are over the game's full map.
 //!
-//! The game moves its map with the left stick. It says in none of its pictures how, so the pins went on at the speed
-//! the last views had shown: a map pushed off by the stick had gone 100 to 300 px before they came after it, and they
-//! ran on past it as far when it was let go (4K; 25 Dec 2026, the first day the owner played with a controller: "the
-//! icons move so much while I'm moving on the main map"). The game's own script has it exactly (`MapCtrl`, build
-//! 4238634): each of its frames the map goes 2400 of its interface's 4800 units a second for a stick pushed all the
-//! way, as far as the stick is pushed, each way on its own, and stops when it is let go. So the sticks are read here
-//! as Windows has them (XInput, as the game does), and the pins go with them as they go with the mouse (tracker.rs).
+//! The game moves its map with the left stick. No single picture of it says how, so the pins went on at the speed the
+//! last views had shown: they came after a map pushed off by the stick a tenth to a fifth of a second late, and ran on
+//! past it as long when it was let go, which at 4K is 200 to 350 px (25 Dec 2026). The game's own script has it exactly
+//! (`MapCtrl`, build 4238634): each of its frames the map goes 2400 of its interface's 4800 units a second for a stick
+//! pushed all the way, less for one pushed less, each way on its own, and stops when it is let go. So the sticks are
+//! read here as Windows has them (XInput), and the pins go with them as they go with the mouse (tracker.rs).
+//!
+//! The right one, up or down, zooms it: from its smallest to its largest in half a second, all the way pushed.
 //!
 //! They are only read: the game gets everything as ever.
 
@@ -41,6 +42,13 @@ pub fn pushes(at: Pushed) -> Pushed {
     let is = handed(at);
     let of = |v: f64| if v.abs() > NONE { v } else { 0.0 };
     (of(is.0), of(is.1))
+}
+
+/// How much of its full speed the map zooms at with the right stick so: in (up) is positive. Nothing under 0.3 of the way
+/// (`GAMEPAD_ZOOM_DEADZONE`), evenly from there on.
+pub fn zooms(at: Pushed) -> f64 {
+    let up = handed(at).1;
+    up.signum() * ((up.abs() - 0.3) / 0.7).clamp(0.0, 1.0)
 }
 
 /// The sticks read while this is there.
@@ -124,6 +132,8 @@ mod tests {
         assert!(near(pushes((0.525, 0.0)), (0.5, 0.0)));
         assert!(near(pushes((0.95, 0.0)), (1.0, 0.0)) && near(pushes((0.0, -1.0)), (0.0, -1.0)));
         assert!(near(pushes((0.99, 0.1)), (0.99 / 0.99f64.hypot(0.1), 0.0)), "a little off straight: straight");
+        assert_eq!((zooms((0.0, 0.3)), zooms((1.0, 0.1)), zooms((0.0, 1.0)), zooms((0.0, -1.0))), (0.0, 0.0, 1.0, -1.0));
+        assert!((zooms((0.0, 0.645)) - 0.5).abs() < 1e-9, "0.65 as the engine hands it on: half way from 0.3 to 1");
         assert!(near(pushes((0.7, 0.7)), (0.5f64.sqrt(), 0.5f64.sqrt())), "aslant, all the way: {:?}", pushes((0.7, 0.7)));
     }
 

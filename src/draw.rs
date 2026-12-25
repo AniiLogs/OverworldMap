@@ -1729,6 +1729,9 @@ impl Over {
         }
         (self.parked, self.drawn, self.drawn_at, self.popup, self.seen, self.glanced, self.empty) = (true, None, None, None, None, None, None);
         (self.job, self.hand, self.hand_tried, self.sticks, self.glancer) = (None, None, false, None, None);
+        if let Some(told) = self.track.sticks_told() {
+            crate::proof::line(&told);
+        }
         self.track.forget();
         sh.near.lock().unwrap().clear();
         CANVAS.lock().unwrap().take();
@@ -1823,8 +1826,9 @@ impl Over {
         let pointer = cursor();
         self.track.mouse(at, pointer, held && self.popup.is_none(), on_interface(pointer));
         // and what the controller's sticks did
-        for (when, left, _) in self.sticks.as_ref().map(crate::stick::Sticks::take).unwrap_or_default() {
+        for (when, left, right) in self.sticks.as_ref().map(crate::stick::Sticks::take).unwrap_or_default() {
             self.track.stick(when, left);
+            self.track.turn(when, right);
         }
         // the map going with the hand, at a speed of its own, or followed by glances: the watch keeps the view it has
         // through a look that finds none (the pins know where the map is)
@@ -1878,6 +1882,7 @@ impl Over {
         // the map dragged on since: the pins with it, where the mouse had the map `PANE_AHEAD` ago
         // (counted from the screen's own frame, not from when this turn happens to begin)
         let frame = screen_clock().and_then(|(next, each)| next.checked_sub(each)).filter(|t| *t <= at && at.duration_since(*t) < Duration::from_millis(20)).unwrap_or(at);
+        self.track.turned(frame.checked_sub(PANE_AHEAD).unwrap_or(at));
         let view = self.track.at(frame.checked_sub(PANE_AHEAD).unwrap_or(at)).unwrap_or(f.view);
         // (and on its way to the zoom the wheel has sent it to: where the pane goes; `view` is where that ends)
         let going = self.track.on_its_way(frame.checked_sub(PANE_AHEAD).unwrap_or(at)).unwrap_or(view);
@@ -2108,7 +2113,8 @@ impl Over {
         // zoom the map is no longer going to gives way to the one for where it is.
         let hand_off = !self.track.dragging() && !self.track.going();
         let zoom_new = hand_off && self.drawn.as_ref().is_some_and(|d| (d.0 / now.0 - 1.0).abs() > 1e-9);
-        let overtaken = zoom_new && self.job.as_ref().is_some_and(|j| (j.key.0 / now.0 - 1.0).abs() > 1e-9);
+        // (not while the stick zooms it, which is another zoom at every frame: the one being made is finished)
+        let overtaken = zoom_new && !self.track.turning() && self.job.as_ref().is_some_and(|j| (j.key.0 / now.0 - 1.0).abs() > 1e-9);
         // The card's window: whenever other pins are wanted, moving or not (none of this costs the screen anything).
         let may = free || self.shot.is_some() || self.parked || first_of_rest || long_rest || gone_far && self.track.zoom_stands(at) || zoom_new;
         if self.job.is_some() && !overtaken || !wanted || !may {

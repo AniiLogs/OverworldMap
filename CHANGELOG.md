@@ -13,7 +13,7 @@ first; group under **New**, **Improved** and **Fixed**. The build fails when plu
 - **New default controller shortcuts:** press up on the D-pad twice to mark as collected, and down twice to skip. The game still switches Aniimo or scrolls its list with those presses. They were on the sticks' buttons, tapped and then held. Any you had chosen yourself stay as they are.
 
 ### Fixed
-- **Pins jumping on the full map with a controller:** when you moved the map with the stick, our pins came after it late and slid on past it when you let go. They now move with the map as you push the stick, as they already did with the mouse.
+- **Pins jumping on the full map with a controller:** when you moved the map with the stick, our pins came after it late and slid on past it when you let go. They now move with the map as you push the stick, as they already did with the mouse, and stay up while you zoom with the right stick.
 - **The small map's Opacity setting** was forgotten as soon as the map moved. It now holds.
 
 ## 0.5.19
