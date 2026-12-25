@@ -55,14 +55,13 @@ pub fn zooms(at: Pushed) -> f64 {
 pub struct Sticks {
     held: Arc<Mutex<Vec<Held>>>,
     stop: Arc<AtomicBool>,
-    run: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Sticks {
     pub fn start() -> Sticks {
         let (held, stop) = (Arc::new(Mutex::new(vec![])), Arc::new(AtomicBool::new(false)));
         let (h, s) = (held.clone(), stop.clone());
-        let run = std::thread::spawn(move || {
+        std::thread::spawn(move || {
             // (asking for a controller that isn't there takes Windows long: all four at first, then one missing a second)
             let mut there = [true; 4];
             let (mut asked, mut next) = (Instant::now(), 0);
@@ -94,7 +93,7 @@ impl Sticks {
                 std::thread::sleep(if there.contains(&true) { EACH } else { Duration::from_millis(100) });
             }
         });
-        Sticks { held, stop, run: Some(run) }
+        Sticks { held, stop }
     }
 
     /// How they went since this was last asked, in order: only what changed.
@@ -109,11 +108,9 @@ fn far(p: &[i16; 4]) -> u16 {
 }
 
 impl Drop for Sticks {
+    /// (Not waited for: it ends within a tenth of a second, and the pins have the next frame to draw.)
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        if let Some(run) = self.run.take() {
-            let _ = run.join();
-        }
     }
 }
 
