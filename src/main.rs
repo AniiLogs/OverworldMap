@@ -24,7 +24,6 @@ mod mapcoord;
 mod measure;
 mod mouse;
 mod news;
-mod notices;
 mod controls;
 mod pads;
 mod preview;
@@ -115,8 +114,6 @@ fn main() {
         std::thread::spawn(move || draw::run(sh, s, w, d, |s| { let _ = settings::keep_hand(&data, s); }))
     });
     if try_for.is_none() {
-        let (sh, s) = (shared.clone(), settings.clone());
-        std::thread::spawn(move || notices::run(&sh, &s));
         let sh = shared.clone();
         std::thread::spawn(move || party::run(&sh));
     }

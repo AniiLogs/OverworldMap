@@ -118,10 +118,6 @@ pub struct Shared {
     pub near: Mutex<crate::fullmap::Near>,
     /// The watch saw the map's picture change, before any look at it: it may be moving (glances begin).
     pub stir: AtomicBool,
-    /// Where the small map is on the screen (left, top, width, height), while it shows; and whether our windows are
-    /// kept out of copies of the screen now (notices.rs).
-    pub small: Mutex<Option<(i32, i32, i32, i32)>>,
-    pub unseen: AtomicBool,
 }
 
 impl Shared {

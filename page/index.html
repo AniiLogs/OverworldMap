@@ -31,8 +31,6 @@
     <label class="check"><input type="checkbox" data-key="turn"> Turn the map with the camera <span class="note">(off: north is up)</span></label>
     <label class="check"><input type="checkbox" data-key="cone"> Show where the camera is facing</label>
     <label class="check"><input type="checkbox" data-key="locked"> Lock it in place <span class="note">(no moving or zooming by accident)</span></label>
-    <label class="check"><input type="checkbox" data-key="notices"> Show the game's loot messages beside it <span class="note">(when the map covers them)</span></label>
-    <p class="note">On Windows 10 the map is then left out of your screenshots and recordings.</p>
   </div>
   <div class="card">
     <h2>Move it</h2>
@@ -213,7 +211,7 @@
     <label class="row">Performance <select data-key="performance"><option value="auto">Automatic</option><option value="lighter">Lighter (least work)</option><option value="balanced">Balanced</option><option value="faster">Faster (pins soonest)</option></select></label>
     <p class="note">Automatic picks what suits your PC, and does less while your PC is busy<span id="level"></span>. Lighter shows pins a little later and draws the small map at 30 FPS.</p>
     <label class="row">Frame rate <select data-key="fps" data-number><option value="60">60 FPS (smoother)</option><option value="30">30 FPS (less power)</option></select></label>
-    <label class="check"><input type="checkbox" data-key="recordable"> Show the map in screenshots and recordings</label>
+    <label class="check"><input type="checkbox" data-key="recordable"> Show the map in screenshots and recordings <span class="note">(on Windows 10 not while Pickup Feed is running)</span></label>
     <p class="note">On some PCs, mostly with Windows 10, it stays out of them either way.</p>
     <hr>
     <p class="buttons"><button type="button" id="reset">Restore default settings</button></p>

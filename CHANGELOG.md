@@ -6,8 +6,11 @@ first; group under **New**, **Improved** and **Fixed**. The build fails when plu
 
 ## 0.5.20
 
+### Improved
+- **Loot messages have moved to a plug-in of their own, Pickup Feed.** The option for them on the Map tab is gone; get Pickup Feed in aLogs to keep seeing them. It works without Idyll Helper too.
+- **Made to work with Pickup Feed on Windows 10:** while Pickup Feed is running, the map is left out of screenshots and recordings, so it can read the messages behind the map. Without Pickup Feed the map shows in them as before.
+
 ### Fixed
-- **Loot messages beside the map, on Windows 10:** they stopped being copied after the map had been away for a moment (a menu, the full map), because the map was back in the picture they are read from.
 - **The small map's Opacity setting** was forgotten as soon as the map moved. It now holds.
 
 ## 0.5.19
