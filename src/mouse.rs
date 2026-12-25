@@ -192,6 +192,7 @@ mod tests {
 
     /// By hand: listen for three seconds and say how many things the mouse did, how many with a button down, and how
     /// far the wheel turned (move, click and turn it meanwhile).
+    #[cfg(windows)]
     #[test]
     #[ignore]
     fn listen_by_hand() {

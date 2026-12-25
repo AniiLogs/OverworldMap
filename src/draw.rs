@@ -2517,6 +2517,7 @@ mod tests {
 
     /// By hand (a screen is needed; 16 s, nothing is shown): how long before the next frame by the screen's own clock each turn of the drawing
     /// begins, at the usual priority and above it.
+    #[cfg(windows)]
     #[test]
     #[ignore]
     fn how_late_turns_begin() {
