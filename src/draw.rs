@@ -121,6 +121,8 @@ struct Look {
     route: u64,
     /// The version of the pins' marks (height.rs): those the player can't walk to are drawn faint, marked up or down.
     marks: u64,
+    /// The café's ground is golden: its tea party is on (party.rs).
+    party: bool,
 }
 
 impl Look {
@@ -128,7 +130,7 @@ impl Look {
         let ui = ui_scale(client.2.max(1) as usize, client.3.max(1) as usize);
         let side = (s.size * ui).round().clamp(80.0, 1600.0) as usize;
         // a smaller art (Astra's) covers more world a pixel: the same zoom shows as much of each world as its own minimap
-        Look { scene: world.region.scene, side, scale: s.zoom * ui, pin: s.pin_size * ui, settings: s.clone(), route, marks }
+        Look { scene: world.region.scene, side, scale: s.zoom * ui, pin: s.pin_size * ui, settings: s.clone(), route, marks, party: world.region.scene == crate::party::SCENE && crate::party::on() }
     }
 }
 
@@ -146,6 +148,9 @@ impl Sheet {
         let side = (reach + look.side as f64 * 0.6).ceil() as usize + 4;
         let mut data = vec![0u8; side * side * 4];
         art_into(&world.art, centre, look.scale, side, &mut data);
+        if look.party && let Some(mut to) = PixmapMut::from_bytes(&mut data, side as u32, side as u32) {
+            golden(&mut to, world, centre, look.scale);
+        }
         if !look.settings.turn
             && let Some(mut to) = PixmapMut::from_bytes(&mut data, side as u32, side as u32)
         {
@@ -162,6 +167,25 @@ impl Sheet {
     fn off(&self, at: P2) -> f64 {
         (at.0 - self.centre.0).abs().max((at.1 - self.centre.1).abs()) * self.look.scale
     }
+}
+
+/// The café's ground golden with a pale edge, as the game's full map has it during the tea party (party.rs).
+fn golden(to: &mut PixmapMut, world: &World, centre: P2, scale: f64) {
+    let (x0, kx, y0, ky) = world.region.lies;
+    let middle = f64::from(to.width()) / 2.0;
+    let mut b = PathBuilder::new();
+    for (i, (x, z)) in crate::party::OUTLINE.into_iter().enumerate() {
+        let at = (((x0 + x * kx - centre.0) * scale + middle) as f32, ((y0 - z * ky - centre.1) * scale + middle) as f32);
+        if i == 0 { b.move_to(at.0, at.1) } else { b.line_to(at.0, at.1) }
+    }
+    b.close();
+    let Some(path) = b.finish() else { return };
+    let mut paint = Paint { anti_alias: true, ..Paint::default() };
+    paint.set_color_rgba8(250, 205, 90, 90);
+    to.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+    paint.set_color_rgba8(255, 240, 150, 255);
+    let line = Stroke { width: (scale * 1.1).clamp(1.5, 5.0) as f32, line_join: tiny_skia::LineJoin::Round, ..Stroke::default() };
+    to.stroke_path(&path, &paint, &line, Transform::identity(), None);
 }
 
 /// The art (BGR) around `centre` at `scale`, as RGBA; outside the art, its dark ground. Shrunk art is averaged: each
@@ -999,7 +1023,7 @@ fn example(s: &Settings, side: usize, mask: &[u8], ui: f32, out: &mut [u8]) {
         p.copy_from_slice(&[(c[0] * m / 255) as u8, (c[1] * m / 255) as u8, (c[2] * m / 255) as u8, m as u8]);
     }
     if let Some(mut to) = PixmapMut::from_bytes(out, side as u32, side as u32) {
-        let look = Look { scene: 0, side, scale: 1.0, pin: 0.0, settings: s.clone(), route: 0, marks: 0 };
+        let look = Look { scene: 0, side, scale: 1.0, pin: 0.0, settings: s.clone(), route: 0, marks: 0, party: false };
         marks(&mut to, &look, ui, 0.0, Some(0.0), None);
     }
     let high = (26.0 * ui) as usize;
@@ -1010,6 +1034,89 @@ fn example(s: &Settings, side: usize, mask: &[u8], ui: f32, out: &mut [u8]) {
         {
             label(&mut to, ui, 15.0, words);
         }
+    }
+}
+
+/// The small map in a window that copies of the screen leave out, for reading the game's notices behind it (notices.rs)
+/// where aLogs copies the screen: Windows 10 keeps no window like the map's own (`Layered`) out of them. The map's own
+/// stays where it is for the mouse, so faint that nobody sees it, and the graphics card's (card.rs) shows the map.
+#[derive(Default)]
+struct Face {
+    win: Option<crate::card::Window>,
+    /// It could not be had: not tried again.
+    no: bool,
+    /// A frame is with it that it has not shown yet; and where the map's own window was last put, and how large.
+    asked: bool,
+    under: Option<(i32, i32, i32, i32)>,
+}
+
+struct Frame {
+    rgba: Vec<u8>,
+    size: (usize, usize),
+}
+
+impl crate::card::Picture for Frame {
+    fn bits(self: Box<Self>) -> crate::keyed::Bits {
+        crate::keyed::ready_in(&self.rgba, self.size.0, self.size.1, &[[0, 0, self.size.0, self.size.1]])
+    }
+
+    fn hand(self: Box<Self>, to: crate::card::Take) {
+        to(&self.rgba, self.size.0, self.size.1, &[[0, 0, self.size.0, self.size.1]]);
+    }
+
+    fn in_front(&self) -> bool {
+        false
+    }
+}
+
+impl Face {
+    /// Whether the map is to be shown in it.
+    fn ready(&mut self, wanted: bool) -> bool {
+        if !wanted {
+            if self.win.take().is_some() {
+                crate::proof::line("the map is drawn in its own window again");
+            }
+            (self.no, self.asked, self.under) = (false, false, None);
+            return false;
+        }
+        if self.win.as_ref().is_some_and(crate::card::Window::gone) {
+            (self.win, self.asked, self.under) = (None, false, None);
+        }
+        if self.win.is_none() && !self.no {
+            self.win = crate::card::Window::new().filter(|w| w.card() && w.hide_from_capture(true));
+            self.no = self.win.is_none();
+            crate::proof::line(if self.no { "the game's notices can't be read behind the map: Windows keeps no window of ours out of copies of the screen here" } else {
+                "the map is drawn in a window that copies of the screen leave out: the game's notices are read behind it" });
+        }
+        self.win.is_some()
+    }
+
+    /// The last frame asked for, seen as soon as it is painted; true while one is still being painted.
+    fn turn(&mut self) -> bool {
+        if self.asked && let Some(w) = &self.win {
+            self.asked = !w.turn((0, 0, 0, 0), crate::card::Lies { by: 1.0, at: (0.0, 0.0) });
+        }
+        self.asked
+    }
+
+    fn show(&mut self, out: &[u8], at: (i32, i32, i32, i32), opacity: f64) {
+        let Some(w) = &self.win else { return };
+        let by = (opacity.clamp(0.0, 1.0) * 256.0) as u16;
+        let rgba = out.iter().map(|v| (u16::from(*v) * by >> 8) as u8).collect();
+        w.draw(Box::new(Frame { rgba, size: (at.2 as usize, at.3 as usize) }), at);
+        self.asked = true;
+        // (painted within a millisecond or two, mostly: seen in this frame still)
+        let since = Instant::now();
+        while self.turn() && since.elapsed() < Duration::from_millis(5) {
+            std::thread::sleep(Duration::from_micros(300));
+        }
+    }
+
+    fn park(&mut self) {
+        if let Some(w) = &self.win {
+            w.park();
+        }
+        (self.asked, self.under) = (false, None);
     }
 }
 
@@ -1044,6 +1151,10 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
     let mut over = Over::default();
     let (mut turns, mut did) = (crate::cost::Turns::default(), "drawing: nothing shown");
     let mut surface = crate::surface::Surface::new();
+    let mut face = Face::default();
+    let mut faced = false;
+    // something moved while the graphics card still had the frame before
+    let mut late = false;
     let mut shots = (last, None::<std::path::PathBuf>);
     // (with the full map's trace: each frame of the small one, into `small-map.csv`: when, its zoom and size, the place,
     // the way the player looks, how long it took, and whether its sheet is of this zoom)
@@ -1095,6 +1206,12 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
             over.step(&sh, &s, &way, window, hide, &events);
         }
         let mut moved = glide.step(&seen, now, dt);
+        sh.unseen.store(hide, Ordering::Relaxed);
+        let face_on = face.ready(s.notices && s.show && copied);
+        if face_on != faced {
+            (faced, moved, alpha) = (face_on, true, -1);
+        }
+        let painting = face.turn();
         if shots.0.elapsed() >= Duration::from_secs(1) {
             shots = (now, shot_asked("shot-small-map"));
             let file = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("trace-full-map"))).filter(|f| f.is_file());
@@ -1115,6 +1232,7 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
                     out.clear();
                     out.resize(side * side * 4, 0);
                     example(&s, side, &mask.2, ui as f32, &mut out);
+                    face.park();
                     win.show_premultiplied(&out, side as i32, side as i32, x, y);
                     win.set_alpha(235);
                     (alpha, parked, placing, spot) = (235, false, true, (x, y));
@@ -1125,6 +1243,8 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
             placing = false;
             if !parked {
                 win.park();
+                face.park();
+                *sh.small.lock().unwrap() = None;
                 parked = true;
                 crate::proof::line(&format!("the map is taken off: {}", if !s.show { "switched off" } else if seen.client.is_none() { "the game is not in front" } else if seen.world.is_none() { "no world's map yet" } else { "no place" }));
             }
@@ -1236,7 +1356,9 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
                 moved = true;
             }
             hand.popup = popup.as_ref().map(|m| (spot.0 + m.rect.0, spot.1 + m.rect.1, m.rect.2, m.rect.3));
-            if moved || parked || spot != (x, y) {
+            late |= moved;
+            if (late || parked || spot != (x, y)) && !painting {
+                late = false;
                 let t0 = Instant::now();
                 out.resize(look.side * high * 4, 0);
                 compose(world, h, &look, &mask.2, at, glide.heading, glide.camera, client, &way, &mut out);
@@ -1247,7 +1369,15 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
                     shot(&file, (&out, look.side, high), (x, y), "");
                 }
                 // through one kept bitmap (surface.rs), not a new one a frame
-                surface.show(win.hwnd, &out, look.side as i32, high as i32, x, y);
+                let place = (x, y, look.side as i32, high as i32);
+                if !face_on || face.under != Some(place) {
+                    surface.show(win.hwnd, &out, look.side as i32, high as i32, x, y);
+                }
+                if face_on {
+                    face.under = Some(place);
+                    face.show(&out, place, s.opacity);
+                }
+                *sh.small.lock().unwrap() = Some((x, y, look.side as i32, look.side as i32));
                 if parked {
                     crate::proof::line(&format!("the map is shown: {} at zoom {:.2}, {} px, at {x},{y} of the screen", world.region.name, s.zoom, look.side));
                 }
@@ -1262,7 +1392,8 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
             } else {
                 did = "drawing: nothing moved";
             }
-            let a = (s.opacity * 255.0) as i32;
+            // (as faint as Windows has it: still there for the mouse)
+            let a = if face_on { 1 } else { (s.opacity * 255.0) as i32 };
             if a != alpha {
                 win.set_alpha(a);
                 alpha = a;
@@ -1271,6 +1402,7 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
         pace.wait(crate::perf::frames(s.fps));
     }
     win.park();
+    face.park();
     if let Some(w) = &over.win {
         w.park();
     }
@@ -2110,6 +2242,29 @@ mod tests {
 
     /// What is over the full map is told to the watch as it changes, what was there kept until it is too old to be in
     /// a picture; nothing there is told once.
+    /// Golden inside the café's outline only, and only while the party is on.
+    #[test]
+    fn the_cafe_is_golden_during_the_tea_party() {
+        let region = &crate::world::REGIONS[2];
+        let (x0, kx, y0, ky) = region.lies;
+        let on_art = |x: f64, z: f64| (x0 + x * kx, y0 - z * ky);
+        let art = Mat { w: 5120, h: 3413, c: 3, data: vec![100; 5120 * 3413 * 3] };
+        let mut world = World::of(region, vec![], vec![]);
+        world.art = Arc::new(art);
+        let centre = on_art(14.0, 400.0);
+        let look = Look { scene: 501, side: 400, scale: 1.0, pin: 16.0, settings: Settings::default(), route: 0, marks: 0, party: true };
+        let px = |s: &Sheet, x: f64, z: f64| { let p = on_art(x, z); let c = s.side as f64 / 2.0; let i = ((p.1 - centre.1 + c) as usize * s.side + (p.0 - centre.0 + c) as usize) * 4; [s.data[i], s.data[i + 1], s.data[i + 2]] };
+        let s = Sheet::make(&world, look.clone(), centre, &HashSet::new(), &HashSet::new(), &[]);
+        for (x, z) in [(14.0, 400.0), (28.0, 378.0), (-5.0, 394.0)] {
+            assert!(px(&s, x, z)[0] > 140 && px(&s, x, z)[2] < 100, "{x} {z}: {:?}", px(&s, x, z));
+        }
+        for (x, z) in [(-9.0, 410.0), (40.0, 390.0), (0.0, 375.0)] {
+            assert_eq!(px(&s, x, z), [100; 3], "{x} {z}");
+        }
+        let s = Sheet::make(&world, Look { party: false, ..look }, centre, &HashSet::new(), &HashSet::new(), &[]);
+        assert_eq!(px(&s, 14.0, 400.0), [100; 3]);
+    }
+
     #[test]
     fn the_pins_over_the_full_map_are_told_as_they_were_and_are() {
         let sh = Shared::default();
@@ -2429,7 +2584,7 @@ mod tests {
         let side = 200;
         let settings = Settings { turn, ..Settings::default() };
         let data = (0..side * side).flat_map(|i| [(i % side) as u8, (i / side) as u8, 0, 255]).collect();
-        Sheet { look: Look { scene: 1, side: 100, scale: 2.0, pin: 10.0, settings, route: 0, marks: 0 }, centre: (500.0, 500.0), side, data }
+        Sheet { look: Look { scene: 1, side: 100, scale: 2.0, pin: 10.0, settings, route: 0, marks: 0, party: false }, centre: (500.0, 500.0), side, data }
     }
 
     /// The art around a place as it was made up to 0.5.6, place by place: what `art_into` must equal.
@@ -2564,7 +2719,7 @@ mod tests {
         let world = pages();
         assert_eq!(world.beside, vec![(2, vec![0])], "only the page at a pin's very place is its mark");
         let draw = |settings: Settings, done: &[usize]| {
-            let look = Look { scene: 3000, side: 140, scale: 1.0, pin: 16.0, settings, route: 0, marks: 0 };
+            let look = Look { scene: 3000, side: 140, scale: 1.0, pin: 16.0, settings, route: 0, marks: 0, party: false };
             let mut to = Pixmap::new(140, 80).unwrap();
             pins(&mut to.as_mut(), &world, &look, &HashSet::new(), &done.iter().copied().collect(), &[], |x, y| (x, y));
             to
@@ -2583,7 +2738,7 @@ mod tests {
         let alone = draw(Settings { lumin: false, ..Settings::default() }, &[]);
         assert_eq!((at(&alone, 40, 40), at(&alone, 46, 46), at(&alone, 105, 40).3), (page, page, 0));
         // a right-click finds each where it is drawn: the mark at the mark, the Amber on the rest of it
-        let look = Look { scene: 3000, side: 140, scale: 1.0, pin: 16.0, settings: Settings::default(), route: 0, marks: 0 };
+        let look = Look { scene: 3000, side: 140, scale: 1.0, pin: 16.0, settings: Settings::default(), route: 0, marks: 0, party: false };
         let under = |x: f64, y: f64| pin_under(&world, &look, &Shown::default(), (70.0, 70.0), 0.0, (x, y));
         assert_eq!((under(35.0, 35.0), under(41.0, 41.0), under(46.0, 44.0), under(100.0, 40.0), under(90.0, 40.0), under(70.0, 70.0)), (Some(2), Some(0), Some(0), Some(1), Some(3), None));
     }
@@ -2608,7 +2763,9 @@ mod tests {
             (1, (946.0, 1705.0), Settings { turn: true, zoom: 1.6, ..Settings::default() }),
             (0, (2800.0, 1500.0), Settings { shape: "square".into(), collecting: true, collect: vec!["items|Chest".into()], zoom: 0.8, size: 400.0, ..Settings::default() }),
             (2, (2161.0, 2591.0), Settings::default()),
+            (2, (2440.0, 2645.0), Settings { shape: "square".into(), zoom: 1.14, turn: true, ..Settings::default() }),
         ] {
+            crate::party::set(settings.zoom == 1.14);
             let world = crate::world::load(&data, &crate::world::REGIONS[i], &|_| {}).unwrap();
             let mut route = Shown::default();
             if i == 0 {

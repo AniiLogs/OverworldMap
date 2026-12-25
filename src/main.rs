@@ -24,10 +24,12 @@ mod mapcoord;
 mod measure;
 mod mouse;
 mod news;
+mod notices;
 mod controls;
 mod pads;
 mod preview;
 mod part;
+mod party;
 mod perf;
 mod pictures;
 mod place;
@@ -112,6 +114,12 @@ fn main() {
         let data = data.clone();
         std::thread::spawn(move || draw::run(sh, s, w, d, |s| { let _ = settings::keep_hand(&data, s); }))
     });
+    if try_for.is_none() {
+        let (sh, s) = (shared.clone(), settings.clone());
+        std::thread::spawn(move || notices::run(&sh, &s));
+        let sh = shared.clone();
+        std::thread::spawn(move || party::run(&sh));
+    }
     let pressed = Arc::new(Pressed::default());
     {
         let (sh, s, p) = (shared.clone(), settings.clone(), pressed.clone());

@@ -118,6 +118,10 @@ pub struct Shared {
     pub near: Mutex<crate::fullmap::Near>,
     /// The watch saw the map's picture change, before any look at it: it may be moving (glances begin).
     pub stir: AtomicBool,
+    /// Where the small map is on the screen (left, top, width, height), while it shows; and whether our windows are
+    /// kept out of copies of the screen now (notices.rs).
+    pub small: Mutex<Option<(i32, i32, i32, i32)>>,
+    pub unseen: AtomicBool,
 }
 
 impl Shared {
@@ -2004,6 +2008,31 @@ mod record_by_hand {
             std::thread::sleep(Duration::from_millis(5));
         }
         println!("the minimap's picture taken: {:.2} ms ({got} of 50)", (t.elapsed().as_secs_f64() - 0.25) * 20.0);
+    }
+
+    /// By hand, with the game open: a part of its picture (`OW_PART`: left, top, right, bottom as shares of it), half
+    /// its size, every `OW_EVERY` ms (500) for `OW_SECONDS` (60), into `OW_OUT`. Never commit the pictures.
+    #[test]
+    #[ignore]
+    fn record_part() {
+        crate::true_pixels();
+        let out = PathBuf::from(std::env::var("OW_OUT").unwrap());
+        let number = |k: &str, usual: u64| std::env::var(k).ok().and_then(|s| s.parse().ok()).unwrap_or(usual);
+        let part: Vec<f64> = std::env::var("OW_PART").unwrap().split(',').map(|n| n.parse().unwrap()).collect();
+        let mut game = GameWindow::default();
+        game.refresh("Aniimo");
+        let mut reader = alogs_capture::shared::SharedCapture::new(9);
+        let (t0, mut n) = (Instant::now(), 0);
+        while t0.elapsed() < Duration::from_secs(number("OW_SECONDS", 60)) {
+            if let Some(im) = reader.read_area(game.handle, (part[0], part[1], part[2], part[3]), 2)
+                && let Some(pic) = image::RgbImage::from_raw(im.width as u32, im.height as u32, im.data)
+            {
+                pic.save(out.join(format!("p{:07}.png", t0.elapsed().as_millis()))).unwrap();
+                n += 1;
+            }
+            std::thread::sleep(Duration::from_millis(number("OW_EVERY", 500)));
+        }
+        println!("{n} pictures");
     }
 
     /// By hand, with the game open: the whole game picture every `OW_EVERY` ms (500) for `OW_SECONDS` (60), shrunk
