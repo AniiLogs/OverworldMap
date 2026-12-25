@@ -645,9 +645,11 @@ impl Tracker {
         // (with a panel of the game's open over it the map may go on past its end, 50 px of Astra's: for that once)
         (self.past, self.past_once) = (false, false);
         self.unsure = 0.0;
-        (self.turned, self.turn.on, self.turn.to) = (None, None, None);
-        // (nor what it was seen to do with the stick)
-        (self.stick.goes, self.stick.last, self.stick.stood) = (Default::default(), [None, None], [0.0, 0.0]);
+        // (nor what the sticks did, and the map with them: they are read anew when it is up again, and only what is no
+        // longer at rest is told then. One pushed as the map was closed would go on for good)
+        self.turned = None;
+        self.turn = Turn::default();
+        self.stick = Stick { rate: self.stick.rate, came: std::mem::take(&mut self.stick.came), ..Stick::default() };
     }
 
     /// The controller's left stick from `when` on: how far it is pushed, right and up (-1 to 1, stick.rs).
@@ -2152,6 +2154,40 @@ mod tests {
             assert!(worst_of(&now, 4050, 4900) < 45.0, "with it again: {}", shown(&now, 3700, 4400));
             assert!(worst_of(&now, 5000, 5200) < 3.0, "at rest: {}", shown(&now, 4700, 5200));
         }
+    }
+
+    /// The map closed with both sticks still pushed, and opened again with them at rest (or the controller asleep), of
+    /// which nothing is told: the map stands, as large as it is.
+    #[test]
+    fn sticks_pushed_as_the_map_is_closed() {
+        let t0 = Instant::now() + Duration::from_secs(5);
+        let at = |n: u64| t0 + Duration::from_millis(n);
+        let mut tracker = Tracker::default();
+        tracker.of(BIG, 2.0, None);
+        let v = View { by: 0.6, at: (1000.0, 1000.0) };
+        tracker.view(v, at(0), at(90), true);
+        tracker.stick(at(100), (1.0, 0.0));
+        tracker.turn(at(100), (0.0, 1.0));
+        for n in (100..300).step_by(16) {
+            tracker.turned(at(n));
+        }
+        assert!(tracker.going() && tracker.turning() && tracker.at(at(300)).unwrap().by < 0.55);
+        tracker.forget();
+        assert!(!tracker.going() && !tracker.turning() && tracker.at(at(300)).is_none());
+        for n in (5000..7000u64).step_by(16) {
+            if n % 64 == 8 {
+                tracker.view(v, at(n - 90), at(n), true);
+            }
+            tracker.turned(at(n));
+            if n > 5100 {
+                assert_eq!(tracker.at(at(n)), Some(v), "{n} ms in");
+                assert!(!tracker.going() && !tracker.turning() && tracker.zoom_known(at(n)));
+            }
+        }
+        // and a push then is followed at once
+        tracker.stick(at(7000), (1.0, 0.0));
+        let gone = (tracker.at(at(7108)).unwrap().at.0 - v.at.0) / v.by;
+        assert!((gone - 192.0).abs() < 1.0, "{gone:.1} px in a tenth of a second");
     }
 
     /// The map zoomed by the right stick as the game's script does it (asked for 60 times a second, 120 frames): in, out
