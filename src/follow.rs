@@ -1107,9 +1107,8 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
             let mut s = sh.seen.lock().unwrap();
             let first = s.place.is_none() && place.is_some();
             (s.client, s.screen_copy) = (Some(game.client), shared_capture::screen_copy());
-            if arrow {
-                s.minimap = Some(Instant::now());
-            }
+            // (when the arrow itself was last seen: `arrow` holds for 400 ms more)
+            s.minimap = facing.heading.map(|h| h.1);
             s.heading = facing.heading.filter(|h| h.1.elapsed() < Duration::from_secs(3)).map(|h| h.0);
             s.camera = facing.camera.filter(|c| c.1.elapsed() < Duration::from_millis(1500)).map(|c| c.0);
             if place.is_some() {
