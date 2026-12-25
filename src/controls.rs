@@ -208,7 +208,7 @@ mod tests {
     }
 
     /// By hand: what the installed game uses. The shortcuts a new player has aren't among it, but
-    /// for View: the owner's choice, held, though the game does something of its own with it.
+    /// for the D-pad's up and down: the owner's choice, pressed twice, though the game switches Aniimo with each.
     #[test]
     #[ignore]
     fn what_the_installed_game_uses() {
@@ -220,8 +220,7 @@ mod tests {
         println!("alone {}", c.alone.iter().map(name).collect::<Vec<_>>().join(", "));
         println!("pairs {}", c.pairs.iter().map(|(a, b)| format!("{}+{}", name(a), name(b))).collect::<Vec<_>>().join(", "));
         let s = crate::settings::Settings::default();
-        // (the skip is on a button the game has: tapped and then held, which it has nothing for)
-        assert!(!c.keys.contains(&s.key_done) && !c.keys.contains(&s.key_skip) && !c.alone.contains(&XBOX) && (s.pad_press, &*s.pad_how, &*s.pad_skip_how) == (crate::pads::VIEW, "hold", "double_hold"));
+        assert!(!c.keys.contains(&s.key_done) && !c.keys.contains(&s.key_skip) && !c.alone.contains(&XBOX) && (s.pad_press, &*s.pad_how, s.pad_skip, &*s.pad_skip_how) == (crate::pads::UP, "double", crate::pads::DOWN, "double"));
         std::fs::write(std::env::var("OW_OUT").unwrap(), c.told().to_string()).unwrap();
     }
 }

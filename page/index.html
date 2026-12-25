@@ -352,7 +352,7 @@
       no_character: "Sync starts once aLogs detects which character you're playing. What you mark until then is added.", not_linked: "This character isn't linked to your AniiLogs account yet, so nothing is being synced.",
       offline: "Can't reach the site. What you mark is saved here and will sync later.", dev: "Sync is unavailable in aLogs' developer mode. What you mark is added later.",
     };
-    // the shortcuts as they are set, on the keyboard and on a controller: "] on the keyboard or hold View on a controller",
+    // the shortcuts as they are set, on the keyboard and on a controller: "] on the keyboard or D-pad up twice on a controller",
     // the controller's buttons as their icons (buttons.js); [] when there is none
     function shortcuts(s) {
       const HOW = { hold: ["hold ", ""], double: ["", " twice"], triple: ["", " 3 times"], four: ["", " 4 times"], double_hold: ["tap ", ", then hold it,"] };
@@ -362,7 +362,7 @@
         return [...(key ? [`${k0}${key}${k1} on the keyboard`] : []), ...(key && pad.length ? [" or "] : []), ...pad];
       };
       const keyed = (hold, key) => key && ({ 16: "Shift + ", 17: "Ctrl + ", 18: "Alt + " }[hold] || "") + key;
-      return [say(keyed(s.key_hold, KEY(s.key_done ?? 221)), s.key_how, s.pad_hold ?? 0, s.pad_press ?? 32, s.pad_how ?? "hold"), say(keyed(s.key_skip_hold, KEY(s.key_skip ?? 219)), s.key_skip_how, s.pad_skip_hold ?? 0, s.pad_skip ?? 128, s.pad_skip_how ?? "double_hold")];
+      return [say(keyed(s.key_hold, KEY(s.key_done ?? 221)), s.key_how, s.pad_hold ?? 0, s.pad_press ?? 1, s.pad_how ?? "double"), say(keyed(s.key_skip_hold, KEY(s.key_skip ?? 219)), s.key_skip_how, s.pad_skip_hold ?? 0, s.pad_skip ?? 2, s.pad_skip_how ?? "double")];
     }
     let sure = 0, synced = false, settled = 0;
     $("over").addEventListener("click", () => {

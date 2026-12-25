@@ -8,7 +8,9 @@ pub const LB: u32 = 0x100;
 pub const RB: u32 = 0x200;
 pub const XBOX: u32 = 0x400;
 pub const LS: u32 = 0x40;
-pub const VIEW: u32 = 0x20;
+/// Up and down on the D-pad.
+pub const UP: u32 = 0x1;
+pub const DOWN: u32 = 0x2;
 pub const RS: u32 = 0x80;
 pub const Y: u32 = 0x8000;
 pub const LT: u32 = 0x1_0000;

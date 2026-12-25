@@ -2,7 +2,7 @@
 "use strict";
 (() => {
 // the same as Settings::default() in src/settings.rs (a test there compares them)
-const DEFAULTS = { "show": true, "shape": "square", "size": 320, "x": 3, "y": 67, "zoom": 0.5, "opacity": 0.95, "turn": false, "cone": true, "fps": 60, "performance": "auto", "recordable": true, "travel": true, "lumin": true, "eggs": true, "explore": true, "items": false, "aniimo": false, "alphas": true, "rematches": "none", "pin_size": 16, "collecting": false, "collect": [], "lists_open": [], "way": true, "walk": true, "sync": true, "key_done": 221, "key_skip": 219, "key_hold": 0, "key_skip_hold": 0, "pad_hold": 0, "pad_press": 32, "pad_skip_hold": 0, "pad_skip": 128, "key_how": "press", "key_skip_how": "press", "pad_how": "hold", "pad_skip_how": "double_hold", "pad_icons": "auto", "hint": true, "locked": false, "menu": true, "ticks": true, "keep_travel": true, "keep_lumin": true, "keep_alphas": true, "keep_eggs": true, "keep_explore": true, "keep_items": true, "full_map": true, "full_map_other": false };
+const DEFAULTS = { "show": true, "shape": "square", "size": 320, "x": 3, "y": 67, "zoom": 0.5, "opacity": 0.95, "turn": false, "cone": true, "fps": 60, "performance": "auto", "recordable": true, "travel": true, "lumin": true, "eggs": true, "explore": true, "items": false, "aniimo": false, "alphas": true, "rematches": "none", "pin_size": 16, "collecting": false, "collect": [], "lists_open": [], "way": true, "walk": true, "sync": true, "key_done": 221, "key_skip": 219, "key_hold": 0, "key_skip_hold": 0, "pad_hold": 0, "pad_press": 1, "pad_skip_hold": 0, "pad_skip": 2, "key_how": "press", "key_skip_how": "press", "pad_how": "double", "pad_skip_how": "double", "pad_icons": "auto", "hint": true, "locked": false, "menu": true, "ticks": true, "keep_travel": true, "keep_lumin": true, "keep_alphas": true, "keep_eggs": true, "keep_explore": true, "keep_items": true, "full_map": true, "full_map_other": false };
 const fields = [...document.querySelectorAll("[data-key]:not(.key)")];
 const keys = [...document.querySelectorAll(".key")];
 let picking = null, touched = 0;
@@ -94,14 +94,14 @@ function keyName(code) {
 const value = (f) => f.type === "checkbox" ? f.checked : f.type === "range" || "number" in f.dataset ? Number(f.value) : f.value;
 let waiting = {}, timer = 0;
 // The file as last read (null: not yet). One the program has not brought up to this version (VERSION in src/settings.rs)
-// would have its controller shortcut taken for the old default at the next start: chosen here, all three parts of it
-// go in with the version. (Files older than 2 have more to be brought up; they are left to the program.)
-const VERSION = 3, MARK = ["pad_hold", "pad_press", "pad_how"];
+// would have its controller shortcuts taken for the old defaults at the next start: chosen here, all parts of both
+// go in as they are shown, with the version. (Files older than 2 have more to be brought up; they are left to the program.)
+const VERSION = 3, PAD = ["pad_hold", "pad_press", "pad_how", "pad_skip_hold", "pad_skip", "pad_skip_how"];
 let stored = null;
 function whole(changes) {
   const early = stored && (stored.settings_version === 2 || !Object.keys(stored).length);
-  if (!early || !MARK.some((k) => k in changes)) return changes;
-  return { ...Object.fromEntries(MARK.map((k) => [k, value(fields.find((f) => f.dataset.key === k))])), ...changes, settings_version: VERSION };
+  if (!early || !PAD.some((k) => k in changes)) return changes;
+  return { ...Object.fromEntries(PAD.map((k) => [k, value(fields.find((f) => f.dataset.key === k))])), ...changes, settings_version: VERSION };
 }
 async function save(changes) {
   touched = Date.now();
