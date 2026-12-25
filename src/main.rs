@@ -504,15 +504,15 @@ struct Pressed {
     pad: AtomicBool,
 }
 
-/// Watches the two keys and the controller, only while the map follows the player in the game (so not in a menu, and not
-/// in another program). They are only looked at: the game gets them as ever.
+/// Watches the two keys and the controller, only while the game's minimap is up and the player is followed on it (so not
+/// in a menu, and not in another program). They are only looked at: the game gets them as ever.
 fn keys(sh: &follow::Shared, settings: &Mutex<settings::Settings>, pressed: &Pressed) {
     use alogs_sanctum::input::key_held;
     let (mut done, mut skip, mut on_pad, mut skip_pad) = (pads::Combo::default(), pads::Combo::default(), pads::Combo::default(), pads::Combo::default());
     let (mut pads, mut using) = (pads::Pads::default(), pads::Using::default());
     let mut looked: Option<Instant> = None;
     while !sh.quit.load(Ordering::Relaxed) {
-        let on = { let s = sh.seen.lock().unwrap(); s.client.is_some() && s.place.is_some() };
+        let on = sh.seen.lock().unwrap().playing(Instant::now());
         if !on {
             // a key already down when this starts isn't a press
             for c in [&mut done, &mut skip, &mut on_pad, &mut skip_pad] {
