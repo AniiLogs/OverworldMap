@@ -413,6 +413,11 @@ impl Pickups {
         self.away = Some((from, now));
     }
 
+    /// The minimap has been away since a moment ago only.
+    fn blank(&self, now: Instant) -> bool {
+        self.away.is_some_and(|a| a.1 == now && after(now, a.0) <= BLANK)
+    }
+
     /// Something pressed at is on the screen still.
     pub fn open(&self) -> bool {
         self.presses.iter().any(|q| self.there.iter().any(|g| g.may(q)))
@@ -518,7 +523,10 @@ impl<P> Looks<P> {
         }
         if !t.up {
             self.pickups.covered(t.now);
-        } else if let Some(every) = self.due(t.now, t.near) && let Some((picture, taken)) = take(every) {
+        }
+        // (missed for a look the minimap is there all the same: a prompt on such a picture was there, and one that isn't
+        // on it isn't gone for that)
+        if (t.up || self.pickups.blank(t.now)) && let Some(every) = self.due(t.now, t.near) && let Some((picture, taken)) = take(every) {
             self.keep(picture, taken);
         }
         let around = |taken: Instant| place(taken).map(|s| around(t.world, s.at)).unwrap_or_default();
@@ -533,7 +541,7 @@ impl<P> Looks<P> {
         }
         // Beside something the game may offer the newest is read once a second whatever happens, as it says how high the
         // player is; and more often when something went lately: it may be back.
-        let every = if self.pickups.gone.is_empty() { 1000.0 } else { 300.0 };
+        let every = if self.pickups.gone.is_empty() { 1000.0 } else { 450.0 };
         if self.waiting == 0 && !self.kept.is_empty() && self.looked.is_none_or(|l| after(t.now, l) >= every) {
             self.looked = Some(t.now);
             let names = self.kept.back().map(|k| around(k.1)).unwrap_or_default();
