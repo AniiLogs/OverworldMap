@@ -1769,9 +1769,10 @@ mod tests {
         assert_eq!(at("2026-12-28T07:59:59Z"), ("always unread box".into(), Some(t("2027-01-10T20:00:00Z"))));
         assert_eq!(at("2027-01-15T00:00:00Z"), ("always weeks unread box".into(), Some(t("2027-01-18T07:59:59Z"))));
         assert_eq!(at("2027-01-18T07:59:59Z"), ("always unread".into(), None));
-        // a gift box is there again the next day, so it is nothing for the checklist; a challenger is
+        // a gift box is there again the next day, and a challenger who comes for more than one week too: nothing for the
+        // checklist. One who comes once is
         assert_eq!((all[4].respawn, all[4].check.as_deref()), (Some(86_400), None));
-        assert_eq!(all[2].check.as_deref(), Some("pin:astra:current-poi-10510:weeks:collected"));
+        assert_eq!((all[1].check.as_deref(), all[2].check.as_deref()), (Some("pin:astra:current-poi-10510:until:collected"), None));
     }
 
     /// A mound with nothing in it is no dig spot (12 of a puzzle's on Whisperwake Isles were), in the copy here neither.
