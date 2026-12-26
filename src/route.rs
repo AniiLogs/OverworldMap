@@ -762,7 +762,7 @@ mod tests {
         r.done.site.test_state("c", &[]);
         (w.pins[0].check, w.pins[2].check) = (Some("bottle".into()), Some("page".into()));
         assert_eq!(r.has_id_now(&w), 2);
-        assert_eq!(r.done.site.test_changes(), [(vec!["bottle".to_string(), "page".into()], true)]), "the shell chest is off on the site, and stays off");
+        assert_eq!(r.done.site.test_changes(), [(vec!["bottle".to_string(), "page".into()], true)], "the shell chest is off on the site, and stays off");
         r.done.site.test_state("c", &[]);
         assert_eq!(r.has_id_now(&w), 0);
         let _ = (std::fs::remove_file(file.with_extension("no-id.json")), std::fs::remove_file(file));

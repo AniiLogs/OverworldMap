@@ -24,8 +24,9 @@ first; group under **New**, **Improved** and **Fixed**. The build fails when plu
 - **Every turn of the mouse wheel counts:** when you zoomed or resized the small map in short steps, one of them was now and then undone a moment later.
 - **No more blink of the small map on Windows 10** when Pickup Feed starts or closes, or when the map comes back after a loading screen.
 - **Letting go of the small map always works:** if a loading screen came up while you were dragging it, it could stick to the mouse afterwards. It now stays where you had it, also when you let go of Alt first.
-- **Your checklist on the website gets only what you find once:** plants, ore and everything else that comes back are marked on the map alone. Marks that were made while you weren't signed in are checked for this too before they go up.
+- **Your checklist on the website gets only what you find once:** plants, ore and everything else that comes back are marked on the map alone, and events that open again, such as Vein Abundance, are no longer on it. Marks that were made while you weren't signed in are checked for this too before they go up.
 - **Caves and the checklist:** what you collect in a cave or on an upper floor is now the same find on the website as on the big map. 42 finds in caves had an entry of their own there, so ticking one didn't tick the other. What you've already ticked still counts.
+- **Undoing a mark no longer unticks something else on the website:** that could happen with a mark made while you weren't signed in, after switching characters, or when the game's prompt turned out to be for something else.
 - **Things marked before the website listed them,** such as coin bottles and Mutant Truffles, are added to your checklist once it does.
 - **The route stays on its target when the map changes:** when an event began or ended, or new map data came in, it could lead to something else, and in rare cases the plug-in stopped.
 - **Your marks are safe if another program is using their file:** if it couldn't be read as the plug-in started, the map looked empty, and your next mark could overwrite all the earlier ones.

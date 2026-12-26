@@ -827,7 +827,7 @@ fn build_of(list: &str) -> Option<&str> {
 }
 
 /// Raised when what is made of the same list and the same game changes: kept files of another are made again.
-const RULE: u32 = 12;
+const RULE: u32 = 13;
 
 /// The kept pins (pins.json) from the site's list, with the kinds in live.rs read from the game's data (`game`, from
 /// live_spots) when there is one; remade when the list or the game's data changes. Icons not kept yet are fetched.
