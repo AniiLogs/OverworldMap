@@ -465,6 +465,12 @@ fn main() {
                 let here = route.done.checked(world);
                 sync.raise(world.region.id, here, &mut route.done.site);
             }
+            if said.elapsed() >= Duration::from_secs(1) && file.now.sync && sync.own() {
+                let n = route.has_id_now(world);
+                if n > 0 {
+                    proof::line(&format!("{n} marked before the site had an id for them: put on the checklist"));
+                }
+            }
             // how high the player is (height.rs); a teleport they stand by says so at once
             let near = |p: (f64, f64), q: &world::Pin, m: f64| (f64::from(q.x) - p.0).hypot(f64::from(q.y) - p.1) <= m * world.region.metre;
             let hint = found.and_then(|p| world.pins.iter().filter(|q| q.layer == "teleports" && near(p, q, 6.0)).find_map(|q| q.height))

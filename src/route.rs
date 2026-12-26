@@ -4,7 +4,7 @@
 
 use crate::world::{Pin, World};
 use alogs_sanctum::vision::P2;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -48,11 +48,13 @@ pub struct Done {
     pub rematches_from: u8,
     /// The file is there and couldn't be read: nothing is written over it until it could (`read_again`).
     unread: bool,
+    /// Marked while the site had no id for it, by world: goes to the checklist once it has (`Route::has_id_now`). None: not read yet.
+    bare: Option<BTreeMap<String, BTreeSet<String>>>,
 }
 
 impl Done {
     pub fn open(file: PathBuf) -> Done {
-        let mut done = Done { file, worlds: BTreeMap::new(), site: crate::sync::Site::default(), rematches_from: u8::MAX, unread: true };
+        let mut done = Done { file, worlds: BTreeMap::new(), site: crate::sync::Site::default(), rematches_from: u8::MAX, unread: true, bare: None };
         // (a virus scanner or a backup may have it for a moment)
         for _ in 0..10 {
             if done.read_again() {
@@ -84,6 +86,27 @@ impl Done {
         }
         self.unread = false;
         true
+    }
+
+    /// See `bare`. The first time: the marks of loose things (the site's "item:" and "source:" pins), which had no id until 26 Dec
+    /// 2026.
+    fn bare(&mut self) -> &mut BTreeMap<String, BTreeSet<String>> {
+        let file = self.file.with_extension("no-id.json");
+        let worlds = &self.worlds;
+        self.bare.get_or_insert_with(|| std::fs::read_to_string(file).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_else(|| {
+            let mut all: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+            for (map, keys) in worlds {
+                let loose = keys.keys().filter(|k| k.starts_with("item:") || k.starts_with("source:") && !k.starts_with("source:wild_hiding_spot"));
+                all.entry(world_of(map).into()).or_default().extend(loose.cloned());
+            }
+            all
+        }))
+    }
+
+    fn keep_bare(&mut self) {
+        let text = serde_json::to_string(self.bare()).unwrap_or_default();
+        let (file, tmp) = (self.file.with_extension("no-id.json"), self.file.with_extension("no-id.tmp"));
+        let _ = std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, &file));
     }
 
     /// Marks under a key of before go under the one of now. Whether there were any.
@@ -396,6 +419,11 @@ impl Route {
             let was = self.done.worlds.entry(here.into()).or_default().insert(k.clone(), now());
             vec![(here.to_string(), k, was)]
         }).collect();
+        let bare: Vec<String> = these.iter().map(|t| &world.pins[*t]).filter(|p| on && p.layer == "items" && p.check.is_none() && !p.respawns()).map(|p| p.key.clone()).collect();
+        if !bare.is_empty() && !self.done.unread {
+            self.done.bare().entry(world_of(here).into()).or_default().extend(bare);
+            self.done.keep_bare();
+        }
         self.done.site.change(&ids, on);
         self.marked.push((here, before, ids, on));
         if self.marked.len() > 50 {
@@ -481,6 +509,8 @@ impl Route {
             return;
         }
         self.done.worlds.clear();
+        self.done.bare().clear();
+        self.done.keep_bare();
         self.done.site.reset();
         self.marked.clear();
         self.error = self.done.save().err();
@@ -499,6 +529,33 @@ impl Route {
         }
         self.marked.clear();
         self.again();
+    }
+
+    /// What was marked while the site had no id for it, and has one now: put on the checklist, once. (Only for the character the
+    /// marks here are of, `Sync::own`.) How many.
+    pub fn has_id_now(&mut self, world: &World) -> usize {
+        if self.done.unread || self.done.site.marked("").is_none() {
+            return 0;
+        }
+        let of = world_of(world.region.id);
+        let first = self.done.bare.is_none();
+        let bare = self.done.bare().get(of).cloned().unwrap_or_default();
+        let with: Vec<&Pin> = if bare.is_empty() { vec![] } else { world.pins.iter().filter(|p| p.check.is_some() && bare.contains(&p.key)).collect() };
+        let ids: Vec<String> = {
+            let kin = self.done.kin(world.region.id);
+            with.iter().filter(|p| kin.iter().any(|w| w.contains_key(&p.key))).filter_map(|p| p.check.clone()).filter(|id| self.done.site.marked(id) == Some(false)).collect()
+        };
+        if first || !with.is_empty() {
+            if let Some(left) = self.done.bare().get_mut(of) {
+                with.iter().for_each(|p| { left.remove(&p.key); });
+            }
+            self.done.keep_bare();
+        }
+        if !ids.is_empty() {
+            self.done.site.change(&ids, true);
+            self.again();
+        }
+        ids.len()
     }
 
     pub fn can_undo(&self) -> bool {
@@ -645,6 +702,31 @@ mod tests {
         assert!(r.is_marked(&w, 0));
         assert!(Done::open(file.clone()).is(w.region.id, &w.pins[0], now()));
         let _ = std::fs::remove_file(file);
+    }
+
+    /// A bottle marked before the site had an id for it: on the checklist once it has, and only then; not again after it was
+    /// taken off there. Those marked before this was kept (0.5.21's test versions) the same.
+    #[test]
+    fn a_mark_from_before_its_id_goes_up_once() {
+        let (mut w, (mut r, file)) = (world(), route("bare"));
+        let _ = std::fs::remove_file(file.with_extension("no-id.json"));
+        w.pins[0] = Pin { key: "item:400026@A".into(), respawn: Some(crate::world::NEVER), check: None, ..w.pins[0].clone() };
+        w.pins[2] = Pin { key: "source:1@B".into(), respawn: Some(crate::world::NEVER), check: None, ..w.pins[2].clone() };
+        r.done.worlds.entry(w.region.id.into()).or_default().extend([("source:1@B".to_string(), 5), ("k5".into(), 5)]);
+        r.mark(&w, 0, true);
+        r.done.site.test_state("c", &[]);
+        assert_eq!((r.has_id_now(&w), r.done.site.test_changes().len()), (0, 0));
+        // started again, and the site's new lists are there
+        let mut r = Route::new(Done::open(file.clone()));
+        assert_eq!(r.has_id_now(&w), 0, "not synced: it waits");
+        r.done.worlds.entry(w.region.id.into()).or_default().extend([("source:1@B".to_string(), 5), ("k5".into(), 5)]);
+        r.done.site.test_state("c", &[]);
+        (w.pins[0].check, w.pins[2].check) = (Some("bottle".into()), Some("page".into()));
+        assert_eq!(r.has_id_now(&w), 2);
+        assert_eq!(r.done.site.test_changes(), [(vec!["bottle".to_string(), "page".into()], true)]);
+        r.done.site.test_state("c", &[]);
+        assert_eq!(r.has_id_now(&w), 0);
+        let _ = (std::fs::remove_file(file.with_extension("no-id.json")), std::fs::remove_file(file));
     }
 
     /// Marked on the map (right-click): gone at once, on the checklist, and Undo puts it back; marked as not done, back.
