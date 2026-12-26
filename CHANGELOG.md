@@ -8,6 +8,7 @@ first; group under **New**, **Improved** and **Fixed**. The build fails when plu
 
 ### New
 - **Resize the map by its corners:** pull any corner of the small map, as you would with a window. The opposite corner stays where it is. It works in the game while you hold Alt, and after Move the map on the Map tab. A green frame shows when you can.
+- **More loose things on the map, with the Items pins on:** Starine, Large Starine, Charstone, Ferric Charstone, Mutant Truffle and Mint on Breezy Plains, and Zephyr Coins, Pennywisp Caps and 59 other pick-ups on Whisperwake Isles. Most can't be marked as collected, as it isn't known whether they come back.
 
 ### Fixed
 - **One pickup no longer marks two things:** if you picked something up and also pressed the shortcut to mark it as collected, the next one of its kind nearby could be marked too. Now both count as one, whichever comes first. Pressed right after a pickup, the shortcut takes up to a second to act, because the map first looks whether the pickup marks itself.
@@ -16,6 +17,7 @@ first; group under **New**, **Improved** and **Fixed**. The build fails when plu
 - **Every turn of the mouse wheel counts:** when you zoomed or resized the small map in short steps, one of them was now and then undone a moment later.
 - **No more blink of the small map on Windows 10** when Pickup Feed starts or closes, or when the map comes back after a loading screen.
 - **Letting go of the small map always works:** if a loading screen came up while you were dragging it, it could stick to the mouse afterwards. It now stays where you had it, also when you let go of Alt first.
+- **12 Dig Spots on Whisperwake Isles are gone from the map:** there was never anything to dig up at them. The 119 real ones are still there.
 
 ## 0.5.20
 
