@@ -1965,6 +1965,12 @@ mod tests {
         let mut site = crate::sync::Site::default();
         site.test_state("c", &["one-cave"]);
         assert_eq!([site.marked("one-now"), site.marked("two")], [Some(true), Some(false)]);
+        // a dig spot by its key in the site's list for the cave, half a metre off
+        let m = REGIONS[0].metre as f32;
+        let top = World::of(&REGIONS[0], vec![Pin { respawn: Some(NEVER), ..a_pin("dig@1.0_2.0", 10.0, Some("dig-now")) }], kind());
+        let mut cave = World::of(&REGIONS[0], vec![a_pin("dig_spot@CURRENT_1_2", 10.0 + m / 2.0, Some("dig-cave")), a_pin("dig_spot@CURRENT_9_9", 10.0 + 9.0 * m, Some("dig-other"))], kind());
+        one_with(&top, &mut cave);
+        assert_eq!(cave.pins.iter().map(|p| (p.key.as_str(), p.check.as_deref(), p.respawn)).collect::<Vec<_>>(), [("dig@1.0_2.0", Some("dig-now"), Some(NEVER)), ("dig_spot@CURRENT_9_9", Some("dig-other"), None)]);
         site.change(&["one-now".into()], false);
         assert_eq!(site.test_changes(), [(vec!["one-now".to_string(), "one-cave".into()], false)]);
     }
@@ -2073,7 +2079,18 @@ fn take_in(top: &World, floor: &mut World) {
 fn one_with(top: &World, floor: &mut World) {
     let of: HashMap<&str, &Pin> = top.pins.iter().map(|p| (p.key.as_str(), p)).collect();
     let mut olds: HashMap<String, Vec<String>> = HashMap::new();
+    // a dig spot in the site's list for the cave has a key of its own there: it is the world's right at its place
+    let digs: Vec<(P2, &Pin)> = top.pins.iter().filter(|q| q.key.starts_with("dig@")).map(|q| (floor.region.to_art(top.region.to_game((f64::from(q.x), f64::from(q.y)))), q)).collect();
+    let mut keys = HashMap::new();
     for p in &mut floor.pins {
+        if p.key.starts_with("dig_spot@") {
+            let off = |at: P2| (f64::from(p.x) - at.0).hypot(f64::from(p.y) - at.1);
+            let near = digs.iter().filter(|d| d.1.height.zip(p.height).is_none_or(|(a, b)| (a - b).abs() <= 3.0)).map(|d| (off(d.0), d.1)).min_by(|a, b| a.0.total_cmp(&b.0));
+            if let Some((_, q)) = near.filter(|n| n.0 <= 2.0 * floor.region.metre) {
+                keys.insert(std::mem::replace(&mut p.key, q.key.clone()), q.key.clone());
+                p.respawn = q.respawn;
+            }
+        }
         let Some(q) = of.get(p.key.as_str()).filter(|q| q.check != p.check) else { continue };
         if let Some((now, was)) = q.check.clone().zip(p.check.take()) {
             if let Some(l) = floor.links.remove(&was) {
@@ -2084,6 +2101,7 @@ fn one_with(top: &World, floor: &mut World) {
         p.check.clone_from(&q.check);
     }
     crate::sync::were(olds);
+    crate::route::renamed(keys);
 }
 
 /// The dig spots and every gatherable's respawn time from the game's own data (assets/spots.json, made from a dump of

@@ -25,6 +25,15 @@ pub fn world_of(map: &str) -> &str {
     scene.and_then(crate::world::region).map_or(map, |r| r.id)
 }
 
+/// The keys some pins were kept by before, and those they have now (world.rs `one_with`), of every map read so far.
+static KEYS: std::sync::RwLock<BTreeMap<String, String>> = std::sync::RwLock::new(BTreeMap::new());
+
+pub fn renamed(keys: HashMap<String, String>) {
+    if !keys.is_empty() {
+        KEYS.write().unwrap_or_else(|e| e.into_inner()).extend(keys);
+    }
+}
+
 /// What was collected when (unix seconds), by map and pin. A cave's map has the world's own pins, by the very same keys
 /// (all 616 of the site's twelve, 26 Dec 2026: a key says what it is and where in the world): one marked on either is
 /// marked on both, whichever it is written under.
@@ -75,6 +84,22 @@ impl Done {
         }
         self.unread = false;
         true
+    }
+
+    /// Marks under a key of before go under the one of now. Whether there were any.
+    fn rename(&mut self) -> bool {
+        let keys = KEYS.read().unwrap_or_else(|e| e.into_inner());
+        let mut any = false;
+        for of in self.worlds.values_mut() {
+            for (was, now) in keys.iter() {
+                if let Some(at) = of.remove(was) {
+                    let e = of.entry(now.clone()).or_insert(at);
+                    *e = at.max(*e);
+                    any = true;
+                }
+            }
+        }
+        any
     }
 
     /// What was marked on any map of this one's world.
@@ -263,6 +288,10 @@ impl Route {
         if self.looked.is_none_or(|t| t.elapsed() > Duration::from_secs(2)) {
             self.looked = Some(Instant::now());
             if self.done.unread && self.done.read_again() {
+                self.error = self.done.save().err();
+                self.changes += 1;
+            }
+            if self.done.rename() {
                 self.error = self.done.save().err();
                 self.changes += 1;
             }
@@ -602,6 +631,19 @@ mod tests {
         assert_eq!(r.done.only_here(&w), [("k10".to_string(), "pin:w:10:collected".to_string())]);
         r.settle(&w, false);
         assert!(r.done.only_here(&w).is_empty());
+        let _ = std::fs::remove_file(file);
+    }
+
+    /// Marked in a cave under the key its map had: marked under the one of now, on both maps.
+    #[test]
+    fn a_mark_goes_along_with_its_key() {
+        let (w, (mut r, file)) = (world(), route("renamed"));
+        renamed([("old-k10".to_string(), "k10".to_string())].into());
+        r.done.worlds.entry("map-3000-layer-2-level--1-variant-0".into()).or_default().insert("old-k10".into(), now() - 9);
+        assert!(!r.is_marked(&w, 0));
+        r.step(&w, None, &[], &Default::default());
+        assert!(r.is_marked(&w, 0));
+        assert!(Done::open(file.clone()).is(w.region.id, &w.pins[0], now()));
         let _ = std::fs::remove_file(file);
     }
 
