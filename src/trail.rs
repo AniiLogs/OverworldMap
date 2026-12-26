@@ -28,9 +28,10 @@ pub struct Trail {
 }
 
 impl Trail {
-    /// The player seen there. (Never older than the last one: such a one is left out.)
+    /// The player seen there. (Only what is newer than the last one: the same picture of the minimap comes again and again
+    /// while the game shows nothing new.)
     pub fn keep(&mut self, s: Step) {
-        if self.steps.back().is_some_and(|l| s.when < l.when) {
+        if self.steps.back().is_some_and(|l| s.when <= l.when) {
             return;
         }
         while self.steps.front().is_some_and(|f| s.when.saturating_duration_since(f.when) > KEPT) {
@@ -96,9 +97,10 @@ mod tests {
         assert!(t.at(ms(200)).is_none() && t.at(ms(2400)).is_none());
         // how far they strayed from where they are
         assert_eq!((t.strayed(ms(1000), ms(1066)), t.strayed(ms(1600), ms(1700))), (Some(2.0), Some(0.0)));
-        // an older look that comes late is left out; and what is long past is let go
+        // an older look that comes late is left out, and so is the same one again; and what is long past is let go
         t.keep(step(ms(1200), "world", 99.0));
-        assert_eq!(t.at(ms(1600)).unwrap().at.0, 10.0);
+        (0..100).for_each(|_| t.keep(step(ms(1600), "world", 99.0)));
+        assert_eq!((t.at(ms(1600)).unwrap().at.0, t.steps.len()), (10.0, 4));
         t.keep(step(ms(8000), "world", 20.0));
         assert!(t.at(ms(1100)).is_none() && t.steps.len() == 1);
     }

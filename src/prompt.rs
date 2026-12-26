@@ -4,11 +4,13 @@
 //! x 1178 to 1480 and y 543 to 588 (1080p pixels), the key's glyph left of it; more prompts stack above and below.
 //!
 //! However fast the player is (26 Dec 2026): the last pictures of the prompts are kept unread, more of them beside
-//! something to pick up (`Looks`), and read once the button was pressed; every press has its own time. A prompt that was
-//! on one picture and is gone from a later one was taken by the press that fits (`Pickups`): one gone is one pickup,
-//! however often it was pressed, two gone and pressed twice are two, and back again within two seconds it was none. What
-//! the pictures leave open is told of too, as not sure, and marked only when another witness says so (`Ledger`). How much
-//! of all that is caught, missed and wrong a made-up player counts (prompt/plays.rs).
+//! something to pick up (`Looks`), and read once the button was pressed; every press has its own time. What a picture
+//! shows counts once the game's minimap was seen 0.4 s after it: a talk, a door or a menu takes both off the screen, the
+//! prompts first. A prompt that was on one picture and is gone from a later one was taken by the press that fits
+//! (`Pickups`): one gone is one pickup, however often it was pressed, two gone and pressed twice are two, and back again
+//! within two seconds it was none. What the pictures leave open is told of too, as not sure, and marked only when another
+//! witness says so (`Ledger`). How much of all that is caught, missed and wrong a made-up player counts
+//! (prompt/plays.rs): the few wrong marks left are mostly of a player with a full bag who runs past things, pressing.
 
 use crate::trail::{Step, Trail};
 use alogs_sanctum::vision::P2;
@@ -107,13 +109,14 @@ fn apart(a: &str, b: &str) -> usize {
     row[b.len()]
 }
 
-/// The button pressed: when, and where the player stood; and whether it was told of for one prompt already that it need
-/// not have been for.
+/// The button pressed: when, and where the player stood; whether it was told of for one prompt already that it need not
+/// have been for; and when it says nothing any more.
 #[derive(Clone, Copy, Debug)]
 struct Press {
     when: Instant,
     at: P2,
     told: bool,
+    until: Instant,
 }
 
 /// A prompt on the pictures: its name as it was read last before the button was pressed, the last picture without it
@@ -191,7 +194,10 @@ pub struct Pickups {
     there: Vec<Prompt>,
     read: Option<Instant>,
     gone: Vec<Gone>,
-    /// The minimap was last away (a talk, a menu) from then to then.
+    /// Gone without a press that can have done it (left behind, or missed by the reader), each with the first picture
+    /// without it.
+    lapsed: Vec<(Prompt, Instant)>,
+    /// The minimap was away last (a talk, a menu) from then to then.
     away: Option<(Instant, Instant)>,
     way: Trail,
     down: bool,
@@ -206,9 +212,12 @@ fn far(a: P2, b: P2) -> f64 {
     (a.0 - b.0).hypot(a.1 - b.1)
 }
 
-/// Two readings of one prompt.
+/// Two readings of one prompt. ("Abnormal Coral Branch" is none of "Coral Branch", though the one holds the other: what is
+/// more is a word, and no stray letter of the reader's.)
 fn like(a: &str, b: &str) -> bool {
-    alike(a, b) > 0.0 || alike(b, a) > 0.0
+    let (long, short) = if a.len() < b.len() { (b, a) } else { (a, b) };
+    let words = |s: &str| s.split(|c: char| !c.is_alphanumeric()).filter(|w| w.len() > 2).count();
+    alike(short, long) > 0.0 || alike(long, short) > 0.0 && words(long) <= words(short)
 }
 
 // The times below (milliseconds) are between a press and the pictures. A picture shows the game as it was up to 80 ms
@@ -220,17 +229,17 @@ const UP: f64 = 90.0;
 /// It may have been, up to so long before the last picture without it.
 const MAY: f64 = 180.0;
 /// Pressed so long before the last picture with it, it was there still. (Less: it may have left by itself before.)
-const ON: f64 = 65.0;
+const ON: f64 = 40.0;
 /// No press makes a prompt go sooner than this, by the pictures.
-const LEAST: f64 = 80.0;
+const LEAST: f64 = 60.0;
 /// And none later than this: from a player who moves, what goes later was left behind.
-const SOON: f64 = 490.0;
+const SOON: f64 = 440.0;
 /// Two presses this near to each other leave no time for a prompt to come and go between them.
 const TWICE: f64 = 250.0;
 /// A prompt gone so soon after a press from just before it was seen: nobody walks past a thing that fast.
-const EARLY: f64 = 200.0;
-/// Pressed at so often without its prompt going, this near (metres), a thing isn't to be had (the bag is full).
-const WITHSTOOD: (usize, f64) = (3, 2.5);
+const EARLY: f64 = 250.0;
+/// Pressed at so often without its prompt going, a thing isn't to be had (the bag is full).
+const WITHSTOOD: usize = 2;
 /// A prompt is back within this long when what it stood for wasn't taken after all: the game hides all of them while
 /// something is carried out (1.4 s for a dig spot) and brings them back when that was broken off, or was for another.
 const BACK: f64 = 2200.0;
@@ -239,7 +248,9 @@ const LIST: f64 = 150.0;
 /// So long after a talk or a menu the prompts are up again.
 const SETTLES: f64 = 400.0;
 /// The minimap missed for no longer than this was there all the time (it goes blank for one look now and then).
-const BLANK: f64 = 100.0;
+const BLANK: f64 = 200.0;
+/// The prompts go no longer than this before the minimap when a talk, a door or a menu takes both off the screen.
+const HOLDS: f64 = 400.0;
 /// A press wants the pictures of so long after it read, whatever was there.
 const NEXT: f64 = 350.0;
 /// A player who moved no further than this between two pictures (metres) didn't walk off between them.
@@ -283,7 +294,7 @@ impl Pickups {
             self.there.push(Prompt { last: taken, ..p });
         }
         // (the screen is covered, or was just now: that they aren't on it says nothing yet)
-        if self.away.is_some_and(|a| taken >= a.0 && after(taken, a.1) <= if after(a.1, a.0) > BLANK { SETTLES } else { 0.0 }) {
+        if self.away.is_some_and(|a| taken >= a.0 && after(taken, a.1) <= SETTLES) {
             self.there.extend(gone.iter().map(|&i| had[i].clone()));
         } else {
             self.went(&had, &gone, taken, here, metre);
@@ -292,10 +303,16 @@ impl Pickups {
     }
 
     /// The prompt `n` is new on this picture: one that went a moment ago? Given back as it was where the reader only
-    /// missed it on a picture: the press may take it yet.
+    /// missed it on a picture: the press may take it yet. (Of two of its name it is the one that went last.)
     fn back(&mut self, n: &str, taken: Instant, here: P2, metre: f64) -> Option<Prompt> {
+        // (one that no press can have taken: that it is back says nothing of what was picked up)
+        self.lapsed.retain(|l| after(taken, l.1) <= BACK);
+        if let Some(i) = self.lapsed.iter().rposition(|l| like(n, &l.0.name)) {
+            let (p, none) = self.lapsed.remove(i);
+            return (after(taken, none) <= TWICE).then_some(p);
+        }
         let late = |g: &&mut Gone| after(taken, g.none) <= BACK && far(here, g.here) <= STOOD * metre;
-        let (g, i) = self.gone.iter_mut().filter(late).find_map(|g| { let i = g.prompts.iter().position(|p| like(n, &p.name))?; Some((g, i)) })?;
+        let (g, i) = self.gone.iter_mut().rev().filter(late).find_map(|g| { let i = g.prompts.iter().position(|p| like(n, &p.name))?; Some((g, i)) })?;
         g.back.get_or_insert(taken);
         let p = g.prompts.remove(i);
         (after(taken, g.none) <= TWICE && g.lost.len() == 1 && far(here, g.here) <= STILL * metre).then(|| {
@@ -308,25 +325,32 @@ impl Pickups {
     /// press, or left behind.
     fn went(&mut self, list: &[Prompt], gone: &[usize], none: Instant, here: P2, metre: f64) {
         let Some(seen) = gone.iter().map(|&i| list[i].last).min() else { return };
-        let stood = self.way.strayed(seen - Duration::from_millis(LEAST as u64), none).is_some_and(|d| d <= STILL * metre);
+        // (covered since they were seen they may have gone any time: only for who is there still)
+        let covered = self.away.is_some_and(|a| a.1 > seen);
+        // (who stops for a thing ran a moment before, and who runs on once they have it does so a moment later; who walks
+        // away from it does both)
+        let ms = |n: f64| Duration::from_millis(n as u64);
+        let still = |from: Instant, until: Instant| self.way.strayed(from, until).is_some_and(|d| d <= STILL * metre);
+        let later = none + ms(HOLDS);
+        let stood = if covered { self.presses.iter().any(|p| far(p.at, here) <= SAME * metre) } else { still(seen - ms(400.0), none) || self.way.last().is_some_and(|l| l.when >= later) && still(seen, later) };
         let mut taken: Vec<(Prompt, Press, bool)> = vec![];
         let mut upper = None;
         for &i in gone {
             let g = &list[i];
             let soon = |p: &Press| after(g.last, p.when) <= SOON;
             let can: Vec<Press> = self.presses.iter().copied().filter(|p| after(none, p.when) >= LEAST && g.may(p) && (stood || soon(p))).collect();
-            let Some(&last) = can.last() else { continue };
+            let Some(&last) = can.last() else { self.lapsed.push((g.clone(), none)); continue };
             let new: Vec<Press> = can.iter().copied().filter(|p| !p.told).collect();
             let on = new.iter().copied().find(|p| g.on(p) && soon(p));
-            // two presses about its last moment, and one of them was on it; or one just before it was seen, and it went
-            // at once
-            let two = new.windows(2).any(|w| after(w[1].when, w[0].when) <= TWICE && w[0].when <= g.last);
+            // two presses near each other, and the prompt there at one of them, or between; or one just before it was
+            // seen, and it went at once
+            let two = self.presses.windows(2).any(|w| after(w[1].when, w[0].when) <= TWICE && w[0].when <= g.last && new.iter().any(|p| p.when == w[1].when));
             let early = new.last().is_some_and(|p| after(p.when, g.first) < -UP && after(g.last, p.when) <= EARLY);
-            let withstood = self.presses.iter().filter(|p| g.on(p) && !soon(p) && far(p.at, here) <= WITHSTOOD.1 * metre).count() >= WITHSTOOD.0;
+            let withstood = self.presses.iter().filter(|p| after(p.when, g.first) >= 0.0 && after(g.last, p.when) >= ON && !soon(p)).count() >= WITHSTOOD;
             // the button is for the uppermost, and that is there still: this one was left behind, unless they chose it
             let other = (0..i).filter(|j| !gone.contains(j)).map(|j| &list[j]).find(|u| !stood && !like(&u.name, &g.name) && can.iter().all(|p| after(p.when, u.first) >= -UP));
             upper = upper.or(other.map(|u| u.name.clone()));
-            taken.push((g.clone(), on.unwrap_or(last), stood || !withstood && other.is_none() && (on.is_some() || two || early)));
+            taken.push((g.clone(), on.unwrap_or(last), stood || !covered && !withstood && other.is_none() && (on.is_some() || two || early)));
         }
         let hit = taken.iter().any(|t| t.2);
         let Some(first) = taken.iter().filter(|t| t.2 == hit).map(|t| t.1).min_by_key(|p| p.when) else { return };
@@ -354,6 +378,7 @@ impl Pickups {
     /// What is known by now of what went, told where it is something new.
     fn judged(&mut self, taken: Instant, here: P2, metre: f64) -> Vec<Picked> {
         let mut out = vec![];
+        let of: Vec<Instant> = self.gone.iter().flat_map(|g| g.presses.iter().map(|p| p.0.when)).collect();
         for g in &mut self.gone {
             // the upper one has outlasted the press by now: it wasn't for that
             let press = g.presses[0].0.when;
@@ -365,6 +390,8 @@ impl Pickups {
             // all that comes back is back; long after, and nothing is, though the player is there still
             let settled = g.back.is_some_and(|b| after(taken, b) >= LIST);
             let over = after(taken, g.none) >= BACK && off <= SAME * metre;
+            // (one press that another prompt went for since, too: it was for that)
+            let alone = of.iter().filter(|w| **w == press).count() < 2;
             let twice = g.presses.len() > 1;
             for (i, (p, told)) in g.presses.iter_mut().enumerate() {
                 let sure = if i >= all {
@@ -373,7 +400,7 @@ impl Pickups {
                     Sure::Not
                 } else if *told == Some((left, Sure::Yes)) {
                     Sure::Yes
-                } else if !g.hit && !(over && all == 1) || i > 0 && !over {
+                } else if !g.hit && !(over && all == 1 && alone) || i > 0 && !over {
                     Sure::No
                 // (more than one, and the player went on: the uppermost, which is the one the button is for unless
                 // they chose another)
@@ -401,21 +428,17 @@ impl Pickups {
         out
     }
 
-    /// The minimap isn't on the screen now (a talk, a menu), and nor are the prompts: that they are gone says nothing,
-    /// and the time doesn't count.
-    fn covered(&mut self, now: Instant) {
-        let (from, until) = self.away.filter(|a| after(now, a.1) <= 2.0 * BLANK).unwrap_or((now, now));
+    /// The minimap isn't on the screen now (a talk, a menu), nor was it since `from`, and nor are the prompts: that they
+    /// are gone says nothing, and the time doesn't count.
+    fn covered(&mut self, from: Instant, now: Instant) {
+        let until = self.away.filter(|a| a.0 == from).map_or(from, |a| a.1);
         let long = now.saturating_duration_since(until);
         for g in &mut self.gone {
             g.none += long;
             g.back = g.back.map(|b| b + long);
         }
+        self.presses.iter_mut().for_each(|p| p.until += long);
         self.away = Some((from, now));
-    }
-
-    /// The minimap has been away since a moment ago only.
-    fn blank(&self, now: Instant) -> bool {
-        self.away.is_some_and(|a| a.1 == now && after(now, a.0) <= BLANK)
     }
 
     /// Something pressed at is on the screen still.
@@ -430,8 +453,8 @@ impl Pickups {
 
     /// Whether a picture taken at `taken`, after a press, is to be read for it.
     fn follows(&self, taken: Instant) -> bool {
-        let long = if self.open() { WITHIN.as_secs_f64() * 1e3 } else { NEXT };
-        self.waits(taken) || self.presses.iter().any(|p| p.when < taken && after(taken, p.when) <= long)
+        let open = self.open();
+        self.waits(taken) || self.presses.iter().any(|p| p.when < taken && (after(taken, p.when) <= NEXT || open && taken <= p.until))
     }
 
     /// Whether a picture taken at `taken` is to be read: it, or for a press after it.
@@ -451,7 +474,7 @@ impl Pickups {
         if let Some((when, at)) = seen {
             self.keep(when, Some(at));
         }
-        self.presses.retain(|p| now.saturating_duration_since(p.when) <= WITHIN && seen.is_none_or(|s| far(s.1, p.at) <= STAYED * metre));
+        self.presses.retain(|p| now <= p.until && seen.is_none_or(|s| far(s.1, p.at) <= STAYED * metre));
     }
 
     /// One look: whether the button is down, where the player is (art pixels) and how many art pixels make a metre. True
@@ -463,7 +486,7 @@ impl Pickups {
         self.pass(at.map(|a| (now, a)), metre, now);
         let Some(at) = at.filter(|_| pressed) else { return false };
         let again = self.open() && self.presses.iter().any(|p| after(now, p.when) < NEXT);
-        self.presses.push(Press { when: now, at, told: false });
+        self.presses.push(Press { when: now, at, told: false, until: now + WITHIN });
         !again
     }
 }
@@ -479,21 +502,25 @@ pub struct Looks<P> {
     sent: Option<Instant>,
     waiting: usize,
     looked: Option<Instant>,
+    /// What was read, not counted yet; and when the minimap was seen last.
+    read: VecDeque<(Vec<String>, Instant)>,
+    seen: Option<Instant>,
 }
 
 impl<P> Default for Looks<P> {
     fn default() -> Self {
-        Looks { map: "", pickups: Pickups::default(), kept: VecDeque::new(), asked: None, sent: None, waiting: 0, looked: None }
+        Looks { map: "", pickups: Pickups::default(), kept: VecDeque::new(), asked: None, sent: None, waiting: 0, looked: None, read: VecDeque::new(), seen: None }
     }
 }
 
-/// What the follower knows at one of its turns: the map the player is on, where they were these last seconds, whether the
-/// game's minimap is on the screen (and so its prompts), and whether something that can be marked is near.
+/// What the follower knows at one of its turns: the map the player is on, where they were these last seconds, when the
+/// picture was taken that shows the game's minimap on the screen (none: it isn't there now, and nor are the prompts), and
+/// whether something that can be marked is near.
 pub struct Turn<'a> {
     pub now: Instant,
     pub world: &'a crate::world::World,
     pub trail: &'a Trail,
-    pub up: bool,
+    pub up: Option<Instant>,
     pub near: bool,
 }
 
@@ -513,20 +540,29 @@ impl<P> Looks<P> {
             }
         }
         self.pickups.pass(t.trail.last().filter(|s| s.map == t.world.region.id).map(|s| (s.when, s.at)), metre, t.now);
-        let mut picked = vec![];
-        for (names, taken) in read {
+        for r in read {
             self.waiting = self.waiting.saturating_sub(1);
+            self.read.push_back(r);
+        }
+        // (a talk or a door takes the prompts off the screen, and the minimap a moment later: what a picture shows counts
+        // once the minimap was seen for a while after it)
+        let seen = *self.seen.get_or_insert(t.now);
+        self.seen = t.up.or(self.seen);
+        let blank = after(t.now, seen) <= BLANK;
+        let covered = t.up.is_none() && !blank;
+        if covered {
+            self.pickups.covered(seen - Duration::from_millis(HOLDS as u64), t.now);
+        }
+        let mut picked = vec![];
+        while let Some((names, taken)) = self.read.pop_front_if(|r| covered || t.up.is_some_and(|up| after(up, r.1) >= HOLDS)) {
             picked.extend(self.pickups.read(&names, taken, place(taken).map(|s| s.at), metre));
         }
         for p in &mut picked {
             p.height = place(p.when).and_then(|s| s.height);
         }
-        if !t.up {
-            self.pickups.covered(t.now);
-        }
         // (missed for a look the minimap is there all the same: a prompt on such a picture was there, and one that isn't
         // on it isn't gone for that)
-        if (t.up || self.pickups.blank(t.now)) && let Some(every) = self.due(t.now, t.near) && let Some((picture, taken)) = take(every) {
+        if (t.up.is_some() || blank) && let Some(every) = self.due(t.now, t.near) && let Some((picture, taken)) = take(every) {
             self.keep(picture, taken);
         }
         let around = |taken: Instant| place(taken).map(|s| around(t.world, s.at)).unwrap_or_default();
@@ -541,7 +577,7 @@ impl<P> Looks<P> {
         }
         // Beside something the game may offer the newest is read once a second whatever happens, as it says how high the
         // player is; and more often when something went lately: it may be back.
-        let every = if self.pickups.gone.is_empty() { 1000.0 } else { 450.0 };
+        let every = if self.pickups.gone.is_empty() { 1000.0 } else { 300.0 };
         if self.waiting == 0 && !self.kept.is_empty() && self.looked.is_none_or(|l| after(t.now, l) >= every) {
             self.looked = Some(t.now);
             let names = self.kept.back().map(|k| around(k.1)).unwrap_or_default();
@@ -662,7 +698,8 @@ struct Heard {
     told: Vec<(By, Instant)>,
     names: Vec<String>,
     at: P2,
-    marked: Vec<usize>,
+    /// The pins marked for it, by their keys: their numbers are others once the map is read anew.
+    marked: Vec<String>,
 }
 
 /// What is to be done about a pickup told of: pins to mark, pins marked for what was none after all; and for the log why
@@ -684,6 +721,10 @@ impl Ledger {
     /// `known`: how high the player was. `marked`: whether a pin is marked, or can't be.
     pub fn hear(&mut self, world: &crate::world::World, p: &Picked, known: Option<f32>, marked: impl Fn(usize) -> bool) -> Do {
         let nothing = |why| Do { why, ..Do::default() };
+        // (all that it can have been is back, and was told of as that)
+        if p.names.is_empty() {
+            return Do::default();
+        }
         self.heard.retain(|h| after(p.when, h.told[0].1) < 10_000.0);
         let (map, me) = (world.region.id, (p.by, p.when));
         let apart = |h: &Heard| after(p.when, h.told[0].1).abs();
@@ -696,6 +737,7 @@ impl Ledger {
         });
         let h = &mut self.heard[i];
         h.names.clone_from(&p.names);
+        let had: Vec<usize> = h.marked.iter().filter_map(|k| world.pins.iter().position(|q| q.key == *k)).collect();
         // the pins each of its names can mean here
         let can = |at: P2, went: f64, marked: &dyn Fn(usize) -> bool| {
             let mut can: Vec<Vec<usize>> = vec![];
@@ -708,25 +750,28 @@ impl Ledger {
             can
         };
         if p.sure == Sure::Not {
-            let Some(&had) = h.marked.first() else { return Do::default() };
+            let Some(&one) = had.first() else { return Do::default() };
             if h.told.len() > 1 {
                 return nothing("its prompt is back, but the other witness saw it taken");
             }
             // (the player went on, and has come to another of the name: it is that one's prompt)
             let off = |i: usize, at: P2| far((f64::from(world.pins[i].x), f64::from(world.pins[i].y)), at) / world.region.metre;
             let next = |i: usize| !marked(i) && off(i, p.at) <= OFFERED && off(i, p.at) < off(i, h.at);
-            let once = world.pins[had].respawn.is_none_or(|s| s >= crate::world::NEVER);
+            // (a chest or an egg: of a plant found only once here others grow back)
+            let once = !world.pins.iter().any(|q| q.kind == world.pins[one].kind && q.respawn.is_some_and(|s| s < crate::world::NEVER));
             if p.went > STILL && !once && !can(p.at, 0.0, &|i| !next(i)).is_empty() {
                 return nothing("another of its name is there");
             }
-            return Do { unmark: std::mem::take(&mut h.marked), ..Do::default() };
+            h.marked.clear();
+            return Do { unmark: had, ..Do::default() };
         }
-        if h.marked.first().is_some_and(|&i| says(world, i).is_some_and(|s| p.names.iter().any(|n| alike(n, s) > 0.0))) {
+        if had.first().is_some_and(|&i| says(world, i).is_some_and(|s| p.names.iter().any(|n| alike(n, s) > 0.0))) {
             return Do::default();
         }
         let mut can = can(h.at, p.went, &marked);
         let mark = if p.sure == Sure::Yes || p.sure == Sure::One && can.len() == 1 { can.drain(..).next().unwrap_or_default() } else { vec![] };
-        let unmark = std::mem::replace(&mut h.marked, mark.clone());
+        h.marked = mark.iter().map(|&i| world.pins[i].key.clone()).collect();
+        let unmark = had;
         let why = if !mark.is_empty() || !unmark.is_empty() { "" } else if p.sure == Sure::Yes || can.is_empty() { "no pin beside the player to mark" } else { "not sure enough to mark one" };
         Do { mark, unmark, why }
     }
@@ -871,7 +916,8 @@ pub fn picked(world: &crate::world::World, names: &[String], at: P2, went: f64, 
     let near: Vec<usize> = (0..world.pins.len()).filter(|&i| far(i) <= REACH * world.region.metre && !marked(i)
         && (went <= STOOD || world.pins[i].respawn.is_some_and(|s| s < crate::world::NEVER))).collect();
     names.iter().find_map(|name| {
-        let fits = |i: usize| says(world, i).map_or(0.0, |s| alike(name, s));
+        // (its own name before one that only stands in it: "Coral Branch" in "Abnormal Coral Branch")
+        let fits = |i: usize| says(world, i).map_or(0.0, |s| if s == name { 2.0 } else { alike(name, s) });
         let best = near.iter().map(|&i| fits(i)).fold(0.0, f64::max);
         let first = near.iter().copied().filter(|&i| best > 0.0 && fits(i) >= best).min_by(|a, b| by(*a).total_cmp(&by(*b)))?;
         Some(with(world, first, &near))
@@ -1171,8 +1217,13 @@ mod tests {
     /// A play told in short: presses at `down` (milliseconds; the player `speed` metres a second to the right all the
     /// while), and a picture every 50 with the names `shown` has for it. What was told, with how sure it was.
     fn told(speed: f64, down: &[u64], shown: impl Fn(u64) -> Vec<&'static str>) -> Vec<(u64, Vec<String>, Sure)> {
+        told_on(|n| speed * n as f64 / 1000.0, down, shown)
+    }
+
+    /// The same, the player so many metres to the right by then.
+    fn told_on(way: impl Fn(u64) -> f64, down: &[u64], shown: impl Fn(u64) -> Vec<&'static str>) -> Vec<(u64, Vec<String>, Sure)> {
         let t0 = Instant::now() + Duration::from_secs(1);
-        let at = |n: u64| Some((speed * n as f64 / 1000.0 * M, 0.0));
+        let at = |n: u64| Some((way(n) * M, 0.0));
         let (mut p, mut out) = (Pickups::default(), vec![]);
         for n in (0..6000).step_by(10) {
             let t = t0 + Duration::from_millis(n);
@@ -1182,6 +1233,17 @@ mod tests {
             }
         }
         out
+    }
+
+    /// What it came to in the end, press by press.
+    fn in_the_end(told: &[(u64, Vec<String>, Sure)]) -> Vec<(u64, Vec<String>, Sure)> {
+        let mut last: Vec<(u64, Vec<String>, Sure)> = vec![];
+        for g in told {
+            last.retain(|l| l.0 != g.0);
+            last.push(g.clone());
+        }
+        last.sort_by_key(|l| l.0);
+        last
     }
 
     fn from_to(name: &'static str, from: u64, to: u64) -> impl Fn(u64) -> Vec<&'static str> {
@@ -1199,6 +1261,10 @@ mod tests {
             let got = told(speed, &[1500], from_to("Dig", 1500, 1650));
             assert_eq!(got, [(1500, said(&["Dig"]), Sure::Yes)]);
         }
+        // four times a second, and no press on a picture with it: it came and went between two of them
+        assert_eq!(told(5.0, &[760, 1000, 1240], from_to("Dig", 1100, 1300)), [(1240, said(&["Dig"]), Sure::Yes)]);
+        // once, a tenth of a second before it was seen, and it went at once
+        assert_eq!(told(5.0, &[850], from_to("Dig", 950, 1060)), [(850, said(&["Dig"]), Sure::Yes)]);
         // three one after the other, pressed all the while: three
         let got = told(5.0, &ten, |n| match n { 1300..1500 => vec!["Coral Branch"], 1900..2100 => vec!["Lunar Daisy"], 2500..2700 => vec!["Threadstar Plant"], _ => vec![] });
         assert_eq!(got.iter().map(|g| (g.1[0].as_str(), g.2)).collect::<Vec<_>>(), [("Coral Branch", Sure::Yes), ("Lunar Daisy", Sure::Yes), ("Threadstar Plant", Sure::Yes)]);
@@ -1211,7 +1277,11 @@ mod tests {
         let sure = |got: Vec<(u64, Vec<String>, Sure)>| got.iter().any(|g| g.2 != Sure::No);
         assert!(!sure(told(5.0, &[1760], from_to("Coral Branch", 1200, 1750))), "it had gone");
         assert!(!sure(told(5.0, &[1000], from_to("Coral Branch", 1150, 1650))), "not there yet");
-        assert!(!sure(told(5.0, &[1000, 1300, 1600], from_to("Coral Branch", 900, 2500))), "it had not helped");
+        // (pressed at once it was taken by the last of these; not when it had stayed for two before that)
+        assert!(sure(told(5.0, &[1700], from_to("Coral Branch", 900, 2100))));
+        assert!(!sure(told(5.0, &[1000, 1300, 1700], from_to("Coral Branch", 900, 2100))), "it had not helped");
+        // (off at a walk, long after it was pressed for something else: slow, but no standing still)
+        assert!(!sure(told_on(|n| 1.0 * n.saturating_sub(1500) as f64 / 1000.0, &[1000], from_to("Coral Branch", 900, 2500))), "left behind at a walk");
         // still there after all this time; and gone from a player who stands there: that is no walking off
         assert!(told(0.0, &[1000], from_to("Coral Branch", 900, 6000)).is_empty());
         assert!(sure(told(0.0, &[1000], from_to("Coral Branch", 900, 2500))));
@@ -1228,6 +1298,42 @@ mod tests {
         assert_eq!(got.iter().map(|g| (g.0, g.2)).collect::<Vec<_>>(), [(1300, Sure::Yes), (1300, Sure::Not), (1300, Sure::Yes)]);
     }
 
+    /// Three pots beside each other, one after the other: all three prompts are hidden while one is taken, and the others
+    /// that are back then are none of those had before. Nor is one that the reader missed on a picture.
+    #[test]
+    fn what_comes_back_is_not_what_was_taken_before() {
+        let pots = |n: u64| match n { 900..1200 => vec!["Simple Clay Pot"; 3], 1500..2000 => vec!["Simple Clay Pot"; 2], 2300..2800 => vec!["Simple Clay Pot"], _ => vec![] };
+        let got = in_the_end(&told(0.0, &[1100, 1900, 2700], pots));
+        assert_eq!(got.iter().map(|g| (g.0, g.2)).collect::<Vec<_>>(), [(1100, Sure::Yes), (1900, Sure::Yes), (2700, Sure::Yes)]);
+        let corals = |n: u64| match n { 900..1200 => vec!["Coral Branch"; 2], 1800 => vec![], _ => vec!["Coral Branch"] };
+        assert_eq!(told(0.0, &[1100], corals).iter().map(|g| (g.0, g.2)).collect::<Vec<_>>(), [(1100, Sure::Yes)]);
+    }
+
+    /// One prompt may stand in another's name: an Abnormal Coral Branch is no Coral Branch, though the reader may put a
+    /// letter before a name or lose its end.
+    #[test]
+    fn a_name_that_holds_another_is_another() {
+        assert!(!like("Coral Branch", "Abnormal Coral Branch") && !like("Abnormal Coral Branch", "Coral Branch"));
+        assert!(like("a Coral Branch", "Coral Branch") && like("Coral Branch", "a Coral Branch") && like("Coral Br", "Coral Branch"));
+        let both = |n: u64| match n { 900..1200 => vec!["Abnormal Coral Branch", "Coral Branch"], _ => vec!["Coral Branch"] };
+        assert_eq!(told(0.0, &[1100], both), [(1100, said(&["Abnormal Coral Branch"]), Sure::Yes)]);
+        // and it is that one's pin that is marked, though the other is nearer
+        let world = row_of(&[("Coral Branch", 0.5, 900), ("Abnormal Coral Branch", 1.5, 900)]);
+        assert_eq!(picked(&world, &said(&["Abnormal Coral Branch"]), (0.0, 0.0), 0.0, None, |_| false), [1]);
+        assert_eq!(picked(&world, &said(&["Coral Branch"]), (0.0, 0.0), 0.0, None, |_| false), [0]);
+    }
+
+    /// A small world: each thing's name, how many metres to the right it lies, and after how many seconds it is back.
+    fn row_of(things: &[(&str, f64, u32)]) -> crate::world::World {
+        use crate::world::{Kind, Pin, REGIONS, World};
+        let mut kinds: Vec<Kind> = vec![];
+        let pins = things.iter().map(|&(name, x, respawn)| {
+            let kind = kinds.iter().position(|k| k.name == name).unwrap_or_else(|| { kinds.push(Kind { id: format!("items|{name}"), name: name.into(), layer: "items".into() }); kinds.len() - 1 });
+            Pin { x: (x * REGIONS[1].metre) as f32, y: 0.0, layer: "items".into(), icon: 0, kind, key: format!("{name} {x}"), respawn: Some(respawn), check: None, height: None, badge: None, rematch: 0, when: vec![] }
+        }).collect();
+        World::of(&REGIONS[1], pins, kinds)
+    }
+
     /// Of a dig spot and a coral beside it, both hidden while one is taken, it is the one that isn't back; the uppermost
     /// for a player who went on.
     #[test]
@@ -1239,6 +1345,9 @@ mod tests {
         assert_eq!(last(&told(0.0, &[1000], list(&["Dig"]))), (said(&["Coral Branch"]), Sure::Yes));
         assert_eq!(last(&told(0.0, &[1000], list(&["Coral Branch", "Dig"]))).1, Sure::Not);
         assert_eq!(last(&told(5.0, &[1000], list(&[]))), (said(&["Coral Branch", "Dig"]), Sure::Yes));
+        // (one is seen to be back a moment before the other: that one isn't taken for it)
+        let got = told(0.0, &[1000], |n| match n { 2600..2700 => vec!["Coral Branch"], n => list(&["Coral Branch", "Dig"])(n) });
+        assert!(got.iter().all(|g| g.2 != Sure::Yes) && last(&got).1 == Sure::Not, "{got:?}");
     }
 
     /// On the run past a coral and a daisy, pressed once: that is for the uppermost, and the daisy's prompt goes because the
@@ -1253,41 +1362,63 @@ mod tests {
         assert_eq!(marked(0.0, 3000), [(said(&["Lunar Daisy"]), Sure::Yes)]);
         let got = told(5.0, &[1100], |n| match n { 900..1300 => vec!["Coral Branch", "Lunar Daisy"], 1300..1450 => vec!["Lunar Daisy"], _ => vec![] });
         assert_eq!(got, [(1100, said(&["Coral Branch"]), Sure::Yes)]);
+        // (nor is it the daisy for one who stops there, though its prompt stays away: that one press was for either)
+        let got = told_on(|n| n.min(1500) as f64 / 1000.0 * 5.0, &[1100], both(1450));
+        assert!(got.iter().all(|g| g.2 == Sure::No), "{got:?}");
         // pressed again and again, the coral is had all the same
         let got = told(5.0, &[1000, 1120, 1240, 1360], both(1450));
         assert_eq!(got.iter().filter(|g| g.2 != Sure::No).map(|g| (g.1.clone(), g.2)).collect::<Vec<_>>(), [(said(&["Coral Branch"]), Sure::Yes)]);
     }
 
-    /// A talk begun beside a coral hides its prompt with the minimap: that says nothing, however long it takes.
-    #[test]
-    fn prompts_gone_with_the_minimap_say_nothing() {
+    /// The follower's turns told in short, one every 30 ms, beside one coral: pressed once at 1100; the minimap on the
+    /// screen where `up` says so, the player so many metres to the right by then, a picture at every turn, read by the next,
+    /// with the coral's prompt on it where `shown` says so. What was told, and at which turn.
+    fn turns(up: impl Fn(u64) -> bool, way: impl Fn(u64) -> f64, shown: impl Fn(u64) -> bool) -> Vec<(u64, Sure, u64)> {
+        let world = row_of(&[("Coral Branch", 0.0, 900)]);
         let t0 = Instant::now() + Duration::from_secs(1);
         let ms = |n: u64| t0 + Duration::from_millis(n);
-        let here = Some((0.0, 0.0));
-        let coral = said(&["Coral Branch"]);
-        // (the prompts go a moment before it, seen or not)
-        for seen in [false, true] {
-            let mut p = Pickups::default();
-            p.read(&coral, ms(0), here, M);
-            p.step(true, here, M, ms(100));
-            p.step(false, here, M, ms(160));
-            assert!(p.read(&coral, ms(200), here, M).is_empty());
-            if seen {
-                assert_eq!(p.read(&[], ms(290), here, M).iter().map(|g| g.sure).collect::<Vec<_>>(), [Sure::Yes]);
+        let (mut trail, mut looks, mut with, mut out) = (Trail::default(), Looks::<u64>::default(), vec![], vec![]);
+        for n in (0..12_000).step_by(30) {
+            if up(n) {
+                trail.keep(Step { when: ms(n), map: world.region.id, at: (way(n) * world.region.metre, 0.0), height: None });
             }
-            (300..9000).step_by(60).for_each(|n| p.covered(ms(n)));
-            // back on the screen, the prompt a little later
-            assert!(p.read(&[], ms(9100), here, M).is_empty());
-            let got = p.read(&coral, ms(9250), here, M);
-            assert_eq!(got.iter().map(|g| g.sure).collect::<Vec<_>>(), if seen { vec![Sure::Not] } else { vec![] });
+            let turn = Turn { now: ms(n), world: &world, trail: &trail, up: up(n).then(|| ms(n)), near: true };
+            let changes = if n == 1110 { vec![(true, ms(1100)), (false, ms(1105))] } else { vec![] };
+            let read: Vec<_> = with.drain(..).map(|of| (said(if shown(of) { &["Coral Branch"] } else { &[] }), ms(of))).collect();
+            let told = looks.turn(&turn, changes, read.into_iter(), |_| Some((n, ms(n))), |of, _, _| with.push(of));
+            out.extend(told.into_iter().map(|g| ((g.when - t0).as_millis() as u64, g.sure, n)));
         }
-        // missed for one look only it was there all the time
-        let mut p = Pickups::default();
-        p.read(&coral, ms(0), here, M);
-        p.step(true, here, M, ms(100));
-        p.covered(ms(150));
-        p.read(&coral, ms(200), here, M);
-        assert_eq!(p.read(&[], ms(300), here, M).len(), 1);
+        out
+    }
+
+    /// A talk begun, or a door opened, beside a coral takes its prompt off the screen, and the minimap a moment later: that
+    /// says nothing of the coral, however long it takes.
+    #[test]
+    fn prompts_gone_with_the_minimap_say_nothing() {
+        let sure = |got: &[(u64, Sure, u64)]| got.iter().map(|g| g.1).collect::<Vec<_>>();
+        let (stands, always) = (|_: u64| 0.0, |_: u64| true);
+        let gone = |n: u64| n < 1290;
+        // the minimap there all the while: it was taken, and is told of when that is known
+        let got = turns(always, stands, gone);
+        assert_eq!(sure(&got), [Sure::Yes]);
+        assert!((1290 + 400..1290 + 500).contains(&got[0].2), "{got:?}");
+        // missed for a look or two only it was there all the time
+        assert_eq!(sure(&turns(|n| !(1320..1440).contains(&n), stands, gone)), [Sure::Yes]);
+        for (from, until) in [(1290, 5000), (1410, 5000), (1590, 9000)] {
+            let talk = |n: u64| !(from..until).contains(&n);
+            // back on the screen, the prompt a little later; or the door led elsewhere
+            assert_eq!(turns(talk, stands, |n| n < 1290 || n > until + 250), []);
+            assert_eq!(turns(|n| n < from, stands, gone), []);
+            // the player off at once, or it is not back though they stand there: only then it was a pickup, and a menu
+            // opened after it
+            let off = turns(talk, |n| n.saturating_sub(until) as f64 / 1000.0 * 5.0, gone);
+            assert!(sure(&off).iter().all(|s| *s == Sure::No), "{off:?}");
+            assert_eq!(sure(&turns(talk, stands, gone)), [Sure::Yes]);
+        }
+        // a while after it went the screen is covered, and nothing that is back after that was taken: the time under the
+        // cover doesn't count
+        let got = turns(|n| !(2400..7000).contains(&n), stands, |n| n < 1290 || n > 7250);
+        assert_eq!(sure(&got), [Sure::Yes, Sure::Not]);
     }
 
     /// Pressed ten times a second, up and down between two of the follower's turns: each press with its own time.
@@ -1319,7 +1450,7 @@ mod tests {
             let (mut paces, mut read, mut told, mut with) = (vec![], vec![], vec![], vec![]);
             for n in (from..to).step_by(30) {
                 trail.keep(Step { when: ms(n), map: world.region.id, at: (3.0, 0.0), height: Some(12.0) });
-                let turn = Turn { now: ms(n), world: &world, trail: &trail, up: true, near };
+                let turn = Turn { now: ms(n), world: &world, trail: &trail, up: Some(ms(n)), near };
                 let changes = presses.iter().filter(|p| (n..n + 30).contains(p)).flat_map(|&p| [(true, ms(p)), (false, ms(p + 5))]).collect();
                 let back: Vec<_> = with.drain(..).map(|taken| (said(names), taken)).collect();
                 told.extend(looks.turn(&turn, changes, back.into_iter(), |every| { paces.push(every.as_millis()); Some((n, ms(n / 100 * 100))) }, |of, taken, for_| { assert_eq!(for_, ["Coral Branch"]); read.push(of / 100 * 100); with.push(taken); }));
@@ -1337,7 +1468,10 @@ mod tests {
         assert_eq!(paces[..5], [33; 5]);
         assert_eq!(read, [1900, 2000, 2100, 2200]);
         assert!(told.is_empty(), "it is there still");
-        let (_, _, told) = run(2310, 2500, true, &[], &[]);
+        // (told of once the minimap has been there for a while after it went)
+        let (_, _, told) = run(2310, 2700, true, &[], &[]);
+        assert!(told.is_empty());
+        let (_, _, told) = run(2700, 2900, true, &[], &[]);
         assert_eq!(told.iter().map(|g| (g.when, g.height, g.sure)).collect::<Vec<_>>(), [(ms(1960), Some(12.0), Sure::Yes)]);
     }
 
@@ -1382,6 +1516,23 @@ mod tests {
         assert_eq!(play(&[(Prompt, chest, Yes, 1.0, 0.0, 0), (Loot, chest, Yes, 1.0, 0.0, 1400), (Prompt, chest, Not, 1.0, 0.1, 0)]), [[3], [3], [3]]);
         assert_eq!(play(&[(Prompt, coral, Yes, 0.0, 0.0, 0), (Prompt, coral, Not, 0.1, 0.1, 0)]), [vec![0], vec![]]);
         assert_eq!(play(&[(Prompt, coral, Yes, 0.0, 0.0, 0), (Prompt, coral, Not, 1.8, 1.8, 0)]), [[0], [0]]);
+        // told of with nothing left that it can have been: that takes no mark back
+        assert_eq!(play(&[(Prompt, coral, Yes, 0.0, 0.0, 0), (Prompt, &[], No, 0.0, 0.0, 0)]), [[0], [0]]);
+    }
+
+    /// A plant that is found once in one place and grows back in others is still a plant: the next one of a row has come up
+    /// when its prompt is there again. And a mark is taken back from the pin it was put on, whatever number that has by then.
+    #[test]
+    fn a_mark_is_taken_back_from_its_own_pin_only() {
+        let t0 = Instant::now() + Duration::from_secs(1);
+        let world = row_of(&[("Coral Branch", 0.0, crate::world::NEVER), ("Coral Branch", 2.0, crate::world::NEVER), ("Coral Branch", 90.0, 900)]);
+        let of = |sure: Sure, x: f64, went: f64| Picked { names: said(&["Coral Branch"]), at: (x * world.region.metre, 0.0), went, when: t0, height: None, by: By::Prompt, sure };
+        let mut ledger = Ledger::default();
+        assert_eq!(ledger.hear(&world, &of(Sure::Yes, 0.0, 0.0), None, |_| false).mark, [0]);
+        assert_eq!(ledger.hear(&world, &of(Sure::Not, 1.8, 1.8), None, |i| i == 0).unmark, Vec::<usize>::new(), "they are at the next");
+        // the map read anew meanwhile, with one more pin before it
+        let anew = row_of(&[("Chest", 5.0, 900), ("Coral Branch", 0.0, crate::world::NEVER), ("Coral Branch", 90.0, 900)]);
+        assert_eq!(ledger.hear(&anew, &of(Sure::Not, 0.1, 0.1), None, |i| i == 1).unmark, [1]);
     }
 
     /// By hand (`OW_DATA`, a data folder with the worlds; `OW_PIC`, a picture of play with a prompt, 16:9): every pin a

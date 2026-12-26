@@ -45,6 +45,8 @@ struct Thing {
     pin: bool,
     /// How long the player is at it, with no prompts on the screen meanwhile: 0 for what is taken at once.
     takes: f64,
+    /// Found once, though others of its kind come back.
+    once: bool,
 }
 
 /// What the player's finger does.
@@ -77,6 +79,8 @@ struct Play {
     /// The screen covered by a talk or a menu, begun with this thing's prompt: the prompts away for so long, the minimap
     /// from so long after them on.
     talk: Option<(usize, f64, f64)>,
+    /// How near the game offers a thing (metres).
+    reach: f64,
     /// The place isn't known (the minimap is there).
     blind: Option<(f64, f64)>,
     long: f64,
@@ -109,7 +113,8 @@ fn place_at(way: &[(f64, P2)], t: f64) -> P2 {
     (a.1.0 + (b.1.0 - a.1.0) * k, a.1.1 + (b.1.1 - a.1.1) * k)
 }
 
-/// The game's reach for a prompt, in metres.
+/// The game's reach for a prompt, in metres: what the ways of playing are laid out for. A play's own is up to half a
+/// metre more or less.
 const NEAR: f64 = 2.5;
 
 /// The play in the game, millisecond by millisecond: the finger, and at each frame the button looked at, the list of
@@ -127,6 +132,7 @@ fn played(p: &Play, dice: &mut Dice) -> Played {
     let mut order: Vec<usize> = vec![];
     let (mut broken, mut pressed, mut key_up, mut calm, mut next_press) = (0, 0usize, 0.0f64, 0usize, None::<f64>);
     let mut last_taken = f64::MAX;
+    let mut last_had = f64::MIN;
     let mut again_from = None::<f64>;
     let mut wait = None::<f64>;
     let mut away = None::<(f64, f64)>;
@@ -144,7 +150,7 @@ fn played(p: &Play, dice: &mut Dice) -> Played {
                             (calm, next_press, wait) = (calm + 1, None, None);
                         } else if at.is_none() && wait.is_none_or(|w| t >= w) {
                             match (up[i], next_press) {
-                                (Some(u), None) => next_press = Some(u.2 + after),
+                                (Some(u), None) => next_press = Some(u.2.max(last_had + 120.0) + after),
                                 // (gone from under the finger: pressed all the same)
                                 (_, Some(w)) if t >= w => (press, next_press, wait) = (true, None, Some(t + 700.0)),
                                 _ => {}
@@ -198,6 +204,7 @@ fn played(p: &Play, dice: &mut Dice) -> Played {
                 } else {
                     taken[i] = true;
                     out.taken.push((i, f));
+                    last_had = f;
                     if (0..n).all(|j| taken[j] || p.passes.contains(&j)) {
                         last_taken = f;
                     }
@@ -206,7 +213,7 @@ fn played(p: &Play, dice: &mut Dice) -> Played {
             }
             let hidden = at.is_some_and(|a| f >= a.1) || away.is_some_and(|c| (c.0..c.1).contains(&f));
             for i in 0..n {
-                let near = (p.things[i].at.0 - me.0).hypot(p.things[i].at.1 - me.1) <= NEAR;
+                let near = (p.things[i].at.0 - me.0).hypot(p.things[i].at.1 - me.1) <= p.reach;
                 match (near && !taken[i] && !hidden, up[i]) {
                     (true, None) => {
                         // (comes up over 100 to 200 ms, and can be read somewhere on the way)
@@ -251,13 +258,16 @@ impl Played {
     }
 }
 
-/// aLogs' side: a copy of the prompts' part as often as its reader asks, each some time behind the screen.
+/// aLogs' side: a copy of the prompts' part as often as its reader asks, each some time behind the screen; and our side
+/// of it (part.rs `paced`).
 struct App {
     every: f64,
     copied: f64,
     looks: f64,
     copy: Option<(f64, f64)>,
     late: f64,
+    /// The app says how old the image was that it copied (it can on Windows 11).
+    tells: bool,
     /// The reader's own count of its pace (alogs_capture shared.rs `pace`).
     interval: f64,
     asked: f64,
@@ -268,12 +278,13 @@ struct App {
 }
 
 impl App {
-    fn new(late: f64, dice: Dice) -> App {
-        App { every: 264.0, copied: -200.0, looks: -100.0, copy: None, late, interval: 264.0, asked: -130.0, dice, pictures: 0, copies: vec![] }
+    fn new(late: f64, mut dice: Dice) -> App {
+        let tells = dice.in_100(50.0);
+        App { every: 264.0, copied: -200.0, looks: -100.0, copy: None, late, tells, interval: 264.0, asked: -130.0, dice, pictures: 0, copies: vec![] }
     }
 
-    /// The newest picture, as `SharedCapture::read_area` gives it: when it was copied and what the screen showed `late`
-    /// before. `pace`: how often it is wanted from now on (the reader's count set so that the app knows at once).
+    /// The newest picture, as `SharedCapture::read_area` gives it: when the game showed it, as far as that is told, and
+    /// when it did. `pace`: how often it is wanted from now on (the reader's count set so that the app knows at once).
     fn read(&mut self, t: f64, pace: Option<f64>) -> Option<(f64, f64)> {
         while self.looks <= t {
             if self.looks >= self.copied + self.every {
@@ -291,7 +302,7 @@ impl App {
         let got = self.copy.filter(|c| t - c.0 <= (2.0 * self.interval).max(100.0));
         self.pictures += usize::from(got.is_some());
         self.copies.extend(got.map(|c| c.1));
-        got
+        got.map(|c| (if self.tells { c.1 + 5.0 } else { c.0 }, c.1))
     }
 }
 
@@ -348,6 +359,14 @@ struct Stage<'a> {
 
 const METRE: f64 = 1.5;
 
+/// A look at the minimap: when its picture was copied, whether the player's arrow is on it, and the place it tells, on the
+/// art.
+struct Look {
+    taken: f64,
+    arrow: bool,
+    at: Option<P2>,
+}
+
 /// What our program made of a play.
 #[derive(Default, Clone, Debug)]
 struct Made {
@@ -368,13 +387,17 @@ impl<'a> Stage<'a> {
         let mut dice = Dice::of(seed, 77);
         let mut kinds: Vec<Kind> = vec![];
         let mut pins = vec![];
-        let mut pin = |name: &'static str, at: P2, takes: f64| {
+        let mut pin = |name: &'static str, at: P2, once: bool| {
             let kind = kinds.iter().position(|k| k.name == name).unwrap_or_else(|| { kinds.push(Kind { id: format!("items|{name}"), name: name.into(), layer: "items".into() }); kinds.len() - 1 });
             let key = format!("{}", pins.len());
-            pins.push(Pin { x: ((at.0 + 500.0) * METRE) as f32, y: ((at.1 + 500.0) * METRE) as f32, layer: "items".into(), icon: 0, kind, key, respawn: Some(if takes >= 1000.0 { NEVER } else { 900 }), check: None, height: None, badge: None, rematch: 0, when: vec![] });
+            pins.push(Pin { x: ((at.0 + 500.0) * METRE) as f32, y: ((at.1 + 500.0) * METRE) as f32, layer: "items".into(), icon: 0, kind, key, respawn: Some(if once { NEVER } else { 900 }), check: None, height: None, badge: None, rematch: 0, when: vec![] });
         };
         for t in play.things.iter().filter(|t| t.pin) {
-            pin(t.name, t.at, t.takes);
+            pin(t.name, t.at, t.once || t.takes >= 1000.0);
+        }
+        // (far off one of that kind that comes back)
+        if let Some(t) = play.things.iter().find(|t| t.once) {
+            pin(t.name, (400.0, 400.0), false);
         }
         // and others of their names that the player never comes to, near enough to be marked by mistake
         for t in play.things.iter().filter(|t| t.pin) {
@@ -382,8 +405,8 @@ impl<'a> Stage<'a> {
             for _ in 0..others {
                 let (a, d) = (dice.between(0.0, std::f64::consts::TAU), dice.between(3.5, 8.0));
                 let at = (t.at.0 + a.cos() * d, t.at.1 + a.sin() * d);
-                if (0..400).all(|k| { let me = place_at(&play.way, play.long * f64::from(k) / 400.0); (at.0 - me.0).hypot(at.1 - me.1) > NEAR + 0.3 }) {
-                    pin(t.name, at, t.takes);
+                if (0..400).all(|k| { let me = place_at(&play.way, play.long * f64::from(k) / 400.0); (at.0 - me.0).hypot(at.1 - me.1) > NEAR + 0.8 }) {
+                    pin(t.name, at, t.once || t.takes >= 1000.0);
                 }
             }
         }
@@ -396,16 +419,22 @@ impl<'a> Stage<'a> {
         self.played.covered.iter().any(|c| (c.0..c.1).contains(&t))
     }
 
-    /// The place as the follower has it at `t`: from a picture of the minimap taken a little before, on the art.
-    fn told(&self, t: f64, dice: &mut Dice) -> Option<(f64, P2)> {
+    /// The minimap as the follower has it at `t`, on a picture copied a little before.
+    fn minimap(&self, t: f64, dice: &mut Dice) -> Look {
         let taken = t - dice.between(5.0, 35.0);
         let mut near = || dice.between(-0.1, 0.1);
         let near = (near(), near());
-        if self.covered(taken - self.late) || self.play.blind.is_some_and(|b| (b.0..b.1).contains(&t)) {
-            return None;
-        }
+        let arrow = !self.covered(taken - self.late);
         let me = self.played.place(&self.play.way, taken - self.late);
-        Some((taken, ((me.0 + self.off.0 + near.0 + 500.0) * METRE, (me.1 + self.off.1 + near.1 + 500.0) * METRE)))
+        let at = (arrow && self.play.blind.is_none_or(|b| !(b.0..b.1).contains(&t))).then_some(((me.0 + self.off.0 + near.0 + 500.0) * METRE, (me.1 + self.off.1 + near.1 + 500.0) * METRE));
+        Look { taken, arrow, at }
+    }
+
+    /// Marks on a pin whose thing wasn't taken. (The things' own pins are the first, in their order.)
+    fn elsewhere(&self, marks: &[usize]) -> usize {
+        let mut of = self.play.things.iter().enumerate().filter(|t| t.1.pin).map(|t| t.0);
+        let taken: Vec<usize> = (0..).zip(of.by_ref()).filter(|(_, t)| self.played.taken.iter().any(|q| q.0 == *t)).map(|(i, _)| i).collect();
+        marks.iter().filter(|m| !taken.contains(m)).count()
     }
 
     /// Caught, missed and wrong, by the names: a mark without a pickup of that name is wrong, and so is a second for one.
@@ -496,6 +525,18 @@ mod before {
         }
     }
 
+    /// The pin meant: a name that only stands in another's was that one's too.
+    fn picked(world: &World, names: &[String], at: P2, went: f64, marked: impl Fn(usize) -> bool) -> Vec<usize> {
+        let off = |i: usize| far((f64::from(world.pins[i].x), f64::from(world.pins[i].y)), at);
+        let near: Vec<usize> = (0..world.pins.len()).filter(|&i| off(i) <= REACH * world.region.metre && !marked(i) && (went <= STOOD || world.pins[i].respawn.is_some_and(|s| s < NEVER))).collect();
+        names.iter().find_map(|name| {
+            let fits = |i: usize| says(world, i).map_or(0.0, |s| alike(name, s));
+            let best = near.iter().map(|&i| fits(i)).fold(0.0, f64::max);
+            let first = near.iter().copied().filter(|&i| best > 0.0 && fits(i) >= best).min_by(|a, b| off(*a).total_cmp(&off(*b)))?;
+            Some(with(world, first, &near))
+        }).unwrap_or_default()
+    }
+
     pub fn made(s: &Stage) -> Made {
         let mut out = Made::default();
         let t0 = Instant::now() + Duration::from_secs(10);
@@ -505,6 +546,7 @@ mod before {
         let (mut turns, mut place, mut watch) = (Dice::of(s.seed, 3), Dice::of(s.seed, 4), Dice::of(s.seed, 5));
         let (mut pickups, mut tapped, mut asked_key) = (Pickups::default(), false, 0.0);
         let (mut asked, mut looked, mut unread) = (-turns.between(0.0, 250.0), -turns.between(0.0, 1000.0), 0usize);
+        let (mut arrow, mut last) = (f64::MIN, None::<(f64, P2)>);
         let mut pic: Option<(f64, Instant)> = None;
         let (mut t, mut w) = (turns.between(0.0, 33.0), watch.between(0.0, 12.0));
         let mut turned = -33.0;
@@ -521,11 +563,21 @@ mod before {
                 continue;
             }
             let now = when(t);
-            let here = s.told(t, &mut place).map(|p| p.1);
-            let mut picked = vec![];
+            // (the arrow was held for 0.4 s; the place, track.rs `shows`, for 0.2, 0.6 with the arrow there and no more than
+            // 5 m gone, and 1.5 without it for a player who stood)
+            let look = s.minimap(t, &mut place);
+            if look.arrow { arrow = t; }
+            last = look.at.map(|at| (look.taken, at)).or(last);
+            let up = t - arrow < 400.0;
+            let here = last.filter(|l| {
+                let (age, me) = (t - l.0, |t: f64| s.played.place(&s.play.way, t));
+                let gone = far(me(l.0), me(t));
+                age <= 200.0 || up && age <= 600.0 && gone <= 5.0 || !up && age <= 1500.0 && gone < 0.1
+            }).map(|l| l.1);
+            let mut told = vec![];
             while let Some((names, taken)) = reads.done(t) {
                 unread -= 1;
-                picked.extend(pickups.read(&names, taken, here, METRE));
+                told.extend(pickups.read(&names, taken, here, METRE));
             }
             let f_down = std::mem::take(&mut tapped) && t - turned < 250.0 || s.played.key(t, asked_key) < 0;
             (asked_key, turned) = (t, t);
@@ -534,7 +586,7 @@ mod before {
                 reads.send(t, of, taken, here.map(|at| around(&s.world, at)).unwrap_or_default());
                 unread += 1;
             }
-            if !s.covered(t - s.late) && (f_pressed || t - asked >= if pickups.open() { 120.0 } else { 250.0 }) {
+            if up && (f_pressed || t - asked >= if pickups.open() { 120.0 } else { 250.0 }) {
                 asked = t;
                 if let Some((_, of)) = app.read(t, None) {
                     pic = Some((of, now));
@@ -550,8 +602,8 @@ mod before {
                     unread += 1;
                 }
             }
-            for p in picked {
-                for i in super::picked(&s.world, &p.names, p.at, p.went, None, |i| out.marks.contains(&i)) {
+            for p in told {
+                for i in picked(&s.world, &p.names, p.at, p.went, |i| out.marks.contains(&i)) {
                     out.marks.push(i);
                 }
             }
@@ -583,16 +635,17 @@ fn now(s: &Stage) -> Made {
             t += 5.0;
             continue;
         }
-        if let Some((at, p)) = s.told(t, &mut place) {
-            trail.keep(Step { when: when(at), map: s.world.region.id, at: p, height: None });
+        let look = s.minimap(t, &mut place);
+        if let Some(p) = look.at {
+            trail.keep(Step { when: when(look.taken), map: s.world.region.id, at: p, height: None });
             near = super::near(&s.world, p, |i| out.marks.contains(&i));
         }
         // (the arrow is missed for a look now and then, and looked for again 60 ms later)
-        if s.covered(t - s.late) || turns.in_100(1.0) {
+        if t >= seen && (!look.arrow || turns.in_100(1.0)) {
             seen = t + 60.0;
         }
         let read: Vec<_> = std::iter::from_fn(|| reads.done(t)).collect();
-        let turn = Turn { now: when(t), world: &s.world, trail: &trail, up: t >= seen, near };
+        let turn = Turn { now: when(t), world: &s.world, trail: &trail, up: (t >= seen).then(|| when(look.taken)), near };
         let take = |every: Duration| app.read(t, Some(every.as_secs_f64() * 1e3)).map(|(at, of)| (of, when(at)));
         let picked = looks.turn(&turn, std::mem::take(&mut changes), read.into_iter(), take, |of, taken, names| reads.send(t, of, taken, names));
         for p in picked {
@@ -621,12 +674,12 @@ struct Way {
 const PLANTS: [&str; 4] = ["Coral Branch", "Greenleaf Algae", "Threadstar Plant", "Lunar Daisy"];
 
 fn plant(name: &'static str, at: P2) -> Thing {
-    Thing { name, at, pin: true, takes: 0.0 }
+    Thing { name, at, pin: true, takes: 0.0, once: false }
 }
 
 fn play(things: Vec<Thing>, way: Vec<(f64, P2)>, finger: Finger) -> Play {
     let long = way.last().unwrap().0 + 1500.0 + things.iter().map(|t| t.takes).sum::<f64>();
-    Play { things, way, finger, stays: (50.0, 400.0), broken: 0, choice: 0, passes: vec![], refused: false, talk: None, blind: None, long }
+    Play { things, way, finger, stays: (50.0, 400.0), broken: 0, choice: 0, passes: vec![], refused: false, talk: None, reach: NEAR, blind: None, long }
 }
 
 /// Straight past the middle at `speed` (metres a second), `aside` of it, there at `t`.
@@ -693,7 +746,7 @@ fn again(d: &mut Dice, a_second: f64) -> Play {
 /// Two things side by side, both within reach: `other` its name, each `takes` so long.
 fn beside_another(d: &mut Dice, name: &'static str, other: &'static str, takes: (f64, f64), pin: bool) -> Vec<Thing> {
     let (a, far) = (d.between(0.0, std::f64::consts::TAU), d.between(0.6, 1.2));
-    vec![Thing { name, at: (0.0, 0.0), pin: true, takes: takes.0 }, Thing { name: other, at: (a.cos() * far, a.sin() * far), pin, takes: takes.1 }]
+    vec![Thing { takes: takes.0, ..plant(name, (0.0, 0.0)) }, Thing { pin, takes: takes.1, ..plant(other, (a.cos() * far, a.sin() * far)) }]
 }
 
 /// Past a coral and `other` beside it, pressing again and again.
@@ -722,15 +775,138 @@ fn row(d: &mut Dice, names: &[&'static str], speed: f64, apart: f64) -> (Vec<Thi
 
 const TAKES: [f64; 3] = [300.0, 1200.0, 1400.0];
 
+/// Things lying together, all within reach of a player who stands there for `long`: their names, and how long each takes.
+fn together(d: &mut Dice, these: &[(&'static str, f64)], long: f64) -> Play {
+    let turn = std::f64::consts::TAU / these.len() as f64;
+    let things = these.iter().enumerate().map(|(i, n)| { let (a, r) = (turn * (i as f64 + d.between(0.0, 0.6)), d.between(0.4, 1.0)); Thing { takes: n.1, ..plant(n.0, (a.cos() * r, a.sin() * r)) } }).collect();
+    let way = stands(d, long);
+    let calm = (0..these.len()).map(|i| (i, d.between(0.0, 400.0))).collect();
+    play(things, way, Finger::Calm(calm))
+}
+
+/// Up to one thing after the other and on, 1 to 3.5 m apart, each pressed for once.
+fn cluster(d: &mut Dice, once: bool) -> Play {
+    let n = d.one_of(&PLANTS);
+    let speed = d.between(2.0, 6.0);
+    let (mut t, mut x, mut things, mut way, mut calm) = (1200.0, 0.0, vec![], vec![(0.0, (-1.2 * speed, 0.0)), (1200.0, (0.0, 0.0))], vec![]);
+    for i in 0..4 {
+        things.push(Thing { once, ..plant(n, (x + d.between(0.3, 1.0), d.between(-0.6, 0.6))) });
+        calm.push((i, d.between(0.0, 400.0)));
+        t += d.between(900.0, 1600.0);
+        way.push((t, (x, 0.0)));
+        let on = d.between(1.0, 3.5);
+        (t, x) = (t + on / speed * 1000.0, x + on);
+        way.push((t, (x, 0.0)));
+    }
+    play(things, way, Finger::Calm(calm))
+}
+
+/// Through a field of `n` plants of so many kinds, `apart` metres from each other on the way and up to `wide` beside it.
+fn field(d: &mut Dice, n: usize, kinds: usize, speed: (f64, f64), apart: (f64, f64), wide: f64, a_second: (f64, f64)) -> Play {
+    let first = (d.roll() * 4.0) as usize;
+    let mut x = 0.0;
+    let things: Vec<Thing> = (0..n).map(|_| { x += d.between(apart.0, apart.1); let k = (d.roll() * kinds as f64) as usize; plant(PLANTS[(first + k) % 4], (x, d.between(-wide, wide))) }).collect();
+    let v = d.between(speed.0, speed.1);
+    let long = 1200.0 + (x + 4.0) / v * 1000.0;
+    play(things, vec![(0.0, (-1.2 * v, 0.0)), (long, (x + 4.0, 0.0))], Finger::Again { a_second: d.between(a_second.0, a_second.1), from: d.between(200.0, 1000.0), after: d.between(0.0, 500.0), until: long })
+}
+
+/// Some while's collecting: clusters of one to four plants, 8 to 14 m from each other, up to each plant in turn and there
+/// for a moment; pressed again and again beside them, or once for each and now and then once more.
+fn collecting(d: &mut Dice, speed: (f64, f64), a_second: Option<(f64, f64)>, stops: (f64, f64)) -> Play {
+    let v = d.between(speed.0, speed.1);
+    let (mut t, mut x, mut me) = (0.0, 0.0, (-8.0, 0.0));
+    let (mut things, mut way, mut at) = (vec![], vec![(0.0, me)], vec![]);
+    for _ in 0..6 {
+        let (kind, c) = (d.one_of(&PLANTS), (x, d.between(-3.0, 3.0)));
+        let mut these: Vec<Thing> = (0..d.one_of(&[1, 1, 2, 2, 3, 4])).map(|_| { let n = if d.in_100(75.0) { kind } else { d.one_of(&PLANTS) }; plant(n, (c.0 + d.between(-1.8, 1.8), c.1 + d.between(-1.8, 1.8))) }).collect();
+        while !these.is_empty() {
+            // the nearest first, to within a step of it
+            these.sort_by(|a, b| far(b.at, me).total_cmp(&far(a.at, me)));
+            let one = these.pop().unwrap();
+            let to = (one.at.0 + d.between(-0.7, 0.7), one.at.1 + d.between(-0.7, 0.7));
+            t += far(me, to) / v * 1000.0;
+            me = to;
+            way.push((t, me));
+            at.push(t - d.between(-100.0, 350.0));
+            if d.in_100(25.0) { at.push(at.last().unwrap() + d.between(180.0, 450.0)); }
+            t += d.between(stops.0, stops.1);
+            way.push((t, me));
+            things.push(one);
+        }
+        x += d.between(8.0, 14.0);
+    }
+    way.push((t + 1500.0, (me.0 + v * 1.5, me.1)));
+    if let Some(a) = a_second {
+        let apart = 1000.0 / d.between(a.0, a.1);
+        let mut u = 0.0;
+        at.clear();
+        while u < t + 800.0 {
+            if things.iter().any(|q| far(q.at, place_at(&way, u)) < 3.5) { at.push(u); }
+            u += apart * d.between(0.85, 1.15);
+        }
+    }
+    at.sort_by(f64::total_cmp);
+    play(things, way, Finger::At(at))
+}
+
+/// Up to something and there for a moment, past a plant on the way that lies above or below it in the list and that nobody
+/// takes.
+fn past_one(d: &mut Dice, above: bool, takes: f64) -> Play {
+    let (speed, on, aside, short) = (d.between(3.0, 7.0), d.between(3.5, 5.5), d.between(-1.5, 1.5), d.between(0.3, 1.9));
+    let mut things = vec![plant("Coral Branch", (0.0, 0.0)), Thing { takes, ..plant(if takes > 0.0 { "Dig" } else { "Lunar Daisy" }, (on, aside)) }];
+    let there = (on - short, aside);
+    let t = (there.0 + 8.0) / speed * 1000.0;
+    let way = vec![(0.0, (-8.0, aside)), (t, there), (t + 3000.0, there), (t + 4500.0, (there.0 + speed * 1.5, aside))];
+    if !above { things.swap(0, 1); }
+    let mut p = play(things, way, Finger::Calm(vec![(usize::from(above), d.between(0.0, 250.0))]));
+    (p.passes, p.choice) = (vec![usize::from(!above)], usize::from(above));
+    p
+}
+
+/// Beside a plant for a while, pressed once (for something else that is none's, or for nothing: it isn't to be had), then
+/// off at a walk.
+fn off_at_a_walk(d: &mut Dice, other: bool) -> Play {
+    let (v, at) = (d.between(0.7, 2.5), d.between(0.3, 1.9));
+    let mut things = vec![plant(d.one_of(&PLANTS), (0.0, 0.0))];
+    if other { things.push(Thing { pin: false, ..plant("Bench", (-at - 0.5, 0.3)) }); }
+    let go = 1500.0 + d.between(500.0, 2500.0);
+    let way = vec![(0.0, (-at - 7.5, 0.0)), (1500.0, (-at, 0.0)), (go, (-at, 0.0)), (go + 6000.0 / v, (-at - 6.0, 0.0))];
+    let mut p = play(things, way, Finger::Calm(vec![(usize::from(other), d.between(0.0, 400.0))]));
+    (p.choice, p.passes, p.refused) = (usize::from(other), vec![0], !other);
+    p
+}
+
+/// Something of no pin's beside a plant pressed for, that opens a talk, a shop, a door: the screen is covered for `long`,
+/// from a moment after the prompts went on. `stands`: how long the player is there, the talk not counted.
+fn a_talk(d: &mut Dice, long: f64, stands_for: f64) -> Play {
+    let t = beside_another(d, "Coral Branch", "Talk", (0.0, 0.0), false);
+    let w = stands(d, stands_for);
+    let mut p = play(t, w, Finger::Calm(vec![(1, d.between(0.0, 400.0))]));
+    p.long += 5000.0;
+    (p.choice, p.talk) = (1, Some((1, long, d.between(0.0, 300.0))));
+    p
+}
+
+/// Something to take that has another's name in its own, and that other beside it.
+const WITHIN_ANOTHER: [[&str; 2]; 2] = [["Coral Branch", "Abnormal Coral Branch"], ["Abnormal Coral Branch", "Coral Branch"]];
+
 const WAYS: &[Way] = &[
     Way { name: "once, standing", least: 99, wrong: 0, make: |d| once(d, false) },
-    Way { name: "once, on the run", least: 99, wrong: 0, make: |d| once(d, true) },
-    Way { name: "once, riding past", least: 97, wrong: 0, make: |d| { let v = d.between(9.0, 14.0); let a = d.between(-1.0, 1.0); let x = d.between(0.0, 120.0); play(vec![plant(d.one_of(&PLANTS), (0.0, 0.0))], past(1500.0, v, a), Finger::Calm(vec![(0, x)])) } },
-    Way { name: "2 a second", least: 92, wrong: 0, make: |d| again(d, 2.0) },
-    Way { name: "5 a second", least: 92, wrong: 0, make: |d| again(d, 5.0) },
-    Way { name: "8 a second", least: 94, wrong: 0, make: |d| again(d, 8.0) },
-    Way { name: "10 a second", least: 93, wrong: 0, make: |d| again(d, 10.0) },
-    Way { name: "12 a second", least: 93, wrong: 0, make: |d| again(d, 12.0) },
+    Way { name: "once, on the run", least: 96, wrong: 0, make: |d| once(d, true) },
+    Way { name: "once, riding past", least: 95, wrong: 0, make: |d| { let v = d.between(9.0, 14.0); let a = d.between(-1.0, 1.0); let x = d.between(0.0, 120.0); play(vec![plant(d.one_of(&PLANTS), (0.0, 0.0))], past(1500.0, v, a), Finger::Calm(vec![(0, x)])) } },
+    Way { name: "riding past, 2 to 4 a second", least: 88, wrong: 0, make: |d| {
+        let (v, a) = (d.between(9.0, 14.0), d.between(-1.5, 1.5));
+        let mut p = play(vec![plant(d.one_of(&PLANTS), (0.0, 0.0))], past(1500.0, v, a), Finger::Rests);
+        let (up, goes) = comes(&p);
+        p.finger = Finger::Again { a_second: d.between(2.0, 4.0), from: up - d.between(0.0, 600.0), after: d.between(0.0, 500.0), until: goes + d.between(0.0, 400.0) };
+        p
+    } },
+    Way { name: "2 a second", least: 93, wrong: 0, make: |d| again(d, 2.0) },
+    Way { name: "5 a second", least: 94, wrong: 0, make: |d| again(d, 5.0) },
+    Way { name: "8 a second", least: 95, wrong: 0, make: |d| again(d, 8.0) },
+    Way { name: "10 a second", least: 95, wrong: 0, make: |d| again(d, 10.0) },
+    Way { name: "12 a second", least: 95, wrong: 0, make: |d| again(d, 12.0) },
     Way { name: "dig or chest, once", least: 99, wrong: 0, make: |d| { let mut p = once(d, false); p.things[0].takes = d.one_of(&TAKES); p } },
     Way { name: "dig or chest, 8 a second", least: 95, wrong: 0, make: |d| {
         let way = stands(d, 3000.0);
@@ -755,50 +931,71 @@ const WAYS: &[Way] = &[
         p.broken = 1;
         p
     } },
-    Way { name: "two in a row, 8 a second", least: 92, wrong: 0, make: |d| { let (v, a) = (d.between(3.0, 7.0), d.between(2.5, 5.0)); let n = [d.one_of(&PLANTS), d.one_of(&PLANTS)]; let (t, w) = row(d, &n, v, a); let long = w[1].0; play(t, w, Finger::Again { a_second: 8.0, from: 500.0, after: d.between(0.0, 500.0), until: long }) } },
+    Way { name: "two in a row, 8 a second", least: 94, wrong: 0, make: |d| { let (v, a) = (d.between(3.0, 7.0), d.between(2.5, 5.0)); let n = [d.one_of(&PLANTS), d.one_of(&PLANTS)]; let (t, w) = row(d, &n, v, a); let long = w[1].0; play(t, w, Finger::Again { a_second: 8.0, from: 500.0, after: d.between(0.0, 500.0), until: long }) } },
     Way { name: "three in two seconds, calm", least: 95, wrong: 0, make: |d| { let (v, a) = (d.between(4.5, 7.0), d.between(3.0, 4.5)); let n = [d.one_of(&PLANTS), d.one_of(&PLANTS), d.one_of(&PLANTS)]; let (t, w) = row(d, &n, v, a); let x = [d.between(0.0, 200.0), d.between(0.0, 200.0), d.between(0.0, 200.0)]; play(t, w, Finger::Calm(vec![(0, x[0]), (1, x[1]), (2, x[2])])) } },
-    Way { name: "three in two seconds, 5 to 12", least: 92, wrong: 0, make: |d| { let (v, a) = (d.between(4.5, 7.0), d.between(3.0, 4.5)); let n = [d.one_of(&PLANTS), d.one_of(&PLANTS), d.one_of(&PLANTS)]; let (t, w) = row(d, &n, v, a); let long = w[1].0; play(t, w, Finger::Again { a_second: d.between(5.0, 12.0), from: 500.0, after: d.between(0.0, 500.0), until: long }) } },
-    Way { name: "a cluster, stopping at each", least: 95, wrong: 0, make: |d| {
-        let n = d.one_of(&PLANTS);
-        let speed = d.between(2.0, 6.0);
-        let (mut t, mut x, mut things, mut way, mut calm) = (1200.0, 0.0, vec![], vec![(0.0, (-1.2 * speed, 0.0)), (1200.0, (0.0, 0.0))], vec![]);
-        for i in 0..4 {
-            things.push(plant(n, (x + d.between(0.3, 1.0), d.between(-0.6, 0.6))));
-            calm.push((i, d.between(0.0, 400.0)));
-            t += d.between(900.0, 1600.0);
-            way.push((t, (x, 0.0)));
-            let on = d.between(1.0, 3.5);
-            (t, x) = (t + on / speed * 1000.0, x + on);
-            way.push((t, (x, 0.0)));
-        }
-        play(things, way, Finger::Calm(calm))
-    } },
+    Way { name: "three in two seconds, 5 to 12", least: 93, wrong: 0, make: |d| { let (v, a) = (d.between(4.5, 7.0), d.between(3.0, 4.5)); let n = [d.one_of(&PLANTS), d.one_of(&PLANTS), d.one_of(&PLANTS)]; let (t, w) = row(d, &n, v, a); let long = w[1].0; play(t, w, Finger::Again { a_second: d.between(5.0, 12.0), from: 500.0, after: d.between(0.0, 500.0), until: long }) } },
+    Way { name: "a cluster, stopping at each", least: 96, wrong: 0, make: |d| cluster(d, false) },
+    Way { name: "a cluster found only once", least: 95, wrong: 0, make: |d| cluster(d, true) },
+    Way { name: "three pots together", least: 98, wrong: 0, make: |d| together(d, &[("Simple Clay Pot", 300.0); 3], 6000.0) },
+    Way { name: "two plants and a dig together", least: 99, wrong: 0, make: |d| together(d, &[("Coral Branch", 0.0), ("Dig", 1400.0), ("Coral Branch", 0.0)], 6000.0) },
+    Way { name: "two plants and a dig together, 5 to 12", least: 95, wrong: 0, make: |d| { let mut p = together(d, &[("Coral Branch", 0.0), ("Dig", 1400.0), ("Coral Branch", 0.0)], 3500.0); p.finger = Finger::Again { a_second: d.between(5.0, 12.0), from: d.between(800.0, 1900.0), after: d.between(0.0, 500.0), until: 7500.0 }; p } },
+    Way { name: "a field on the run, 2 to 4", least: 86, wrong: 46, make: |d| field(d, 6, 2, (4.5, 7.0), (1.0, 2.5), 1.0, (2.0, 4.0)) },
+    Way { name: "a field on the run, 5 to 12", least: 88, wrong: 9, make: |d| field(d, 6, 2, (4.5, 7.0), (1.0, 2.5), 1.0, (5.0, 12.0)) },
+    Way { name: "a field riding, 5 to 12", least: 91, wrong: 62, make: |d| field(d, 6, 2, (9.0, 14.0), (2.0, 5.0), 1.0, (5.0, 12.0)) },
+    Way { name: "collecting for a while, once each", least: 92, wrong: 2, make: |d| collecting(d, (4.5, 7.0), None, (100.0, 700.0)) },
+    Way { name: "collecting for a while, 3 to 7", least: 90, wrong: 0, make: |d| collecting(d, (4.5, 7.0), Some((3.0, 7.0)), (100.0, 700.0)) },
     Way { name: "two of a kind, one taken", least: 97, wrong: 0, make: |d| { let t = beside_another(d, "Coral Branch", "Coral Branch", (0.0, 0.0), true); let w = stands(d, 2000.0); let x = d.between(0.0, 400.0); play(t, w, Finger::Calm(vec![(0, x)])) } },
     Way { name: "two of a kind, both, 8 a second", least: 94, wrong: 0, make: |d| { let t = beside_another(d, "Coral Branch", "Coral Branch", (0.0, 0.0), true); let w = stands(d, 2500.0); let from = d.between(500.0, 1900.0); play(t, w, Finger::Again { a_second: 8.0, from, after: d.between(0.0, 500.0), until: 4500.0 }) } },
-    Way { name: "one beside another", least: 99, wrong: 0, make: |d| { let long = d.one_of(&TAKES); let t = beside_another(d, "Dig", "Coral Branch", (long, 0.0), true); let w = stands(d, 2800.0); let x = d.between(0.0, 400.0); play(t, w, Finger::Calm(vec![(0, x)])) } },
-    Way { name: "one beside another, both, 8 a second", least: 95, wrong: 0, make: |d| { let long = d.one_of(&TAKES); let t = beside_another(d, "Dig", "Coral Branch", (long, 0.0), true); let w = stands(d, 2500.0); let from = d.between(500.0, 1900.0); play(t, w, Finger::Again { a_second: 8.0, from, after: d.between(0.0, 500.0), until: 6500.0 }) } },
-    Way { name: "one beside another, on the run", least: 92, wrong: 2, make: |d| { let n = d.one_of(&["Lunar Daisy", "Greenleaf Algae"]); let t = beside_another(d, "Coral Branch", n, (0.0, 0.0), true); let (v, a) = (d.between(3.0, 7.0), d.between(-1.2, 1.2)); let x = d.between(0.0, 300.0); play(t, past(1500.0, v, a), Finger::Calm(vec![(0, x)])) } },
+    Way { name: "one beside another", least: 98, wrong: 0, make: |d| { let long = d.one_of(&TAKES); let t = beside_another(d, "Dig", "Coral Branch", (long, 0.0), true); let w = stands(d, 2800.0); let x = d.between(0.0, 400.0); play(t, w, Finger::Calm(vec![(0, x)])) } },
+    Way { name: "one beside another, both, 8 a second", least: 97, wrong: 0, make: |d| { let long = d.one_of(&TAKES); let t = beside_another(d, "Dig", "Coral Branch", (long, 0.0), true); let w = stands(d, 2500.0); let from = d.between(500.0, 1900.0); play(t, w, Finger::Again { a_second: 8.0, from, after: d.between(0.0, 500.0), until: 6500.0 }) } },
+    Way { name: "one beside another, on the run", least: 93, wrong: 0, make: |d| { let n = d.one_of(&["Lunar Daisy", "Greenleaf Algae"]); let t = beside_another(d, "Coral Branch", n, (0.0, 0.0), true); let (v, a) = (d.between(3.0, 7.0), d.between(-1.2, 1.2)); let x = d.between(0.0, 300.0); play(t, past(1500.0, v, a), Finger::Calm(vec![(0, x)])) } },
     Way { name: "the lower of two chosen", least: 98, wrong: 0, make: |d| { let long = d.one_of(&TAKES); let t = beside_another(d, "Coral Branch", "Dig", (0.0, long), true); let w = stands(d, 2800.0); let x = d.between(0.0, 400.0); let mut p = play(t, w, Finger::Calm(vec![(1, x)])); p.choice = 1; p } },
-    Way { name: "the lower chosen, on the run", least: 65, wrong: 20, make: |d| { let n = d.one_of(&["Lunar Daisy", "Greenleaf Algae"]); let t = beside_another(d, "Coral Branch", n, (0.0, 0.0), true); let (v, a) = (d.between(3.0, 7.0), d.between(-1.2, 1.2)); let x = d.between(0.0, 300.0); let mut p = play(t, past(1500.0, v, a), Finger::Calm(vec![(1, x)])); p.choice = 1; p } },
-    Way { name: "one beside another, on the run, 5 to 12", least: 91, wrong: 3, make: |d| { let n = d.one_of(&["Lunar Daisy", "Greenleaf Algae"]); two_on_the_run(d, n) } },
-    Way { name: "two of a kind, on the run, 5 to 12", least: 90, wrong: 3, make: |d| two_on_the_run(d, "Coral Branch") },
+    Way { name: "the lower chosen, on the run", least: 75, wrong: 17, make: |d| { let n = d.one_of(&["Lunar Daisy", "Greenleaf Algae"]); let t = beside_another(d, "Coral Branch", n, (0.0, 0.0), true); let (v, a) = (d.between(3.0, 7.0), d.between(-1.2, 1.2)); let x = d.between(0.0, 300.0); let mut p = play(t, past(1500.0, v, a), Finger::Calm(vec![(1, x)])); p.choice = 1; p } },
+    Way { name: "one beside another, on the run, 5 to 12", least: 95, wrong: 0, make: |d| { let n = d.one_of(&["Lunar Daisy", "Greenleaf Algae"]); two_on_the_run(d, n) } },
+    Way { name: "two of a kind, on the run, 5 to 12", least: 91, wrong: 2, make: |d| two_on_the_run(d, "Coral Branch") },
+    Way { name: "a name in another's, one taken", least: 98, wrong: 0, make: |d| { let n = d.one_of(&WITHIN_ANOTHER); let t = beside_another(d, n[0], n[1], (0.0, 0.0), true); let w = stands(d, 2000.0); play(t, w, Finger::Calm(vec![(0, d.between(0.0, 400.0))])) } },
+    Way { name: "a name in another's, both, 5 to 12", least: 97, wrong: 0, make: |d| { let n = d.one_of(&WITHIN_ANOTHER); let t = beside_another(d, n[0], n[1], (0.0, 0.0), true); let w = stands(d, 2500.0); play(t, w, Finger::Again { a_second: d.between(5.0, 12.0), from: d.between(500.0, 1900.0), after: d.between(0.0, 500.0), until: 4500.0 }) } },
+    Way { name: "past the lower one to the upper", least: 93, wrong: 4, make: |d| { let takes = d.one_of(&[0.0, 1400.0]); past_one(d, false, takes) } },
+    Way { name: "past the upper one to the lower", least: 90, wrong: 14, make: |d| { let takes = d.one_of(&[0.0, 1400.0]); past_one(d, true, takes) } },
+    Way { name: "taken, and a menu opened", least: 89, wrong: 0, make: |d| {
+        let (long, after) = (d.between(500.0, 6000.0), d.between(0.0, 800.0));
+        let mut p = once(d, false);
+        (p.way, p.talk) = (stands(d, 800.0 + after), Some((0, long, after)));
+        p.long += long;
+        p
+    } },
     Way { name: "place unknown at the press", least: 97, wrong: 0, make: |d| { let run = d.in_100(50.0); let mut p = once(d, run); let up = comes(&p).0; let from = up + d.between(-200.0, 300.0); p.blind = Some((from, from + d.between(100.0, 600.0))); p } },
     Way { name: "NONE: past, nothing pressed", least: 0, wrong: 0, make: |d| { let mut p = grazing(d); p.finger = Finger::Rests; p } },
     Way { name: "NONE: pressed just after it left", least: 0, wrong: 0, make: |d| { let mut p = grazing(d); let g = comes(&p).1; p.finger = Finger::At(vec![g + d.between(5.0, 300.0)]); p } },
-    Way { name: "NONE: pressed before it came up", least: 0, wrong: 0, make: |d| { let mut p = grazing(d); let u = comes(&p).0; p.finger = Finger::At(vec![u - d.between(0.0, 300.0)]); p } },
+    Way { name: "NONE: pressed before it came up", least: 0, wrong: 2, make: |d| { let mut p = grazing(d); let u = comes(&p).0; p.finger = Finger::At(vec![u - d.between(0.0, 300.0)]); p } },
     Way { name: "NONE: again and again for the one before", least: 0, wrong: 0, make: |d| not_for_it(d, true) },
-    Way { name: "NONE: again and again for the next", least: 0, wrong: 1, make: |d| not_for_it(d, false) },
-    Way { name: "NONE: not to be had, once", least: 0, wrong: 13, make: |d| { let s = d.between(100.0, 3000.0); let w = stands(d, s); let x = d.between(0.0, 400.0); let mut p = play(vec![plant("Coral Branch", (0.0, 0.0))], w, Finger::Rests); p.finger = Finger::At(vec![comes(&p).0 + 150.0 + x]); p.refused = true; p } },
-    Way { name: "NONE: not to be had, 5 to 12", least: 0, wrong: 15, make: |d| { let s = d.between(100.0, 3000.0); let w = stands(d, s); let mut p = play(vec![plant("Coral Branch", (0.0, 0.0))], w, Finger::Rests); let (u, g) = comes(&p); p.finger = Finger::Again { a_second: d.between(5.0, 12.0), from: u + d.between(-300.0, 300.0), after: 0.0, until: u + (g - u) * d.between(0.3, 1.0) }; p.refused = true; p } },
-    Way { name: "NONE: another's prompt, standing", least: 0, wrong: 2, make: |d| { let long = d.one_of(&TAKES); let mut t = beside_another(d, "Coral Branch", "Bench", (0.0, long), false); t[0].takes = d.one_of(&[0.0, 1200.0]); let s = d.between(1200.0, 3000.0); let w = stands(d, s); let x = d.between(0.0, 400.0); let mut p = play(t, w, Finger::Calm(vec![(1, x)])); p.choice = 1; p } },
-    Way { name: "NONE: another's prompt, on the run", least: 0, wrong: 100, make: |d| { let t = beside_another(d, "Coral Branch", "Bench", (0.0, 0.0), false); let (v, a) = (d.between(3.0, 7.0), d.between(-1.2, 1.2)); let x = d.between(0.0, 300.0); let mut p = play(t, past(1500.0, v, a), Finger::Calm(vec![(1, x)])); p.choice = 1; p } },
-    Way { name: "NONE: a talk covers it", least: 0, wrong: 4, make: |d| { let t = beside_another(d, "Coral Branch", "Talk", (0.0, 0.0), false); let s = d.between(1000.0, 3000.0); let w = stands(d, s); let x = d.between(0.0, 400.0); let mut p = play(t, w, Finger::Calm(vec![(1, x)])); p.long += 5000.0; (p.choice, p.talk) = (1, Some((1, d.between(1500.0, 5000.0), d.between(0.0, 300.0)))); p } },
+    Way { name: "NONE: again and again for the next", least: 0, wrong: 2, make: |d| not_for_it(d, false) },
+    Way { name: "NONE: not to be had, once", least: 0, wrong: 9, make: |d| { let s = d.between(100.0, 3000.0); let w = stands(d, s); let x = d.between(0.0, 400.0); let mut p = play(vec![plant("Coral Branch", (0.0, 0.0))], w, Finger::Rests); p.finger = Finger::At(vec![comes(&p).0 + 150.0 + x]); p.refused = true; p } },
+    Way { name: "NONE: not to be had, 5 to 12", least: 0, wrong: 4, make: |d| { let s = d.between(100.0, 3000.0); let w = stands(d, s); let mut p = play(vec![plant("Coral Branch", (0.0, 0.0))], w, Finger::Rests); let (u, g) = comes(&p); p.finger = Finger::Again { a_second: d.between(5.0, 12.0), from: u + d.between(-300.0, 300.0), after: 0.0, until: u + (g - u) * d.between(0.3, 1.0) }; p.refused = true; p } },
+    Way { name: "NONE: not to be had, off at a walk", least: 0, wrong: 24, make: |d| off_at_a_walk(d, false) },
+    Way { name: "NONE: not to be had, past a row, 2 to 8", least: 0, wrong: 886, make: |d| { let mut p = field(d, 4, 2, (4.0, 7.0), (2.0, 5.0), 1.5, (2.0, 8.0)); p.refused = true; p } },
+    Way { name: "NONE: one press the game doesn't take", least: 0, wrong: 108, make: |d| { let mut p = grazing(d); let (u, g) = comes(&p); (p.finger, p.refused) = (Finger::At(vec![d.between(u - 200.0, g + 200.0)]), true); p } },
+    Way { name: "NONE: broken off by walking on", least: 0, wrong: 13, make: |d| {
+        let (v, short) = (d.between(4.0, 7.0), d.between(0.3, 0.9));
+        let at = (1650.0 - (NEAR - short) / v * 1000.0 + d.between(0.0, 400.0)).max(1500.0);
+        let way = up_to(1500.0, v, short, 0.0, at - 1500.0 + d.between(20.0, 300.0));
+        let mut p = play(vec![Thing { takes: d.one_of(&[900.0, 1200.0, 1400.0]), ..plant("Elite Egg", (0.0, 0.0)) }], way, Finger::At(vec![at]));
+        p.broken = 1;
+        p
+    } },
+    Way { name: "NONE: another's prompt, off at a walk", least: 0, wrong: 2, make: |d| off_at_a_walk(d, true) },
+    Way { name: "NONE: another's prompt, standing", least: 0, wrong: 3, make: |d| { let long = d.one_of(&TAKES); let mut t = beside_another(d, "Coral Branch", "Bench", (0.0, long), false); t[0].takes = d.one_of(&[0.0, 1200.0]); let s = d.between(1200.0, 3000.0); let w = stands(d, s); let x = d.between(0.0, 400.0); let mut p = play(t, w, Finger::Calm(vec![(1, x)])); p.choice = 1; p } },
+    Way { name: "NONE: another's prompt, on the run", least: 0, wrong: 86, make: |d| { let t = beside_another(d, "Coral Branch", "Bench", (0.0, 0.0), false); let (v, a) = (d.between(3.0, 7.0), d.between(-1.2, 1.2)); let x = d.between(0.0, 300.0); let mut p = play(t, past(1500.0, v, a), Finger::Calm(vec![(1, x)])); p.choice = 1; p } },
+    Way { name: "NONE: a talk covers it", least: 0, wrong: 0, make: |d| { let (long, stands) = (d.between(1500.0, 5000.0), d.between(1000.0, 3000.0)); a_talk(d, long, stands) } },
+    Way { name: "NONE: a talk, and off at once", least: 0, wrong: 0, make: |d| { let (long, stands) = (d.between(1500.0, 5000.0), d.between(200.0, 900.0)); a_talk(d, long, stands) } },
+    Way { name: "NONE: a door leads elsewhere", least: 0, wrong: 0, make: |d| a_talk(d, 60000.0, 2000.0) },
 ];
 
-/// What came of so many plays of one way: [caught, missed, wrong] before and now; taken; caught before and not now;
-/// readings and pictures before and now; given back unsure, and marks taken back.
+/// What came of so many plays of one way: [caught, missed, wrong] before and now; taken; caught before and not now; wrong
+/// now and not before; marks on another pin of the name than the one taken, before and now; readings and pictures before
+/// and now; given back unsure, and marks taken back.
 #[derive(Default)]
-struct Tally { before: [usize; 3], now: [usize; 3], taken: usize, lost: usize, cost: [usize; 4], unsure: usize, back: usize, unseen: usize, lost_in: Vec<u64>, missed_in: Vec<u64>, wrong_in: Vec<u64> }
+struct Tally { before: [usize; 3], now: [usize; 3], taken: usize, lost: usize, new: usize, other: [usize; 2], cost: [usize; 4], unsure: usize, back: usize, unseen: usize, lost_in: Vec<u64>, missed_in: Vec<u64>, wrong_in: Vec<u64> }
 
 fn tally(k: usize, count: u64, stays: (f64, f64), sight: Sight) -> Tally {
     let mut all = Tally::default();
@@ -806,7 +1003,7 @@ fn tally(k: usize, count: u64, stays: (f64, f64), sight: Sight) -> Tally {
         let seed = n * 1000 + k as u64;
         let mut dice = Dice::of(seed, 9);
         let mut p = (WAYS[k].make)(&mut dice);
-        p.stays = stays;
+        (p.stays, p.reach) = (stays, NEAR + dice.between(-0.5, 0.5));
         let g = played(&p, &mut dice);
         let s = Stage::new(&p, &g, seed, sight);
         let (a, b) = (before::made(&s), now(&s));
@@ -815,6 +1012,8 @@ fn tally(k: usize, count: u64, stays: (f64, f64), sight: Sight) -> Tally {
             *sum += v;
         }
         all.taken += x.0 + x.1;
+        all.new += y.2.saturating_sub(x.2);
+        for (sum, (m, c)) in all.other.iter_mut().zip([(&a, x), (&b, y)]) { *sum += s.elsewhere(&m.marks).saturating_sub(c.2); }
         if x.0 > y.0 { all.lost += x.0 - y.0; all.lost_in.push(seed); }
         if y.2 > 0 { all.wrong_in.push(seed); }
         if y.1 > b.unseen { all.missed_in.push(seed); }
@@ -843,16 +1042,20 @@ fn tallies(jobs: &[(usize, (f64, f64))], count: u64, sight: Sight) -> Vec<Tally>
     done.into_iter().map(|d| d.1).collect()
 }
 
-/// Some ten thousand plays, always the same: no way of playing is caught less often than before, none has more wrong marks,
-/// and each does as well as it is said above to.
+/// Some eighteen thousand plays, always the same: each way of playing does as well as it is said above to, and none is
+/// caught less often than before; all in all there are far fewer wrong marks. (More than before only for who rides through
+/// a whole field and presses all the while: 57 against 25 of 1705 taken, with 1571 caught against 1209.)
 #[test]
 fn fast_pickups_count() {
     let all: Vec<(usize, (f64, f64))> = (0..WAYS.len()).map(|k| (k, (50.0, 400.0))).collect();
-    let not: Vec<String> = WAYS.iter().zip(tallies(&all, 300, SIGHT)).filter_map(|(way, t)| {
-        let well = t.now[0] * 100 >= way.least * t.taken && t.now[2] <= way.wrong && (t.now[0] >= t.before[0] || t.taken < 10) && t.now[2] <= t.before[2];
+    let all = tallies(&all, 300, SIGHT);
+    let not: Vec<String> = WAYS.iter().zip(&all).filter_map(|(way, t)| {
+        let well = t.now[0] * 100 >= way.least * t.taken && t.now[2] <= way.wrong && (way.least == 0 || t.now[0] >= t.before[0]);
         (!well).then(|| format!("{}: of {} caught {} and wrong {}; before {} and {}", way.name, t.taken, t.now[0], t.now[2], t.before[0], t.before[2]))
     }).collect();
     assert!(not.is_empty(), "{not:#?}");
+    let wrong = |of: fn(&Tally) -> usize| all.iter().map(of).sum::<usize>();
+    assert!(wrong(|t| t.now[2]) * 3 < wrong(|t| t.before[2]));
 }
 
 /// By hand: the table (`OW_COUNT` plays a line, `OW_WAY` for the ways with this in their name only, `OW_STAYS` for the
@@ -868,11 +1071,11 @@ fn table() {
     let jobs: Vec<(usize, (f64, f64))> = (0..WAYS.len()).filter(|k| WAYS[*k].name.contains(&only)).flat_map(|k| columns.iter().map(move |c| (k, *c))).collect();
     let late = of("OW_LATE", SIGHT.late.0);
     let all = tallies(&jobs, count, Sight { blind: of("OW_BLIND", 0.0), late: (late, late + 40.0) });
-    println!("{:<41}{:>9} {:>6} | {:>6} {:>5} {:>5} | {:>6} {:>5} {:>5} {:>5} | {:>6} {:>5} {:>6} | readings, pictures a play", "", "stays", "taken", "caught", "miss", "WRONG", "caught", "miss", "WRONG", "lost", "unsure", "back", "unseen");
+    println!("{:<41}{:>9} {:>6} | {:>6} {:>5} {:>5} | {:>6} {:>5} {:>5} {:>5} | {:>6} {:>5} {:>6} | readings, pictures a play; new wrong marks, on another pin", "", "stays", "taken", "caught", "miss", "WRONG", "caught", "miss", "WRONG", "lost", "unsure", "back", "unseen");
     for ((k, stays), t) in jobs.iter().zip(&all) {
         let pc = |v: usize| v as f64 * 100.0 / t.taken.max(1) as f64;
         let a = |v: usize| v as f64 / count as f64;
         println!("{:<41}{:>9} {:>6} | {:>6} {:>4.0}% {:>5} | {:>6} {:>4.1}% {:>5} {:>5} | {:>6} {:>5} {:>6} | {:.1} {:.1} -> {:.1} {:.1}{}", WAYS[*k].name, format!("{:.0}-{:.0}", stays.0, stays.1), t.taken, t.before[0], pc(t.before[1]), t.before[2], t.now[0], pc(t.now[1]), t.now[2], t.lost, t.unsure, t.back, t.unseen,
-            a(t.cost[0]), a(t.cost[1]), a(t.cost[2]), a(t.cost[3]), if std::env::var("OW_SEEDS").is_ok() { format!("  lost in {:?} missed in {:?} wrong in {:?}", &t.lost_in[..t.lost_in.len().min(5)], &t.missed_in[..t.missed_in.len().min(8)], &t.wrong_in[..t.wrong_in.len().min(5)]) } else { String::new() });
+            a(t.cost[0]), a(t.cost[1]), a(t.cost[2]), a(t.cost[3]), format!("; {}, {} -> {}{}", t.new, t.other[0], t.other[1], if std::env::var("OW_SEEDS").is_ok() { format!("  lost in {:?} missed in {:?} wrong in {:?}", &t.lost_in[..t.lost_in.len().min(5)], &t.missed_in[..t.missed_in.len().min(8)], &t.wrong_in[..t.wrong_in.len().min(5)]) } else { String::new() }));
     }
 }

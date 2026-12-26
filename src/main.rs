@@ -233,13 +233,16 @@ fn main() {
             let sure = heights.now.me.filter(|_| heights.now.sure && heights.now.map == world.region.id);
             // (`then`: as it was known at the time, for what is told late)
             let known = |stood: &Option<height::Stood>, at: (f64, f64), then: Option<f32>| stood.filter(|s| s.0 == world.region.id && s.3.elapsed() < Duration::from_secs(8) && (s.1.0 - at.0).hypot(s.1.1 - at.1) <= 8.0 * world.region.metre).map(|s| s.2).or(then).or(sure);
-            for (map, names, at, taken) in std::mem::take(&mut *shared.offered.lock().unwrap()) {
+            // (taken out first: held through all that follows, the lock would keep the follower waiting)
+            let offered = std::mem::take(&mut *shared.offered.lock().unwrap());
+            for (map, names, at, taken) in offered {
                 if map == world.region.id && let Some(h) = prompt::height(world, &names, at, known(&stood, at, None), |i| route.is_marked(world, i)) {
                     stood = Some((map, at, h, taken));
                 }
             }
             // picked up in the game (prompt.rs)
-            for (map, p) in std::mem::take(&mut *shared.picked.lock().unwrap()) {
+            let picked = std::mem::take(&mut *shared.picked.lock().unwrap());
+            for (map, p) in picked {
                 if map != world.region.id {
                     continue;
                 }

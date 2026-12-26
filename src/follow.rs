@@ -1068,10 +1068,12 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
                 crate::cost::count("prompts read");
                 let _ = to_read.send(Prompts { picture, taken, ui, names });
             };
-            let turn = crate::prompt::Turn { now: t1, world: &world, trail: &trail, up: facing.seen_now(), near: sh.to_pick_up.load(Ordering::Relaxed) };
+            let turn = crate::prompt::Turn { now: t1, world: &world, trail: &trail, up: facing.seen_now().then_some(at), near: sh.to_pick_up.load(Ordering::Relaxed) };
             let picked = looks.turn(&turn, pressed, read, take, ask);
             // (which pin it was, the nearest not collected yet, is for the main loop, which knows)
-            sh.picked.lock().unwrap().extend(picked.into_iter().map(|p| (world.region.id, p)));
+            if !picked.is_empty() {
+                sh.picked.lock().unwrap().extend(picked.into_iter().map(|p| (world.region.id, p)));
+            }
         }
         let why = if !arrow { "the player's arrow is not seen" } else if !track.going(t1) { "lost: the whole map is searched" } else { track.why };
         trace.hides(&world, shown, why, &track, t1, Some(&mm));

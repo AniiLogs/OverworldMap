@@ -73,7 +73,7 @@ pin's very place (an Alpha's quest gives one where the Alpha is) is a small mark
 | `proof.rs` | for a problem report: every decision as a line of `log.txt` (turned over to `log.txt.1` at 1.5 MB), and, only while aLogs' Diagnostic mode is on, the minimap as it was when the place was lost or refused and the game's full map when our pins could not be lined up with it, the newest 10 in `report\` | aLogs' Diagnostic mode switch |
 | `scenes.rs` | which world a space is, from the bundle of scenes the game's log names for it | aLogs' reader of the game's bundles |
 | `track.rs` | following from picture to picture, the whole map asked now and then | |
-| `prompt.rs` | what the player picks up: the game's prompt gone after the pick-up button, however fast, marked once and only when the pictures leave no other way to see it; `prompt/plays.rs`, a made-up player, counts what that catches, misses and gets wrong (`cargo test --release plays::table -- --ignored --nocapture`) | aLogs' shared capture |
+| `prompt.rs` | what the player picks up: the game's prompt gone after the pick-up button, however fast, marked once, and not at all where the pictures leave it open; `prompt/plays.rs`, a made-up player, counts what that catches, misses and gets wrong (`cargo test --release plays::table -- --ignored --nocapture`) | aLogs' shared capture |
 | `trail.rs` | where the player was these last seconds: what tells of a pickup comes late | |
 | `place.rs` | the place on the map: about 1 ms when following with the camera's way, 0.1 to 0.2 s for a search of a whole world | Sanctum Helper's picture library |
 | `route.rs` | collecting: a short way through the nearest (nearest next, then shortened), what is done | |
