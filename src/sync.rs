@@ -10,7 +10,23 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::RwLock;
 use std::time::SystemTime;
+
+/// The ids finds were on the checklist by before, by those they have now (world.rs `old_ids`), of every map read so far.
+static OLDS: RwLock<BTreeMap<String, Vec<String>>> = RwLock::new(BTreeMap::new());
+
+/// A map's: what is marked under an old id is marked, a new mark goes under the id of now, and one taken off is off under
+/// all of them.
+pub fn were(olds: HashMap<String, Vec<String>>) {
+    if !olds.is_empty() {
+        OLDS.write().unwrap_or_else(|e| e.into_inner()).extend(olds);
+    }
+}
+
+fn olds_of<T>(id: &str, with: impl FnOnce(&[String]) -> T) -> T {
+    with(OLDS.read().unwrap_or_else(|e| e.into_inner()).get(id).map_or(&[][..], Vec::as_slice))
+}
 
 /// What the checklist says, for the route.
 #[derive(Default)]
@@ -42,7 +58,8 @@ impl Site {
 
     /// Whether the checklist has this pin marked; None while it isn't synced (what is kept here counts then).
     pub fn marked(&self, id: &str) -> Option<bool> {
-        self.on.then(|| self.waiting.get(id).copied().unwrap_or_else(|| self.marked.contains(id)))
+        let is = |id: &str| self.waiting.get(id).copied().unwrap_or_else(|| self.marked.contains(id));
+        self.on.then(|| is(id) || !self.waiting.contains_key(id) && olds_of(id, |olds| olds.iter().any(|o| is(o))))
     }
 
     /// Every pin the checklist has marked, what isn't on the site yet counted.
@@ -57,11 +74,16 @@ impl Site {
         if ids.is_empty() {
             return;
         }
+        let mut ids = ids.to_vec();
+        if !on {
+            let olds: Vec<String> = ids.iter().flat_map(|id| olds_of(id, <[String]>::to_vec)).filter(|o| !ids.contains(o)).collect();
+            ids.extend(olds);
+        }
         if self.on {
             self.waiting.extend(ids.iter().map(|id| (id.clone(), on)));
-            self.out.push((ids.to_vec(), on));
+            self.out.push((ids, on));
         } else {
-            self.later.push((ids.to_vec(), on));
+            self.later.push((ids, on));
         }
     }
 
@@ -346,6 +368,33 @@ mod tests {
         let (mut again, mut fresh) = (Sync::new(dir.parent().unwrap()), Site::default());
         again.step(true, &mut fresh);
         assert!(changes(&dir).is_empty());
+    }
+
+    /// Marked before the site gave the find another id: marked still. Taken off, it is off under both; marked anew, it goes
+    /// up under the one of now only.
+    #[test]
+    fn a_find_marked_by_an_old_id_is_marked() {
+        let (mut sync, mut site, dir) = setup("olds");
+        were([("olds-now".to_string(), vec!["olds-before".to_string(), "olds-first".into()])].into());
+        alogs_says(&mut sync, &dir, json!({ "state": "ok", "character": "c", "completed": ["olds-first"] }));
+        sync.step(true, &mut site);
+        assert_eq!([site.marked("olds-now"), site.marked("olds-other")], [Some(true), Some(false)]);
+        site.change(&["olds-now".into()], false);
+        assert_eq!(site.marked("olds-now"), Some(false));
+        sync.step(true, &mut site);
+        assert_eq!(changes(&dir), [json!({ "character": "c", "set": [], "clear": ["olds-now", "olds-before", "olds-first"] })]);
+        site.change(&["olds-now".into()], true);
+        sync.step(true, &mut site);
+        assert_eq!(changes(&dir), [json!({ "character": "c", "set": ["olds-now"], "clear": [] })]);
+        assert_eq!(site.marked("olds-now"), Some(true));
+        // taken off with nobody signed in: off under all of them once they are
+        alogs_says(&mut sync, &dir, json!({ "state": "signed_out" }));
+        sync.step(true, &mut site);
+        site.change(&["olds-now".into()], false);
+        sync.step(true, &mut site);
+        alogs_says(&mut sync, &dir, json!({ "state": "ok", "character": "c", "completed": ["olds-now", "olds-first"] }));
+        sync.step(true, &mut site);
+        assert_eq!(site.marked("olds-now"), Some(false));
     }
 
     #[test]
