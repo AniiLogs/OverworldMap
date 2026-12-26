@@ -1420,7 +1420,7 @@ fn menu_words(world: &World, i: usize, done: bool) -> String {
     let (name, what) = (&world.kinds[p.kind].name, p.done_word());
     match done {
         false => format!("{name}: mark as {what}"),
-        true if p.unsure() && p.when.is_empty() && crate::prompt::says(world, i).is_none() => format!("{name}: mark as not {what} (grey until you do, or Start over)"),
+        true if p.unsure() && p.when.is_empty() && crate::prompt::says(world, i).is_none() => format!("{name}: mark as not {what} (grey until you do)"),
         true => format!("{name}: mark as not {what}"),
     }
 }

@@ -60,18 +60,17 @@ pub fn run(sh: &Shared) {
     let path = crate::follow::player_log();
     let mut log = alogs_gamelog::net::Follower::new(path.clone());
     let mut said = None;
-    // (elsewhere only until the server is known: what comes back with its day does so there too, route.rs)
-    let (mut known, mut asked) = (false, None::<Instant>);
+    // (elsewhere once a minute: what comes back with the server's day does so there too, route.rs, and a player may change servers)
+    let mut asked = None::<Instant>;
     while !sh.quit.load(Ordering::Relaxed) {
         let scene = sh.world.lock().unwrap().as_ref().map(|w| w.region.scene);
         let astra = scene == Some(SCENE);
-        if astra || scene.is_some() && !known && asked.is_none_or(|t| t.elapsed() >= Duration::from_secs(60)) {
+        if astra || scene.is_some() && asked.is_none_or(|t| t.elapsed() >= Duration::from_secs(60)) {
             asked = Some(Instant::now());
             log.refresh(&path);
             let region = log.log.message.as_ref().and_then(|s| s.region());
             if let Some(ahead) = region.as_deref().and_then(clock) {
                 AHEAD.store(ahead, Ordering::Relaxed);
-                known = true;
             }
         }
         if astra {

@@ -7,14 +7,14 @@ first; group under **New**, **Improved** and **Fixed**. The build fails when plu
 ## 0.5.22
 
 ### New
-- **More of what comes back can be marked:** Starines and other loose things can be marked now. Red Caps, Vein Abundance, Catch Abnormal Aniimo and others that come back no longer count as found once: marked, they turn grey, the route leaves them out, and they aren't on your checklist. What you marked of them before this version has its colours again.
-- **When they get their colours back:** plants and loose things without a known time do when you stand by them and the game offers them again. After the map's next data update, Starfrost Gifts and Celebration Giftboxes return at 4:00 server time each day, and Catch Abnormal Aniimo and Gather Abnormal Gatherable at 4:00 on Mondays. For others, such as Omega Aniimo, the game doesn't say when: they stay grey until you unmark them or press Start over.
+- **More of what comes back can be marked:** Starines and other loose things can be marked now. Red Caps, Vein Abundance and others that come back no longer count as found once: marked, they turn grey, the route leaves them out, and they aren't on your checklist. Plants you marked before this version have their colours again.
+- **When they get their colours back:** plants and loose things without a known time do when you stand by them and the game offers them again. After the map's next data update, Starfrost Gifts and Celebration Giftboxes return at 4:00 server time each day, and Catch Abnormal Aniimo and Gather Abnormal Gatherable, which then no longer count as found once either, at 4:00 on Mondays. For others, such as Omega Aniimo, the game doesn't say when: they stay grey until you unmark them, or press Start over if they're on your route.
 - **A word when the small map is in the way:** if it covers the game's list of what you just picked up, Idyll Helper can't read that list to mark your pickups. The Map tab now tells you so, and what to do about it.
 
 ### Improved
 - **Right times for plants:** nearly 300 plants on Breezy Plains and Whisperwake Isles were listed as back after 60 seconds, which was wrong. Those with a time of their own in the game's files now have it (between 3 and 15 minutes), and the others stay grey until you see them again.
 - **Loose things are known by what they give:** bottles, jars to pick up, curios and pages lying about. The game's list of pickups can now mark the ones you find once, and no longer takes a Starine for something else nearby.
-- **Your height next to cliffs:** at the foot of a cliff the map often took you to be on top of it. It now keeps you at the bottom, and shows an arrow on pins that are high above you.
+- **Your height next to cliffs:** at the foot of a cliff the map often took you to be on top of it. That happens less often now, and fewer arrows are wrong when you stand on a ledge or under an arch. Right under a cliff, the arrow on a pin above you can still be missing.
 
 ### Fixed
 - **Two of the same plant side by side,** picked up while running past: neither was marked. Now one is.

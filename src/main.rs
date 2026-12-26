@@ -140,7 +140,7 @@ fn main() {
     let mut walker = ground::Walker::new();
     let mut heights = height::Heights::new();
     // the pickups told of these last seconds, and what was marked for them (prompt.rs)
-    let mut ledger = prompt::Ledger::default();
+    let (mut ledger, mut had) = (prompt::Ledger::default(), prompt::Had::default());
     // why nothing was marked, said under the map (say.rs); and what was picked up that can't be: said once of each kind
     let (mut note, mut unmarked) = (say::Note::default(), std::collections::HashSet::<String>::new());
     // how high the player was by a prompt or a pickup (prompt.rs)
@@ -284,7 +284,7 @@ fn main() {
                 }
                 // (picked up some time, and there again)
                 if map == world.region.id {
-                    let back = prompt::seen_again(world, &names, at, |i| route.is_marked(world, i), |i| route.is_away(world, i));
+                    let back = prompt::seen_again(world, &names, at, |i| route.is_marked(world, i), |i| route.is_away(world, i), |i| had.still(world, i, route.marked_ago(world, i), Instant::now()));
                     there_again(world, &back, &mut route, &shared.taken, "its prompt is seen");
                 }
             }
@@ -312,10 +312,12 @@ fn main() {
                 }
                 if let Some(i) = told.unmark.first() {
                     route.take_back(world, &told.unmark);
+                    had.forget(world, &told.unmark);
                     shared.taken.marked(world, &told.unmark, None);
                     crate::proof::line(&format!("not picked up after all: {}, its prompt came back; its mark is taken back", world.kinds[world.pins[*i].kind].name));
                 }
                 let taken = told.mark;
+                had.told(world, &taken, Instant::now());
                 // (they stood by it: as high as it, though its prompt was never read before)
                 if let Some(h) = taken.first().and_then(|i| world.pins[*i].height) {
                     stood = Some((map, p.at, h, Instant::now()));
@@ -337,6 +339,7 @@ fn main() {
                     && (!on || !route.is_marked(world, i))
                 {
                     route.mark(world, i, on);
+                    had.forget(world, &[i]);
                     shared.taken.marked(world, &[i], on.then_some(loot::By::Hand));
                     if let Some(at) = found.filter(|at| on && prompt::by(world, *at, i)) {
                         ledger.marked(world, &[i], at, Instant::now());
@@ -410,6 +413,7 @@ fn main() {
                     }
                     proof::line(&format!("marked by the game's list of pickups: {name} ({})", pin.back()));
                     route.mark_all(on, &pins, true);
+                    had.told(on, &pins, Instant::now());
                     let pressed = prompt::down().filter(|d| (from..=when).contains(d)).unwrap_or(from);
                     ledger.listed(on, &pins, pressed, when, Instant::now());
                 }
@@ -515,6 +519,7 @@ fn main() {
             if let Some(at) = found {
                 *shared.height.lock().unwrap() = me.filter(|_| lv.sure).map(|h| (world.region.id, h));
                 shared.to_pick_up.store(prompt::near(world, at, |i| route.is_marked(world, i) || !route.done.can(&world.pins[i])), Ordering::Relaxed);
+                shared.grey_near.store(prompt::near(world, at, |i| !route.is_away(world, i)), Ordering::Relaxed);
             }
             // what the game's own minimap shows as on another level is (ticks.rs): up or down by its height
             let other = shared.other.lock().unwrap().clone();

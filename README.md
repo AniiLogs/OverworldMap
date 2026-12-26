@@ -27,7 +27,7 @@ from one to the next: a ring or an arrow on the map, the way there around cliffs
 you have it and `[` to skip it, each when you are next to it (both can be changed). A one-time find you
 marked gets a check mark on the map, or comes off it if you'd rather (*Keep when collected*, Pins tab). Things whose respawn
 time is in the game's files turn grey instead, and get their colour back when it has passed; the route leaves them out until then. What comes back with the server's day or week does so at 4:00 there.
-A plant or loose thing whose time nobody knows is grey until you stand by it and the game offers it again; anything else like that until you unmark it or press **Start over**. With **Sync with my checklist on aniilogs.app** on (it is), one-time finds you mark
+A plant or loose thing whose time nobody knows is grey until you stand by it and the game offers it again; anything else like that until you unmark it, or press **Start over** if it's on your route. With **Sync with my checklist on aniilogs.app** on (it is), one-time finds you mark
 here are marked on the site for the character you play, and the other way round (aLogs 0.1.42 or newer).
 
 ## What it reads, writes and sends

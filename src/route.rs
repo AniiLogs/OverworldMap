@@ -60,13 +60,11 @@ pub struct Done {
 /// See `Done::from`: kept beside the marks, written once.
 fn first_start(done: &Path) -> u64 {
     let file = done.with_extension("unsure-from.txt");
+    let anew = || { let at = now(); let _ = std::fs::write(&file, at.to_string()); at };
     match std::fs::read_to_string(&file) {
-        Ok(t) => t.trim().parse().unwrap_or(0),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            let at = now();
-            let _ = std::fs::write(&file, at.to_string());
-            at
-        }
+        // (one in the future: the PC's clock was ahead then)
+        Ok(t) => t.trim().parse::<u64>().ok().map_or(0, |at| if at > now() { anew() } else { at }),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => anew(),
         Err(_) => 0,
     }
 }
@@ -530,6 +528,11 @@ impl Route {
         (p.respawns() && p.seconds().is_none()) && self.done.since(world.region.id, p, now()).is_some_and(|s| s >= SETTLED)
     }
 
+    /// How many seconds ago a pin was marked, while it is.
+    pub fn marked_ago(&self, world: &World, i: usize) -> Option<u64> {
+        self.done.since(world.region.id, &world.pins[i], now())
+    }
+
     /// These are there again: seen by the player. (Nothing of it for Undo.)
     pub fn back(&mut self, world: &World, these: &[usize]) {
         for i in these {
@@ -985,6 +988,8 @@ mod tests {
         assert!(r.done.from > 0 && std::fs::read_to_string(&beside).unwrap() == r.done.from.to_string());
         std::fs::write(&beside, "1234").unwrap();
         assert_eq!(Done::open(file.clone()).from, 1234);
+        std::fs::write(&beside, (now() + 86400).to_string()).unwrap();
+        assert!(Done::open(file.clone()).from <= now(), "the PC's clock was ahead then");
         let _ = std::fs::remove_file(beside);
         let _ = std::fs::remove_file(file);
     }
