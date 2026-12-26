@@ -207,6 +207,17 @@ pub struct Mark {
     pub at: f64,
 }
 
+impl By {
+    pub fn says(self) -> &'static str {
+        match self {
+            By::Hand => "hand",
+            By::Shortcut => "the shortcut",
+            By::Tick => "the game's tick",
+            By::Prompt => "the prompt",
+        }
+    }
+}
+
 impl Said {
     /// The line for the log: numbers of the game's, none of the player's words, and nothing of their keys.
     pub fn line(&self) -> String {
@@ -221,10 +232,10 @@ impl Said {
             Why::Loose => "the one it can be is none to mark here".into(),
             Why::Chest => "a chest: the game's tick marks it".into(),
             Why::Nothing => "nothing with these rows near".into(),
-            Why::NoKey => "not this player's".into(),
+            Why::NoKey => "nothing near was taken by this player".into(),
             Why::Had => "all near are marked".into(),
             Why::Further => "a marked one is nearer".into(),
-            Why::Before(by, ago) => format!("marked by {} {ago:.1} s before", match by { By::Hand => "hand", By::Shortcut => "the shortcut", By::Tick => "the game's tick", By::Prompt => "the prompt" }),
+            Why::Before(by, ago) => format!("marked by {} {ago:.1} s before", by.says()),
             Why::Place => "where the player was isn't known".into(),
             Why::Pause => "no look just before".into(),
             Why::Strange => "a row beside it isn't told".into(),
@@ -1205,7 +1216,7 @@ impl Loot {
             } else if looks.len() > 2 && !self.silent.contains(&t) {
                 self.silent.push(t);
                 if self.silent.len() >= SILENT {
-                    self.back("the button was pressed at three things and no row came");
+                    self.back("no row came from three things taken");
                     return;
                 }
             }

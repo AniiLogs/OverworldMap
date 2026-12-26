@@ -164,11 +164,11 @@ impl Taken {
         let now = Instant::now();
         let mut things: Vec<usize> = world.things.pins.iter().filter(|p| pins.contains(&(p.1 as usize))).map(|p| p.0 as usize).collect();
         things.dedup();
-        self.with(|k| {
+        let known = self.with(|k| {
             if !k.has(world) {
-                return;
+                return false;
             }
-            for thing in things {
+            for &thing in &things {
                 if let Some(by) = by {
                     k.loot.marked_by_another(self.time(now), thing, by);
                 } else {
@@ -176,7 +176,13 @@ impl Taken {
                     k.would.remove(&(k.scene, world.things.all[thing].id));
                 }
             }
+            true
         });
+        // (to compare what the list says with, by the game's own numbers of the things)
+        if let Some(by) = by.filter(|_| known && !things.is_empty()) {
+            let ids: Vec<String> = things.iter().take(12).map(|t| world.things.all[*t].id.to_string()).collect();
+            crate::proof::line(&format!("loot: {} marked by {}: {}{}", things.len(), by.says(), ids.join(" "), if things.len() > ids.len() { " ..." } else { "" }));
+        }
     }
 
     /// Marks were taken away by the player, all or many at once: what the list would have marked goes with them.
@@ -216,6 +222,11 @@ impl Taken {
     /// The names worth trying for these bars. None: they are the last look's, and told.
     fn wanted(&self, at: Instant, bars: &[Bar]) -> Option<Vec<u16>> {
         self.with(|k| k.loot.to_read(bars).then(|| k.loot.wanted(self.time(at))))
+    }
+
+    /// Whether the number behind a name says which thing it came from.
+    fn counted(&self, name: u16) -> bool {
+        self.with(|k| k.loot.counted(name))
     }
 
     fn look(&self, at: Instant, rows: Vec<Seen>) {
@@ -350,10 +361,14 @@ impl Reader {
         }
         let names = self.names.as_mut().and_then(|t| t.names.as_mut());
         let among = if words && !bars.is_empty() { taken.wanted(at, &bars) } else { None };
-        let seen = |name: Option<u16>, bar: &Bar| Seen { bar: *bar, name, number: None };
         let rows: Vec<Seen> = match (among, names) {
-            (Some(among), Some(names)) => bars.iter().map(|b| seen(names.tell(m, part, size, *b, &among), b)).collect(),
-            _ => bars.iter().map(|b| seen(None, b)).collect(),
+            (Some(among), Some(names)) => bars.iter().map(|b| {
+                let name = names.tell(m, part, size, *b, &among);
+                // (the number only where it tells one thing from another)
+                let number = name.filter(|n| taken.counted(*n)).and_then(|n| names.number(m, part, size, *b, n));
+                Seen { bar: *b, name, number, wide: names.wide(m, part, size, *b) }
+            }).collect(),
+            _ => bars.iter().map(|b| Seen { bar: *b, name: None, number: None, wide: None }).collect(),
         };
         taken.look(at, rows);
         !bars.is_empty()
