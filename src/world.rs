@@ -1836,6 +1836,76 @@ mod tests {
         let _ = std::fs::remove_dir_all(home);
     }
 
+    /// By hand (`OW_DATA`: a copy of the data folder with the lists to look at in place of Breezy Plains' `site.json`s and
+    /// without `pins.json`s; `OW_PAIRS`: a JSON list of { map, old, new }): pins of a floor that go by their surface pin's
+    /// id now. A mark under the old id shows on both, and one taken off at either is off under both ids. Asks the site for
+    /// nothing but icons that lack.
+    #[test]
+    #[ignore]
+    fn floor_pins_that_took_their_surface_pins_id() {
+        let data = PathBuf::from(std::env::var("OW_DATA").unwrap());
+        let pairs: Value = serde_json::from_slice(&std::fs::read(std::env::var("OW_PAIRS").unwrap()).unwrap()).unwrap();
+        let (region, home) = (&REGIONS[0], data.join("maps").join(REGIONS[0].id));
+        let game = live_spots(&data).unwrap();
+        make_pins(&home, region, Some(&game), false, false, &|s| println!("{s}")).unwrap();
+        let list: Value = serde_json::from_slice(&std::fs::read(home.join("floors.json")).unwrap()).unwrap();
+        for r in list.as_array().unwrap().iter().enumerate().filter_map(|(n, f)| floor_region(region, n, f)) {
+            make_pins(&home.join("floors").join(r.id), r, None, false, false, &|s| println!("{s}")).unwrap();
+        }
+        let top = kept(&data, region).unwrap();
+        let dir = std::env::temp_dir().join(format!("overworld-pairs-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut wrong = 0;
+        for p in pairs.as_array().unwrap() {
+            let (map, old, new) = (p["map"].as_str().unwrap(), p["old"].as_str().unwrap(), p["new"].as_str().unwrap());
+            let floor = top.floors.iter().find(|f| f.region.id == map).unwrap();
+            let of = |w: &World| (0..w.pins.len()).filter(|i| w.pins[*i].check.as_deref() == Some(new)).collect::<Vec<_>>();
+            let (up, down) = (of(&top), of(floor));
+            let left: usize = std::iter::once(&top).chain(top.floors.iter().map(|f| &**f)).flat_map(|w| &w.pins).filter(|p| p.check.as_deref() == Some(old)).count();
+            let mut faults = vec![];
+            if (up.len(), down.len(), left) != (1, 1, 0) {
+                faults.push(format!("{} pins above, {} below, {left} still under the old id", up.len(), down.len()));
+            }
+            let at: Vec<(&World, usize)> = up.iter().map(|i| (&top, *i)).chain(down.iter().map(|i| (&**floor, *i))).collect();
+            for (n, &(w, i)) in at.iter().enumerate() {
+                let mut route = crate::route::Route::new(crate::route::Done::open(dir.join(format!("{n}.json"))));
+                let all = |r: &crate::route::Route| at.iter().map(|(w, i)| r.is_marked(w, *i)).collect::<Vec<_>>();
+                route.done.site.test_state("c", &[]);
+                if all(&route).contains(&true) {
+                    faults.push("marked with nothing marked".into());
+                }
+                route.done.site.test_state("c", &[old]);
+                if all(&route).contains(&false) {
+                    faults.push(format!("marked under the old id: {:?}", all(&route)));
+                }
+                route.mark(w, i, false);
+                let mut sent = route.done.site.test_changes();
+                sent.iter_mut().for_each(|s| s.0.sort());
+                // (a hiding spot's Dig Spot, and a puzzle's Amber, is the same find)
+                let mut now: Vec<String> = std::iter::once(new.to_string()).chain(w.links.get(new).into_iter().flatten().cloned()).collect();
+                now.sort();
+                let mut both: Vec<String> = now.iter().cloned().chain([old.to_string()]).collect();
+                both.sort();
+                if all(&route).contains(&true) || sent != [(both, false)] {
+                    faults.push(format!("taken off at pin {n}: {:?}, sent {sent:?}", all(&route)));
+                }
+                route.mark(w, i, true);
+                let mut sent = route.done.site.test_changes();
+                sent.iter_mut().for_each(|s| s.0.sort());
+                if all(&route).contains(&false) || sent != [(now, true)] {
+                    faults.push(format!("marked at pin {n}: {:?}, sent {sent:?}", all(&route)));
+                }
+            }
+            wrong += usize::from(!faults.is_empty());
+            for f in faults {
+                println!("{new}: {f}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(dir);
+        println!("{} pairs, {wrong} wrong", pairs.as_array().unwrap().len());
+        assert_eq!(wrong, 0);
+    }
+
     /// By hand: the ids of every pin of the kept maps (`OW_DATA`), to set beside the website's own.
     #[test]
     #[ignore]
