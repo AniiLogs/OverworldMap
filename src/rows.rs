@@ -1,11 +1,12 @@
 //! The game's list of what was just picked up ("Coral Branch x2"), read from pictures of it. However a thing was taken,
 //! its loot is shown there, low at the game's left edge: a row for each item, with a bar in the colour of its quality,
-//! its picture, its name and how many (which is not read).
+//! its picture, its name and how many (of which one figure alone is read).
 //!
 //! While nothing stands there only the bars are looked for, in a strip of the picture 17 pixels wide (at 1080p). A name is
 //! read as the prompts' names are (words.rs): drawn as the game would write it there, and laid over the picture. It is told
 //! when it fits all along and the picture is nearer to it than to every other name of the game that looks like it: a wrong
-//! name is worse than none.
+//! name is worse than none. Of a row whose name nobody can tell, how long that name is can still be seen, by where its
+//! number begins.
 //!
 //! Where things are is counted in the units of the game's interface, 4800 x 2700 of them on a 16:9 picture. The list
 //! hangs at the picture's left and lower edges, so a picture of another shape has it there too.
@@ -51,6 +52,17 @@ const BOX: f64 = 700.0;
 /// The number begins so far behind the name's box, always with an x, which is so wide.
 const BEHIND: f64 = 32.0;
 const X: f64 = 28.3;
+/// What a number is written with; and a figure of it is at most so wide.
+const NUMBER: &str = "x0123456789";
+const FIGURE: f64 = 36.0;
+const EDGE: f64 = 5.0;
+/// Between a name and its number nothing is written for at least so long.
+const BARE: f64 = 27.0;
+/// Where a number is looked for, its x alone may be this far off at first, and once its place is known the x with its first
+/// figure this far; and so much further off any other place must be.
+const X_ABOUT: f64 = 1.0;
+const NUMBER_OFF: f64 = 0.65;
+const CLEARLY: f64 = 0.15;
 /// The words stand a little lower than the interface's files have them (measured on the recorded rows, all alike).
 const LOWER: f64 = 0.9;
 /// A name is looked at from this far above the row's middle to this far below it.
@@ -67,7 +79,7 @@ const OFF: f64 = 0.75;
 /// The words may stand this many quarters of a pixel beside the place they are looked for at; until that is known so much
 /// may be off.
 const BESIDE: i8 = 3;
-const ABOUT: f64 = 1.0;
+const ABOUT: f64 = 1.3;
 /// So much of the x behind a name may be, judged by itself: a name of another length has it elsewhere.
 const X_OFF: f64 = 0.8;
 /// Names of the game that differ from another by no more than this in any piece look like it (all others by more than
@@ -214,6 +226,8 @@ struct Name {
     /// Too long for the list even in the smallest letters, or with a letter the font hasn't. And whether it has all.
     cut: bool,
     whole: bool,
+    /// What the list shows of a name it cuts looks like this one: nobody could say which of the two a row has.
+    begun: bool,
 }
 
 /// The labels of all items in `Gives`, the letters to draw them, and the names of the game's items they could be mistaken
@@ -238,8 +252,9 @@ type Beside = (i8, i8);
 /// A name as it would look: its letters and their shadow over the piece of the picture it is in, up to the x behind it.
 struct Drawn {
     words: Written,
-    /// Sums over all columns up to each: the letters, the shadow, the squares of both and their product.
-    sums: Vec<[i64; 5]>,
+    /// Sums over all columns up to each: the letters, the shadow, the squares of both and their product; then of the letters and
+    /// of the shadow times how far right and how far down they are.
+    sums: Vec<[i64; 9]>,
 }
 
 /// The piece of a picture a row's words stand in, from the name's beginning to the end of its x at the longest, column
@@ -250,8 +265,8 @@ struct Band {
     w: usize,
     h: usize,
     lit: Vec<i16>,
-    /// Sums over all columns up to each: the levels and their squares.
-    sums: Vec<[i64; 2]>,
+    /// Sums over all columns up to each: the levels and their squares; the levels times how far right and down they are.
+    sums: Vec<[i64; 4]>,
 }
 
 impl Names {
@@ -278,12 +293,12 @@ impl Names {
             of.insert(*id, n as u16);
         }
         let all: BTreeSet<&str> = texts.values().map(String::as_str).collect();
-        let mut font = font(&all.iter().flat_map(|t| t.chars()).chain(['x']).collect())?;
+        let mut font = font(&all.iter().flat_map(|t| t.chars()).chain(NUMBER.chars()).collect())?;
         font.long("x")?;
         let mut names: Vec<Name> = labels.iter().map(|l| name(&font, &l.text)).collect();
-        let all: Vec<Name> = all.into_iter().map(|t| name(&font, t)).collect();
+        let all: Vec<Name> = all.into_iter().map(|t| name(&font, t)).flat_map(|n| if n.cut { n.left(&font) } else { vec![n] }).collect();
         let rivals = alike(&font, &mut names, &all);
-        font.keep(&names.iter().flat_map(|n| n.text.chars()).chain(['x']).collect());
+        font.keep(&names.iter().flat_map(|n| n.text.chars()).chain(NUMBER.chars()).collect());
         Some(Names { labels, of, names, rivals, font, drawn: HashMap::new(), size: (0, 0), asked: 0 })
     }
 
@@ -296,9 +311,10 @@ impl Names {
         self.of.get(&item).copied()
     }
 
-    /// Whether a label can be read at all: not one the list cuts, or with a letter the font hasn't.
+    /// Whether a label can be read at all: not one the list cuts, or that looks like what is left of one it cuts, or with a
+    /// letter the font hasn't.
     pub fn readable(&self, label: u16) -> bool {
-        self.names.get(label as usize).is_some_and(|n| !n.cut)
+        self.names.get(label as usize).is_some_and(|n| !n.cut && !n.begun)
     }
 
     /// Which of these labels the row at this bar has. None when it is none of them, or can't be told from another name.
@@ -359,6 +375,34 @@ impl Names {
         Some(label)
     }
 
+    /// Where the number of the row at this bar begins (units from the picture's left edge), and so how long its name is on
+    /// the screen, whatever it says. The same row has the same in every picture of it, give or take 3. None where it can't be
+    /// told.
+    pub fn wide(&self, m: &Mat, part: Part, size: (i32, i32), bar: Bar) -> Option<u16> {
+        if bar.place as usize >= PLACES.len() || !fits(m, part) {
+            return None;
+        }
+        let band = Band::from(m, part, size, bar, (BEGINS - 2.0, BEGINS + BOX + BEHIND + X + FIGURE))?;
+        band.number(&self.font).map(|x| x.round() as u16)
+    }
+
+    /// The number behind the name of the row at this bar, if it is one of a single figure. None: it is a longer one, or
+    /// can't be told from another.
+    pub fn number(&self, m: &Mat, part: Part, size: (i32, i32), bar: Bar, label: u16) -> Option<u8> {
+        let x = self.names.get(usize::from(label)).filter(|n| !n.cut)?.x();
+        if bar.place as usize >= PLACES.len() || !fits(m, part) {
+            return None;
+        }
+        // from the x to where a second figure would stand
+        let band = Band::from(m, part, size, bar, (x - 2.0, x + X + 2.0 * FIGURE))?;
+        let (n, off, beside) = band.figure(&self.font, x, |_| band.w);
+        let it = band.numbered(&self.font, n.into(), x, band.w, beside);
+        // (neither another figure nor one more behind it: a thin one hardly counts among what is left)
+        let n = u32::from(n);
+        let mut others = (1..=9).filter(|o| *o != n).chain(n * 10..n * 10 + 10);
+        (off <= OFF && others.all(|o| band.way(&it, &band.numbered(&self.font, o, x, band.w, beside)) <= WAY)).then_some(n as u8)
+    }
+
     fn drawn(&mut self, band: &Band, label: u16, place: u8, beside: Beside) -> &Drawn {
         self.draw(band, u32::from(label), place, beside);
         &self.drawn[&(u32::from(label), place, beside)].1
@@ -388,12 +432,20 @@ fn alike(font: &Font, names: &mut Vec<Name>, all: &[Name]) -> Vec<Vec<u32>> {
     let long = (LONG * SMALL).round() as usize;
     let mut rivals = vec![vec![]; names.len()];
     let own: Vec<Drawn> = names.iter().map(|n| Drawn::of(font, n, &at, 0.0, h, (0, 0))).collect();
-    let mut known: HashMap<String, u32> = names.iter().enumerate().rev().map(|(i, n)| (n.text.clone(), i as u32)).collect();
+    let mut known: HashMap<(String, bool), u32> = names.iter().enumerate().rev().map(|(i, n)| ((n.text.clone(), n.cut), i as u32)).collect();
     for other in all.iter().filter(|n| n.whole) {
         let drawn = Drawn::of(font, other, &at, 0.0, h, (0, 0));
+        // (what is left of a name the list cuts fills the box to its end or nearly so, in the smallest letters: next to one that
+        // just fits, in letters hardly larger, half a pixel is all there is between them)
+        let near: Vec<Drawn> = if other.cut { (-BESIDE..=BESIDE).map(|x| Drawn::of(font, other, &at, 0.0, h, (x, 0))).collect() } else { vec![] };
         for (l, own) in own.iter().enumerate() {
-            if names[l].text != other.text && own.looks_like(&drawn, long) {
-                let n = *known.entry(other.text.clone()).or_insert_with(|| {
+            if names[l].cut {
+                continue;
+            }
+            if other.cut && names[l].wide >= BOX && near.iter().any(|d| own.looks_like(d, long)) {
+                names[l].begun = true;
+            } else if (&names[l].text, names[l].cut) != (&other.text, other.cut) && own.looks_like(&drawn, long) {
+                let n = *known.entry((other.text.clone(), other.cut)).or_insert_with(|| {
                     names.push(other.clone());
                     names.len() as u32 - 1
                 });
@@ -409,10 +461,20 @@ fn name(font: &Font, text: &str) -> Name {
     let long = font.long(text);
     // (its sizes go in steps of a twentieth)
     let size = long.map_or(0.0, |l| ((BOX / l * 20.0).floor() / 20.0).min(LARGE));
-    Name { text: text.into(), size: size.max(LEAST), wide: (long.unwrap_or(0.0) * LARGE).min(BOX), cut: size < LEAST, whole: long.is_some() }
+    Name { text: text.into(), size: size.max(LEAST), wide: (long.unwrap_or(0.0) * LARGE).min(BOX), cut: size < LEAST, whole: long.is_some(), begun: false }
 }
 
 impl Name {
+    /// What the list may show of a name it cuts: as many letters as there is room for, or as many whole words. (By the row's
+    /// interface file its text wraps at words and what is over is left out; such a row was not seen in play yet.)
+    fn left(&self, font: &Font) -> Vec<Name> {
+        let fits = |t: &&str| font.long(t).is_some_and(|l| l * self.size <= BOX);
+        let ends = || self.text.char_indices().skip(1).map(|c| c.0).collect::<Vec<_>>().into_iter().rev();
+        let letters = ends().map(|e| self.text[..e].trim_end()).find(fits);
+        let words = ends().filter(|e| self.text[*e..].starts_with(' ')).map(|e| self.text[..e].trim_end()).find(fits);
+        letters.into_iter().chain(words.filter(|w| Some(*w) != letters)).map(|t| Name { text: t.into(), ..self.clone() }).collect()
+    }
+
     /// Where the x of its number begins.
     fn x(&self) -> f64 {
         BEGINS + self.wide + BEHIND
@@ -429,13 +491,7 @@ impl Drawn {
     fn of(font: &Font, name: &Name, at: &Piece, middle: f64, h: usize, beside: Beside) -> Drawn {
         let mut words = Written::new(name.columns(at), h);
         let at = moved(at, beside);
-        // (of one too long for the list as much as there is room for, letter by letter. By its interface file the game may
-        // well drop whole words instead: such a row was not seen in play yet)
-        let mut text = name.text.as_str();
-        while name.cut && font.long(text).is_some_and(|l| l * name.size > BOX) {
-            text = text[..text.char_indices().next_back().map_or(0, |c| c.0)].trim_end();
-        }
-        font.write(&mut words, &at, text, name.size, BEGINS, middle);
+        font.write(&mut words, &at, &name.text, name.size, BEGINS, middle);
         font.write(&mut words, &at, "x", LARGE, name.x(), middle);
         Drawn::done(words)
     }
@@ -447,13 +503,18 @@ impl Drawn {
         let most = (ALIKE * self.uneven()).powi(2) * (long * h) as f64;
         let none = vec![0; long * h];
         pieces(w, long).all(|a| {
-            let (mut sum, mut squares) = (0i32, 0i32);
+            let (mut d, mut squares) = ([0i64; 3], 0i64);
             let theirs = other.words.ink.get(a * h..(a + long) * h).unwrap_or(&none);
-            for (a, b) in self.words.ink[a * h..].iter().zip(theirs) {
-                let d = i32::from(a - b);
-                (sum, squares) = (sum + d, squares + d * d);
+            for (x, (own, their)) in self.words.ink[a * h..].chunks_exact(h).zip(theirs.chunks_exact(h)).enumerate() {
+                let (mut sum, mut lower, mut square) = (0i32, 0i32, 0i32);
+                for (y, (a, b)) in own.iter().zip(their).enumerate() {
+                    let v = i32::from(a - b);
+                    (sum, lower, square) = (sum + v, lower + v * y as i32, square + v * v);
+                }
+                d = [d[0] + i64::from(sum), d[1] + x as i64 * i64::from(sum), d[2] + i64::from(lower)];
+                squares += i64::from(square);
             }
-            together(sum.into(), sum.into(), squares.into(), (long * h) as f64) <= most
+            sloped(d, d, squares, (0, long, h)) <= most
         })
     }
 
@@ -466,10 +527,12 @@ impl Drawn {
 
     fn done(mut words: Written) -> Drawn {
         words.done();
-        let mut sum = [0i64; 5];
+        let mut sum = [0i64; 9];
         let mut sums = vec![sum];
-        for (i, s) in words.ink.chunks_exact(words.h).zip(words.shade.chunks_exact(words.h)) {
-            let of = [i.iter().map(|v| i32::from(*v)).sum(), s.iter().map(|v| i32::from(*v)).sum(), times(i, i), times(s, s), times(i, s)];
+        let down = downward(words.h);
+        for (x, (i, s)) in words.ink.chunks_exact(words.h).zip(words.shade.chunks_exact(words.h)).enumerate() {
+            let [ink, shade]: [i32; 2] = [i, s].map(|c| c.iter().map(|v| i32::from(*v)).sum());
+            let of = [ink, shade, times(i, i), times(s, s), times(i, s), x as i32 * ink, x as i32 * shade, times(i, &down), times(s, &down)];
             sum.iter_mut().zip(of).for_each(|(a, b)| *a += i64::from(b));
             sums.push(sum);
         }
@@ -492,6 +555,22 @@ fn times(a: &[i16], b: &[i16]) -> i32 {
     a.iter().zip(b).map(|(a, b)| i32::from(*a) * i32::from(*b)).sum()
 }
 
+/// How far down each pixel of a column is.
+fn downward(h: usize) -> Vec<i16> {
+    (0..h as i16).collect()
+}
+
+/// How much two things vary together in a piece of the columns `a` to `b`, each `h` high, once what of it is even or slopes evenly
+/// across and down is taken from both: from their sums (all of it, times the column, times the line) and that of their products.
+fn sloped([p, px, py]: [i64; 3], [q, qx, qy]: [i64; 3], pq: i64, (a, b, h): (usize, usize, usize)) -> f64 {
+    let (w, h) = ((b - a) as f64, h as f64);
+    let (n, x, y) = (w * h, (a + b - 1) as f64 / 2.0, (h - 1.0) / 2.0);
+    let [across, down] = [(px, qx, x, w), (py, qy, y, h)].map(|(p1, q1, middle, long)| {
+        (p1 as f64 - middle * p as f64) * (q1 as f64 - middle * q as f64) * 12.0 / (n * (long * long - 1.0).max(1.0))
+    });
+    together(p, q, pq, n) - across - down
+}
+
 /// How much two things vary together in a piece, from its sums: of the one, of the other, of their products, and over how
 /// many pixels.
 fn together(a: i64, b: i64, ab: i64, n: f64) -> f64 {
@@ -503,12 +582,17 @@ impl Band {
     /// colours (white is bright in each, and coloured ground is not), of golden ones how much more red than blue, of the
     /// sixth quality's the blue. None when the part does not hold all of it.
     fn of(m: &Mat, part: Part, size: (i32, i32), bar: Bar) -> Option<Band> {
+        Band::from(m, part, size, bar, (BEGINS - 2.0, BEGINS + BOX + BEHIND + X))
+    }
+
+    /// The same of a row's piece from one place to another (units from the picture's left edge).
+    fn from(m: &Mat, part: Part, size: (i32, i32), bar: Bar, (from, to): (f64, f64)) -> Option<Band> {
         let own = scale(size);
         let by = (MOST / own).min(1.0);
         let k = own * by;
         let middle = PLACES[bar.place as usize] + lower(size);
-        let (x, y) = (((BEGINS - 2.0) * k).floor(), ((middle - BAND.0) * k).floor());
-        let (w, h) = (((BEGINS + BOX + BEHIND + X) * k - x).floor() as usize, ((BAND.0 + BAND.1) * k).ceil() as usize);
+        let (x, y) = ((from * k).floor(), ((middle - BAND.0) * k).floor());
+        let (w, h) = ((to * k - x).floor() as usize, ((BAND.0 + BAND.1) * k).ceil() as usize);
         // the picture's own pixels it is made of
         let (x0, y0) = ((x / by + 1e-6).floor() as i32 - part.0, (y / by + 1e-6).floor() as i32 - part.1);
         let (x1, y1) = (((x + w as f64) / by - 1e-6).ceil() as i32 - part.0, ((y + h as f64) / by - 1e-6).ceil() as i32 - part.1);
@@ -546,11 +630,13 @@ impl Band {
         for (x, column) in lit.chunks_exact_mut(h).enumerate() {
             column.iter_mut().enumerate().for_each(|(y, v)| *v = (all[y * (w + 1) + x] * 8.0).round() as i16);
         }
-        let mut sum = [0i64; 2];
+        let mut sum = [0i64; 4];
         let mut sums = vec![sum];
-        for column in lit.chunks_exact(h) {
-            sum[0] += column.iter().map(|v| i64::from(*v)).sum::<i64>();
-            sum[1] += i64::from(times(column, column));
+        let down = downward(h);
+        for (x, column) in lit.chunks_exact(h).enumerate() {
+            let all = column.iter().map(|v| i64::from(*v)).sum::<i64>();
+            let of = [all, i64::from(times(column, column)), x as i64 * all, i64::from(times(column, &down))];
+            sum.iter_mut().zip(of).for_each(|(a, b)| *a += b);
             sums.push(sum);
         }
         // (an edge of a letter is as wide as the game's shader makes it, 1.4 pixels at most, and softer once averaged)
@@ -563,7 +649,8 @@ impl Band {
     }
 
     /// How far off a name is in its worst piece: what is left of the picture there once the letters and their shadow are
-    /// taken from it, as strong as they fit the whole name best, over a ground of its own. And how strong they are.
+    /// taken from it, as strong as they fit all pieces best, each over a ground of its own that may slope (the world behind a row
+    /// is seldom even: half of the names not told were lost on it). And how strong they are.
     fn fit(&self, d: &Drawn) -> (f64, f64, f64) {
         let (h, w) = (self.h, (d.sums.len() - 1).min(self.w));
         let mut sum = [0i64; 2];
@@ -576,17 +663,17 @@ impl Band {
         }
         // how the letters (i), the shadow (s) and the picture (v) vary together from column `a` to column `b`: ii, ss, is, iv, sv, vv
         let of = |a: usize, b: usize| {
-            let n = ((b - a) * h) as f64;
-            let ([i, s, ii, ss, is], [v, vv], [iv, sv]) = (minus(&d.sums, a, b), minus(&self.sums, a, b), minus(&with, a, b));
-            ([together(i, i, ii, n), together(s, s, ss, n), together(i, s, is, n), together(i, v, iv, n), together(s, v, sv, n), together(v, v, vv, n)], n)
+            let ([i, s, ii, ss, is, ix, sx, iy, sy], [v, vv, vx, vy], [iv, sv]) = (minus(&d.sums, a, b), minus(&self.sums, a, b), minus(&with, a, b));
+            let (i, s, v) = ([i, ix, iy], [s, sx, sy], [v, vx, vy]);
+            ([(i, i, ii), (s, s, ss), (i, s, is), (i, v, iv), (s, v, sv), (v, v, vv)].map(|(p, q, pq)| sloped(p, q, pq, (a, b, h))), ((b - a) * h) as f64)
         };
-        let (ink, shade) = strengths(of(0, w).0);
+        let long = self.piece().min(w);
+        let all: Vec<([f64; 6], f64)> = pieces(w, long).map(|a| of(a, a + long)).collect();
+        let (ink, shade) = strengths(all.iter().fold([0.0; 6], |sum, one| std::array::from_fn(|n| sum[n] + one.0[n])));
         if ink * 255.0 / 8.0 <= FAINT {
             return (9.0, ink, shade);
         }
-        let long = self.piece().min(w);
-        let off = pieces(w, long).map(|a| {
-            let ([ii, ss, is, iv, sv, vv], n) = of(a, a + long);
+        let off = all.into_iter().map(|([ii, ss, is, iv, sv, vv], n)| {
             let left = vv + ink * ink * ii + shade * shade * ss - 2.0 * ink * iv - 2.0 * shade * sv + 2.0 * ink * shade * is;
             (left.max(0.0) / n).sqrt() / (ink * d.uneven())
         }).fold(0.0, f64::max);
@@ -624,6 +711,104 @@ impl Band {
         if iv <= 0.0 { 9.0 } else { ((ii - made).max(0.0) / ii).sqrt() }
     }
 
+    /// An x with a number behind it, over the band's first `w` columns.
+    fn numbered(&self, font: &Font, n: u32, x: f64, w: usize, beside: Beside) -> Drawn {
+        let mut words = Written::new(w, self.h);
+        font.write(&mut words, &moved(&self.at, beside), &format!("x{n}"), LARGE, x, self.middle);
+        Drawn::done(words)
+    }
+
+    /// The figure that fits best behind an x at this place, how far off it is, and how far beside the place both stand; judged
+    /// over as many of the band's columns as `long` says for each.
+    fn figure(&self, font: &Font, x: f64, long: impl Fn(u8) -> usize) -> (u8, f64, Beside) {
+        let best = |beside: Beside| {
+            let all = (1..=9).map(|n| (n, self.off(&self.numbered(font, n.into(), x, long(n), beside)), beside));
+            all.min_by(|a, b| a.1.total_cmp(&b.1)).unwrap_or((1, 9.0, beside))
+        };
+        let mut found = best((0, 0));
+        for _ in 0..2 {
+            let (_, off, beside) = found;
+            let (x, y) = self.beside(&self.numbered(font, found.0.into(), x, long(found.0), beside));
+            let to = (beside.0 + x, beside.1 + y);
+            if to == beside || to.0.abs() > BESIDE || to.1.abs() > BESIDE {
+                break;
+            }
+            let there = best(to);
+            if there.1 >= off {
+                break;
+            }
+            found = there;
+        }
+        found
+    }
+
+    /// These columns of the band alone.
+    fn columns(&self, from: usize, to: usize) -> Band {
+        let first = self.sums[from];
+        let sums = self.sums[from..=to].iter().map(|s| { let s: [i64; 4] = std::array::from_fn(|n| s[n] - first[n]); [s[0], s[1], s[2] - from as i64 * s[0], s[3]] }).collect();
+        Band { at: Piece { x: self.at.x + from as f64, ..self.at }, middle: self.middle, w: to - from, h: self.h, lit: self.lit[from * self.h..to * self.h].to_vec(), sums }
+    }
+
+    /// Where the row's number begins (units from the picture's left edge): where an x stands behind a bare piece, and a figure
+    /// right behind it. None: nowhere, or at more than one place.
+    fn number(&self, font: &Font) -> Option<f64> {
+        let places = self.numbers(font);
+        let best = *places.first()?;
+        (best.0 <= NUMBER_OFF && places[1..].iter().all(|p| p.0 >= best.0 + CLEARLY || (p.1 - best.1).abs() < 3.0)).then_some(best.1)
+    }
+
+    /// The likeliest places of it, with how far off each is, the best first.
+    fn numbers(&self, font: &Font) -> Vec<(f64, f64)> {
+        let (h, k) = (self.h, self.at.k);
+        // an x behind a bare piece, over all columns in turn
+        let bare = (BARE * k).floor() as usize;
+        let long = bare + (X * k).ceil() as usize;
+        if self.w < long {
+            return vec![];
+        }
+        let mut words = Written::new(long, h);
+        font.write(&mut words, &Piece { x: -(bare as f64), ..self.at }, "x", LARGE, 0.0, self.middle);
+        let x = Drawn::done(words);
+        let from = x.words.ink.chunks_exact(h).position(|c| c.iter().any(|v| *v > 0)).unwrap_or(0);
+        let [i, s, ii, ss, is, ix, sx, iy, sy] = x.sums[long];
+        let (i, s) = ([i, ix, iy], [s, sx, sy]);
+        let all = (0, long, h);
+        let (ii, ss, is) = (sloped(i, i, ii, all), sloped(s, s, ss, all), sloped(i, s, is, all));
+        let off: Vec<f64> = (0..=self.w - long).map(|a| {
+            let [v, vv, vx, vy] = minus(&self.sums, a, a + long);
+            let v = [v, vx - a as i64 * v, vy];
+            let (mut iv, mut sv) = (0i64, 0i64);
+            for c in from..long {
+                let lit = &self.lit[(a + c) * h..][..h];
+                iv += i64::from(times(lit, &x.words.ink[c * h..][..h]));
+                sv += i64::from(times(lit, &x.words.shade[c * h..][..h]));
+            }
+            let (iv, sv, vv) = (sloped(i, v, iv, all), sloped(s, v, sv, all), sloped(v, v, vv, all));
+            let (ink, shade) = strengths([ii, ss, is, iv, sv, vv]);
+            if ink * 255.0 / 8.0 <= FAINT {
+                return 9.0;
+            }
+            let left = vv + ink * ink * ii + shade * shade * ss - 2.0 * ink * iv - 2.0 * shade * sv + 2.0 * ink * shade * is;
+            (left.max(0.0) / ii).sqrt() / ink
+        }).collect();
+        let mut may: Vec<usize> = (0..off.len()).filter(|&a| off[a] <= X_ABOUT && (a.saturating_sub(2)..(a + 3).min(off.len())).all(|b| off[b] > off[a] || off[b] == off[a] && b >= a)).collect();
+        may.sort_by(|a, b| off[*a].total_cmp(&off[*b]));
+        // (up to where the letters' soft edges of one behind it begin)
+        let figures: Vec<usize> = (1..=9).map(|n| ((font.long(&n.to_string()).unwrap_or(0.0) * LARGE - EDGE) * k) as usize).collect();
+        // the likeliest of them again, exactly where they stand and with a figure
+        let mut places: Vec<(f64, f64)> = may.into_iter().take(3).map(|a| {
+            let band = self.columns(a, (a + long + (FIGURE * k) as usize).min(self.w));
+            let x = (self.at.x + (a + bare) as f64) / k;
+            let long = |n: u8| (long + figures[usize::from(n) - 1]).min(band.w);
+            let (n, off, beside) = band.figure(font, x, long);
+            // (to less than a quarter of a pixel, which is a unit at 720p)
+            let more = band.nearer(&band.numbered(font, n.into(), x, long(n), beside)).0.clamp(-0.5, 0.5);
+            (off, x + (f64::from(beside.0) + more) / 4.0 / k)
+        }).collect();
+        places.sort_by(|a, b| a.0.total_cmp(&b.0));
+        places
+    }
+
     /// What is left of the picture column by column once a name is taken from it, over a ground of its own every few
     /// columns, beside what `like` makes of each pixel: (their product, the square of the second), summed.
     fn left(&self, d: &Drawn, (ink, shade): (f64, f64), from: usize, like: impl Fn(usize) -> f32) -> (f64, f64) {
@@ -645,15 +830,20 @@ impl Band {
         (product, square)
     }
 
-    /// How many quarters of a pixel further right and down a name stands in the picture than it is drawn.
+    /// How many quarters of a pixel further right and down a name stands in the picture than it is drawn; at most three.
     fn beside(&self, d: &Drawn) -> Beside {
+        let (x, y) = self.nearer(d);
+        (x.round() as i8, y.round() as i8)
+    }
+
+    fn nearer(&self, d: &Drawn) -> (f64, f64) {
         let (_, ink, shade) = self.fit(d);
         let (all, h) = (&d.words.ink, self.h);
         // (a line that moves on brightens by what it gets steeper)
         let steep = |step: usize| move |p: usize| if p < step || p + step >= all.len() { 0.0 } else { ink as f32 * f32::from(all[p - step] - all[p + step]) / 2.0 };
         let by = |step: usize| {
             let (product, square) = self.left(d, (ink, shade), 0, steep(step));
-            (4.0 * product / square.max(1.0)).round().clamp(-3.0, 3.0) as i8
+            (4.0 * product / square.max(1.0)).clamp(-3.0, 3.0)
         };
         (by(h), by(1))
     }
@@ -701,10 +891,13 @@ pub(crate) mod tests {
         pub strong: f32,
         pub slid: f64,
         pub flash: f32,
+        pub number: u32,
+        /// Which of the ways a name too long for the list is cut: 0 letter by letter, 1 by whole words.
+        pub cut: usize,
     }
 
     pub(crate) fn row(place: usize, quality: u8, text: &str) -> Row {
-        Row { middle: PLACES[place], quality, text: text.into(), strong: 1.0, slid: 0.0, flash: 0.0 }
+        Row { middle: PLACES[place], quality, text: text.into(), strong: 1.0, slid: 0.0, flash: 0.0, number: 12, cut: 0 }
     }
 
     /// Worlds behind the list: an even one, one of light and dark patches in all colours, a nearly white one.
@@ -741,9 +934,9 @@ pub(crate) mod tests {
             let n = name(font, &r.text);
             let mut words = Written::new(w, h);
             let at = Piece { k, x: f64::from(part.0), y: f64::from(part.1), soft: 1.3 };
-            let text: String = if n.cut { let most = BOX / LEAST; let mut t = r.text.clone(); while font.long(&t).is_some_and(|l| l > most) { t.pop(); } t.trim_end().into() } else { r.text.clone() };
+            let text = if n.cut { let left = n.left(font); left[r.cut.min(left.len() - 1)].text.clone() } else { r.text.clone() };
             font.write(&mut words, &at, &text, n.size, BEGINS - r.slid, middle);
-            font.write(&mut words, &at, "x12", LARGE, n.x() - r.slid, middle);
+            font.write(&mut words, &at, &format!("x{}", r.number), LARGE, n.x() - r.slid, middle);
             words.done();
             let long = (163.0 + n.wide + 32.0 + 60.0 + 111.0).max(934.0);
             for (i, c) in all.iter_mut().enumerate() {
@@ -836,7 +1029,7 @@ pub(crate) mod tests {
 
     /// The part of the game's picture with the words of a row at this height, and little more.
     fn around(size: (i32, i32), middle: f64) -> Part {
-        part(size, (276.0, middle - 40.0, 1110.0, middle + 40.0))
+        part(size, (276.0, middle - 40.0, 1210.0, middle + 40.0))
     }
 
     /// What is read of a row, the bar given.
@@ -897,6 +1090,35 @@ pub(crate) mod tests {
             assert_eq!(read(&mut names, size, &row(1, 2, long), World::Calm, 1, &[0, 1, 2]), None, "{size:?}");
             assert_eq!(read(&mut names, size, &row(1, 2, begun), World::Calm, 1, &[0, 1, 2]), Some(1), "{size:?}");
         }
+    }
+
+    /// The list cuts one name so that what is left of it is another, or nearly so: that one can't be read either.
+    #[test]
+    fn a_name_like_what_is_left_of_a_cut_one_is_never_told() {
+        let font = crate::words::tests::made();
+        let mut tried = [0; 2];
+        for (first, last) in [("a", "13"), ("a red", "12"), ("one", "21"), ("the", "4"), ("in", "2"), ("ice", "3")].into_iter().flat_map(|f| ["trace", "coral trench", "sour stone", "lid"].map(|l| (f.0, format!("{l} {}", f.1)))) {
+            let long = format!("{first} chamomile branch on the red coral stone under {last}");
+            for (cut, left) in name(&font, &long).left(&font).iter().enumerate() {
+                assert!(long.starts_with(&left.text) && font.long(&left.text).unwrap() * LEAST <= BOX);
+                // (a name that just fits stands in letters as large; one with more room in the box has larger ones, and is another)
+                let like = name(&font, &left.text);
+                if like.cut || like.size > LEAST + 0.2 {
+                    continue;
+                }
+                tried[cut] += 1;
+                let mut with = names(&[&left.text, "coral"], &[&long], 2);
+                let mut without = names(&[&left.text, "coral"], &[], 2);
+                assert!(!with.readable(0) && with.readable(1) && without.readable(0), "{left:?}");
+                for size in SIZES {
+                    assert_eq!(read(&mut with, size, &Row { cut, ..row(1, 2, &long) }, World::Calm, 1, &[0, 1]), None, "{left:?} {size:?}");
+                    assert_eq!(read(&mut without, size, &row(1, 2, &left.text), World::Calm, 1, &[0, 1]), Some(0), "{left:?} {size:?}");
+                }
+            }
+        }
+        assert!(tried[0] > 1, "{tried:?}");
+        // one that fills the box with quite other letters is read
+        assert!(names(&["Voxel coin on the red coral stone under a m"], &["a chamomile branch on the red coral stone under a silver trace"], 2).readable(0));
     }
 
     #[test]
@@ -1001,6 +1223,60 @@ pub(crate) mod tests {
         assert!(Band::of(&m, (part.0, part.1, part.2, 40), size, bar).is_none());
     }
 
+    /// The number behind a name: told as it is, or not at all, and never of a longer one.
+    #[test]
+    fn a_single_figure_is_told_and_a_longer_number_is_not() {
+        for size in SIZES {
+            let (mut told, mut all) = (0, 0);
+            for (i, quality) in [1, 4, 5, 6].into_iter().enumerate() {
+                let names = names(&NAMES, &[], quality);
+                for number in [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 17, 20, 71, 99, 111, 250, 1000] {
+                    let n = (number as usize + i) % NAMES.len();
+                    let r = Row { number, ..row((number as usize + i) % PLACES.len(), quality, NAMES[n]) };
+                    let world = [World::Calm, World::Busy, World::Bright][(number as usize + i) % 3];
+                    let part = words_part(size);
+                    let m = picture(&crate::words::tests::made(), size, part, std::slice::from_ref(&r), world, u64::from(number));
+                    let place = PLACES.iter().position(|p| *p == r.middle).unwrap() as u8;
+                    let it = names.number(&m, part, size, Bar { place, quality }, names.of(n as u32 + 100).unwrap());
+                    assert!(it.is_none_or(|it| u32::from(it) == number), "{number} read as {it:?}: {size:?} {world:?} {quality}");
+                    (told, all) = (told + usize::from(it.is_some()), all + usize::from(number < 10));
+                }
+            }
+            assert!(told * 10 >= all * 9, "{told} of {all} told: {size:?}");
+        }
+    }
+
+    /// Where a row's number begins is found without knowing its name: at the same place in every picture, or nowhere.
+    #[test]
+    fn a_number_is_found_whatever_name_it_stands_behind() {
+        let font = crate::words::tests::made();
+        // (names with an x of their own in every place, one in small letters, one that is cut)
+        let texts = ["x", "coral branch", "Voxel coin", "a box", "a x branch x", "box 2", "stone 12", "a chamomile branch on the red coral stone 12", "a chamomile branch on the red coral stone under a silver trace"];
+        let names = names(&["coral"], &[], 4);
+        for size in SIZES {
+            let (mut told, mut all) = (0, 0);
+            for (i, text) in texts.iter().enumerate() {
+                let x = name(&font, text).x();
+                for (n, number) in [1, 2, 5, 7, 9, 10, 48, 300].into_iter().enumerate() {
+                    let quality = [1, 4, 5, 6][(i + n) % 4];
+                    let world = [World::Calm, World::Busy, World::Bright][(i * 3 + n) % 5 % 3];
+                    let r = Row { number, strong: if world == World::Calm { 0.5 } else { 1.0 }, cut: n % 2, ..row((i + n) % PLACES.len(), quality, text) };
+                    let part = words_part(size);
+                    let m = picture(&font, size, part, std::slice::from_ref(&r), world, (i * 10 + n) as u64);
+                    let place = PLACES.iter().position(|p| *p == r.middle).unwrap() as u8;
+                    let wide = names.wide(&m, part, size, Bar { place, quality });
+                    assert!(wide.is_none_or(|w| (f64::from(w) - x).abs() <= 2.0), "{text} x{number}: {wide:?} for {x:.1}: {size:?} {world:?} {quality}");
+                    (told, all) = (told + usize::from(wide.is_some()), all + 1);
+                }
+            }
+            assert!(told * 10 >= all * 8, "{told} of {all} found: {size:?}");
+            // and none where no row is
+            let part = words_part(size);
+            let m = picture(&font, size, part, &[], World::Busy, 3);
+            assert!((0..5).all(|place| names.wide(&m, part, size, Bar { place, quality: 4 }).is_none()), "{size:?}");
+        }
+    }
+
     #[test]
     fn a_label_is_a_name_in_a_colour() {
         let texts: HashMap<u32, String> = [(1, "coral"), (2, "coral"), (3, "stone"), (9, "trace"), (10, "Zzz")].map(|(i, t)| (i, t.to_string())).into();
@@ -1059,13 +1335,16 @@ pub(crate) mod tests {
                         let Some(text) = everyone.iter().nth(n) else { break };
                         let label = ask.iter().copied().find(|l| labels[*l as usize].text == *text);
                         // (a name no thing gives: one row, each at another place and over another world)
-                        let looks = if label.is_some() { 9 } else { 1 };
+                        let own = name(&font, text);
+                        let looks = if label.is_some() { 9 } else if own.cut { 2 } else { 1 };
                         for i in 0..looks {
                             let quality = [label.map_or(4, |l| labels[l as usize].quality), 5, 6][i / 3];
+                            // (one that looks like what is left of a cut one is read as little as that)
+                            let cut = own.cut || label.is_some_and(|l| !names.readable(l));
                             names.labels.iter_mut().for_each(|l| l.quality = quality);
                             let world = [World::Calm, World::Busy, World::Bright][(n + i) % 3];
                             let mut said = |strong: f32, among: &[u16]| {
-                                let r = Row { strong, ..row((n + i) % PLACES.len(), quality, text) };
+                                let r = Row { strong, cut: i % 2, ..row((n + i) % PLACES.len(), quality, text) };
                                 let part = around(*size, r.middle);
                                 let m = picture(&font, *size, part, std::slice::from_ref(&r), world, n as u64);
                                 names.tell(&m, part, *size, Bar { place: ((n + i) % PLACES.len()) as u8, quality }, among)
@@ -1074,7 +1353,7 @@ pub(crate) mod tests {
                             let without: Vec<u16> = ask.iter().copied().filter(|l| Some(*l) != label).collect();
                             let mut c = [0; 9];
                             match label {
-                                Some(_) if name(&font, text).cut => c[3 + usize::from(told.is_some())] += 1,
+                                _ if cut => c[3 + usize::from(told.is_some())] += 1,
                                 Some(_) => {
                                     c[if told == label { 0 } else { 1 + usize::from(told.is_some()) }] += 1;
                                     c[5] += usize::from(said(1.0, &without).is_some());
@@ -1101,9 +1380,59 @@ pub(crate) mod tests {
         assert_eq!((all[2], all[4], all[5]), (0, 0, 0));
     }
 
+    /// By hand, with the installed game's own letters: at each size of screen a row of every name the game has, with another number
+    /// at each, over three worlds: where the number begins, asked of the picture alone, and the number.
+    #[test]
+    #[ignore]
+    fn every_number_in_every_language_by_hand() {
+        let (pm, gives, codes) = installed();
+        let game = crate::scenes::Bundles::game_data(&pm).unwrap();
+        let mut all = [0usize; 7];
+        for code in codes {
+            let texts = crate::tongue::by_id(&code, &pm, gives.names.iter().copied().chain(gives.items.values().map(|i| i.name))).unwrap();
+            let everyone: BTreeSet<&str> = texts.values().map(String::as_str).collect();
+            let font = Font::rows(&game, &code, &everyone.iter().flat_map(|t| t.chars()).chain("x0123456789".chars()).collect()).unwrap();
+            let mut names = Names::of_texts(&gives, &texts, |l| Font::rows(&game, &code, l)).unwrap();
+            // (whatever name: its number is asked for as that of a label)
+            names.names = everyone.iter().map(|t| name(&font, t)).collect();
+            for size in &SIZES[..5] {
+                let next = std::sync::atomic::AtomicUsize::new(0);
+                let counts = std::sync::Mutex::new([0usize; 7]);
+                std::thread::scope(|s| for _ in 0..6 { s.spawn(|| loop {
+                    let n = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(text) = names.names.get(n).map(|n| n.text.as_str()) else { break };
+                    let (quality, place) = ([4, 3, 1, 5, 6, 2][n / 27 % 6], n % PLACES.len());
+                    let number = if n % 4 == 3 { [10, 12, 11, 15, 20, 30, 100, 71, 99, 1000][n / 4 % 10] } else { n as u32 % 9 + 1 };
+                    let world = [World::Calm, World::Busy, World::Bright][n / 9 % 3];
+                    let r = Row { number, cut: n % 2, strong: if n % 5 == 0 && world == World::Calm { 0.5 } else { 1.0 }, ..row(place, quality, text) };
+                    let part = around(*size, r.middle);
+                    let m = picture(&font, *size, part, std::slice::from_ref(&r), world, n as u64);
+                    let bar = Bar { place: place as u8, quality };
+                    let (wide, x) = (names.wide(&m, part, *size, bar), names.names[n].x());
+                    let read = names.number(&m, part, *size, bar, n as u16);
+                    let mut c = [0; 7];
+                    c[match wide { None => 1, Some(w) if (f64::from(w) - x).abs() <= 2.0 => 0, _ => 2 }] = 1;
+                    if !names.names[n].cut {
+                        c[match read { None if number > 9 => 6, None => 4, Some(n) if u32::from(n) == number => 3, _ => 5 }] = 1;
+                    }
+                    if c[2] + c[5] > 0 {
+                        println!("   WRONG: {text} x{number} at {size:?}, quality {quality}, {world:?}: begins at {wide:?} for {x:.1}, read as {read:?}");
+                    }
+                    counts.lock().unwrap().iter_mut().zip(c).for_each(|(a, b)| *a += b);
+                }); });
+                let c = counts.into_inner().unwrap();
+                println!("{code} {}p: begins right {}, not found {}, wrong {}; number right {}, not told {}, wrong {}, a longer one not told {}", size.1, c[0], c[1], c[2], c[3], c[4], c[5], c[6]);
+                all.iter_mut().zip(c).for_each(|(a, b)| *a += b);
+            }
+        }
+        println!("all: begins right {}, not found {}, wrong {}; number right {}, not told {}, wrong {}, a longer one not told {}", all[0], all[1], all[2], all[3], all[4], all[5], all[6]);
+        assert_eq!((all[2], all[5]), (0, 0));
+    }
+
     /// By hand: rows in pictures (the folder `OW_ROWS`; its `rows.txt` has a line for each, parted by tabs: the file, the size
-    /// of the game's picture, the part of it the file has, the language, and the rows in it as place:quality:name, with a ~
-    /// before one that has not come to its place yet or fades). Their bars, and their names among all labels of the colour.
+    /// of the game's picture, the part of it the file has, the language, and the rows in it as place:quality:name, or
+    /// place:quality:name ×number, with a ~ before one that has not come to its place yet or fades). Their bars, their names among
+    /// all labels of the colour, where their numbers begin, and the numbers.
     #[test]
     #[ignore]
     fn rows_in_pictures_by_hand() {
@@ -1115,10 +1444,11 @@ pub(crate) mod tests {
         let row_of = |r: &str| {
             let (moves, r) = r.strip_prefix('~').map_or((false, r), |r| (true, r));
             let r: Vec<&str> = r.splitn(3, ':').collect();
-            (moves, Bar { place: r[0].parse().unwrap(), quality: r[1].parse().unwrap() }, r[2].to_string())
+            let (text, number) = r[2].rsplit_once(" ×").map_or((r[2], None), |(t, n)| (t, n.parse::<u32>().ok()));
+            (moves, Bar { place: r[0].parse().unwrap(), quality: r[1].parse().unwrap() }, text.to_string(), number)
         };
         let (mut names, mut code) = (None, String::new());
-        let mut c = std::collections::BTreeMap::<&str, usize>::new();
+        let mut c = std::collections::BTreeMap::<String, usize>::new();
         for line in list.lines() {
             let of: Vec<&str> = line.split('\t').collect();
             let numbers = |s: &str| s.split(' ').map(|v| v.parse::<i32>().unwrap()).collect::<Vec<_>>();
@@ -1128,7 +1458,7 @@ pub(crate) mod tests {
                 code = of[3].into();
                 let texts = crate::tongue::by_id(&code, &pm, gives.names.iter().copied().chain(gives.items.values().map(|i| i.name))).unwrap();
                 // (the pictures may have rows of things that nothing on the map gives)
-                for (_, bar, text) in list.lines().filter(|l| l.split('\t').nth(3) == Some(&code)).flat_map(|l| l.split('\t').skip(4)).map(row_of) {
+                for (_, bar, text, _) in list.lines().filter(|l| l.split('\t').nth(3) == Some(&code)).flat_map(|l| l.split('\t').skip(4)).map(row_of) {
                     if let Some((id, _)) = texts.iter().find(|t| *t.1 == text) {
                         gives.items.insert(1 << 30 | id << 3 | u32::from(bar.quality), Item { quality: bar.quality, name: *id });
                     }
@@ -1142,15 +1472,15 @@ pub(crate) mod tests {
                 let p = picture.get_pixel((x + part.0 - has[0]) as u32, (y + part.1 - has[1]) as u32);
                 [p[2], p[1], p[0]]
             }).collect() };
-            let mut rows: Vec<(bool, Bar, String)> = of[4..].iter().map(|r| row_of(r)).collect();
-            *c.entry("pictures").or_default() += 1;
+            let mut rows: Vec<(bool, Bar, String, Option<u32>)> = of[4..].iter().map(|r| row_of(r)).collect();
+            *c.entry("pictures".into()).or_default() += 1;
             for bar in bars(&m, part, size) {
                 let Some(i) = rows.iter().position(|r| r.1 == bar) else {
-                    *c.entry("BAR WHERE NONE IS").or_default() += 1;
+                    *c.entry("BAR WHERE NONE IS".into()).or_default() += 1;
                     println!("   {}: a bar that is none: {bar:?}", of[0]);
                     continue;
                 };
-                let (moves, _, text) = rows.remove(i);
+                let (moves, _, text, number) = rows.remove(i);
                 let ask: Vec<u16> = (0..names.labels.len() as u16).collect();
                 let own = names.labels.iter().position(|l| l.text == text && l.quality == bar.quality).map(|l| l as u16);
                 let told = names.tell(&m, part, size, bar, &ask);
@@ -1162,22 +1492,46 @@ pub(crate) mod tests {
                     (true, _) if told == own => "on its way, right",
                     _ => "WRONG",
                 };
-                *c.entry(kind).or_default() += 1;
+                *c.entry(kind.into()).or_default() += 1;
                 if kind.contains("NAME") || matches!(kind, "WRONG" | "not told") {
                     println!("   {} {bar:?}: {kind}: {text} {:?}", of[0], told.map(|l| &names.labels[l as usize].text));
                 }
+                // where its number begins, and the number of one whose name can be read
+                let (x, on) = (name(&names.font, &text).x(), if moves { "on its way, " } else { "" });
+                let wide = names.wide(&m, part, size, bar);
+                let kind = match wide {
+                    None => "length not found",
+                    Some(w) if (f64::from(w) - x).abs() <= 3.0 => "length right",
+                    _ => "LENGTH WRONG",
+                };
+                *c.entry(format!("{on}{kind}")).or_default() += 1;
+                if kind != "length right" {
+                    println!("   {} {bar:?}: {on}{kind}: {wide:?} for {x:.1}: {text}", of[0]);
+                }
+                if let (Some(number), Some(label)) = (number, own.filter(|l| names.readable(*l))) {
+                    let read = names.number(&m, part, size, bar, label);
+                    let kind = match read {
+                        None => if number > 9 { "longer number not told" } else { "number not told" },
+                        Some(n) if u32::from(n) == number => "number right",
+                        _ => "NUMBER WRONG",
+                    };
+                    *c.entry(format!("{on}{kind}")).or_default() += 1;
+                    if kind.contains("NUMBER") || kind == "number not told" {
+                        println!("   {} {bar:?}: {on}{kind}: x{number} {read:?}: {text}", of[0]);
+                    }
+                }
                 let without: Vec<u16> = ask.into_iter().filter(|l| Some(*l) != own).collect();
-                *c.entry("ANOTHER TAKEN FOR IT").or_default() += usize::from(names.tell(&m, part, size, bar, &without).is_some());
+                *c.entry("ANOTHER TAKEN FOR IT".into()).or_default() += usize::from(names.tell(&m, part, size, bar, &without).is_some());
             }
-            for (moves, bar, _) in rows {
-                *c.entry(if moves { "on its way, no bar" } else { "bar not seen" }).or_default() += 1;
+            for (moves, bar, ..) in rows {
+                *c.entry(String::from(if moves { "on its way, no bar" } else { "bar not seen" }).into()).or_default() += 1;
                 if !moves {
                     println!("   {}: no bar seen: {bar:?}", of[0]);
                 }
             }
         }
         println!("{c:?}");
-        assert_eq!(["WRONG", "ANOTHER TAKEN FOR IT", "BAR WHERE NONE IS", "A NAME FOR ONE THAT CAN'T BE READ"].map(|k| c.get(k).copied().unwrap_or(0)), [0; 4]);
+        assert_eq!(["WRONG", "ANOTHER TAKEN FOR IT", "BAR WHERE NONE IS", "A NAME FOR ONE THAT CAN'T BE READ", "LENGTH WRONG", "NUMBER WRONG"].map(|k| c.get(k).copied().unwrap_or(0)), [0; 6]);
     }
 
     /// By hand: what a look costs (nothing else running), and the first use.
