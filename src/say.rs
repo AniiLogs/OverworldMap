@@ -58,7 +58,7 @@ impl Say {
 }
 
 /// Before the name of what was marked, in the game's language `code`.
-fn marked(code: &str) -> &'static str {
+pub fn marked(code: &str) -> &'static str {
     match code {
         "zh_CN" => "已标记：",
         "zh_TW" => "已標記：",

@@ -204,8 +204,8 @@ impl Font {
                 break;
             }
         }
-        // (without the language's own letters there is nothing to write its names with)
-        let gap = faces[0].as_ref()?.1;
+        // (a name with a letter that none of those read has can't be written, any other can)
+        let gap = faces.iter().flatten().next()?.1;
         let mut glyphs = HashMap::new();
         for (face, _) in faces.into_iter().flatten() {
             for (c, g) in face {

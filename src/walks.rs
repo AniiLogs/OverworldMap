@@ -412,6 +412,8 @@ struct Came {
     /// Where the list says it is the one it can be: how often, how often that one wasn't taken, and how often it was a
     /// team-mate who took it. Of pots, of other things found once, of plants; and of the pots near enough to be marked.
     one: [(usize, usize, usize); 4],
+    /// The same of what it marks besides: as many finds as things, and earlier finds settled by a later one.
+    rest: [(usize, usize, usize); 3],
 }
 
 impl std::ops::AddAssign for Came {
@@ -421,7 +423,7 @@ impl std::ops::AddAssign for Came {
         self.wrong += o.wrong;
         (self.once.0, self.once.1) = (self.once.0 + o.once.0, self.once.1 + o.once.1);
         (self.plants.0, self.plants.1) = (self.plants.0 + o.plants.0, self.plants.1 + o.plants.1);
-        for (a, b) in self.one.iter_mut().zip(o.one) {
+        for (a, b) in self.one.iter_mut().zip(o.one).chain(self.rest.iter_mut().zip(o.rest)) {
             *a = (a.0 + b.0, a.1 + b.1, a.2 + b.2);
         }
     }
@@ -550,6 +552,14 @@ fn walk(seed: u64, share: f64, mates: bool, looks: (f64, f64), flaws: Flaws) -> 
     let said = p.run(t + 20.0);
     let mut came = Came { finds: said.len(), ..Came::default() };
     let mut wrong = vec![];
+    for s in &said {
+        let own = s.mark.iter().find(|m| s.why == Why::One && s.near.iter().any(|n| n.thing == m.thing)).map(|m| m.thing);
+        for m in s.mark.iter().filter(|m| Some(m.thing) != own) {
+            let c = &mut came.rest[if p.sort(m.thing).pot() { 0 } else if p.sort(m.thing).chest { 1 } else { 2 }];
+            let taken = when[m.thing].is_some_and(|w| w <= s.at);
+            *c = (c.0 + 1, c.1 + usize::from(!taken), c.2 + usize::from(taken && !mine[m.thing]));
+        }
+    }
     for s in said.iter().filter(|s| s.why == Why::One) {
         if let Some(m) = s.mark.iter().find(|m| s.near.iter().any(|n| n.thing == m.thing)) {
             let (pot, taken) = (p.sort(m.thing).pot(), when[m.thing].is_some_and(|w| w <= s.at));

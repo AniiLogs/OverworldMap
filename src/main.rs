@@ -360,30 +360,28 @@ fn main() {
             let judged = top.as_ref().map_or(vec![], |top| shared.taken.judge(top, &route.done));
             for said in judged {
                 proof::line(&said.line());
-                let Some(top) = top.as_ref().filter(|_| said.why == loot::Why::One) else { continue };
-                // (what this find settled of earlier ones is among its marks too: only the one it was itself)
-                let Some(own) = said.mark.iter().find(|m| said.near.iter().any(|n| n.thing == m.thing)) else { continue };
-                let when = shared.taken.moment(own.at);
-                // (the map the player is on before the world's own; a thing has one number on both)
-                let maps = [world, top].into_iter().filter(|w| Arc::ptr_eq(&w.things.all, &top.things.all));
-                let found = maps.map(|w| (w, w.things.pins_of(own.thing).filter(|&i| {
-                    let p = &w.pins[i];
-                    route.done.can(p) && !route.is_marked(w, i)
-                }).collect::<Vec<usize>>())).find(|f| !f.1.is_empty());
+                let Some(top) = top.as_ref().filter(|_| matches!(said.why, loot::Why::One | loot::Why::All)) else { continue };
                 // the prompts had not told of it: what their pictures showed
                 let all = shared.glimpses.lock().unwrap().clone();
                 let ago = Duration::from_secs(1);
-                proof::line(&format!("not told of by the prompts so far; their pictures: {}", prompt::pictures(world, &all, shared.taken.moment(said.window.0) - ago, when + ago, Instant::now())));
-                if let Some((on, pins)) = found.filter(|_| file.now.listed) {
+                proof::line(&format!("what the prompts' pictures showed then: {}", prompt::pictures(world, &all, shared.taken.moment(said.window.0) - ago, shared.taken.moment(said.at) + ago, Instant::now())));
+                // (with it earlier finds may be settled that could have been several: each has its own time)
+                for own in said.mark.iter().filter(|_| file.now.listed) {
+                    let when = shared.taken.moment(own.at);
+                    let from = shared.taken.moment(own.at - (said.at - said.window.0));
+                    // (the map the player is on before the world's own; a thing has one number on both, and one mark)
+                    let maps = [world, top].into_iter().filter(|w| Arc::ptr_eq(&w.things.all, &top.things.all));
+                    let found = maps.map(|w| (w, w.things.pins_of(own.thing).filter(|&i| route.done.can(&w.pins[i]) && !route.is_marked(w, i)).collect::<Vec<usize>>())).find(|f| !f.1.is_empty());
+                    let Some((on, pins)) = found else { continue };
                     let pin = &on.pins[pins[0]];
                     let name = &on.kinds[pin.kind].name;
                     if !pin.respawns() {
                         let far = said.near.iter().find(|n| n.thing == own.thing).map_or(f64::MAX, |n| n.far);
                         if prompt::breaks(pin) && far > prompt::POT_NEAR {
-                            proof::line(&format!("not marked by the game's list of pickups: {name}, {far:.1} m off, it may be a team-mate's"));
+                            proof::line(&format!("not marked by the game's list of pickups: {name}, too far off or long ago, it may be a team-mate's"));
                             continue;
                         }
-                        if !prompt::breaks(pin) && ledger.told_of_another(on, pins[0], shared.taken.moment(said.window.0), when) {
+                        if !prompt::breaks(pin) && ledger.told_of_another(on, pins[0], from, when) {
                             proof::line(&format!("not marked by the game's list of pickups: {name}, for a prompt told of something else then"));
                             continue;
                         }
@@ -391,7 +389,8 @@ fn main() {
                     }
                     proof::line(&format!("marked by the game's list of pickups: {name} ({})", pin.respawn.filter(|s| *s < world::NEVER).map_or("found once".into(), |s| format!("back in {} min", s / 60))));
                     route.mark_all(on, &pins, true);
-                    ledger.listed(on, &pins, when, Instant::now());
+                    let pressed = prompt::down().filter(|d| (from..=when).contains(d)).unwrap_or(from);
+                    ledger.listed(on, &pins, pressed, when, Instant::now());
                 }
             }
             // the shortcuts: only for what the player is at (pressed by accident they did away with things far off; the
@@ -407,7 +406,7 @@ fn main() {
             // (into a cave or out of it since: it is for what is on the map they were on)
             let there = ledger.pressed_on().filter(|m| *m != world.region.id).and_then(|m| top.iter().flat_map(|t| std::iter::once(t).chain(&t.floors)).find(|w| w.region.id == m));
             let on = there.unwrap_or(world);
-            let shortcut = ledger.shortcut(on, Instant::now(), |at| prompt::beside(on, at, route.target(on), &heights_of(&way, on), |i| open(on, &route, i)));
+            let shortcut = ledger.shortcut(on, Instant::now(), route.target(on), |i| open(on, &route, i), |at| prompt::beside(on, at, route.target(on), &heights_of(&way, on), |i| open(on, &route, i)));
             if let Some(prompt::Shortcut::Had) = shortcut {
                 note.say(say::Say::Already, Instant::now());
                 proof::line("nothing more marked by the shortcut: what was picked up is marked already");
@@ -522,7 +521,7 @@ fn main() {
             let words = file.now.shortcut(pressed.pad.load(Ordering::Relaxed)).filter(|_| file.now.hint);
             now.room = words.is_some() && !now.stops.is_empty();
             // (not of the next thing while the shortcut would still be taken for the last one)
-            if let (Some(words), Some(at)) = (words, found.filter(|at| !ledger.just(world.region.id, Instant::now()) && ledger.loose(world, Some(*at), Instant::now()).is_none())) {
+            if let (Some(words), Some(at)) = (words, found.filter(|at| !ledger.just(world.region.id, Instant::now()) && ledger.loose(world, Some(*at), Instant::now(), |i| open(world, &route, i)).is_none())) {
                 let target = route.target(world);
                 if let Some(&i) = prompt::beside(world, at, target, &now.marks, |i| open(world, &route, i)).first() {
                     let (p, name) = (&world.pins[i], &world.kinds[world.pins[i].kind].name);

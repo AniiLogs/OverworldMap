@@ -8,9 +8,12 @@ use crate::words::Font;
 use alogs_gamedata::gamewords::{self, GameText};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 /// One English name has a few wordings at most ("Dig" four in Korean); each costs some 10 ms to look for.
 const WORDINGS: usize = 4;
+/// The letters are tried again after so long when they could not be read.
+const RETRY: Duration = Duration::from_secs(300);
 
 pub struct Tongue {
     /// The game's code of it ("en", "de_DE", "ja_JP"...).
@@ -18,6 +21,8 @@ pub struct Tongue {
     /// The game's data tables: the texts are beside them, the letters in the same game.
     pm: Option<PathBuf>,
     pub font: Option<Font>,
+    /// When it could not be read last: not tried again for each picture.
+    failed: Option<Instant>,
     /// English name -> what the game shows for it. Nothing for one the game has no text of.
     wordings: HashMap<String, Vec<String>>,
 }
@@ -30,7 +35,7 @@ pub fn now() -> String {
 impl Tongue {
     /// The game's language `code`, ready to look for these names.
     pub fn new(code: &str, pm: Option<PathBuf>, names: &BTreeSet<String>) -> Tongue {
-        let mut t = Tongue { code: code.into(), pm, font: None, wordings: HashMap::new() };
+        let mut t = Tongue { code: code.into(), pm, font: None, failed: None, wordings: HashMap::new() };
         t.learn(names);
         t
     }
@@ -42,10 +47,11 @@ impl Tongue {
     /// Learns the names it has not met yet (a world opened since brought them), and the letters to write them.
     pub fn learn(&mut self, names: &BTreeSet<String>) {
         if self.english() {
-            if self.font.is_none() {
+            if self.font.is_none() && self.failed.is_none_or(|t| t.elapsed() > RETRY) {
                 // (of its 13,000 letters the Latin ones, with their accents, and the marks between them)
                 let latin: HashSet<char> = ('\u{20}'..'\u{250}').chain('\u{2010}'..'\u{2060}').chain(['・']).collect();
                 self.font = self.game().and_then(|g| Font::load(&g, "en", Some(&latin)));
+                self.failed = self.font.is_none().then(Instant::now);
             }
             return;
         }
@@ -192,7 +198,7 @@ mod tests {
         assert_eq!((&found["Dig"], &found["DIG"]), (&vec!["파기".to_string(), "파내기".into()], &found["Dig"]), "however it is written in English");
         assert_eq!(found["Coral Branch"], ["<산호> 가지"]);
         assert!(!found.contains_key("Chest") && !found.contains_key("Dig Spot"));
-        let t = Tongue { code: "ko_KR".into(), pm: None, font: None, wordings: found };
+        let t = Tongue { code: "ko_KR".into(), pm: None, font: None, failed: None, wordings: found };
         assert_eq!((t.wordings("Dig").len(), t.wordings("Chest")), (2, vec!["Chest".to_string()]), "shown in English where it has none");
         // read by Windows, spaces between the letters: back in English
         let near = ["Chest", "Dig", "Coral Branch"].map(String::from);

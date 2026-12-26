@@ -19,7 +19,15 @@ pub fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
-/// What was collected when (unix seconds), by world and pin.
+/// The world a map belongs to, by the maps' ids: itself, or the one a cave or floor is in ("map-3000-layer-2-...").
+fn world_of(map: &str) -> &str {
+    let scene = map.strip_prefix("map-").and_then(|m| m.split('-').next()).and_then(|s| s.parse().ok());
+    scene.and_then(crate::world::region).map_or(map, |r| r.id)
+}
+
+/// What was collected when (unix seconds), by map and pin. A cave's map has the world's own pins, by the very same keys
+/// (all 616 of the site's twelve, 26 Dec 2026: a key says what it is and where in the world): one marked on either is
+/// marked on both, whichever it is written under.
 #[derive(Default)]
 pub struct Done {
     file: PathBuf,
@@ -42,6 +50,16 @@ impl Done {
             Err(_) => BTreeMap::new(),
         };
         Done { file, worlds, site: crate::sync::Site::default(), rematches_from: u8::MAX }
+    }
+
+    /// What was marked on any map of this one's world.
+    fn kin(&self, map: &str) -> Vec<&BTreeMap<String, u64>> {
+        self.worlds.iter().filter(|w| world_of(w.0) == world_of(map)).map(|w| w.1).collect()
+    }
+
+    /// Not marked any more, on whichever map of this one's world it was: which of them, and when it had been.
+    fn unmark(&mut self, map: &str, key: &str) -> Vec<Was> {
+        self.worlds.iter_mut().filter(|w| world_of(w.0) == world_of(map)).filter_map(|(id, w)| Some((id.clone(), key.to_string(), Some(w.remove(key)?)))).collect()
     }
 
     fn save(&self) -> Result<(), String> {
@@ -71,7 +89,10 @@ impl Done {
 
     /// The pins of a world that are collected and not back yet, or whose twin is (World::twins).
     pub fn all_in(&self, world: &World, now: u64) -> HashSet<usize> {
-        let mut all: HashSet<usize> = (0..world.pins.len()).filter(|&i| self.is(world.region.id, &world.pins[i], now)).collect();
+        let mut all: HashSet<usize> = {
+            let kin = self.kin(world.region.id);
+            (0..world.pins.len()).filter(|&i| self.is_by(&kin, &world.pins[i], now)).collect()
+        };
         let too: Vec<usize> = world.twins.iter().filter(|(a, _)| all.contains(a)).map(|(_, b)| *b).collect();
         all.extend(too);
         all
@@ -79,11 +100,15 @@ impl Done {
 
     /// How many seconds ago a pin was marked, while it is; as long as can be where only the checklist says so.
     pub fn since(&self, world: &str, pin: &Pin, now: u64) -> Option<u64> {
-        self.is(world, pin, now).then(|| self.worlds.get(world).and_then(|w| w.get(&pin.key)).map_or(now, |at| now.saturating_sub(*at)))
+        self.is(world, pin, now).then(|| self.kin(world).iter().filter_map(|w| w.get(&pin.key)).max().map_or(now, |at| now.saturating_sub(*at)))
     }
 
     /// Whether this pin is collected and not back yet.
     pub fn is(&self, world: &str, pin: &Pin, now: u64) -> bool {
+        self.is_by(&self.kin(world), pin, now)
+    }
+
+    fn is_by(&self, kin: &[&BTreeMap<String, u64>], pin: &Pin, now: u64) -> bool {
         // (one marked before 0.5.10 isn't any more)
         if !self.can(pin) {
             return false;
@@ -91,7 +116,7 @@ impl Done {
         if let Some(marked) = pin.check.as_deref().and_then(|id| self.site.marked(id)) {
             return marked;
         }
-        self.worlds.get(world).and_then(|w| w.get(&pin.key)).is_some_and(|at| pin.respawn.is_none_or(|s| now < at + u64::from(s)))
+        kin.iter().filter_map(|w| w.get(&pin.key)).max().is_some_and(|at| pin.respawn.is_none_or(|s| now < at + u64::from(s)))
     }
 }
 
@@ -135,9 +160,12 @@ pub struct Shown {
 /// A world's id, its done pins, and those of them not to draw.
 pub type Beside = (&'static str, std::sync::Arc<HashSet<usize>>, std::sync::Arc<HashSet<usize>>);
 
-/// What was marked at one go: the world's id, the pins' keys with when they had been marked before, their checklist ids,
-/// and whether as collected or as not.
-type Mark = (&'static str, Vec<(String, Option<u64>)>, Vec<String>, bool);
+/// A pin's mark as it was before: on which map (a cave's, or its world's), the pin's key, and when it had been marked.
+type Was = (String, String, Option<u64>);
+
+/// What was marked at one go: the map's id, what the pins' marks were before, their checklist ids, and whether as
+/// collected or as not.
+type Mark = (&'static str, Vec<Was>, Vec<String>, bool);
 
 pub struct Route {
     pub done: Done,
@@ -282,8 +310,13 @@ impl Route {
         let mut had = HashSet::new();
         ids.retain(|id| had.insert(id.clone()));
         let keys: Vec<String> = world.pins.iter().enumerate().filter(|(i, p)| these.contains(i) || p.check.as_ref().is_some_and(|c| ids.contains(c))).map(|(_, p)| p.key.clone()).collect();
-        let of = self.done.worlds.entry(here.into()).or_default();
-        let before = keys.into_iter().map(|k| { let was = if on { of.insert(k.clone(), now()) } else { of.remove(&k) }; (k, was) }).collect();
+        let before = keys.into_iter().flat_map(|k| {
+            if !on {
+                return self.done.unmark(here, &k);
+            }
+            let was = self.done.worlds.entry(here.into()).or_default().insert(k.clone(), now());
+            vec![(here.to_string(), k, was)]
+        }).collect();
         self.done.site.change(&ids, on);
         self.marked.push((here, before, ids, on));
         if self.marked.len() > 50 {
@@ -305,7 +338,7 @@ impl Route {
     /// map's id, and the pins' keys.
     pub fn undo(&mut self) -> Option<(&'static str, Vec<String>)> {
         let last = self.marked.pop()?;
-        let which = (last.0, last.1.iter().map(|b| b.0.clone()).collect());
+        let which = (last.0, last.1.iter().map(|b| b.1.clone()).collect());
         self.restore(last);
         Some(which)
     }
@@ -314,16 +347,16 @@ impl Route {
     /// nothing of it. (Marked as not collected, they would be marked again by the player's next Undo.)
     pub fn take_back(&mut self, world: &World, these: &[usize]) {
         for key in these.iter().filter_map(|i| world.pins.get(*i)).map(|p| &p.key) {
-            if let Some(n) = self.marked.iter().rposition(|m| m.0 == world.region.id && m.3 && m.1.iter().any(|b| b.0 == *key)) {
+            if let Some(n) = self.marked.iter().rposition(|m| world_of(m.0) == world_of(world.region.id) && m.3 && m.1.iter().any(|b| b.1 == *key)) {
                 let mark = self.marked.remove(n);
                 self.restore(mark);
             }
         }
     }
 
-    fn restore(&mut self, (world, before, ids, on): Mark) {
-        let of = self.done.worlds.entry(world.into()).or_default();
-        for (key, was) in before {
+    fn restore(&mut self, (_, before, ids, on): Mark) {
+        for (map, key, was) in before {
+            let of = self.done.worlds.entry(map).or_default();
             match was {
                 Some(t) => of.insert(key, t),
                 None => of.remove(&key),
@@ -342,10 +375,9 @@ impl Route {
     /// Starts over with what respawns of what is on the route in this world: none of it counts as collected any more.
     /// What is found once stays done.
     pub fn reset(&mut self, world: &World) {
-        let of = self.done.worlds.entry(world.region.id.into()).or_default();
         let mut ids = vec![];
         for p in world.pins.iter().filter(|p| p.respawns() && self.kinds.contains(&world.kinds[p.kind].id)) {
-            of.remove(&p.key);
+            self.done.unmark(world.region.id, &p.key);
             ids.extend(p.check.iter().filter(|id| self.done.site.marked(id) == Some(true)).cloned());
         }
         self.done.site.change(&ids, false);
@@ -377,8 +409,8 @@ impl Route {
         let (keys, ids): (Vec<String>, Vec<String>) = self.done.only_here(world).into_iter().unzip();
         if add {
             self.done.site.change(&ids, true);
-        } else if let Some(of) = self.done.worlds.get_mut(world.region.id) {
-            of.retain(|k, _| !keys.contains(k));
+        } else {
+            keys.iter().for_each(|k| { self.done.unmark(world.region.id, k); });
             self.error = self.done.save().err();
         }
         self.marked.clear();
@@ -455,6 +487,52 @@ mod tests {
         let kind = |id: &str| Kind { id: id.into(), name: id.to_uppercase(), layer: "items".into() };
         let pin = |x: f32, kind: usize, respawn: Option<u32>| Pin { x, y: 0.0, layer: "items".into(), icon: 0, kind, key: format!("k{x}"), respawn, check: respawn.is_none().then(|| format!("pin:w:{x}:collected")), height: None, badge: None, rematch: 0, when: vec![] };
         World::of(&REGIONS[0], vec![pin(10.0, 0, None), pin(20.0, 0, Some(900)), pin(-15.0, 0, None), pin(5.0, 1, None)], vec![kind("egg"), kind("daisy")])
+    }
+
+    /// A plant taken in a cave is marked on the world's own map too, and the other way round, with a file as it was kept
+    /// before; back in time, taken back, undone, unmarked and reset on both. What only looks alike isn't.
+    #[test]
+    fn a_cave_and_its_world_are_marked_together() {
+        let cave: &'static crate::world::Region = Box::leak(Box::new(crate::world::Region { scene: 3_000_001, id: "map-3000-layer-2-level--1-variant-0", name: "Cave", ground: "", ..REGIONS[0] }));
+        let kinds = vec!["egg".to_string(), "daisy".to_string()];
+        let (top, mut below) = (world(), world());
+        below.region = cave;
+        below.pins.truncate(3);
+        // (right below the daisy, and another thing: its key says so)
+        below.pins.push(Pin { key: "k20.1".into(), ..top.pins[1].clone() });
+        let (mut r, file) = route("cave");
+        std::fs::write(&file, format!(r#"{{"map-3000-layer-2-level--1-variant-0":{{"k20":{}}},"whisperwake-isles":{{"k10":5,"k-15":5}}}}"#, now() - 100)).unwrap();
+        r.done = Done::open(file.clone());
+        let is = |r: &Route, on: &World| { let mut d: Vec<usize> = r.done_in(on).into_iter().collect(); d.sort_unstable(); d };
+        assert_eq!((is(&r, &top), is(&r, &below)), (vec![1], vec![1]), "as the file was before; another world's marks are its own");
+        assert_eq!((r.done.since(top.region.id, &top.pins[1], now()).map(|s| s / 50), r.is_marked(&top, 1)), (Some(2), true));
+        let s = r.step(&top, Some((0.0, 0.0)), &kinds, &Default::default());
+        assert_eq!((s.all, s.left, s.stops.len()), (4, 3, 3), "counted once, and no stop of the route");
+        // it comes back on both
+        assert!(!r.done.is(top.region.id, &top.pins[1], now() + 900) && !r.done.is(cave.id, &below.pins[1], now() + 900));
+        // unmarked on the world's map, though it was marked in the cave; Undo brings that back as it was
+        r.mark(&top, 1, false);
+        assert_eq!((is(&r, &top), is(&r, &below)), (vec![], vec![]));
+        assert_eq!(r.undo(), Some((top.region.id, vec!["k20".to_string()])));
+        assert_eq!((is(&r, &top), is(&r, &below)), (vec![1], vec![1]));
+        r.mark(&below, 1, false);
+        // marked in the cave, its prompt back when the player is outside: taken back on both
+        r.mark(&below, 1, true);
+        r.take_back(&top, &[1]);
+        assert_eq!((is(&r, &top), is(&r, &below)), (vec![], vec![]));
+        // an egg marked outside, undone
+        r.mark(&top, 0, true);
+        assert_eq!((is(&r, &top), is(&r, &below)), (vec![0], vec![0]));
+        r.undo();
+        assert_eq!((is(&r, &top), is(&r, &below)), (vec![], vec![]));
+        // marked on each at another time, and reset on one
+        r.mark(&top, 1, true);
+        r.done.worlds.entry(cave.id.into()).or_default().insert("k20".into(), now() - 50);
+        r.step(&below, None, &kinds, &Default::default());
+        assert_eq!(r.away(&below), 1);
+        r.reset(&below);
+        assert_eq!((is(&r, &top), is(&r, &below)), (vec![], vec![]));
+        assert_eq!(is(&{ let mut o = route("cave2").0; o.done = Done::open(file); o }, &top), Vec::<usize>::new(), "kept so");
     }
 
     /// Marked on the map (right-click): gone at once, on the checklist, and Undo puts it back; marked as not done, back.

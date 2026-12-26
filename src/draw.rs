@@ -3612,6 +3612,26 @@ mod tests {
         }
     }
 
+    /// By hand: words under the map in languages with letters of their own, and what comes back in grey beside what is there,
+    /// on bright and on dark ground (`OW_DATA`; `OW_OUT`: a folder).
+    #[test]
+    #[ignore]
+    fn words_and_grey_pins() {
+        let data = std::path::PathBuf::from(std::env::var("OW_DATA").unwrap());
+        let out = std::path::PathBuf::from(std::env::var("OW_OUT").unwrap());
+        for (n, (i, at, code)) in [(0usize, (2800.0, 1500.0), "ja_JP"), (1, (946.0, 1705.0), "ko_KR"), (2, (2161.0, 2591.0), "th_TH"), (0, (1800.0, 2200.0), "ru_RU"), (1, (2181.0, 1094.0), "zh_CN")].into_iter().enumerate() {
+            let world = crate::world::kept_pins(&data, &crate::world::REGIONS[i]).unwrap();
+            let world = World { art: crate::world::kept(&data, &crate::world::REGIONS[i]).unwrap().art, ..world };
+            alogs_sanctum::lang::apply(code, code);
+            for (k, words) in [crate::say::Say::Loose.words(code).to_string(), format!("{}Simple Clay Pot", crate::say::marked(code))].into_iter().enumerate() {
+                let done: HashSet<usize> = (0..world.pins.len()).filter(|j| k == 0 && world.pins[*j].respawns() && j % 2 == 0).collect();
+                let route = Shown { hint: words, done: Arc::new(done), ..Shown::default() };
+                let p = picture(&world, &Settings { items: true, zoom: 1.2, size: 400.0, ..Settings::default() }, (0, 0, 2560, 1440), at, Some(0.0), None, &route).unwrap();
+                p.save_png(out.join(format!("look-{n}-{k}.png"))).unwrap();
+            }
+        }
+    }
+
     /// By hand: the map as a new install shows it on a 1440p screen around places of a world's art, and closer
     /// (`OW_DATA`; `OW_REGION`: 0, Breezy Plains, to 2, Astra; `OW_AT`: "x,y;x,y"; `OW_OUT`: a folder).
     #[test]
