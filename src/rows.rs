@@ -214,6 +214,8 @@ struct Name {
     /// Too long for the list even in the smallest letters, or with a letter the font hasn't. And whether it has all.
     cut: bool,
     whole: bool,
+    /// What the list shows of a name it cuts looks like this one: nobody could say which of the two a row has.
+    begun: bool,
 }
 
 /// The labels of all items in `Gives`, the letters to draw them, and the names of the game's items they could be mistaken
@@ -281,7 +283,7 @@ impl Names {
         let mut font = font(&all.iter().flat_map(|t| t.chars()).chain(['x']).collect())?;
         font.long("x")?;
         let mut names: Vec<Name> = labels.iter().map(|l| name(&font, &l.text)).collect();
-        let all: Vec<Name> = all.into_iter().map(|t| name(&font, t)).collect();
+        let all: Vec<Name> = all.into_iter().map(|t| name(&font, t)).flat_map(|n| if n.cut { n.left(&font) } else { vec![n] }).collect();
         let rivals = alike(&font, &mut names, &all);
         font.keep(&names.iter().flat_map(|n| n.text.chars()).chain(['x']).collect());
         Some(Names { labels, of, names, rivals, font, drawn: HashMap::new(), size: (0, 0), asked: 0 })
@@ -296,9 +298,10 @@ impl Names {
         self.of.get(&item).copied()
     }
 
-    /// Whether a label can be read at all: not one the list cuts, or with a letter the font hasn't.
+    /// Whether a label can be read at all: not one the list cuts, or that looks like what is left of one it cuts, or with a
+    /// letter the font hasn't.
     pub fn readable(&self, label: u16) -> bool {
-        self.names.get(label as usize).is_some_and(|n| !n.cut)
+        self.names.get(label as usize).is_some_and(|n| !n.cut && !n.begun)
     }
 
     /// Which of these labels the row at this bar has. None when it is none of them, or can't be told from another name.
@@ -388,12 +391,20 @@ fn alike(font: &Font, names: &mut Vec<Name>, all: &[Name]) -> Vec<Vec<u32>> {
     let long = (LONG * SMALL).round() as usize;
     let mut rivals = vec![vec![]; names.len()];
     let own: Vec<Drawn> = names.iter().map(|n| Drawn::of(font, n, &at, 0.0, h, (0, 0))).collect();
-    let mut known: HashMap<String, u32> = names.iter().enumerate().rev().map(|(i, n)| (n.text.clone(), i as u32)).collect();
+    let mut known: HashMap<(String, bool), u32> = names.iter().enumerate().rev().map(|(i, n)| ((n.text.clone(), n.cut), i as u32)).collect();
     for other in all.iter().filter(|n| n.whole) {
         let drawn = Drawn::of(font, other, &at, 0.0, h, (0, 0));
+        // (what is left of a name the list cuts fills the box to its end or nearly so, in the smallest letters: next to one that
+        // just fits, in letters hardly larger, half a pixel is all there is between them)
+        let near: Vec<Drawn> = if other.cut { (-BESIDE..=BESIDE).map(|x| Drawn::of(font, other, &at, 0.0, h, (x, 0))).collect() } else { vec![] };
         for (l, own) in own.iter().enumerate() {
-            if names[l].text != other.text && own.looks_like(&drawn, long) {
-                let n = *known.entry(other.text.clone()).or_insert_with(|| {
+            if names[l].cut {
+                continue;
+            }
+            if other.cut && names[l].wide >= BOX && near.iter().any(|d| own.looks_like(d, long)) {
+                names[l].begun = true;
+            } else if (&names[l].text, names[l].cut) != (&other.text, other.cut) && own.looks_like(&drawn, long) {
+                let n = *known.entry((other.text.clone(), other.cut)).or_insert_with(|| {
                     names.push(other.clone());
                     names.len() as u32 - 1
                 });
@@ -409,10 +420,20 @@ fn name(font: &Font, text: &str) -> Name {
     let long = font.long(text);
     // (its sizes go in steps of a twentieth)
     let size = long.map_or(0.0, |l| ((BOX / l * 20.0).floor() / 20.0).min(LARGE));
-    Name { text: text.into(), size: size.max(LEAST), wide: (long.unwrap_or(0.0) * LARGE).min(BOX), cut: size < LEAST, whole: long.is_some() }
+    Name { text: text.into(), size: size.max(LEAST), wide: (long.unwrap_or(0.0) * LARGE).min(BOX), cut: size < LEAST, whole: long.is_some(), begun: false }
 }
 
 impl Name {
+    /// What the list may show of a name it cuts: as many letters as there is room for, or as many whole words. (By the row's
+    /// interface file its text wraps at words and what is over is left out; such a row was not seen in play yet.)
+    fn left(&self, font: &Font) -> Vec<Name> {
+        let fits = |t: &&str| font.long(t).is_some_and(|l| l * self.size <= BOX);
+        let ends = || self.text.char_indices().skip(1).map(|c| c.0).collect::<Vec<_>>().into_iter().rev();
+        let letters = ends().map(|e| self.text[..e].trim_end()).find(fits);
+        let words = ends().filter(|e| self.text[*e..].starts_with(' ')).map(|e| self.text[..e].trim_end()).find(fits);
+        letters.into_iter().chain(words.filter(|w| Some(*w) != letters)).map(|t| Name { text: t.into(), ..self.clone() }).collect()
+    }
+
     /// Where the x of its number begins.
     fn x(&self) -> f64 {
         BEGINS + self.wide + BEHIND
@@ -429,13 +450,7 @@ impl Drawn {
     fn of(font: &Font, name: &Name, at: &Piece, middle: f64, h: usize, beside: Beside) -> Drawn {
         let mut words = Written::new(name.columns(at), h);
         let at = moved(at, beside);
-        // (of one too long for the list as much as there is room for, letter by letter. By its interface file the game may
-        // well drop whole words instead: such a row was not seen in play yet)
-        let mut text = name.text.as_str();
-        while name.cut && font.long(text).is_some_and(|l| l * name.size > BOX) {
-            text = text[..text.char_indices().next_back().map_or(0, |c| c.0)].trim_end();
-        }
-        font.write(&mut words, &at, text, name.size, BEGINS, middle);
+        font.write(&mut words, &at, &name.text, name.size, BEGINS, middle);
         font.write(&mut words, &at, "x", LARGE, name.x(), middle);
         Drawn::done(words)
     }
@@ -701,10 +716,12 @@ pub(crate) mod tests {
         pub strong: f32,
         pub slid: f64,
         pub flash: f32,
+        /// Which of the ways a name too long for the list is cut: 0 letter by letter, 1 by whole words.
+        pub cut: usize,
     }
 
     pub(crate) fn row(place: usize, quality: u8, text: &str) -> Row {
-        Row { middle: PLACES[place], quality, text: text.into(), strong: 1.0, slid: 0.0, flash: 0.0 }
+        Row { middle: PLACES[place], quality, text: text.into(), strong: 1.0, slid: 0.0, flash: 0.0, cut: 0 }
     }
 
     /// Worlds behind the list: an even one, one of light and dark patches in all colours, a nearly white one.
@@ -741,7 +758,7 @@ pub(crate) mod tests {
             let n = name(font, &r.text);
             let mut words = Written::new(w, h);
             let at = Piece { k, x: f64::from(part.0), y: f64::from(part.1), soft: 1.3 };
-            let text: String = if n.cut { let most = BOX / LEAST; let mut t = r.text.clone(); while font.long(&t).is_some_and(|l| l > most) { t.pop(); } t.trim_end().into() } else { r.text.clone() };
+            let text = if n.cut { let left = n.left(font); left[r.cut.min(left.len() - 1)].text.clone() } else { r.text.clone() };
             font.write(&mut words, &at, &text, n.size, BEGINS - r.slid, middle);
             font.write(&mut words, &at, "x12", LARGE, n.x() - r.slid, middle);
             words.done();
@@ -897,6 +914,35 @@ pub(crate) mod tests {
             assert_eq!(read(&mut names, size, &row(1, 2, long), World::Calm, 1, &[0, 1, 2]), None, "{size:?}");
             assert_eq!(read(&mut names, size, &row(1, 2, begun), World::Calm, 1, &[0, 1, 2]), Some(1), "{size:?}");
         }
+    }
+
+    /// The list cuts one name so that what is left of it is another, or nearly so: that one can't be read either.
+    #[test]
+    fn a_name_like_what_is_left_of_a_cut_one_is_never_told() {
+        let font = crate::words::tests::made();
+        let mut tried = [0; 2];
+        for (first, last) in [("a", "13"), ("a red", "12"), ("one", "21"), ("the", "4"), ("in", "2"), ("ice", "3")].into_iter().flat_map(|f| ["trace", "coral trench", "sour stone", "lid"].map(|l| (f.0, format!("{l} {}", f.1)))) {
+            let long = format!("{first} chamomile branch on the red coral stone under {last}");
+            for (cut, left) in name(&font, &long).left(&font).iter().enumerate() {
+                assert!(long.starts_with(&left.text) && font.long(&left.text).unwrap() * LEAST <= BOX);
+                // (a name that just fits stands in letters as large; one with more room in the box has larger ones, and is another)
+                let like = name(&font, &left.text);
+                if like.cut || like.size > LEAST + 0.2 {
+                    continue;
+                }
+                tried[cut] += 1;
+                let mut with = names(&[&left.text, "coral"], &[&long], 2);
+                let mut without = names(&[&left.text, "coral"], &[], 2);
+                assert!(!with.readable(0) && with.readable(1) && without.readable(0), "{left:?}");
+                for size in SIZES {
+                    assert_eq!(read(&mut with, size, &Row { cut, ..row(1, 2, &long) }, World::Calm, 1, &[0, 1]), None, "{left:?} {size:?}");
+                    assert_eq!(read(&mut without, size, &row(1, 2, &left.text), World::Calm, 1, &[0, 1]), Some(0), "{left:?} {size:?}");
+                }
+            }
+        }
+        assert!(tried[0] > 1, "{tried:?}");
+        // one that fills the box with quite other letters is read
+        assert!(names(&["Voxel coin on the red coral stone under a m"], &["a chamomile branch on the red coral stone under a silver trace"], 2).readable(0));
     }
 
     #[test]
@@ -1059,13 +1105,16 @@ pub(crate) mod tests {
                         let Some(text) = everyone.iter().nth(n) else { break };
                         let label = ask.iter().copied().find(|l| labels[*l as usize].text == *text);
                         // (a name no thing gives: one row, each at another place and over another world)
-                        let looks = if label.is_some() { 9 } else { 1 };
+                        let own = name(&font, text);
+                        let looks = if label.is_some() { 9 } else if own.cut { 2 } else { 1 };
                         for i in 0..looks {
                             let quality = [label.map_or(4, |l| labels[l as usize].quality), 5, 6][i / 3];
+                            // (one that looks like what is left of a cut one is read as little as that)
+                            let cut = own.cut || label.is_some_and(|l| !names.readable(l));
                             names.labels.iter_mut().for_each(|l| l.quality = quality);
                             let world = [World::Calm, World::Busy, World::Bright][(n + i) % 3];
                             let mut said = |strong: f32, among: &[u16]| {
-                                let r = Row { strong, ..row((n + i) % PLACES.len(), quality, text) };
+                                let r = Row { strong, cut: i % 2, ..row((n + i) % PLACES.len(), quality, text) };
                                 let part = around(*size, r.middle);
                                 let m = picture(&font, *size, part, std::slice::from_ref(&r), world, n as u64);
                                 names.tell(&m, part, *size, Bar { place: ((n + i) % PLACES.len()) as u8, quality }, among)
@@ -1074,7 +1123,7 @@ pub(crate) mod tests {
                             let without: Vec<u16> = ask.iter().copied().filter(|l| Some(*l) != label).collect();
                             let mut c = [0; 9];
                             match label {
-                                Some(_) if name(&font, text).cut => c[3 + usize::from(told.is_some())] += 1,
+                                _ if cut => c[3 + usize::from(told.is_some())] += 1,
                                 Some(_) => {
                                     c[if told == label { 0 } else { 1 + usize::from(told.is_some()) }] += 1;
                                     c[5] += usize::from(said(1.0, &without).is_some());
