@@ -25,6 +25,10 @@ pub trait Picture: Send {
     fn in_front(&self) -> bool {
         true
     }
+    /// Its window goes elsewhere with it, and it lies elsewhere in its window than the one before did.
+    fn jumps(&self) -> bool {
+        false
+    }
 }
 
 /// Where a drawing lies on the game's picture: each of its pixels at `by` times its place, and `at` from the corner.
@@ -508,12 +512,18 @@ pub mod imp {
                                 painter.sides[side] = None;
                             }
                             let order = if picture.in_front() { SWP_NOACTIVATE } else { SWP_NOACTIVATE | SWP_NOZORDER };
+                            let jumps = picture.jumps();
                             let mut did = Ok(());
                             picture.hand(&mut |rgba, w, h, boxes| {
                                 did = painter.side(side, (w, h)).and_then(|chain| {
                                     painter.paint(&chain, rgba, w, h, boxes)?;
                                     // (only now: until the new picture is put in it the window shows the one before)
                                     if place != client || order == SWP_NOACTIVATE {
+                                        // (right after a frame of the screen: the new picture is in it before the next, or the
+                                        // one before would be seen in the wrong place for one)
+                                        if jumps {
+                                            windows_sys::Win32::Graphics::Dwm::DwmFlush();
+                                        }
                                         SetWindowPos(hwnd, Some(HWND_TOPMOST), client.0, client.1, client.2, client.3, order)?;
                                         place = client;
                                     }

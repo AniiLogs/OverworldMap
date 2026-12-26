@@ -9,9 +9,10 @@ Plains, Whisperwake Isles and Astra.
 
 **Install:** aLogs › General Settings › Plug-ins › Approved plug-ins › Idyll Helper › Install. Its switch is in aLogs' sidebar, its
 options on its own page there. The map starts at the lower left of the game, as large as suits your screen. Move the map shows
-it over the game to be dragged; in the game it can be dragged any time the cursor shows (Alt). Scroll on it to zoom, Shift
-and scroll to resize it. Restore default settings (More tab) puts it back where it started, with all other settings as
-they came; what you picked to collect stays.
+it over the game to be dragged; in the game it can be dragged any time the cursor shows (Alt). A frame round it shows that
+it can: pull one of its corners to resize it, as you would a window, and drag it anywhere else to move it. Scroll on it to
+zoom, Shift and scroll to resize it. Restore default settings (More tab) puts it back where it started, with all other
+settings as they came; what you picked to collect stays.
 
 **On the game's full map (M)** the same pins show where you look, dragged and zoomed with it, with the same switches and
 the right-click menu. They show only once the part of the world on screen is found for sure, never under the game's
@@ -82,7 +83,7 @@ pin's very place (an Alpha's quest gives one where the Alpha is) is a small mark
 | `route.rs` | collecting: a short way through the nearest (nearest next, then shortened), what is done | |
 | `ground.rs` | the way over the ground to the target: A* on 2 m cells, easy walking first, climbing and swimming at a price | finding the game's folder |
 | `sync.rs` | the marks and the player's checklist as one | aLogs' checklist service |
-| `draw.rs` | the map over the game, up to 60 frames a second (about 1 ms each at 4K), none while nothing moves; a turn of the wheel shown in the same frame | aLogs' overlay window |
+| `draw.rs` | the map over the game, up to 60 frames a second (about 1 ms each at 4K), none while nothing moves; a turn of the wheel, and each step of a corner pulled (about 7 ms at 4K), shown in the same frame | aLogs' overlay window |
 | `world.rs` | the maps and pins from the website, kept on the PC | the website's map data |
 | `live.rs` | the pins where the installed game puts them: each site pin at its game row's place, gone ones out, new ones in, the checklist ids the site's | the game's data tables, through aLogs' reader |
 | `journal.rs` | the Journey Journal's pages where the open world gives them: a chest, a quest's place | the game's data tables, through aLogs' reader |

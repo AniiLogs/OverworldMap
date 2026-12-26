@@ -4,7 +4,7 @@
 
 use crate::follow::{Seen, Shared, below_normal};
 use crate::route::Shown;
-use crate::settings::{START, Settings};
+use crate::settings::{SIZES, START, Settings};
 use crate::world::{Pin, World};
 use alogs_capture::layered::{self, Layered, Mouse};
 use alogs_sanctum::cv::Mat;
@@ -116,6 +116,7 @@ struct Look {
     side: usize,
     scale: f64,
     pin: f64,
+    /// (without the map's place and size: a sheet is as good wherever it is, and `side` is how large)
     settings: Settings,
     /// The route's version: which pins are collected and left out.
     route: u64,
@@ -127,9 +128,21 @@ struct Look {
 
 impl Look {
     fn new(s: &Settings, world: &World, client: (i32, i32, i32, i32), route: u64, marks: u64) -> Look {
-        let (ui, side) = (ui_scale(client.2.max(1) as usize, client.3.max(1) as usize), side_of(s, client));
+        let (ui, side) = (ui_of(client), side_of(s, client));
+        let settings = Settings { x: None, y: None, size: 0.0, ..s.clone() };
         // a smaller art (Astra's) covers more world a pixel: the same zoom shows as much of each world as its own minimap
-        Look { scene: world.region.scene, side, scale: s.zoom * ui, pin: s.pin_size * ui, settings: s.clone(), route, marks, party: world.region.scene == crate::party::SCENE && crate::party::on() }
+        Look { scene: world.region.scene, side, scale: s.zoom * ui, pin: s.pin_size * ui, settings, route, marks, party: world.region.scene == crate::party::SCENE && crate::party::on() }
+    }
+
+    /// The same but for how large the map is.
+    fn like(&self, other: &Look) -> bool {
+        let Look { scene, side: _, scale, pin, settings, route, marks, party } = self;
+        (*scene, *scale, *pin, *route, *marks, *party) == (other.scene, other.scale, other.pin, other.route, other.marks, other.party) && *settings == other.settings
+    }
+
+    /// How much of the art the map takes, pixels: its side, or the line between two corners where it turns.
+    fn reach(&self) -> f64 {
+        if self.settings.turn { self.side as f64 * std::f64::consts::SQRT_2 } else { self.side as f64 }
     }
 }
 
@@ -143,8 +156,7 @@ pub struct Sheet {
 
 impl Sheet {
     fn make(world: &World, look: Look, centre: P2, hidden: &HashSet<usize>, done: &HashSet<usize>, marks: &[i8]) -> Sheet {
-        let reach = if look.settings.turn { look.side as f64 * std::f64::consts::SQRT_2 } else { look.side as f64 };
-        let side = (reach + look.side as f64 * 0.6).ceil() as usize + 4;
+        let side = (look.reach() + look.side as f64 * 0.6).ceil() as usize + 4;
         let mut data = vec![0u8; side * side * 4];
         art_into(&world.art, centre, look.scale, side, &mut data);
         if look.party && let Some(mut to) = PixmapMut::from_bytes(&mut data, side as u32, side as u32) {
@@ -158,9 +170,10 @@ impl Sheet {
         Sheet { look, centre, side, data }
     }
 
-    /// Still good for this place: all of the map shown lies on it, with room to spare.
+    /// Still good for this place: all of the map shown lies on it, with room to spare. (One made for a map of another size
+    /// too, as far as it reaches: a corner of the map pulled doesn't need a new one at every step.)
     fn holds(&self, look: &Look, at: P2) -> bool {
-        self.look == *look && self.off(at) < look.side as f64 * 0.27
+        self.look.like(look) && self.off(at) < (self.side as f64 - look.reach()) / 2.0 - look.side as f64 * 0.03 - 2.0
     }
 
     fn off(&self, at: P2) -> f64 {
@@ -503,15 +516,30 @@ fn updown(to: &mut PixmapMut, x: f64, y: f64, r: f64, up: bool) {
     to.stroke_path(&path, &edge, &Stroke { width: (r * 0.22).max(1.0), ..Stroke::default() }, Transform::identity(), None);
 }
 
-/// The map's shape: how much of each pixel is in it.
+/// The map's shape: how much of each pixel is in it. Its quarters are alike, and in a row all is in it from the first pixel
+/// that is: only those before it are worked out. (Each pixel was, up to 0.5.19: 17 ms for the largest round map at 4K, 1.3
+/// ms now, and that at each step of a corner of it pulled: `pull_cost`.)
 fn shape(side: usize, circle: bool) -> Vec<u8> {
     let r = side as f64 / 2.0;
     let corner = if circle { r } else { r * 0.12 };
-    (0..side * side).map(|i| {
-        let (x, y) = (((i % side) as f64 + 0.5 - r).abs(), ((i / side) as f64 + 0.5 - r).abs());
-        let (dx, dy) = ((x - (r - corner)).max(0.0), (y - (r - corner)).max(0.0));
-        ((corner - dx.hypot(dy) - 0.5).clamp(0.0, 1.0) * 255.0) as u8
-    }).collect()
+    let past = |i: usize| ((i as f64 + 0.5 - r).abs() - (r - corner)).max(0.0);
+    let half = side.div_ceil(2);
+    let mut all = vec![255u8; side * side];
+    let (top, _) = all.split_at_mut(half * side);
+    for (y, row) in top.chunks_exact_mut(side).enumerate() {
+        let dy = past(y);
+        for x in 0..half {
+            let much = ((corner - past(x).hypot(dy) - 0.5).clamp(0.0, 1.0) * 255.0) as u8;
+            if much == 255 {
+                break;
+            }
+            (row[x], row[side - 1 - x]) = (much, much);
+        }
+    }
+    for y in half..side {
+        all.copy_within((side - 1 - y) * side..(side - y) * side, y * side);
+    }
+    all
 }
 
 /// One frame of `look`: the sheet around `at`, cut to the shape, turned by `turn` degrees (what is up on the map). The
@@ -525,10 +553,10 @@ fn frame(sheet: &Sheet, look: &Look, mask: &[u8], at: P2, turn: f64, out: &mut [
     // sheet pixels a pixel of the frame
     let by = sheet.look.scale / look.scale;
     let (ox, oy) = ((at.0 - sheet.centre.0) * sheet.look.scale + mid, (at.1 - sheet.centre.1) * sheet.look.scale + mid);
-    // the sheet made for this look, north up, and all of the frame on it: whole rows at once
+    // a sheet of this look's zoom, north up, and all of the frame on it: whole rows at once
     let most = sheet.side as f64 - side as f64 - 1.01;
-    if turn == 0.0 && by == 1.0 && sheet.look.side == side && (0.0..=most).contains(&(ox - half)) && (0.0..=most).contains(&(oy - half)) {
-        return straight(sheet, mask, ox - half, oy - half, out);
+    if turn == 0.0 && by == 1.0 && (0.0..=most).contains(&(ox - half)) && (0.0..=most).contains(&(oy - half)) {
+        return straight(sheet, side, mask, ox - half, oy - half, out);
     }
     let (sin, cos) = turn.to_radians().sin_cos();
     const ONE: f64 = 65536.0;
@@ -567,8 +595,7 @@ fn frame(sheet: &Sheet, look: &Look, mask: &[u8], at: P2, turn: f64, out: &mut [
 
 /// `frame` with north up, from (x, y) of the sheet on (all of the frame on the sheet): every pixel lies between its
 /// four the same way, so whole rows are mixed at once (the compiler makes it work on many bytes a step).
-fn straight(sheet: &Sheet, mask: &[u8], x: f64, y: f64, out: &mut [u8]) {
-    let side = sheet.look.side;
+fn straight(sheet: &Sheet, side: usize, mask: &[u8], x: f64, y: f64, out: &mut [u8]) {
     let (x0, y0) = (x as usize, y as usize);
     let (fx, fy) = (((x - x0 as f64) * 16.0) as u16, ((y - y0 as f64) * 16.0) as u16);
     let part = [(16 - fx) * (16 - fy), fx * (16 - fy), (16 - fx) * fy, fx * fy];
@@ -579,13 +606,17 @@ fn straight(sheet: &Sheet, mask: &[u8], x: f64, y: f64, out: &mut [u8]) {
         for ((((p, &a0), &a1), &b0), &b1) in row.iter_mut().zip(&a[..n]).zip(&a[4..]).zip(&b[..n]).zip(&b[4..]) {
             *p = ((u16::from(a0) * part[0] + u16::from(a1) * part[1] + u16::from(b0) * part[2] + u16::from(b1) * part[3] + 127) >> 8) as u8;
         }
-        // the shape: only its edge needs work of its own
-        for (p, &m) in row.chunks_exact_mut(4).zip(mask) {
-            match m {
-                255 => {}
-                0 => p.copy_from_slice(&[0; 4]),
-                m => p.iter_mut().for_each(|v| *v = (u32::from(*v) * u32::from(m) / 255) as u8),
-            }
+        cut(row, mask);
+    }
+}
+
+/// A row of the map cut to its shape: only the shape's edge needs work of its own.
+fn cut(row: &mut [u8], mask: &[u8]) {
+    for (p, &m) in row.chunks_exact_mut(4).zip(mask) {
+        match m {
+            255 => {}
+            0 => p.copy_from_slice(&[0; 4]),
+            m => p.iter_mut().for_each(|v| *v = (u32::from(*v) * u32::from(m) / 255) as u8),
         }
     }
 }
@@ -870,15 +901,20 @@ pub struct Drawn {
     pub shown: bool,
 }
 
-/// The mouse on the map: dragged it moves, the wheel zooms, Shift and the wheel make it bigger or smaller. In the game
-/// only while the cursor shows (Alt), and everywhere while the page has it unlocked to be placed.
+/// The mouse on the map: dragged it moves, a corner of it pulled makes it bigger or smaller, and so do Shift and the wheel;
+/// the wheel alone zooms. In the game only while the cursor shows (Alt), and everywhere while the page has it unlocked to be
+/// placed.
 #[derive(Default)]
 struct Hand {
-    /// Where on the map it was taken hold of.
-    held: Option<(i32, i32)>,
+    held: Option<Held>,
+    /// The mouse as it took hold.
+    with: Now,
     /// Changed, and not in the file yet, since.
     changed: Option<Instant>,
     through: Option<bool>,
+    /// It can take hold of the map now: the frame with the four corners shows (`framed`). And what the pointer is to be.
+    framed: bool,
+    looks: Pointer,
     /// Right-clicked there (screen pixels): the pin under it gets its menu.
     right: Option<(i32, i32)>,
     /// The pin menu shown (screen pixels: left, top, width, height), and a click on it (true) or elsewhere (false).
@@ -886,41 +922,93 @@ struct Hand {
     pick: Option<bool>,
 }
 
+/// What the mouse has hold of: the map, so far from its corner, or one of its four corners.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Held {
+    Map(i32, i32),
+    Corner(Grip),
+}
+
+/// The mouse now, and what a hold hangs on: its button is down, Alt is (the game shows the cursor for as long), and Windows
+/// tells the map's window whatever it does (layered.rs asks for that as the button goes down).
+#[derive(Clone, Copy, Default)]
+struct Now {
+    /// Where the cursor is, while it shows.
+    at: Option<(i32, i32)>,
+    button: bool,
+    alt: bool,
+    ours: bool,
+    shift: bool,
+}
+
+/// A test's own mouse on the map's window, instead of the player's: how it is now, and what it did since the last turn.
+#[cfg(test)]
+static PLAYED: Mutex<Option<(usize, Now, Vec<(Mouse, i32, i32)>)>> = Mutex::new(None);
+
+impl Now {
+    /// (All that is asked for while no cursor shows is whether one does.)
+    fn look(hwnd: usize) -> Now {
+        #[cfg(test)]
+        if let Some((_, now, _)) = PLAYED.lock().unwrap().as_ref().filter(|p| p.0 == hwnd) {
+            return *now;
+        }
+        // where it is comes first: with Alt still down after that, the game had not put it elsewhere yet
+        cursor().map_or(Now::default(), |at| Now { at: Some(at), button: down(if crate::mouse::swapped() { 0x02 } else { 0x01 }), alt: down(0x12), ours: captured(hwnd), shift: down(0x10) })
+    }
+}
+
 impl Hand {
-    /// `spot`: where the map is now and its side, when it shows. What changed is in `s` at once and in the file once the
-    /// hand rests.
-    fn step(&mut self, win: &Layered, events: &[(usize, Mouse, i32, i32)], s: &mut Settings, client: (i32, i32, i32, i32), spot: Option<(i32, i32, i32)>, locked: bool, save: &dyn Fn(&Settings)) {
-        let reach = spot.is_some_and(|(x, y, side)| cursor().is_some_and(|(cx, cy)| (x..x + side).contains(&cx) && (y..y + side).contains(&cy)));
+    /// `spot`: where the map is now, its side and how far the words' room goes on under it, when it shows. `free`: the page
+    /// has it unlocked. What changed is in `s` at once and in the file once the hand rests.
+    fn step(&mut self, win: &Layered, events: &[(usize, Mouse, i32, i32)], s: &mut Settings, client: (i32, i32, i32, i32), spot: Option<(i32, i32, i32, i32)>, free: bool, save: &dyn Fn(&Settings)) {
+        let now = if spot.is_some() || self.held.is_some() { Now::look(win.hwnd) } else { Now::default() };
+        let (through, looks, held) = (self.through, self.looks, self.held.is_some());
+        self.take(win.hwnd, &now, events, s, client, spot, free);
+        if self.through != through {
+            win.click_through(self.through == Some(true));
+        }
+        if self.looks != looks {
+            self.looks.show(win.hwnd);
+        }
+        // (let go of with the button still down: from now on the window the mouse is on is told what it does)
+        if held && self.held.is_none() && now.ours {
+            release();
+        }
+        if self.held.is_none() && self.changed.is_some_and(|t| t.elapsed() > Duration::from_millis(400)) {
+            self.changed = None;
+            save(s);
+        }
+    }
+
+    /// All that `step` does but ask Windows and tell it.
+    fn take(&mut self, hwnd: usize, now: &Now, events: &[(usize, Mouse, i32, i32)], s: &mut Settings, client: (i32, i32, i32, i32), spot: Option<(i32, i32, i32, i32)>, free: bool) {
         // locked (settings): the mouse always goes through to the game
-        let through = locked || self.held.is_none() && !reach;
-        if locked {
+        let spot = spot.filter(|_| free || !s.locked);
+        // The map gone or locked, the cursor gone, Alt let go: the map is let go of, and that before what the mouse did is
+        // looked at. With Alt up the game puts the cursor in the middle of its window, and the map would go there with it.
+        if spot.is_none() || now.at.is_none() || self.with.alt && !now.alt {
             self.held = None;
         }
-        if self.through != Some(through) {
-            win.click_through(through);
-            self.through = Some(through);
-        }
-        for &(hwnd, what, x, y) in events {
-            let (true, Some((sx, sy, _))) = (hwnd == win.hwnd, spot) else { continue };
+        for &(on, what, x, y) in events {
+            let (true, Some(spot)) = (on == hwnd, spot) else { continue };
+            // (the second of two quick presses is told as a double click)
             match what {
-                _ if locked => {}
                 // the pin menu open: a click on it chooses, one anywhere else closes it
-                Mouse::Down if self.popup.is_some() => {
+                Mouse::Down | Mouse::Double if self.popup.is_some() => {
                     let (px, py, pw, ph) = self.popup.unwrap();
                     self.pick = Some((px..px + pw).contains(&x) && (py..py + ph).contains(&y));
                 }
-                Mouse::Down => self.held = Some((x - sx, y - sy)),
-                Mouse::Move if self.held.is_some() => {
-                    let (hx, hy) = self.held.unwrap();
-                    if drag(s, client, (x - hx, y - hy)) {
-                        self.changed = Some(Instant::now());
-                    }
+                Mouse::Down | Mouse::Double => {
+                    self.held = Some(Grip::at(spot, client, (x, y)).map_or(Held::Map(x - spot.0, y - spot.1), Held::Corner));
+                    self.with = *now;
                 }
+                Mouse::Move => self.follow(s, client, spot.3, (x, y)),
                 Mouse::Up => self.held = None,
-                Mouse::Right if s.menu => self.right = Some((x, y)),
-                Mouse::WheelUp | Mouse::WheelDown => {
+                // (a corner in the hand: no menu on a map that changes under it, and no second way to resize it)
+                Mouse::Right if s.menu && self.grip().is_none() => self.right = Some((x, y)),
+                Mouse::WheelUp | Mouse::WheelDown if !now.shift || self.grip().is_none() => {
                     let up = what == Mouse::WheelUp;
-                    if shift() {
+                    if now.shift {
                         resize(s, client, up);
                     } else {
                         // to the hundredth the file keeps (settings::keep_hand): read back from it, the zoom is the same, and
@@ -932,10 +1020,152 @@ impl Hand {
                 _ => {}
             }
         }
-        if self.held.is_none() && self.changed.is_some_and(|t| t.elapsed() > Duration::from_millis(400)) {
-            self.changed = None;
-            save(s);
+        // The game is in front, not the map's window: what the mouse does beside it (a corner is pulled out there) Windows
+        // may not tell. So where it is now counts too, and so does a button that is up, or another window that has the mouse.
+        let here = spot.zip(now.at);
+        if self.with.button && !now.button || self.with.ours && !now.ours {
+            self.held = None;
+        } else if now.button && let Some((spot, at)) = here {
+            self.follow(s, client, spot.3, at);
         }
+        let on = here.filter(|(spot, at)| on_map(*spot, client, *at));
+        self.through = Some(self.held.is_none() && on.is_none());
+        self.framed = spot.is_some() && (free || self.held.is_some() || on.is_some());
+        self.looks = match (self.held, on) {
+            (Some(Held::Corner(g)), _) => g.looks(),
+            (None, Some((spot, at))) if self.popup.is_none() => Grip::at(spot, client, at).map_or(Pointer::Plain, |g| g.looks()),
+            _ => Pointer::Plain,
+        };
+    }
+
+    /// The mouse is there now, with what it holds (`words`: their room under the map).
+    fn follow(&mut self, s: &mut Settings, client: (i32, i32, i32, i32), words: i32, (x, y): (i32, i32)) {
+        let changed = match self.held {
+            // (at the picture's foot the words push the map up: a click on it there leaves it where it is, too)
+            Some(Held::Map(hx, hy)) => {
+                let (side, to) = (side_of(s, client), (x - hx, y - hy));
+                to != place_of(s, client, side, side + words as usize) && drag(s, client, to)
+            }
+            Some(Held::Corner(g)) => pull(s, client, &g, (x, y)),
+            None => false,
+        };
+        if changed {
+            self.changed = Some(Instant::now());
+        }
+    }
+
+    /// The corner of the map in the hand.
+    fn grip(&self) -> Option<Grip> {
+        match self.held {
+            Some(Held::Corner(g)) => Some(g),
+            _ => None,
+        }
+    }
+
+    /// The window that shows the map there (left, top, width, height): as large as the map; with a corner of it in the hand,
+    /// as large as it can get. So the mouse is still on it, and has its double arrow, when it is ahead of the corner
+    /// (`cover`). And from step to step only the map in it changes: another size costs Windows 4 ms at 4K each time
+    /// (`pull_cost`), and the graphics card's window (`Face`) is moved first and shows its new picture after, so that with a
+    /// corner at the left or the top pulled the map would jump back and forth between the two.
+    fn room(&self, at: (i32, i32, i32, i32)) -> (i32, i32, i32, i32) {
+        self.grip().map(|g| g.room(at.3 - at.2)).filter(|r| r.0 <= at.0 && r.1 <= at.1 && at.0 + at.2 <= r.0 + r.2 && at.1 + at.3 <= r.1 + r.3).unwrap_or(at)
+    }
+
+    /// A window gets the mouse only where its picture has some cover: the map's is given it for its own window (as strong as
+    /// that is, `strength`) wherever the mouse can take hold of it. With a corner in the hand all of that window has it, the
+    /// room round the map too: this much (`Surface::show`).
+    fn cover(&self, out: &mut [u8], mask: &[u8], side: usize, ui: f64, strength: i32) -> u8 {
+        let least = faintest(strength);
+        if self.grip().is_some() {
+            return least;
+        }
+        if self.framed {
+            solid(out, mask, side, ui, least);
+        }
+        0
+    }
+}
+
+/// A corner of the map that the mouse has hold of. As with a window the opposite corner stays where it is; the map keeps its
+/// shape and is as large as the mouse is far from there.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Grip {
+    /// Where the opposite corner is on the screen, and whether the one held is right of it and under it.
+    stays: (i32, i32),
+    right: bool,
+    under: bool,
+    /// Where the mouse took hold, and the map's side then.
+    from: (i32, i32),
+    side: i32,
+    /// No larger than this: the largest there is, or as far as the game's picture goes.
+    most: i32,
+}
+
+impl Grip {
+    /// The corner the mouse is at, on a map that lies there (`Hand::step`).
+    fn at((x, y, side, words): (i32, i32, i32, i32), client: (i32, i32, i32, i32), (mx, my): (i32, i32)) -> Option<Grip> {
+        let near = near(side as usize, ui_of(client)) as i32;
+        let end = |v: i32| if (-near..near).contains(&v) { Some(false) } else { (side - near..side + near).contains(&v).then_some(true) };
+        let (right, under) = (end(mx - x)?, end(my - y)?);
+        let stays = (if right { x } else { x + side }, if under { y } else { y + side });
+        let across = if right { client.0 + client.2 - stays.0 } else { stays.0 - client.0 };
+        // (the words under the map keep their room: they would push it up, and with it the corner that stays)
+        let down = if under { client.1 + client.3 - words - stays.1 } else { stays.1 - client.1 };
+        Some(Grip { stays, right, under, from: (mx, my), side, most: across.min(down).min(side_at(SIZES.1, client) as i32).max(side) })
+    }
+
+    /// Where on the screen the map lies with a side this long.
+    fn place(&self, side: i32) -> (i32, i32) {
+        (self.stays.0 - if self.right { 0 } else { side }, self.stays.1 - if self.under { 0 } else { side })
+    }
+
+    /// All of the screen that the map can take up while this corner is held (left, top, width, height), `words` under it.
+    fn room(&self, words: i32) -> (i32, i32, i32, i32) {
+        let (x, y) = self.place(self.most);
+        (x, y, self.most, self.most + words)
+    }
+
+    fn looks(&self) -> Pointer {
+        if self.right == self.under { Pointer::Falls } else { Pointer::Rises }
+    }
+}
+
+/// This many pixels from a corner of the map, on it and beside it, the mouse is at that corner: fewer on a small map, most of
+/// which is still for moving it.
+fn near(side: usize, ui: f64) -> usize {
+    (22.0 * ui).max(14.0).min(side as f64 * 0.3) as usize
+}
+
+/// Whether the mouse is on a map that lies there (`Hand::step`): on its square, or at a lower corner of it in the words' room
+/// (the window ends with the map everywhere else).
+fn on_map(spot: (i32, i32, i32, i32), client: (i32, i32, i32, i32), at: (i32, i32)) -> bool {
+    let (x, y, side, words) = spot;
+    (x..x + side).contains(&at.0) && ((y..y + side).contains(&at.1) || (y + side..y + side + words).contains(&at.1) && Grip::at(spot, client, at).is_some())
+}
+
+/// What the mouse's pointer looks like on the map: Windows' arrow, or at a corner the double arrow a window has there, which
+/// falls to the right or rises.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum Pointer {
+    #[default]
+    Plain,
+    Falls,
+    Rises,
+}
+
+impl Pointer {
+    /// The map's window has it from now on. What its messages do is aLogs' (layered.rs): at every move of the mouse they give
+    /// it the pointer of the window's class. So the class gets this one, and the mouse too, for it may stand.
+    fn show(self, hwnd: usize) {
+        #[cfg(windows)]
+        unsafe {
+            use windows_sys::Win32::UI::WindowsAndMessaging::{GCLP_HCURSOR, IDC_ARROW, IDC_SIZENESW, IDC_SIZENWSE, LoadCursorW, SetClassLongPtrW, SetCursor};
+            let cursor = LoadCursorW(std::ptr::null_mut(), match self { Pointer::Plain => IDC_ARROW, Pointer::Falls => IDC_SIZENWSE, Pointer::Rises => IDC_SIZENESW });
+            SetClassLongPtrW(hwnd as windows_sys::Win32::Foundation::HWND, GCLP_HCURSOR, cursor as isize);
+            SetCursor(cursor);
+        }
+        #[cfg(not(windows))]
+        let _ = hwnd;
     }
 }
 
@@ -975,9 +1205,19 @@ fn pin_under(world: &World, look: &Look, way: &Shown, at: P2, turn: f64, (sx, sy
         .map(|(i, _, _)| i)
 }
 
+/// How large the game's interface is in a picture at `client` of the screen (1 at 1080p).
+fn ui_of(client: (i32, i32, i32, i32)) -> f64 {
+    ui_scale(client.2.max(1) as usize, client.3.max(1) as usize)
+}
+
 /// The map's side on the screen, in pixels.
 fn side_of(s: &Settings, client: (i32, i32, i32, i32)) -> usize {
-    (s.size * ui_scale(client.2.max(1) as usize, client.3.max(1) as usize)).round().clamp(80.0, 1600.0) as usize
+    side_at(s.size, client)
+}
+
+/// The same for a map of this size (`Settings::size`).
+fn side_at(size: f64, client: (i32, i32, i32, i32)) -> usize {
+    (size * ui_of(client)).round().clamp(80.0, 1600.0) as usize
 }
 
 /// The map's corner, from the picture's: where the player put it, in percent of the room it leaves in the picture; else
@@ -987,7 +1227,7 @@ fn side_of(s: &Settings, client: (i32, i32, i32, i32)) -> usize {
 fn corner(s: &Settings, client: (i32, i32, i32, i32), side: usize) -> P2 {
     let share = |percent: f64, all: f64| percent / 100.0 * (all - side as f64).max(0.0);
     let Some((x, y)) = s.x.zip(s.y) else {
-        let ui = ui_scale(client.2.max(1) as usize, client.3.max(1) as usize);
+        let ui = ui_of(client);
         return (share(START.0, 1920.0 * ui), f64::from(client.3) - 1080.0 * ui + share(START.1, 1080.0 * ui));
     };
     (share(x, client.2.into()), share(y, client.3.into()))
@@ -1007,8 +1247,32 @@ fn drag(s: &mut Settings, client: (i32, i32, i32, i32), to: (i32, i32)) -> bool 
     if to == place_of(s, client, side, side) {
         return false;
     }
-    let share = |at: i32, all: i32| Some((f64::from(at) / f64::from((all - side as i32).max(1)) * 100.0).clamp(0.0, 100.0));
-    (s.x, s.y) = (share(to.0 - client.0, client.2), share(to.1 - client.1, client.3));
+    put(s, client, (f64::from(to.0 - client.0), f64::from(to.1 - client.1)));
+    true
+}
+
+/// The map's corner so far from the picture's, as large as the map is now: the player's place for it. In percent of the room it
+/// leaves, to the thousandth the file keeps (settings::keep_hand): read back from there a moment later it is the same one.
+fn put(s: &mut Settings, client: (i32, i32, i32, i32), to: P2) {
+    let side = side_of(s, client) as f64;
+    let share = |at: f64, all: i32| Some(((at / (f64::from(all) - side).max(1.0) * 100.0).clamp(0.0, 100.0) * 1000.0).round() / 1000.0);
+    (s.x, s.y) = (share(to.0, client.2), share(to.1, client.3));
+}
+
+/// A corner of the map pulled, the mouse there now: the map's side is longer or shorter by as much as the mouse went along
+/// the line between the two corners since it took hold, and the other corner stays where it is: the player's place for it
+/// from then on. False: the map is that large already.
+fn pull(s: &mut Settings, client: (i32, i32, i32, i32), g: &Grip, (x, y): (i32, i32)) -> bool {
+    let out = |to: i32, from: i32, on: bool| if on { to - from } else { from - to };
+    let went = f64::from(out(x, g.from.0, g.right) + out(y, g.from.1, g.under)) / 2.0;
+    let side = (g.side + went.round() as i32).min(g.most).max(side_at(SIZES.0, client) as i32);
+    if side == side_of(s, client) as i32 {
+        return false;
+    }
+    // (to the tenth the file keeps)
+    s.size = ((f64::from(side) / ui_of(client) * 10.0).round() / 10.0).clamp(SIZES.0, SIZES.1);
+    let (x, y) = g.place(side);
+    put(s, client, (f64::from(x - client.0), f64::from(y - client.1)));
     true
 }
 
@@ -1018,12 +1282,11 @@ fn resize(s: &mut Settings, client: (i32, i32, i32, i32), up: bool) {
     // (its side by its size now, not by the frame shown last: the wheel may turn twice before the next one)
     let was = side_of(s, client);
     let at = corner(s, client, was);
-    s.size = (s.size + if up { 20.0 } else { -20.0 }).clamp(120.0, 640.0);
+    s.size = (s.size + if up { 20.0 } else { -20.0 }).clamp(SIZES.0, SIZES.1);
     let now = side_of(s, client);
     if now != was {
-        let grown = now as f64 - was as f64;
-        let share = |at: f64, all: i32| Some(((at - grown / 2.0) / (f64::from(all) - now as f64).max(1.0) * 100.0).clamp(0.0, 100.0));
-        (s.x, s.y) = (share(at.0, client.2), share(at.1, client.3));
+        let grown = (now as f64 - was as f64) / 2.0;
+        put(s, client, (at.0 - grown, at.1 - grown));
     }
 }
 
@@ -1040,37 +1303,102 @@ fn cursor() -> Option<(i32, i32)> {
     None
 }
 
-fn shift() -> bool {
+/// Whether Windows tells this window of ours whatever the mouse does, wherever it is.
+fn captured(hwnd: usize) -> bool {
     #[cfg(windows)]
     unsafe {
-        return windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(0x10) < 0;
+        return windows_sys::Win32::UI::Input::KeyboardAndMouse::GetCapture() as usize == hwnd;
     }
     #[cfg(not(windows))]
-    false
+    {
+        let _ = hwnd;
+        false
+    }
+}
+
+/// And no longer: only the window the mouse is on.
+fn release() {
+    #[cfg(windows)]
+    unsafe {
+        windows_sys::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
+    }
+}
+
+/// The frame while the mouse can take hold of the map: a thin line round its square, a round map's too, and a mark at each
+/// corner, where it can be pulled larger and smaller.
+fn framed(out: &mut [u8], side: usize, ui: f64) {
+    let px = |v: f64, least: f64| (v * ui).round().max(least) as usize;
+    let (thin, thick, long) = (px(0.9, 1.0), px(2.8, 3.0), px(17.6, 12.0).min(side / 3));
+    let mut fill = |(x0, x1): (usize, usize), (y0, y1): (usize, usize), percent: u32| {
+        for row in out.chunks_exact_mut(side * 4).take(y1).skip(y0) {
+            for p in row[x0 * 4..x1 * 4].chunks_exact_mut(4) {
+                p.iter_mut().zip([98, 217, 179, 255]).for_each(|(v, own)| *v = ((own * percent + u32::from(*v) * (100 - percent) + 50) / 100) as u8);
+            }
+        }
+    };
+    let far = side - thin;
+    for (x, y) in [((0, side), (0, thin)), ((0, side), (far, side)), ((0, thin), (thin, far)), ((far, side), (thin, far))] {
+        fill(x, y, 70);
+    }
+    let ends = |long: usize| [(0, long), (side - long, side)];
+    for (x_long, x_thick) in ends(long).into_iter().zip(ends(thick)) {
+        for (y_long, y_thick) in ends(long).into_iter().zip(ends(thick)) {
+            fill(x_long, y_thick, 100);
+            fill(x_thick, y_long, 100);
+        }
+    }
+}
+
+/// While the frame shows, the mouse can take hold of all that is in it, and of the lower corners from under it (`on_map`):
+/// the picture is no fainter than this where the map's shape leaves it empty, and in the words' room as far as a corner goes.
+fn solid(out: &mut [u8], mask: &[u8], side: usize, ui: f64, least: u8) {
+    let ends = |row: &mut [u8], n: usize| (0..n).chain(side - n..side).for_each(|x| row[x * 4 + 3] = row[x * 4 + 3].max(least));
+    let (map, under) = out.split_at_mut(side * side * 4);
+    for (row, mask) in map.chunks_exact_mut(side * 4).zip(mask.chunks_exact(side)) {
+        // (a row of the shape is full from its first full pixel to the one as far from the row's end: `shape`)
+        ends(row, mask.iter().position(|m| *m == 255).unwrap_or(side.div_ceil(2)));
+    }
+    under.chunks_exact_mut(side * 4).take(near(side, ui)).for_each(|row| ends(row, near(side, ui)));
+}
+
+/// The faintest picture that gets a window as strong as this (`strength`) the mouse: one step of 255 once both are taken
+/// together (half of one is enough, `the_window_gets_the_mouse_all_over_the_frame`). Nobody sees it.
+fn faintest(strength: i32) -> u8 {
+    (255.0 / f64::from(strength.clamp(1, 255))).ceil() as u8
 }
 
 /// The map to place by hand where there is none to show (no world yet, or aLogs in front): its shape, with the words.
 fn example(s: &Settings, side: usize, mask: &[u8], ui: f32, out: &mut [u8]) {
-    for (i, (p, &m)) in out.chunks_exact_mut(4).zip(mask).enumerate() {
-        let (x, y) = (i % side, i / side);
-        let line = x % (side / 6) < 2 || y % (side / 6) < 2;
-        let c = if line { [62, 92, 78] } else { [44, 68, 58] };
-        let m = u32::from(m);
-        p.copy_from_slice(&[(c[0] * m / 255) as u8, (c[1] * m / 255) as u8, (c[2] * m / 255) as u8, m as u8]);
+    let (every, ground, line) = (side / 6, [44, 68, 58, 255], [62, 92, 78, 255]);
+    let row = |across: bool| (0..side).flat_map(|x| if across || x % every < 2 { line } else { ground }).collect::<Vec<u8>>();
+    let (across, down) = (row(true), row(false));
+    for (y, (to, mask)) in out.chunks_exact_mut(side * 4).zip(mask.chunks_exact(side)).enumerate() {
+        to.copy_from_slice(if y % every < 2 { &across } else { &down });
+        cut(to, mask);
     }
     if let Some(mut to) = PixmapMut::from_bytes(out, side as u32, side as u32) {
         let look = Look { scene: 0, side, scale: 1.0, pin: 0.0, settings: s.clone(), route: 0, marks: 0, party: false };
         marks(&mut to, &look, ui, 0.0, Some(0.0), None);
     }
-    let high = (26.0 * ui) as usize;
-    for (i, words) in ["Drag to move", "Scroll: zoom", "Shift + scroll: size"].into_iter().enumerate() {
-        let top = side * 62 / 100 + i * high;
-        if top + high < side
-            && let Some(mut to) = PixmapMut::from_bytes(&mut out[top * side * 4..(top + high) * side * 4], side as u32, high as u32)
-        {
-            label(&mut to, ui, 15.0, words);
+    let (top, high, lines, size) = lines(side, ui);
+    for (i, words) in SAYS.into_iter().take(lines).enumerate() {
+        let top = top + i * high;
+        if let Some(mut to) = PixmapMut::from_bytes(&mut out[top * side * 4..(top + high) * side * 4], side as u32, high as u32) {
+            label(&mut to, ui, size, words);
         }
     }
+}
+
+/// What the example says can be done with it, what matters most first.
+const SAYS: [&str; 4] = ["Drag to move", "Pull a corner: size", "Scroll: zoom", "Shift + scroll: size"];
+
+/// Where those lines go under the arrow: from there on, so high each, and so many, their words this large (at 1080p). On a
+/// small map they are closer together and smaller, and those that have no room are left out.
+fn lines(side: usize, ui: f32) -> (usize, usize, usize, f64) {
+    let room = side as f32 * 0.35;
+    let lines = ((room / (17.0 * ui).max(13.0)) as usize).clamp(1, SAYS.len());
+    let high = (room / lines as f32).min(26.0 * ui) as usize;
+    (side * 62 / 100, high, lines, f64::from((high as f32 * 0.68 / ui).min(side as f32 * 0.11 / ui).min(15.0)))
 }
 
 /// The small map in a window that copies of the screen leave out, for Pickup Feed to read the game's loot messages
@@ -1085,6 +1413,8 @@ struct Face {
     asked: bool,
     /// The map is seen in it.
     seen: bool,
+    /// Where the window is with the last frame asked for, and where in it the map.
+    lies: Option<((i32, i32), (usize, usize))>,
     /// (none: the map's own window is to get the next picture too)
     under: Option<(i32, i32, i32, i32)>,
 }
@@ -1092,19 +1422,39 @@ struct Face {
 struct Frame {
     rgba: Vec<u8>,
     size: (usize, usize),
+    /// Where in it the map is (left, top, right, bottom); there is nothing beside it.
+    map: [usize; 4],
+    jumps: bool,
+}
+
+impl Frame {
+    /// The map's picture there on the screen, this strong, for a window that is as large as `room`.
+    fn of(out: &[u8], at: (i32, i32, i32, i32), room: (i32, i32, i32, i32), opacity: f64) -> Frame {
+        let by = (opacity.clamp(0.0, 1.0) * 256.0) as u16;
+        let (x, y, side, size) = ((at.0 - room.0) as usize, (at.1 - room.1) as usize, at.2 as usize, (room.2 as usize, room.3 as usize));
+        let mut rgba = vec![0u8; size.0 * size.1 * 4];
+        for (to, from) in rgba.chunks_exact_mut(size.0 * 4).skip(y).zip(out.chunks_exact(side * 4)) {
+            to[x * 4..(x + side) * 4].iter_mut().zip(from).for_each(|(to, v)| *to = (u16::from(*v) * by >> 8) as u8);
+        }
+        Frame { rgba, size, map: [x, y, x + side, y + at.3 as usize], jumps: false }
+    }
 }
 
 impl crate::card::Picture for Frame {
     fn bits(self: Box<Self>) -> crate::keyed::Bits {
-        crate::keyed::ready_in(&self.rgba, self.size.0, self.size.1, &[[0, 0, self.size.0, self.size.1]])
+        crate::keyed::ready_in(&self.rgba, self.size.0, self.size.1, &[self.map])
     }
 
     fn hand(self: Box<Self>, to: crate::card::Take) {
-        to(&self.rgba, self.size.0, self.size.1, &[[0, 0, self.size.0, self.size.1]]);
+        to(&self.rgba, self.size.0, self.size.1, &[self.map]);
     }
 
     fn in_front(&self) -> bool {
         false
+    }
+
+    fn jumps(&self) -> bool {
+        self.jumps
     }
 }
 
@@ -1151,11 +1501,14 @@ impl Face {
         self.asked
     }
 
-    fn show(&mut self, out: &[u8], at: (i32, i32, i32, i32), opacity: f64) {
+    /// The map's picture there on the screen, in a window as large as `room` (`Hand::room`).
+    fn show(&mut self, out: &[u8], at: (i32, i32, i32, i32), room: (i32, i32, i32, i32), opacity: f64) {
         let Some(w) = &self.win else { return };
-        let by = (opacity.clamp(0.0, 1.0) * 256.0) as u16;
-        let rgba = out.iter().map(|v| (u16::from(*v) * by >> 8) as u8).collect();
-        w.draw(Box::new(Frame { rgba, size: (at.2 as usize, at.3 as usize) }), at);
+        let mut frame = Frame::of(out, at, room, opacity);
+        let lies = ((room.0, room.1), (frame.map[0], frame.map[1]));
+        frame.jumps = self.seen && self.lies.is_some_and(|was| was.0 != lies.0 && was.1 != lies.1);
+        self.lies = Some(lies);
+        w.draw(Box::new(frame), room);
         self.asked = true;
         // (painted within a millisecond or two, mostly: seen in this frame still)
         let since = Instant::now();
@@ -1173,8 +1526,9 @@ impl Face {
 }
 
 /// What the plug-in Pickup Feed (it copies the game's loot messages) holds for as long as it runs. That it exists is all
-/// it says; Windows takes it away when that program ends, however it ends.
-const FEED: &str = "Local\\AniiLogs.PickupFeed.Running";
+/// it says; Windows takes it away when that program ends, however it ends. (In tests another: the real one may be running on
+/// this PC.)
+const FEED: &str = if cfg!(test) { "Local\\AniiLogs.PickupFeed.Running.InTests" } else { "Local\\AniiLogs.PickupFeed.Running" };
 
 /// Whether a program holds the event of this name.
 fn feed_runs(name: &str) -> bool {
@@ -1223,7 +1577,9 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
     let mut alpha = -1;
     let mut last = Instant::now();
     let mut pace = Pace::new();
+    // where the map was last shown; its side, and how far the words' room went on under it
     let mut spot = (0, 0);
+    let mut size = (0, 0);
     let mut was = Shown::default();
     // the size and zoom of the frame last shown; since when another is asked for whose sharp sheet is not there yet
     let mut drew: Option<(usize, f64)> = None;
@@ -1248,6 +1604,8 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
         did = "drawing: nothing shown";
         layered::pump();
         let events = layered::take_events();
+        #[cfg(test)]
+        let events = corner_tests::played(win.hwnd, events);
         let now = Instant::now();
         let dt = now.duration_since(last).as_secs_f64().min(0.1);
         last = now;
@@ -1258,12 +1616,10 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
             (since, frames, spent) = (now, 0, Duration::ZERO);
         }
         let (window, unlocked) = (*sh.window.lock().unwrap(), sh.placing.load(Ordering::Relaxed));
-        if let Some(client) = window {
-            let mut s = settings.lock().unwrap();
-            let side = side_of(&s, client) as i32;
-            let locked = s.locked && !unlocked;
-            hand.step(&win, &events, &mut s, client, (!parked).then_some((spot.0, spot.1, side)), locked, &save);
-        }
+        let had = (hand.framed, hand.grip().is_some());
+        hand.step(&win, &events, &mut settings.lock().unwrap(), window.unwrap_or_default(), window.filter(|_| !parked).map(|_| (spot.0, spot.1, size.0, size.1)), unlocked, &save);
+        // the frame comes or goes, or a corner is taken hold of or let go of: drawn anew, in both windows
+        let other = (hand.framed, hand.grip().is_some()) != had;
         let s = settings.lock().unwrap().clone();
         let seen = sh.seen.lock().unwrap().clone();
         // The copy of the screen other readers use must not have this map in it; a window's own picture never does.
@@ -1297,6 +1653,9 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
         if face_on != faced {
             (faced, moved, alpha) = (face_on, true, -1);
         }
+        if other {
+            (moved, face.under) = (true, None);
+        }
         // (its window was lost and made anew: nothing is in it yet)
         moved |= face_on && face.under.is_none();
         let painting = face.turn();
@@ -1307,6 +1666,8 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
         }
         moved |= shots.1.is_some();
         let (Some(client), Some(world), Some(at), true) = (seen.client, &seen.world, glide.at, s.show) else {
+            // (the pin menu goes with the map it is on: the mouse on the example clicks nothing of it, it has the map)
+            (popup, hand.popup, hand.pick, hand.right) = (None, None, None, None);
             if let (true, Some(client)) = (unlocked, window) {
                 let (ui, side) = (ui_scale(client.2.max(1) as usize, client.3.max(1) as usize), side_of(&s, client));
                 let circle = s.shape != "square";
@@ -1315,16 +1676,23 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
                 if new {
                     mask = (side, circle, shape(side, circle));
                 }
-                if new || parked || !placing || spot != (x, y) {
+                if new || other || parked || !placing || spot != (x, y) {
                     out.clear();
                     out.resize(side * side * 4, 0);
                     example(&s, side, &mask.2, ui as f32, &mut out);
+                    framed(&mut out, side, ui);
                     face.park();
-                    win.show_premultiplied(&out, side as i32, side as i32, x, y);
-                    win.set_alpha(235);
-                    (alpha, parked, placing, spot) = (235, false, true, (x, y));
+                    let place = (x, y, side as i32, side as i32);
+                    let cover = hand.cover(&mut out, &mask.2, side, ui, 235);
+                    surface.show(win.hwnd, &out, place, hand.room(place), cover, 235);
+                    (alpha, parked, placing, spot, size) = (235, false, true, (x, y), (side as i32, 0));
                 }
-                std::thread::sleep(Duration::from_millis(10));
+                // (moved or resized: as often as the map is drawn, with the screen's own frames)
+                if hand.held.is_some() {
+                    pace.wait(crate::perf::frames(s.fps));
+                } else {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
                 continue;
             }
             placing = false;
@@ -1375,7 +1743,7 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
         if let Some(h) = making.take_if(|h| h.is_finished())
             && let Ok(made) = h.join()
             && made.look.scene == look.scene
-            && (made.look == look || !sheet.as_ref().is_some_and(|h| h.holds(&look, at)))
+            && (made.holds(&look, at) || !sheet.as_ref().is_some_and(|h| h.holds(&look, at)))
         {
             sheet = Some(made);
             moved = true;
@@ -1383,7 +1751,8 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
         // the wheel turned (closer, further, bigger, smaller): shown in this frame, from the sheet there is
         if drew != Some((look.side, look.scale)) {
             moved = true;
-            if drew.is_some() {
+            // (a line of the log for a turn of the wheel, not for every step of a corner pulled)
+            if drew.is_some() && hand.grip().is_none() {
                 turned.get_or_insert(now);
             }
         }
@@ -1391,8 +1760,10 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
             turned = None;
             crate::proof::line(&format!("the map's zoom or size changed (zoom {:.2}, {} px): shown in the same frame, sharp {} ms later", s.zoom, look.side, since.elapsed().as_millis()));
         }
-        if !sheet.as_ref().is_some_and(|h| h.holds(&look, at)) && making.is_none() {
-            let (world, look) = (world.clone(), look.clone());
+        // (a corner in the hand: one large enough for all that the map can be pulled to, begun as it is taken hold of)
+        let wanted = Look { side: hand.grip().map_or(0, |g| g.most as usize).max(look.side), ..look.clone() };
+        if !sheet.as_ref().is_some_and(|h| h.holds(&wanted, at)) && making.is_none() {
+            let (world, look) = (world.clone(), wanted);
             // a little ahead along the player's way, so it lasts longer
             let to = (at.0 + glide.speed.0 * 0.3, at.1 + glide.speed.1 * 0.3);
             let to = if (to.0 - at.0).hypot(to.1 - at.1) * look.scale < look.side as f64 * 0.15 { to } else { at };
@@ -1408,8 +1779,11 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
         if let Some(h) = usable {
             let circle = s.shape != "square";
             if (mask.0, mask.1) != (look.side, circle) {
+                if mask.1 != circle {
+                    face.under = None;
+                }
                 mask = (look.side, circle, shape(look.side, circle));
-                (moved, face.under) = (true, None);
+                moved = true;
             }
             // the words' room hangs under the map: the map itself stays where it is, unless it would push them off
             let high = look.side + strip(&way, ui_scale(client.2.max(1) as usize, client.3.max(1) as usize));
@@ -1449,6 +1823,9 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
                 let t0 = Instant::now();
                 out.resize(look.side * high * 4, 0);
                 compose(world, h, &look, &mask.2, at, glide.heading, glide.camera, client, &way, &mut out);
+                if hand.framed {
+                    framed(&mut out, look.side, ui);
+                }
                 if let (Some(m), Some(mut to)) = (&popup, PixmapMut::from_bytes(&mut out, look.side as u32, high as u32)) {
                     m.draw(&mut to, ui as f32);
                 }
@@ -1457,14 +1834,17 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
                 }
                 // through one kept bitmap (surface.rs), not a new one a frame
                 let place = (x, y, look.side as i32, high as i32);
+                let room = hand.room(place);
                 // (the window copies leave out first: the map's own turns faint only once the map is seen there)
                 if face_on {
-                    face.show(&out, place, s.opacity);
+                    face.show(&out, place, room, s.opacity);
                 }
-                if !face_on || face.under != Some(place) {
+                // (with the map in the other window its own is there for the mouse only: drawn again when it is to be elsewhere)
+                if !face_on || face.under != Some(room) {
                     alpha = strength(face_on && face.seen, s.opacity);
-                    surface.show(win.hwnd, &out, (place.2, place.3), (x, y), alpha as u8);
-                    face.under = face_on.then_some(place);
+                    let cover = hand.cover(&mut out, &mask.2, look.side, ui, alpha);
+                    surface.show(win.hwnd, &out, place, room, cover, alpha as u8);
+                    face.under = face_on.then_some(room);
                 }
                 if parked {
                     crate::proof::line(&format!("the map is shown: {} at zoom {:.2}, {} px, at {x},{y} of the screen", world.region.name, s.zoom, look.side));
@@ -1472,9 +1852,9 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
                 if let Some(file) = &mut small {
                     use std::io::Write;
                     let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
-                    let _ = writeln!(file, "{ms},{:.3},{},{:.2},{:.2},{:.1},{:.2},{}", s.zoom, look.side, at.0, at.1, glide.heading.unwrap_or(-1.0), t0.elapsed().as_secs_f64() * 1000.0, u8::from(h.look == look));
+                    let _ = writeln!(file, "{ms},{:.3},{},{:.2},{:.2},{:.1},{:.2},{}", s.zoom, look.side, at.0, at.1, glide.heading.unwrap_or(-1.0), t0.elapsed().as_secs_f64() * 1000.0, u8::from(h.look.like(&look)));
                 }
-                (spot, parked, drew) = ((x, y), false, Some((look.side, look.scale)));
+                (spot, size, parked, drew) = ((x, y), (place.2, place.3 - place.2), false, Some((look.side, look.scale)));
                 (frames, spent) = (frames + 1, spent + t0.elapsed());
                 did = "drawing: a frame";
             } else {
@@ -1485,6 +1865,9 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
             if a != alpha {
                 win.set_alpha(a);
                 alpha = a;
+                if hand.framed {
+                    (late, face.under) = (true, None); // (its picture goes by that: `Hand::cover`)
+                }
             }
         }
         pace.wait(crate::perf::frames(s.fps));
@@ -1863,7 +2246,7 @@ impl Over {
             self.wheel += wheel;
         }
         let at = Instant::now();
-        let held = crate::mouse::drags(u8::from(button(0x01)) | u8::from(button(0x02)) << 1, swapped);
+        let held = crate::mouse::drags(u8::from(down(0x01)) | u8::from(down(0x02)) << 1, swapped);
         let pointer = cursor();
         self.track.mouse(at, pointer, held && self.popup.is_none(), on_interface(pointer));
         // and what the controller's sticks did
@@ -2008,7 +2391,7 @@ impl Over {
         // the menu: a right-click on a pin opens it (the mouse goes on to the game too), a click on it chooses, a click
         // anywhere else closes it
         let mouse = cursor().map(|(x, y)| (x - client.0, y - client.1));
-        let (right, left) = (button(0x02), button(0x01));
+        let (right, left) = (down(0x02), down(0x01));
         let mut changed = false;
         if right && !self.right && s.menu
             && let Some((mx, my)) = mouse
@@ -2323,8 +2706,8 @@ fn screen_clock() -> Option<(Instant, Duration)> {
     }
 }
 
-/// A mouse button held down now (Windows' virtual key: 1 left, 2 right).
-fn button(key: i32) -> bool {
+/// A mouse button or a key held down now (Windows' virtual key: 1 the left button, 2 the right one).
+fn down(key: i32) -> bool {
     #[cfg(windows)]
     unsafe {
         return windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(key) < 0;
@@ -2716,9 +3099,8 @@ mod tests {
             let (x, y, side) = lies(&start, client);
             let kept = |s: &Settings| {
                 crate::settings::keep_hand(&data, s).unwrap();
-                let (now, then) = (lies(s, client), lies(&crate::settings::File::open(&data).now, client));
-                // (the file has tenths of a percent)
-                assert!((now.0 - then.0).abs() <= 1 + w / 2000 && (now.1 - then.1).abs() <= 1 + h / 2000 && now.2 == then.2, "{w}x{h}: {now:?}, from the file {then:?}");
+                let then = crate::settings::File::open(&data).now;
+                assert_eq!((then.x, then.y, lies(&then, client)), (s.x, s.y, lies(s, client)), "{w}x{h}: read back from the file it is where it was");
             };
             let mut s = start.clone();
             assert!(!drag(&mut s, client, (x, y)) && s == start, "{w}x{h}: a click");
@@ -2871,7 +3253,7 @@ mod tests {
         // and the frame of the look it was made for is the one the fast way gives, to the last bit
         let (mut fast, mut slow) = (vec![0; 100 * 100 * 4], vec![0; 100 * 100 * 4]);
         let mask = shape(100, false);
-        straight(&made, &mask, 37.3, 61.8, &mut fast);
+        straight(&made, 100, &mask, 37.3, 61.8, &mut fast);
         frame(&made, &made.look, &mask, (500.0 + (37.3 + 50.0 - 100.0) / 2.0, 500.0 + (61.8 + 50.0 - 100.0) / 2.0), 0.0, &mut slow);
         assert!(fast == slow);
     }
@@ -3210,7 +3592,8 @@ mod cost_by_hand {
                 }
                 let shown = Instant::now();
                 if case == "60kept" {
-                    kept.show(win.hwnd, &out, (w as i32, h as i32), (gx + 96, gy + gh * 55 / 100), 255);
+                    let at = (gx + 96, gy + gh * 55 / 100, w as i32, h as i32);
+                    kept.show(win.hwnd, &out, at, at, 0, 255);
                 } else {
                     win.show_premultiplied(&out, w as i32, h as i32, gx + 96, gy + gh * 55 / 100);
                 }
@@ -3295,5 +3678,992 @@ mod popup_tests {
             m.draw(&mut p.as_mut(), 2.0);
             p.save_png(std::path::Path::new(&out).join("popup.png")).unwrap();
         }
+    }
+}
+
+/// The map taken hold of by its corners (`Grip`, `Hand`), and the frame that shows them.
+#[cfg(test)]
+mod corner_tests {
+    use super::*;
+
+    type Client = (i32, i32, i32, i32);
+
+    const SCREENS: [(i32, i32); 5] = [(1280, 720), (1920, 1080), (3840, 2160), (3440, 1440), (1024, 768)];
+
+    /// Where a map with these settings is shown, its side and the words' room under it (`Hand::step`'s spot).
+    fn shown(s: &Settings, client: Client, words: i32) -> (i32, i32, i32, i32) {
+        let side = side_of(s, client);
+        let (x, y) = place_of(s, client, side, side + words as usize);
+        (x, y, side as i32, words)
+    }
+
+    /// The corner right or left, under or over, of a map shown there.
+    fn end((x, y, side, _): (i32, i32, i32, i32), right: bool, under: bool) -> (i32, i32) {
+        (if right { x + side } else { x }, if under { y + side } else { y })
+    }
+
+    const CORNERS: [(bool, bool); 4] = [(false, false), (true, false), (false, true), (true, true)];
+
+    /// Each corner, on every screen, of small and large maps wherever they are, with words under them and without: the
+    /// opposite corner stays where it is, to the pixel; the map is as much larger or smaller as the mouse went along the
+    /// line between the two; it stops at the smallest and the largest size and at the picture's edge; and the file has it
+    /// to the pixel, too.
+    #[test]
+    fn a_corner_pulls_the_map_larger_and_smaller() {
+        let data = std::env::temp_dir().join(format!("overworld-corners-{}", std::process::id()));
+        std::fs::create_dir_all(&data).unwrap();
+        for (w, h) in SCREENS {
+            let client = (-7, 31, w, h);
+            let (least, largest) = (side_at(SIZES.0, client) as i32, side_at(SIZES.1, client) as i32);
+            for size in [120.0, 236.5, 400.0, 640.0] {
+                for place in [None, Some((0.0, 0.0)), Some((100.0, 100.0)), Some((0.0, 100.0)), Some((100.0, 0.0)), Some((37.31, 61.907))] {
+                    for words in [0, (52.0 * ui_of(client)) as i32] {
+                        let start = Settings { size, x: place.map(|p| p.0), y: place.map(|p| p.1), ..Settings::default() };
+                        let spot = shown(&start, client, words);
+                        for (right, under) in CORNERS {
+                            let what = format!("{w}x{h}, size {size} at {place:?}, {words} px of words, right {right}, under {under}");
+                            let (corner, stays) = (end(spot, right, under), end(spot, !right, !under));
+                            // taken a little way in: further along one side than along the other
+                            let from = (corner.0 + if right { -9 } else { 9 }, corner.1 + if under { -2 } else { 2 });
+                            let g = Grip::at(spot, client, from).unwrap();
+                            assert_eq!((g.stays, g.right, g.under, g.side), (stays, right, under, spot.2), "{what}");
+                            let room = g.room(words);
+                            assert!(room.0 >= client.0 && room.1 >= client.1 && room.0 + room.2 <= client.0 + w && room.1 + room.3 <= client.1 + h, "{what}: {room:?}");
+                            let mut s = start.clone();
+                            assert!(!pull(&mut s, client, &g, from) && s == start, "{what}: a click");
+                            // the mouse so far out along the line between the corners, and so far beside it
+                            let to = |along: i32, beside: i32| (from.0 + (along + beside) * if right { 1 } else { -1 }, from.1 + (along - beside) * if under { 1 } else { -1 });
+                            let across = if right { client.0 + w - stays.0 } else { stays.0 - client.0 };
+                            let down = if under { client.1 + h - words - stays.1 } else { stays.1 - client.1 };
+                            let most = across.min(down).min(largest);
+                            for (along, beside) in [(1, 0), (2, 0), (3, 5), (41, -11), (w, 0), (w, h), (7, 7), (-1, 0), (-33, 8), (-w, 3), (0, 0)] {
+                                pull(&mut s, client, &g, to(along, beside));
+                                let now = shown(&s, client, words);
+                                assert_eq!(end(now, !right, !under), stays, "{what}, {along} out: the opposite corner");
+                                assert_eq!(now.2, (spot.2 + along).min(most).max(least), "{what}, {along} out");
+                                assert!(now.0 >= room.0 && now.1 >= room.1 && now.0 + now.2 <= room.0 + room.2 && now.1 + now.2 + words <= room.1 + room.3, "{what}, {along} out: {now:?}, past {room:?}");
+                                let hand = Hand { held: Some(Held::Corner(g)), ..Hand::default() };
+                                assert_eq!(hand.room((now.0, now.1, now.2, now.2 + words)), room, "{what}: the window stays as it is");
+                                assert!(s.size >= SIZES.0 && s.size <= SIZES.1, "{what}: {}", s.size);
+                                if along == 41 && words == 0 && s != start {
+                                    crate::settings::keep_hand(&data, &s).unwrap();
+                                    let then = crate::settings::File::open(&data).now;
+                                    assert_eq!((shown(&then, client, words), then.size, then.x, then.y), (now, s.size, s.x, s.y), "{what}: from the file");
+                                }
+                            }
+                            assert_eq!(shown(&s, client, words), spot, "{what}: back where it was taken, as it was");
+                            // the first pixel the mouse goes counts already, whichever way
+                            for (d, out) in [((1, 0), true), ((0, 1), true), ((-1, 0), false), ((0, -1), false)] {
+                                let mut s = start.clone();
+                                pull(&mut s, client, &g, (from.0 + d.0 * if right { 1 } else { -1 }, from.1 + d.1 * if under { 1 } else { -1 }));
+                                assert_eq!(side_of(&s, client) as i32, (spot.2 + if out { 1 } else { -1 }).min(most).max(least), "{what}: {d:?}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    /// Pulled as far as it goes from where it starts: the numbers of a 1080p and a 4K screen.
+    #[test]
+    fn a_pulled_map_stops_at_the_pictures_edge() {
+        for (client, by) in [((0, 0, 1920, 1080), 1), ((0, 0, 3840, 2160), 2)] {
+            let start = Settings::default();
+            let spot = shown(&start, client, 0);
+            assert_eq!(spot, (41 * by, 468 * by, 400 * by, 0));
+            for ((right, under), size) in CORNERS.into_iter().zip([441.0, 640.0, 441.0, 612.0]) {
+                let from = end(spot, right, under);
+                let g = Grip::at(spot, client, from).unwrap();
+                let far = |out: i32| (from.0 + if right { out } else { -out }, from.1 + if under { out } else { -out });
+                let mut s = start.clone();
+                assert!(pull(&mut s, client, &g, far(9000)) && !pull(&mut s, client, &g, far(9001)), "there it stops");
+                assert_eq!(s.size, size, "right {right}, under {under}");
+                assert!(pull(&mut s, client, &g, far(-9000)) && !pull(&mut s, client, &g, far(-9001)));
+                assert_eq!((s.size, end(shown(&s, client, 0), !right, !under)), (120.0, end(spot, !right, !under)));
+            }
+        }
+    }
+
+    /// The map over the game and the mouse on it as the drawing loop has them, without a screen: 1080p, the map where it
+    /// starts (400 px at 41, 468), the cursor shown by Alt.
+    struct Game {
+        hand: Hand,
+        s: Settings,
+        now: Now,
+        spot: Option<(i32, i32, i32, i32)>,
+        free: bool,
+    }
+
+    const CLIENT: Client = (0, 0, 1920, 1080);
+
+    impl Game {
+        fn new() -> Game {
+            let s = Settings::default();
+            Game { hand: Hand::default(), spot: Some(shown(&s, CLIENT, 0)), s, now: Now { at: Some((1000, 300)), alt: true, ..Now::default() }, free: false }
+        }
+
+        /// One turn of the loop: what Windows told of the mouse, and the map drawn as it is then.
+        fn turn(&mut self, told: &[(Mouse, (i32, i32))]) -> &mut Game {
+            // (another window's event among them, which is not about the map)
+            let events: Vec<_> = told.iter().map(|&(what, (x, y))| (7, what, x, y)).chain([(8, Mouse::Down, 50, 500)]).collect();
+            self.hand.take(7, &self.now, &events, &mut self.s, CLIENT, self.spot, self.free);
+            self.spot = self.spot.map(|p| shown(&self.s, CLIENT, p.3));
+            self
+        }
+
+        fn to(&mut self, at: (i32, i32)) -> &mut Game {
+            self.now.at = Some(at);
+            self.turn(&[(Mouse::Move, at)])
+        }
+
+        fn press(&mut self, at: (i32, i32)) -> &mut Game {
+            (self.now.at, self.now.button, self.now.ours) = (Some(at), true, true);
+            self.turn(&[(Mouse::Down, at)])
+        }
+
+        fn map(&self) -> (i32, i32, i32) {
+            let p = shown(&self.s, CLIENT, 0);
+            (p.0, p.1, p.2)
+        }
+    }
+
+    /// Whatever ends a hold, on the map or on its corner, the map stays as it was then and nothing sticks to the mouse; and
+    /// the next press takes hold again.
+    #[test]
+    fn a_hold_is_over_whatever_ends_it() {
+        // the map by its middle, and by its lower right corner; where the mouse goes with it, and what the map is then
+        for (from, to, then) in [((241, 668), (281, 678), (81, 478, 400)), ((438, 865), (468, 895), (41, 468, 430))] {
+            type End = fn(&mut Game);
+            let ends: [(&str, End); 8] = [
+                ("the button up", |g| { let at = g.now.at.unwrap(); (g.now.button, g.now.ours) = (false, false); g.turn(&[(Mouse::Up, at)]); }),
+                ("the button up over the game, which Windows doesn't say", |g| { (g.now.at, g.now.button) = (Some((900, 200)), false); g.turn(&[]); }),
+                // the game has its mouse again, and puts it in the middle of its window
+                ("Alt up", |g| { (g.now.at, g.now.alt) = (Some((960, 540)), false); g.turn(&[(Mouse::Move, (960, 540))]); }),
+                ("the cursor gone", |g| { g.now.at = None; g.turn(&[(Mouse::Move, (960, 540))]); }),
+                ("the map gone, a loading screen", |g| { g.spot = None; g.turn(&[(Mouse::Move, (960, 540))]); }),
+                ("locked on the page", |g| { g.s.locked = true; g.now.at = Some((700, 700)); g.turn(&[(Mouse::Move, (700, 700))]); g.s.locked = false; }),
+                ("another window has the mouse", |g| { (g.now.at, g.now.ours) = (Some((900, 200)), false); g.turn(&[]); }),
+                ("the game closed", |g| { (g.spot, g.now) = (None, Now::default()); g.turn(&[]); }),
+            ];
+            for (what, end) in ends {
+                let mut g = Game::new();
+                g.press(from).to(to);
+                assert_eq!((g.map(), g.hand.held.is_some(), g.hand.framed, g.hand.through), (then, true, true, Some(false)), "{what}");
+                end(&mut g);
+                assert_eq!((g.map(), g.hand.held), (then, None), "{what}");
+                assert!(g.hand.changed.is_some(), "{what}: to be put into the file");
+                // the button still down, or pressed on something else: the map stays where it is, back in sight too
+                (g.spot, g.now) = (Some(shown(&g.s, CLIENT, 0)), Now { at: Some((1000, 300)), button: true, alt: true, ours: false, shift: false });
+                g.turn(&[(Mouse::Move, (1000, 300))]).to((950, 340));
+                assert_eq!((g.map(), g.hand.held, g.hand.framed, g.hand.looks, g.hand.through), (then, None, false, Pointer::Plain, Some(true)), "{what}");
+                g.press((then.0 + 200, then.1 + 200)).to((then.0 + 210, then.1 + 200));
+                assert_eq!(g.map(), (then.0 + 10, then.1, then.2), "{what}: taken again");
+            }
+        }
+    }
+
+    /// A corner is pulled beside the map, over the game: where Windows tells the map's window nothing of the mouse there,
+    /// the map goes with it all the same.
+    #[test]
+    fn a_corner_follows_the_mouse_where_windows_tells_nothing_of_it() {
+        let mut g = Game::new();
+        g.press((438, 865));
+        for (at, side) in [((460, 887), 422), ((538, 965), 500), ((3000, 3000), 612), ((400, 827), 362)] {
+            g.now.at = Some(at);
+            g.turn(&[]);
+            assert_eq!(g.map(), (41, 468, side), "{at:?}");
+        }
+        // And where only Windows' telling is to be had (a game run as administrator: Windows keeps the keys and buttons
+        // pressed over it to itself), that does, as before.
+        let mut g = Game::new();
+        g.now = Now { at: Some((438, 865)), ..Now::default() };
+        g.turn(&[(Mouse::Down, (438, 865))]).turn(&[(Mouse::Move, (468, 895))]).turn(&[]);
+        assert_eq!((g.map(), g.hand.held.is_some()), ((41, 468, 430), true));
+        g.turn(&[(Mouse::Move, (470, 897)), (Mouse::Up, (470, 897)), (Mouse::Move, (600, 600))]);
+        assert_eq!((g.map(), g.hand.held), ((41, 468, 432), None));
+    }
+
+    /// A click on a corner changes nothing: not the map, not where it starts, nothing for the file. Two at once, the second
+    /// held on to, are a click and a pull.
+    #[test]
+    fn a_click_on_a_corner_changes_nothing() {
+        let mut g = Game::new();
+        for at in [(43, 470), (438, 470), (43, 865), (438, 865)] {
+            g.press(at).to(at).turn(&[(Mouse::Up, at)]);
+            assert_eq!((&g.s, g.hand.changed.is_none(), g.hand.held), (&Settings::default(), true, None), "{at:?}");
+        }
+        // (the second is a double click to Windows, for which the window's messages don't ask for the mouse: layered.rs)
+        (g.now.at, g.now.button, g.now.ours) = (Some((438, 865)), true, false);
+        g.turn(&[(Mouse::Down, (438, 865)), (Mouse::Up, (438, 865)), (Mouse::Double, (438, 865))]).to((448, 875));
+        assert_eq!(g.map(), (41, 468, 410));
+        (g.now.at, g.now.button) = (Some((500, 900)), false);
+        g.turn(&[]);
+        assert_eq!((g.map(), g.hand.held), ((41, 468, 410), None));
+        // the same of the map itself, at the picture's foot too, where words under it push it up
+        let mut g = Game::new();
+        (g.s.x, g.s.y) = (Some(50.0), Some(100.0));
+        g.spot = Some(shown(&g.s, CLIENT, 52));
+        assert_eq!(g.spot, Some((760, 628, 400, 52)));
+        g.press((960, 828)).to((960, 828)).turn(&[(Mouse::Up, (960, 828))]);
+        assert_eq!((g.s.x, g.s.y, g.hand.changed), (Some(50.0), Some(100.0), None));
+        g.press((960, 828)).to((961, 828));
+        assert_eq!(g.spot, Some((761, 628, 400, 52)));
+    }
+
+    /// The frame shows while the mouse can take hold of the map, and the pointer at its corners is a window's: 22 px of
+    /// 1080p into the map, and as far beside it where the window goes on, under it with the words.
+    #[test]
+    fn the_frame_and_the_pointer_say_what_the_mouse_can_do() {
+        let mut g = Game::new();
+        let at = |g: &mut Game, at: Option<(i32, i32)>| { g.now.at = at; g.turn(&[]); (g.hand.framed, g.hand.looks, g.hand.through == Some(false)) };
+        let (off, plain) = ((false, Pointer::Plain, false), (true, Pointer::Plain, true));
+        let (falls, rises) = ((true, Pointer::Falls, true), (true, Pointer::Rises, true));
+        assert_eq!([at(&mut g, Some((1000, 300))), at(&mut g, None), at(&mut g, Some((40, 500))), at(&mut g, Some((241, 868)))], [off; 4]);
+        assert_eq!([at(&mut g, Some((241, 668))), at(&mut g, Some((41, 668))), at(&mut g, Some((63, 489))), at(&mut g, Some((62, 490)))], [plain; 4]);
+        assert_eq!([at(&mut g, Some((41, 468))), at(&mut g, Some((62, 489))), at(&mut g, Some((440, 867))), at(&mut g, Some((419, 846)))], [falls; 4]);
+        assert_eq!([at(&mut g, Some((440, 468))), at(&mut g, Some((419, 489))), at(&mut g, Some((41, 867))), at(&mut g, Some((62, 846)))], [rises; 4]);
+        // the words' room under the map: at its ends the corners, between them nothing; and nothing where there are none
+        assert_eq!(at(&mut g, Some((50, 880))), off);
+        g.spot = Some(shown(&g.s, CLIENT, 28));
+        assert_eq!([at(&mut g, Some((50, 880))), at(&mut g, Some((430, 880))), at(&mut g, Some((241, 880))), at(&mut g, Some((50, 892)))], [rises, falls, off, off]);
+        g.spot = Some(shown(&g.s, CLIENT, 0));
+        // the pin menu open: a click there is the menu's, on a corner too
+        g.hand.popup = Some((100, 500, 200, 28));
+        assert_eq!(at(&mut g, Some((440, 867))), plain);
+        g.press((440, 867));
+        assert_eq!((g.hand.pick, g.hand.held), (Some(false), None));
+        (g.hand.popup, g.now.button, g.now.ours) = (None, false, false);
+        // locked: nothing. Unlocked on the page: the frame always
+        g.s.locked = true;
+        assert_eq!([at(&mut g, Some((241, 668))), at(&mut g, Some((440, 867)))], [off; 2]);
+        g.free = true;
+        assert_eq!([at(&mut g, Some((1000, 300))), at(&mut g, None)], [(true, Pointer::Plain, false); 2]);
+        assert_eq!(at(&mut g, Some((440, 867))), falls);
+        // the pointer of the corner in the hand, wherever the mouse goes
+        g.press((440, 867)).to((900, 300));
+        assert_eq!((g.hand.looks, g.hand.through), (Pointer::Falls, Some(false)));
+        g.turn(&[(Mouse::Up, (900, 300))]);
+        assert_eq!((g.hand.looks, g.hand.through, g.hand.framed), (Pointer::Plain, Some(true), true));
+    }
+
+    /// The wheel and the right button do what they did, but for what would get in the way of a corner in the hand.
+    #[test]
+    fn the_wheel_and_the_menu_are_as_they_were() {
+        let mut g = Game::new();
+        g.to((241, 668)).turn(&[(Mouse::WheelUp, (241, 668)), (Mouse::Right, (241, 668))]);
+        assert_eq!((g.s.zoom, g.s.size, g.hand.right.take()), (0.57, 400.0, Some((241, 668))));
+        g.now.shift = true;
+        g.turn(&[(Mouse::WheelDown, (241, 668))]);
+        assert_eq!((g.s.zoom, g.map()), (0.57, (51, 478, 380)));
+        // on a corner, not held: the same
+        g.to((52, 479)).turn(&[(Mouse::WheelUp, (52, 479))]);
+        assert_eq!(g.map(), (41, 468, 400));
+        g.press((440, 867)).to((450, 877)).turn(&[(Mouse::WheelUp, (450, 877)), (Mouse::Right, (450, 877))]);
+        assert_eq!((g.s.zoom, g.map(), g.hand.right), (0.57, (41, 468, 410), None));
+        g.now.shift = false;
+        g.turn(&[(Mouse::WheelDown, (450, 877))]);
+        assert_eq!((g.s.zoom, g.map()), (0.5, (41, 468, 410)));
+    }
+
+    /// What the frame draws, round a round map and a square one: its colour, how thick and how long at 1080p and 4K, and
+    /// nothing else of the picture changed, but that it is more than nothing wherever the mouse can take hold of the map.
+    #[test]
+    fn the_frame_as_it_is_drawn() {
+        let own = [98, 217, 179, 255];
+        for (ui, side, thin, thick, long) in [(1.0, 400usize, 1usize, 3usize, 18usize), (2.0, 800, 2, 6, 35), (2.0, 1280, 2, 6, 35), (0.5333, 80, 1, 3, 12), (1.0, 120, 1, 3, 18)] {
+            for circle in [true, false] {
+                let (high, near) = (side + 28, near(side, ui));
+                let (mask, mut was) = (shape(side, circle), vec![0u8; side * high * 4]);
+                was.chunks_exact_mut(4).zip(&mask).for_each(|(p, &m)| p.copy_from_slice(&[m / 2, m / 3, m / 4, m]));
+                let mut out = was.clone();
+                framed(&mut out, side, ui);
+                solid(&mut out, &mask, side, ui, 2);
+                let what = format!("{side} px, round {circle}");
+                assert!(out.chunks_exact(4).all(|p| p[..3].iter().all(|c| *c <= p[3])), "{what}: more colour than cover");
+                for (y, (row, before)) in out.chunks_exact(side * 4).zip(was.chunks_exact(side * 4)).enumerate() {
+                    for (x, (p, before)) in row.chunks_exact(4).zip(before.chunks_exact(4)).enumerate() {
+                        // how far from the nearest edge of the square, along each axis
+                        let (dx, dy) = (x.min(side - 1 - x), if y < side { y.min(side - 1 - y) } else { usize::MAX });
+                        if dx < long && dy < thick || dx < thick && dy < long {
+                            assert_eq!(p, own, "{what}: a corner's mark at {x},{y}");
+                        } else if dy < side && dx.min(dy) < thin {
+                            assert!(p[3] >= 178 && p[1] > p[0] && p[1] > p[2], "{what}: the line at {x},{y}: {p:?}");
+                        } else if y < side || y < side + near && dx < near {
+                            assert_eq!((&p[..3], p[3]), (&before[..3], before[3].max(2)), "{what}: {x},{y}");
+                        } else {
+                            assert_eq!(p, [0; 4], "{what}: {x},{y}, under the map");
+                        }
+                    }
+                }
+                assert!((14..=44).contains(&near) && near * 10 <= side * 3, "{what}: {near}");
+            }
+        }
+    }
+
+    /// In the graphics card's window the map is where it belongs, whether that is as large as the map or, a corner in the
+    /// hand, as large as it can get; as strong as it is set, and nothing beside it.
+    #[test]
+    fn the_map_lies_in_its_place_in_a_larger_window() {
+        let (side, high) = (90usize, 104usize);
+        let out: Vec<u8> = (0..side * high * 4).map(|i| (i * 31 % 251) as u8).collect();
+        for (room, map) in [((300, 200, 90, 104), [0, 0, 90, 104]), ((180, 90, 210, 224), [120, 110, 210, 214]), ((300, 90, 210, 224), [0, 110, 90, 214])] {
+            let f = Frame::of(&out, (300, 200, side as i32, high as i32), room, 0.5);
+            assert_eq!((f.size, f.map, f.rgba.len()), ((room.2 as usize, room.3 as usize), map, (room.2 * room.3 * 4) as usize));
+            for (i, p) in f.rgba.chunks_exact(4).enumerate() {
+                let (x, y) = (i % f.size.0, i / f.size.0);
+                let there = (map[0]..map[2]).contains(&x) && (map[1]..map[3]).contains(&y);
+                let own = there.then(|| &out[((y - map[1]) * side + x - map[0]) * 4..][..4]);
+                assert_eq!(p, own.map_or([0; 4], |o| std::array::from_fn(|c| o[c] / 2)), "{x},{y} of {room:?}");
+            }
+        }
+    }
+
+    /// What the example says fits on the smallest map: how to move it and how to resize it, at least; everything from the
+    /// size it starts with on.
+    #[test]
+    fn the_examples_words_fit_on_the_smallest_map() {
+        for (w, h) in SCREENS {
+            let client = (0, 0, w, h);
+            let ui = ui_of(client) as f32;
+            for size in 0..=52 {
+                let side = side_at(120.0 + 10.0 * f64::from(size), client);
+                let (top, high, lines, words) = lines(side, ui);
+                assert!(lines >= 2 && top + lines * high < side && high as f32 >= 12.9f32.max(16.9 * ui).min(side as f32 * 0.17), "{w}x{h}, {side} px: {lines} lines of {high}");
+                let wide = SAYS.iter().take(lines).map(|s| text::measure(s, words * f64::from(ui)).0).fold(0.0, f64::max);
+                assert!(wide <= side as f64 * 0.9 && words * f64::from(ui) >= 7.9, "{w}x{h}, {side} px: {wide:.0} px of words {words:.1} large");
+                assert!(120.0 + 10.0 * f64::from(size) < Settings::default().size || lines == SAYS.len(), "{w}x{h}, {side} px: {lines}");
+                // (drawn at whatever size: small, large and odd ones)
+                if size < 6 || size % 9 == 0 {
+                    let mut out = vec![0u8; side * side * 4];
+                    example(&Settings::default(), side, &shape(side, size % 2 == 0), ui, &mut out);
+                }
+            }
+        }
+    }
+
+    /// The shape as it was made up to 0.5.19, pixel by pixel: what `shape` must equal.
+    fn shape_pixel_by_pixel(side: usize, circle: bool) -> Vec<u8> {
+        let r = side as f64 / 2.0;
+        let corner = if circle { r } else { r * 0.12 };
+        (0..side * side).map(|i| {
+            let (x, y) = (((i % side) as f64 + 0.5 - r).abs(), ((i / side) as f64 + 0.5 - r).abs());
+            let (dx, dy) = ((x - (r - corner)).max(0.0), (y - (r - corner)).max(0.0));
+            ((corner - dx.hypot(dy) - 0.5).clamp(0.0, 1.0) * 255.0) as u8
+        }).collect()
+    }
+
+    #[test]
+    fn the_shape_is_the_one_made_pixel_by_pixel() {
+        for side in (80..=140).chain([213, 266, 267, 400, 533, 800, 801, 1280]) {
+            for circle in [true, false] {
+                assert!(shape(side, circle) == shape_pixel_by_pixel(side, circle), "{side} px, round {circle}");
+            }
+        }
+    }
+
+    /// A made-up world: land, sand, water and woods as waves have them, and pins of two colours all over it.
+    fn made_up() -> World {
+        use crate::world::{Kind, Pin};
+        let (w, h) = (1700usize, 1700usize);
+        let mut data = vec![0u8; w * h * 3];
+        for (i, p) in data.chunks_exact_mut(3).enumerate() {
+            let (x, y) = ((i % w) as f32, (i / w) as f32);
+            let hill = (x * 0.021).sin() + (y * 0.017 + 1.3).sin() + ((x + y) * 0.013).sin() + 0.35 * (x * 0.09 + (y * 0.05).sin()).sin() * (y * 0.08).cos();
+            let grain = ((x * 1.7).sin() * (y * 2.3).cos() * 6.0) as i32;
+            let c: [i32; 3] = if hill < -1.0 { [70, 128, 158] } else if hill < -0.8 { [198, 182, 132] } else if hill < 0.9 { [104, 142, 82] } else if hill < 1.8 { [74, 112, 66] } else { [136, 126, 112] };
+            p.copy_from_slice(&[(c[2] + grain) as u8, (c[1] + grain) as u8, (c[0] + grain) as u8]);
+        }
+        let pin = |i: usize| Pin { x: ((i * 617) % w) as f32, y: ((i * 389 + 40) % h) as f32, layer: if i % 3 == 0 { "ambers" } else { "misc" }.into(), icon: usize::from(i % 3 != 0), kind: usize::from(i % 3 != 0),
+            key: format!("k@{i}"), respawn: Some(crate::world::NEVER), check: None, height: None, badge: None, rematch: 0, when: vec![] };
+        let kind = |layer: &str, name: &str| Kind { id: format!("{layer}|{name}"), name: name.into(), layer: layer.into() };
+        let mut world = World::of(&crate::world::REGIONS[0], (0..260).map(pin).collect(), vec![kind("ambers", "Lumin Amber"), kind("misc", "Pathfinder")]);
+        world.art = Arc::new(Mat { w, h, c: 3, data });
+        world.icons = [(255, 178, 74), (150, 120, 226)].into_iter().map(|(r, g, b)| {
+            let mut p = Pixmap::new(48, 48)?;
+            let disc = PathBuilder::from_circle(24.0, 24.0, 21.0)?;
+            p.fill_path(&disc, &paint(Color::from_rgba8(r, g, b, 255)), FillRule::Winding, Transform::identity(), None);
+            p.stroke_path(&disc, &paint(Color::from_rgba8(255, 255, 255, 255)), &Stroke { width: 4.0, ..Stroke::default() }, Transform::identity(), None);
+            Some(p)
+        }).collect();
+        world
+    }
+
+    /// A sheet does for a smaller map and for a larger one as far as it reaches, wherever on the screen the map is, and what
+    /// is shown of it is the same picture; for another zoom or other pins it doesn't.
+    #[test]
+    fn a_sheet_does_for_a_map_of_another_size() {
+        let world = made_up();
+        let look = |s: Settings| Look::new(&s, &world, (0, 0, 1920, 1080), 0, 0);
+        let of = |size: f64| look(Settings { size, ..Settings::default() });
+        let at = (840.3, 851.8);
+        let none = HashSet::new();
+        for turn in [false, true] {
+            let of = |size: f64| look(Settings { size, turn, ..Settings::default() });
+            let sheet = Sheet::make(&world, of(300.0), at, &none, &none, &[]);
+            assert!([120.0, 299.0, 300.0, 301.0, 400.0].iter().all(|s| sheet.holds(&of(*s), at)), "turning {turn}");
+            assert!(![460.0, 640.0].iter().any(|s| sheet.holds(&of(*s), at)), "turning {turn}");
+            // for the map it was made for it is good as far on as ever
+            let on = |far: f64| (at.0 + far * 300.0 / sheet.look.scale, at.1);
+            assert!(sheet.holds(&of(300.0), on(0.265)) && !sheet.holds(&of(300.0), on(0.275)), "turning {turn}");
+            assert!(sheet.holds(&of(200.0), on(0.4)) && !sheet.holds(&of(400.0), on(0.265)), "turning {turn}");
+        }
+        let sheet = Sheet::make(&world, of(300.0), at, &none, &none, &[]);
+        let start = Settings { size: 300.0, ..Settings::default() };
+        assert!(sheet.holds(&look(Settings { x: Some(12.0), y: Some(90.0), ..start.clone() }), at), "moved");
+        assert!(!sheet.holds(&look(Settings { zoom: 0.58, ..start.clone() }), at) && !sheet.holds(&look(Settings { lumin: false, ..start.clone() }), at));
+        assert!(!sheet.holds(&Look { route: 1, ..of(300.0) }, at) && !sheet.holds(&Look { marks: 1, ..of(300.0) }, at) && !sheet.holds(&Look { scene: 1, ..of(300.0) }, at));
+        // the same picture from this sheet, from one of the map's own size, and place by place (a hair turned: `frame` then
+        // goes by each pixel)
+        for size in [160.0, 301.0, 420.0] {
+            let look = of(size);
+            let side = look.side;
+            let mask = shape(side, true);
+            let own = Sheet::make(&world, look.clone(), at, &none, &none, &[]);
+            let show = |sheet: &Sheet, turn: f64| { let mut out = vec![0u8; side * side * 4]; frame(sheet, &look, &mask, at, turn, &mut out); out };
+            let (this, theirs, slow) = (show(&sheet, 0.0), show(&own, 0.0), show(&sheet, 1e-9));
+            for (name, other) in [("its own", &theirs), ("place by place", &slow)] {
+                let off: Vec<u8> = this.iter().zip(other).map(|(a, b)| a.abs_diff(*b)).collect();
+                let mean = off.iter().map(|d| f64::from(*d)).sum::<f64>() / off.len() as f64;
+                assert!(mean < 1.5, "{size}, {name}: {mean:.2} on average, {} at the most", off.iter().max().unwrap());
+            }
+        }
+    }
+
+    /// The map in a picture of the game that is made up as well, larger by `by`, for a look.
+    fn over_a_game(map: &[u8], side: usize, by: u32) -> image::RgbImage {
+        let (w, h, margin) = (side, map.len() / 4 / side, side / 8);
+        let small = image::RgbImage::from_fn((w + 2 * margin) as u32, (h + 2 * margin) as u32, |x, y| {
+            let down = y as f32 / (h + 2 * margin) as f32;
+            let back = [126.0 + 40.0 * down, 164.0 - 8.0 * down, 188.0 - 110.0 * down];
+            let (mx, my) = (x as i32 - margin as i32, y as i32 - margin as i32);
+            if mx < 0 || my < 0 || mx >= w as i32 || my >= h as i32 {
+                return image::Rgb(back.map(|v| v as u8));
+            }
+            let p = &map[(my as usize * w + mx as usize) * 4..][..4];
+            image::Rgb(std::array::from_fn(|c| (f32::from(p[c]) + back[c] * (1.0 - f32::from(p[3]) / 255.0)).min(255.0) as u8))
+        });
+        image::imageops::resize(&small, small.width() * by, small.height() * by, image::imageops::FilterType::Nearest)
+    }
+
+    /// By hand (`OW_OUT`: a folder): the made-up map with its frame, round and square, at 1080p and 4K, with and without
+    /// words; its corners close up; and the example of the page's button at its sizes.
+    #[test]
+    #[ignore]
+    fn pictures_of_the_frame() {
+        let out = std::path::PathBuf::from(std::env::var("OW_OUT").unwrap());
+        std::fs::create_dir_all(&out).unwrap();
+        let world = made_up();
+        let at = (842.0, 760.0);
+        let route = Shown { stops: vec![(at.0 + 160.0, at.1 - 110.0), (at.0 + 230.0, at.1 - 20.0)], name: "Lumin Amber".into(), hint: "] to mark as collected".into(), ..Shown::default() };
+        for (name, client) in [("1080p", (0, 0, 1920, 1080)), ("4k", (0, 0, 3840, 2160))] {
+            let ui = ui_of(client);
+            for shape_is in ["circle", "square"] {
+                let s = Settings { shape: shape_is.into(), ..Settings::default() };
+                let side = side_of(&s, client);
+                let mut p = picture(&world, &s, client, at, Some(60.0), Some(35.0), &route).unwrap();
+                framed(p.data_mut(), side, ui);
+                solid(p.data_mut(), &shape(side, shape_is == "circle"), side, ui, faintest(strength(false, s.opacity)));
+                over_a_game(p.data(), side, 1).save(out.join(format!("map-{shape_is}-{name}.png"))).unwrap();
+                // the upper left and the lower right corner, 48 px of 1080p each way, six times as large at 1080p
+                let whole = over_a_game(p.data(), side, 1);
+                let (cut, margin, by) = ((48.0 * ui) as u32, (side / 8) as u32, if ui < 1.5 { 6 } else { 3 });
+                let mut two = image::RgbImage::new(cut * 2 * by + 12, cut * by);
+                for (n, (x, y)) in [(margin - cut / 4, margin - cut / 4), (margin + side as u32 - cut * 3 / 4, margin + side as u32 - cut * 3 / 4)].into_iter().enumerate() {
+                    let part = image::imageops::crop_imm(&whole, x, y, cut, cut).to_image();
+                    let part = image::imageops::resize(&part, cut * by, cut * by, image::imageops::FilterType::Nearest);
+                    image::imageops::replace(&mut two, &part, (n as u32 * (cut * by + 12)).into(), 0);
+                }
+                two.save(out.join(format!("corners-{shape_is}-{name}.png"))).unwrap();
+            }
+        }
+        // the example, small to large, over one another in a row
+        for (name, client) in [("1080p", (0, 0, 1920, 1080)), ("4k", (0, 0, 3840, 2160)), ("1024x768", (0, 0, 1024, 768))] {
+            let ui = ui_of(client);
+            let sizes = [120.0, 160.0, 200.0, 280.0, 400.0];
+            let all: Vec<image::RgbImage> = ["square", "circle"].into_iter().flat_map(|shape_is| sizes.map(|size| {
+                let s = Settings { shape: shape_is.into(), size, ..Settings::default() };
+                let side = side_of(&s, client);
+                let (mask, mut p) = (shape(side, shape_is == "circle"), vec![0u8; side * side * 4]);
+                example(&s, side, &mask, ui as f32, &mut p);
+                framed(&mut p, side, ui);
+                solid(&mut p, &mask, side, ui, faintest(235));
+                p.iter_mut().for_each(|v| *v = (u32::from(*v) * 235 / 255) as u8);
+                over_a_game(&p, side, 1)
+            })).collect();
+            let (high, wide) = (all.iter().map(|i| i.height()).max().unwrap(), all[..sizes.len()].iter().map(|i| i.width() + 8).sum::<u32>());
+            let mut sheet = image::RgbImage::from_pixel(wide, high * 2 + 8, image::Rgb([24, 26, 30]));
+            for (n, row) in all.chunks(sizes.len()).enumerate() {
+                let mut x = 0;
+                for i in row {
+                    image::imageops::replace(&mut sheet, i, x, (n as u32 * (high + 8)).into());
+                    x += i64::from(i.width() + 8);
+                }
+            }
+            sheet.save(out.join(format!("example-{name}.png"))).unwrap();
+        }
+    }
+
+    /// By hand (`--release`, as it ships): what one step of a corner pulled costs at 4K, part by part, from the size the map
+    /// starts with to the largest and back, with words under it; beside it what a frame of the map costs that stays as large
+    /// as it is in the middle of that (the player walks). The windows are off the screen meanwhile. Each as it is drawn in
+    /// its own window and, with Pickup Feed on Windows 10, in the graphics card's (`Face`); and the page's example.
+    #[test]
+    #[ignore]
+    fn pull_cost() {
+        crate::true_pixels();
+        let client = (0, 0, 3840, 2160);
+        let ui = ui_of(client);
+        let world = made_up();
+        let at = (842.0, 760.0);
+        let route = Shown { stops: vec![(at.0 + 160.0, at.1 - 110.0)], name: "Lumin Amber".into(), hint: "] to mark as collected".into(), ..Shown::default() };
+        let words = strip(&route, ui) as i32;
+        let ms = |t: Instant| t.elapsed().as_secs_f64() * 1e3;
+        // (the PC does other things meanwhile: the quickest tenth is nearest to what it takes by itself)
+        let told = |mut v: Vec<f64>| { v.sort_by(f64::total_cmp); format!("{:5.2} at one in ten, {:5.2} in the middle, {:5.2} at nineteen in twenty, {:5.2} at the most", v[v.len() / 10], v[v.len() / 2], v[v.len() * 95 / 100], v[v.len() - 1]) };
+        let win = Layered::new().unwrap();
+        for (shape_is, turn) in [("square", false), ("circle", false), ("circle", true)] {
+            // (its upper right corner, the way to the largest there is)
+            let start = Settings { shape: shape_is.into(), turn, ..Settings::default() };
+            let spot = shown(&start, client, words);
+            let from = end(spot, true, false);
+            let g = Grip::at(spot, client, from).unwrap();
+            let largest = Look { side: g.most as usize, ..Look::new(&start, &world, client, 0, 0) };
+            let t = Instant::now();
+            let sheet = Sheet::make(&world, largest, at, &route.hidden, &route.done, &route.marks);
+            println!("{shape_is}, turning {turn}: {} px to {} px; the sheet for all of it, once, on a thread of its own: {:.0} ms", spot.2, g.most, ms(t));
+            for (face_on, pulled) in [(false, false), (false, true), (true, false), (true, true)] {
+                let mut face = Face::default();
+                if face_on && !face.ready(true) {
+                    println!("  no window of the graphics card to be had here");
+                    continue;
+                }
+                let mut surface = crate::surface::Surface::new();
+                let mut parts: [Vec<f64>; 7] = Default::default();
+                let (mut s, mut out, mut mask) = (start.clone(), vec![], vec![]);
+                let steps = (g.most - spot.2) / 5;
+                for i in (0..=steps).chain((0..steps).rev()) {
+                    let all = Instant::now();
+                    let t = Instant::now();
+                    let i = if pulled { i } else { steps / 2 };
+                    if pull(&mut s, client, &g, (from.0 + i * 5, from.1 - i * 5)) || mask.is_empty() {
+                        mask = shape(side_of(&s, client), shape_is == "circle");
+                    }
+                    let look = Look::new(&s, &world, client, 0, 0);
+                    assert!(sheet.holds(&look, at));
+                    parts[0].push(ms(t));
+                    let t = Instant::now();
+                    let (side, high) = (look.side, look.side + words as usize);
+                    out.resize(side * high * 4, 0);
+                    compose(&world, &sheet, &look, &mask, at, Some(60.0), Some(35.0), client, &route, &mut out);
+                    parts[1].push(ms(t));
+                    if pulled {
+                        let t = Instant::now();
+                        framed(&mut out, side, ui);
+                        parts[2].push(ms(t));
+                    }
+                    let (x, y) = place_of(&s, client, side, high);
+                    let hand = Hand { held: pulled.then_some(Held::Corner(g)), ..Hand::default() };
+                    let (off, place) = (|r: (i32, i32, i32, i32)| (r.0 - 20000, r.1 - 20000, r.2, r.3), (x, y, side as i32, high as i32));
+                    let (place, room) = (off(place), off(hand.room(place)));
+                    let t = Instant::now();
+                    if face_on {
+                        face.show(&out, place, room, s.opacity);
+                        parts[3].push(ms(t));
+                    } else {
+                        let alpha = strength(false, s.opacity);
+                        let cover = hand.cover(&mut out, &mask, side, ui, alpha);
+                        assert!(surface.show(win.hwnd, &out, place, room, cover, alpha as u8));
+                        parts[4].push(ms(t));
+                    }
+                    parts[5].push(ms(all));
+                    let t = Instant::now();
+                    while face.turn() {
+                        std::thread::sleep(Duration::from_micros(300));
+                    }
+                    if face_on {
+                        parts[6].push(ms(t));
+                    }
+                    layered::pump();
+                }
+                println!("  {}, {}: {}", if face_on { "with the graphics card's window" } else { "in its own window" }, if pulled { "a corner pulled" } else { "as large as it is" }, told(parts[5].clone()));
+                for (name, v) in ["pulled, and the shape", "the map drawn", "the frame", "the card's window", "its own window"].into_iter().zip(parts.clone()).filter(|p| !p.1.is_empty()) {
+                    println!("    {name:<22} {}", told(v));
+                }
+                if face_on {
+                    println!("    (until it is seen, after that: {})", told(parts[6].clone()));
+                }
+                face.park();
+            }
+        }
+        // the shape up to 0.5.19, for the difference
+        for side in [800usize, 1280] {
+            let (t, a) = (Instant::now(), shape_pixel_by_pixel(side, true));
+            let (before, t) = (ms(t), Instant::now());
+            assert!(shape(side, true) == a);
+            println!("the round shape alone, {side} px: {:.2} ms, pixel by pixel {before:.2}", ms(t));
+        }
+        let (mut surface, mut v, room) = (crate::surface::Surface::new(), vec![], (-20000, -20000, 1280, 1280));
+        for i in (0..96).chain((0..96).rev()) {
+            let side = 800 + i * 5;
+            let t = Instant::now();
+            let mask = shape(side, true);
+            let mut out = vec![0u8; side * side * 4];
+            example(&Settings::default(), side, &mask, ui as f32, &mut out);
+            framed(&mut out, side, ui);
+            assert!(surface.show(win.hwnd, &out, (-20000, -20000, side as i32, side as i32), room, 2, 235));
+            v.push(ms(t));
+        }
+        println!("the example, 800 px to 1275: {}", told(v));
+        win.park();
+    }
+
+    /// Asked of Windows itself: with the frame showing, a round map's window gets the mouse all over it, at the four corners
+    /// most of all, and at the lower two from under the map; as faint as the player can set it and as faint as it is under
+    /// the graphics card's window (`Face`). Not between them in the words' room; and without the frame, not beside the map.
+    #[cfg(windows)]
+    fn gets_the_mouse(corner: (i32, i32)) {
+        use windows_sys::Win32::Foundation::POINT;
+        use windows_sys::Win32::UI::WindowsAndMessaging::WindowFromPoint;
+        if !windows_tells((corner.0 - 16, corner.1 - 16)) {
+            return;
+        }
+        let win = Layered::new().unwrap();
+        win.click_through(false);
+        let mut surface = crate::surface::Surface::new();
+        for (ui, side) in [(1.0, 401usize), (2.0, 800)] {
+            let high = side + (52.0 * ui) as usize;
+            let (cx, cy) = (corner.0 - side as i32, corner.1 - high as i32);
+            let hit = |x: usize, y: usize| unsafe { WindowFromPoint(POINT { x: cx + x as i32, y: cy + y as i32 }) as usize == win.hwnd };
+            let at = (cx, cy, side as i32, high as i32);
+            let mut show = |out: &[u8], strength: i32| assert!(surface.show(win.hwnd, out, at, at, 0, strength as u8));
+            let near = near(side, ui);
+            let (mask, mut round) = (shape(side, true), vec![0u8; side * high * 4]);
+            round.chunks_exact_mut(4).zip(&mask).for_each(|(p, &m)| p.copy_from_slice(&[m / 2, m / 2, m / 2, m]));
+            let far = side - 1;
+            for (opacity, face) in [(1.0, false), (0.95, false), (0.5, false), (0.2, false), (0.95, true), (0.2, true)] {
+                let what = format!("{side} px at {opacity}, under the other window {face}");
+                show(&round, strength(face, opacity));
+                assert!(![(3, 3), (far - 3, 3), (near, near), (3, far - 3), (3, side + 3)].iter().any(|p| hit(p.0, p.1)) && hit(side / 2, side / 2), "{what}: without the frame");
+                let mut out = round.clone();
+                framed(&mut out, side, ui);
+                solid(&mut out, &mask, side, ui, faintest(strength(face, opacity)));
+                show(&out, strength(face, opacity));
+                let corner = |d: usize| [d, far - d];
+                for x in [0, 4, near / 2, near - 1].into_iter().flat_map(corner) {
+                    for y in [0, 4, near / 2, near - 1].into_iter().flat_map(corner).chain([side + 2, side + near - 1]) {
+                        assert!(hit(x, y), "{what}: at a corner, {x},{y}");
+                    }
+                }
+                for (x, y) in (0..side).step_by(23).flat_map(|x| (0..side).step_by(23).map(move |y| (x, y))) {
+                    assert!(hit(x, y), "{what}: {x},{y}");
+                }
+                assert!(![(side / 2, side + 3), (near + 1, side + 3), (3, side + near + 1)].iter().any(|p| hit(p.0, p.1)), "{what}: under the map");
+            }
+        }
+        win.park();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_window_gets_the_mouse_all_over_the_frame() {
+        crate::true_pixels();
+        gets_the_mouse((-20000, -20000)); // (off the screen)
+    }
+
+    /// By hand: the same at the lower right corner of the first screen, for a moment. Not with the game in front.
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn the_window_gets_the_mouse_on_the_screen() {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetSystemMetrics, GetWindowThreadProcessId, SM_CXSCREEN, SM_CYSCREEN};
+        crate::true_pixels();
+        let front = unsafe {
+            let (mut id, mut name, mut len) = (0u32, [0u16; 1024], 1024u32);
+            GetWindowThreadProcessId(GetForegroundWindow(), &mut id);
+            let program = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, id);
+            let ok = !program.is_null() && QueryFullProcessImageNameW(program, 0, name.as_mut_ptr(), &mut len) != 0;
+            CloseHandle(program);
+            ok.then(|| String::from_utf16_lossy(&name[..len as usize]))
+        };
+        match front {
+            Some(program) if !program.to_lowercase().ends_with("\\aniimo.exe") => {
+                let t = Instant::now();
+                gets_the_mouse(unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) });
+                println!("asked on the screen, {} ms", t.elapsed().as_millis());
+            }
+            _ => println!("NOT TRIED: the game is in front, or it can't be told what is"),
+        }
+    }
+
+    /// What the drawing loop is told of the mouse: what a test's own did (`PLAYED`), while there is one.
+    pub fn played(hwnd: usize, events: Vec<(usize, Mouse, i32, i32)>) -> Vec<(usize, Mouse, i32, i32)> {
+        let mut played = PLAYED.lock().unwrap();
+        let Some(p) = played.as_mut() else { return events };
+        p.0 = hwnd;
+        p.2.drain(..).map(|(what, x, y)| (hwnd, what, x, y)).collect()
+    }
+
+    /// The windows of a test's own drawing loop share their class with the other tests', and with it the pointer.
+    static CLASS: Mutex<()> = Mutex::new(());
+
+    /// The drawing loop on a thread of its own, over a picture of the game off the screen, with a test's own mouse.
+    #[cfg(windows)]
+    struct Loop {
+        sh: Arc<Shared>,
+        settings: Arc<Mutex<Settings>>,
+        drawn: Arc<Mutex<Drawn>>,
+        saved: Arc<Mutex<Vec<Settings>>>,
+        run: Option<JoinHandle<()>>,
+    }
+
+    #[cfg(windows)]
+    impl Loop {
+        fn begin(client: Client, seen: Seen, placing: bool, way: Shown) -> Loop {
+            let (sh, saved) = (Arc::new(Shared::default()), Arc::new(Mutex::new(vec![])));
+            let settings = Arc::new(Mutex::new(Settings { shape: "circle".into(), ..Settings::default() }));
+            *sh.window.lock().unwrap() = Some(client);
+            *sh.seen.lock().unwrap() = seen;
+            sh.placing.store(placing, Ordering::Relaxed);
+            *PLAYED.lock().unwrap() = Some((0, Now::default(), vec![]));
+            let drawn = Arc::new(Mutex::new(Drawn::default()));
+            let (a, b, c, d, e) = (sh.clone(), settings.clone(), Arc::new(Mutex::new(way)), drawn.clone(), saved.clone());
+            let run = Some(std::thread::spawn(move || run(a, b, c, d, |s| e.lock().unwrap().push(s.clone()))));
+            Loop { sh, settings, drawn, saved, run }
+        }
+
+        /// The mouse is so now, and did this since the last turn.
+        fn mouse(&self, now: Now, did: &[Mouse]) {
+            let mut played = PLAYED.lock().unwrap();
+            let p = played.as_mut().unwrap();
+            let at = now.at.unwrap_or_default();
+            p.1 = now;
+            p.2.extend(did.iter().map(|what| (*what, at.0, at.1)));
+        }
+
+        fn window(&self) -> usize {
+            PLAYED.lock().unwrap().as_ref().unwrap().0
+        }
+
+        /// Whether the map's own window gets the mouse there.
+        fn gets(&self, (x, y): (i32, i32)) -> bool {
+            use windows_sys::Win32::{Foundation::POINT, UI::WindowsAndMessaging::WindowFromPoint};
+            let on = unsafe { WindowFromPoint(POINT { x, y }) as usize };
+            on != 0 && on == self.window()
+        }
+
+        /// The class's pointer, which the map's window has on it.
+        fn pointer(&self) -> Option<Pointer> {
+            use windows_sys::Win32::UI::WindowsAndMessaging::{GCLP_HCURSOR, GetClassLongPtrW, IDC_ARROW, IDC_SIZENESW, IDC_SIZENWSE, LoadCursorW};
+            let now = unsafe { GetClassLongPtrW(self.window() as windows_sys::Win32::Foundation::HWND, GCLP_HCURSOR) };
+            [(Pointer::Falls, IDC_SIZENWSE), (Pointer::Rises, IDC_SIZENESW), (Pointer::Plain, IDC_ARROW)].into_iter().find(|p| unsafe { LoadCursorW(std::ptr::null_mut(), p.1) } as usize == now).map(|p| p.0)
+        }
+    }
+
+    #[cfg(windows)]
+    impl Drop for Loop {
+        fn drop(&mut self) {
+            self.sh.quit.store(true, Ordering::Relaxed);
+            let _ = self.run.take().map(JoinHandle::join);
+            *PLAYED.lock().unwrap() = None;
+        }
+    }
+
+    /// Where on the screen this program's windows are shown (left, top, width, height).
+    #[cfg(windows)]
+    fn windows() -> Vec<(i32, i32, i32, i32)> {
+        use windows_sys::Win32::Foundation::{HWND, LPARAM, RECT};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindowRect, GetWindowThreadProcessId, IsWindowVisible};
+        unsafe extern "system" fn each(hwnd: HWND, all: LPARAM) -> windows_sys::core::BOOL {
+            unsafe {
+                let (mut of, mut r) = (0, RECT { left: 0, top: 0, right: 0, bottom: 0 });
+                GetWindowThreadProcessId(hwnd, &mut of);
+                if of == std::process::id() && IsWindowVisible(hwnd) != 0 && GetWindowRect(hwnd, &mut r) != 0 {
+                    (*(all as *mut Vec<(i32, i32, i32, i32)>)).push((r.left, r.top, r.right - r.left, r.bottom - r.top));
+                }
+            }
+            1
+        }
+        let mut all = vec![];
+        unsafe { EnumWindows(Some(each), &raw mut all as LPARAM) };
+        all
+    }
+
+    /// Whether Windows says here where the mouse goes: a solid picture there gets it.
+    #[cfg(windows)]
+    fn windows_tells((x, y): (i32, i32)) -> bool {
+        use windows_sys::Win32::{Foundation::POINT, UI::WindowsAndMessaging::WindowFromPoint};
+        let Some(win) = Layered::new() else { return false };
+        win.click_through(false);
+        let at = (x, y, 16, 16);
+        let told = crate::surface::Surface::new().show(win.hwnd, &[255; 16 * 16 * 4], at, at, 0, 255) && unsafe { WindowFromPoint(POINT { x: x + 8, y: y + 8 }) } as usize == win.hwnd;
+        if !told {
+            println!("Windows says of no window here where the mouse goes: not tried");
+        }
+        told
+    }
+
+    fn until(what: &str, mut so: impl FnMut() -> bool) {
+        let since = Instant::now();
+        while !so() {
+            assert!(since.elapsed() < Duration::from_secs(40), "not within 40 s: {what}");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// The drawing loop itself, its windows off the screen and the mouse the test's own: the map gets its frame as the mouse
+    /// comes to it and loses it again, in a new picture each time and in none while nothing changes; a corner pulled, the
+    /// window takes the mouse as far as the map goes and no further, and once it is let go of it is as large as the map; with
+    /// the graphics card's window (`Face`) both are; and so it is on the page's example. Asked of Windows, all of it.
+    #[cfg(windows)]
+    #[test]
+    fn a_corner_pulled_in_the_drawing_loop() {
+        use windows_sys::Win32::{Foundation::CloseHandle, System::Threading::CreateEventW};
+        let _one = CLASS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::true_pixels();
+        let client = (-20000, -20000, 1920, 1080);
+        if !windows_tells((client.0, client.1)) {
+            return;
+        }
+        let world = Arc::new(made_up());
+        let at = (842.0, 760.0);
+        for (face, example) in [(false, false), (true, false), (false, true)] {
+            let what = format!("graphics card's window {face}, example {example}");
+            let t = Instant::now();
+            if face && !(0..3).any(|_| Face::default().ready(true)) {
+                println!("no window of the graphics card to be had here, asked for {:.1} s: not tried", t.elapsed().as_secs_f64());
+                continue;
+            }
+            // (Pickup Feed runs, as far as this program can tell)
+            let name: Vec<u16> = FEED.encode_utf16().chain([0]).collect();
+            let feed = if face { unsafe { CreateEventW(std::ptr::null(), 1, 0, name.as_ptr()) } } else { std::ptr::null_mut() };
+            let seen = if example { Seen::default() } else { Seen { world: Some(world.clone()), client: Some(client), place: Some(at), screen_copy: face, ..Seen::default() } };
+            let way = Shown { stops: vec![(at.0 + 160.0, at.1 - 110.0)], name: "Lumin Amber".into(), hint: "] to mark as collected".into(), ..Shown::default() };
+            let words = if example { 0 } else { strip(&way, 1.0) as i32 };
+            let l = Loop::begin(client, seen, example, way);
+            // the map, and its window as large with the words under it: one, or both
+            let map = || shown(&l.settings.lock().unwrap(), client, words);
+            let there = |m: (i32, i32, i32, i32)| windows().iter().filter(|w| **w == (m.0, m.1, m.2, m.2 + words)).count();
+            let all = if face { 2 } else { 1 };
+            let start = map();
+            until(&format!("{what}: the map is shown"), || there(start) == all);
+            let middle = (start.0 + 200, start.1 + 200);
+            assert!(!l.gets(middle), "{what}: the mouse goes through to the game");
+            // the cursor shows and comes to it (Alt; no key on the page's button)
+            let on = |at: (i32, i32), button: bool| Now { at: Some(at), button, ours: button, alt: !example, shift: false };
+            let corners = |m: (i32, i32, i32, i32)| CORNERS.map(|(right, under)| (m.0 + if right { m.2 - 3 } else { 2 }, m.1 + if under { m.2 - 3 } else { 2 }));
+            l.mouse(on(middle, false), &[]);
+            until(&format!("{what}: a round map takes the mouse at its corners"), || corners(start).iter().all(|c| l.gets(*c)));
+            assert_eq!(l.pointer(), Some(Pointer::Plain), "{what}");
+            // the lower right corner pulled, bit by bit: meanwhile the windows go from the map's upper left corner to the
+            // picture's foot, and the mouse is on the map's own wherever it is there, ahead of the corner too
+            let (from, room) = (corners(start)[3], (start.0, start.1, 612 - words, 612));
+            let ahead = [(room.0 + room.2 - 1, room.1 + room.3 - 1), (room.0 + room.2 - 1, room.1), (room.0, room.1 + room.3 - 1), (room.0 + room.2 - 9, room.1 + 300)];
+            l.mouse(on(from, false), &[]);
+            until(&format!("{what}: the double arrow"), || l.pointer() == Some(Pointer::Falls));
+            l.mouse(on(from, true), &[Mouse::Down]);
+            for by in [0, 1, 2, 50, 120, 70] {
+                l.mouse(on((from.0 + by, from.1 + by), true), &[Mouse::Move]);
+                let now = (start.0, start.1, 400 + by, words);
+                until(&format!("{what}: {by} px larger"), || map() == now && windows().iter().filter(|w| **w == room).count() == all && ahead.iter().all(|p| l.gets(*p)));
+                assert!(!l.gets((room.0 + room.2, room.1 + 9)) && !l.gets((room.0 - 1, room.1 + 9)), "{what}");
+            }
+            assert!(l.saved.lock().unwrap().is_empty() && l.pointer() == Some(Pointer::Falls), "{what}: kept only once it is let go of");
+            l.mouse(on((from.0 + 70, from.1 + 70), false), &[Mouse::Up]);
+            let now = (start.0, start.1, 470, words);
+            until(&format!("{what}: let go of, and the windows as large as the map"), || there(now) == all && corners(now).iter().all(|c| l.gets(*c)));
+            assert!(!ahead.iter().any(|p| l.gets(*p)), "{what}: and the mouse only on it");
+            until(&format!("{what}: kept"), || !l.saved.lock().unwrap().is_empty());
+            assert_eq!((l.saved.lock().unwrap().as_slice(), map()), (&[l.settings.lock().unwrap().clone()][..], now), "{what}");
+            // the upper left one, and what ends it is the cursor gone with the button still down
+            let from = corners(now)[0];
+            l.mouse(on(from, true), &[Mouse::Down]);
+            l.mouse(on((from.0 + 30, from.1 + 30), true), &[Mouse::Move]);
+            let less = (now.0 + 30, now.1 + 30, 440, words);
+            until(&format!("{what}: smaller"), || map() == less);
+            l.mouse(Now { button: true, ..Now::default() }, &[]);
+            until(&format!("{what}: the arrow again, and the mouse goes through"), || l.pointer() == Some(Pointer::Plain) && there(less) == all && !l.gets((less.0 + 220, less.1 + 220)));
+            l.mouse(on((from.0 + 90, from.1 + 90), true), &[Mouse::Move]);
+            until(&format!("{what}: back on it"), || l.gets((less.0 + 220, less.1 + 220)));
+            assert_eq!(map(), less, "{what}: nothing sticks to the mouse");
+            l.mouse(on((from.0 + 90, from.1 + 90), false), &[Mouse::Up]);
+            // the frame goes with the mouse and comes with the page's button: a new picture each time, and none after it
+            let frames = |some: bool| until(&format!("{what}: {}", if some { "a new picture" } else { "nothing drawn" }), || { let d = *l.drawn.lock().unwrap(); d.shown && (d.ms > 0.0) == some });
+            if !face && !example {
+                frames(false);
+                l.mouse(Now { at: Some((0, 0)), alt: true, ..Now::default() }, &[]);
+                frames(true);
+                frames(false);
+                l.sh.placing.store(true, Ordering::Relaxed);
+                frames(true);
+                frames(false);
+                // the menu of the pin nearest to the player is open as the game goes to the back: the mouse gets hold of the
+                // example then, not of a menu that is no longer there
+                let look = Look::new(&l.settings.lock().unwrap(), &world, client, 0, 0);
+                let off = |p: &Pin| ((f64::from(p.x) - at.0) * look.scale, (f64::from(p.y) - at.1) * look.scale);
+                let pin = world.pins.iter().map(off).min_by(|a, b| a.0.hypot(a.1).total_cmp(&b.0.hypot(b.1))).unwrap();
+                l.mouse(on((less.0 + 220 + pin.0.round() as i32, less.1 + 220 + pin.1.round() as i32), false), &[Mouse::Right]);
+                frames(true);
+                let from = corners(less)[3];
+                l.mouse(on(from, false), &[]);
+                frames(false);
+                assert_eq!(l.pointer(), Some(Pointer::Plain), "{what}: the menu is open, and closed by the next click");
+                *l.sh.seen.lock().unwrap() = Seen::default();
+                until(&format!("{what}: the example"), || windows().contains(&(less.0, less.1, less.2, less.2)));
+                l.mouse(on(from, true), &[Mouse::Down]);
+                l.mouse(on((from.0 + 20, from.1 + 20), true), &[Mouse::Move]);
+                until(&format!("{what}: the example pulled"), || map() == (less.0, less.1, less.2 + 20, words));
+                l.mouse(on((from.0 + 20, from.1 + 20), false), &[Mouse::Up]);
+                // (the next loop's window has this one's pointer: their class is the same)
+                l.mouse(Now::default(), &[]);
+                until(&format!("{what}: the arrow again"), || l.pointer() == Some(Pointer::Plain));
+                assert!(l.sh.marking.lock().unwrap().is_empty(), "{what}");
+            }
+            if !feed.is_null() {
+                unsafe { CloseHandle(feed) };
+            }
+        }
+    }
+
+    /// The pointer of a window's corner is given to the window's class, where its messages take it from, and the arrow
+    /// back.
+    #[cfg(windows)]
+    #[test]
+    fn the_pointer_goes_by_the_windows_class() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GCLP_HCURSOR, GetClassLongPtrW, IDC_ARROW, IDC_SIZENESW, IDC_SIZENWSE, LoadCursorW};
+        let _one = CLASS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(win) = Layered::new() else { return };
+        for (looks, id) in [(Pointer::Falls, IDC_SIZENWSE), (Pointer::Rises, IDC_SIZENESW), (Pointer::Plain, IDC_ARROW)] {
+            looks.show(win.hwnd);
+            let now = unsafe { GetClassLongPtrW(win.hwnd as windows_sys::Win32::Foundation::HWND, GCLP_HCURSOR) };
+            assert_eq!(now, unsafe { LoadCursorW(std::ptr::null_mut(), id) } as usize, "{looks:?}");
+        }
+        assert_eq!([(false, false), (true, false), (false, true), (true, true)].map(|(right, under)| Grip { stays: (0, 0), right, under, from: (0, 0), side: 100, most: 100 }.looks()), [Pointer::Falls, Pointer::Rises, Pointer::Rises, Pointer::Falls]);
+    }
+
+    /// By hand: a press told to the map's window (a message to it alone, off the screen; no button is pressed) gives it the
+    /// mouse, as `Now` reads it, and `release` gives it back.
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn a_press_gives_the_window_the_mouse() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_LBUTTONDOWN, WM_LBUTTONUP};
+        let win = Layered::new().unwrap();
+        let hwnd = win.hwnd as windows_sys::Win32::Foundation::HWND;
+        assert!(!captured(win.hwnd));
+        for by_itself in [true, false] {
+            unsafe { SendMessageW(hwnd, WM_LBUTTONDOWN, 1, 0) };
+            assert!(captured(win.hwnd) && Now::look(win.hwnd).ours && layered::take_events().iter().any(|e| (e.0, e.1) == (win.hwnd, Mouse::Down)));
+            if by_itself {
+                release();
+            } else {
+                unsafe { SendMessageW(hwnd, WM_LBUTTONUP, 0, 0) };
+            }
+            assert!(!captured(win.hwnd) && !Now::look(win.hwnd).ours);
+        }
+        layered::take_events();
     }
 }
