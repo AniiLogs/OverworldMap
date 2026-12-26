@@ -1119,7 +1119,7 @@ impl Face {
             return false;
         }
         if self.win.as_ref().is_some_and(crate::card::Window::gone) {
-            (self.win, self.asked, self.seen, self.under) = (None, false, false, None);
+            self.lost();
         }
         if self.win.is_none() && self.no.is_none_or(|(since, times)| since.elapsed() >= Face::pause(times)) {
             self.win = crate::card::Window::new().filter(|w| w.card() && w.hide_from_capture(true));
@@ -1128,6 +1128,12 @@ impl Face {
                 "the map is drawn in a window that copies of the screen leave out: Pickup Feed reads behind it" });
         }
         self.win.is_some()
+    }
+
+    /// The graphics card let go of the window: as good as refused once. The map is in its own again in this turn, not
+    /// only once another is made, and a card that fails at every picture isn't asked for a new one at every turn.
+    fn lost(&mut self) {
+        (self.win, self.no, self.asked, self.seen, self.under) = (None, Some((Instant::now(), 1)), false, false, None);
     }
 
     /// How long until it is tried again after so many refusals in a row: Windows may only have been slow (a loading
@@ -3231,10 +3237,11 @@ mod cost_by_hand {
     }
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod feed_tests {
     /// Pickup Feed is seen for as long as it holds its event, and no longer. (Under a name of this test's own: the real
     /// one may be running on this PC.)
+    #[cfg(windows)]
     #[test]
     fn pickup_feed_is_seen_while_it_runs() {
         use windows_sys::Win32::Foundation::CloseHandle;
@@ -3252,6 +3259,16 @@ mod feed_tests {
     #[test]
     fn a_window_refused_is_asked_for_again() {
         assert_eq!([1, 2, 3, 6, 40].map(|n| super::Face::pause(n).as_secs()), [10, 20, 40, 320, 320]);
+    }
+
+    /// One the graphics card let go of is asked for again later, not in the same turn.
+    #[test]
+    fn a_window_lost_is_asked_for_again_later() {
+        let mut face = super::Face { asked: true, seen: true, under: Some((41, 468, 400, 400)), ..Default::default() };
+        face.lost();
+        let no = face.no;
+        assert!(no.is_some_and(|n| n.1 == 1) && !face.ready(true) && face.no == no, "asked for in the same turn");
+        assert!(!face.asked && !face.seen && face.under.is_none(), "the map's own window gets the next picture");
     }
 
     /// Faint under the window that copies leave out, else as the player set it.
