@@ -345,7 +345,8 @@ fn migrate(path: &Path) {
     }
     if version < 4 {
         let before: [(&str, f64); 3] = [("size", 320.0), ("x", 3.0), ("y", 67.0)];
-        let left = before.iter().all(|(k, was)| all.get(*k).is_none_or(|v| v.as_f64() == Some(*was)));
+        // (a tenth beside it: only clicked on, 0.5.19 worked the place out anew from whole pixels, 67.1 at 1280 x 720)
+        let left = before.iter().all(|(k, was)| all.get(*k).is_none_or(|v| v.as_f64().is_some_and(|v| (v - was).abs() < 0.11)));
         for (k, was) in before {
             if left {
                 all.remove(k);
@@ -598,6 +599,9 @@ mod tests {
         assert_eq!((map(&s), s.lumin), (new, false));
         let s = read(r#"{"settings_version": 3, "size": 320.0, "x": 3.0, "y": 67.0, "zoom": 0.8}"#);
         assert_eq!((map(&s), s.zoom), (new, 0.8));
+        // clicked on and not moved, at 1280 x 720; a pixel and a half further it was
+        assert_eq!(map(&read(r#"{"settings_version": 2, "size": 320.0, "x": 3.0, "y": 67.1, "zoom": 0.5}"#)), new);
+        assert_eq!(map(&read(r#"{"settings_version": 2, "size": 320.0, "x": 3.0, "y": 67.3, "zoom": 0.5}"#)), (old.0, old.1, Some(67.3)));
         // one of them changed: nothing moves, and what wasn't in the file is as it was then
         assert_eq!(map(&read(r#"{"settings_version": 3, "size": 500}"#)), (500.0, old.1, old.2));
         assert_eq!(map(&read(r#"{"settings_version": 3, "size": 320, "x": 3, "y": 12.5}"#)), (old.0, old.1, Some(12.5)));
