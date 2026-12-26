@@ -84,7 +84,8 @@ pub struct Settings {
     pub menu: bool,
     /// What the game ticks on its minimap as collected is marked (ticks.rs).
     pub ticks: bool,
-    /// Done ones stay on the map with a tick, by layer (off: they go); Aniimo can't be done.
+    /// Done ones that are found once stay on the map with a tick, by layer (off: they go; what comes back stays, grey, either
+    /// way); Aniimo can't be done.
     pub keep_travel: bool,
     pub keep_lumin: bool,
     /// An Alpha's or an Omega's reward, done: a switch of its own, apart from Lumin's (they are on Lumin's layer).
@@ -224,9 +225,10 @@ impl Settings {
         self.layer(&p.layer) || self.alphas && p.boss()
     }
 
-    /// This pin, done, stays on the map, ticked: by its layer's switch, an Alpha's or an Omega's reward by its own.
+    /// This pin, done, stays on the map. What comes back always does, grey until then (draw.rs `Shade`); what is found once,
+    /// ticked, by its layer's switch, an Alpha's or an Omega's reward by its own.
     pub fn keeps(&self, p: &crate::world::Pin) -> bool {
-        if p.field_boss() { self.keep_alphas } else { self.keep(&p.layer) }
+        if p.respawns() { true } else if p.field_boss() { self.keep_alphas } else { self.keep(&p.layer) }
     }
 
     /// Done ones of this layer stay on the map, ticked.
@@ -439,6 +441,15 @@ mod tests {
         assert!(only_alphas.keeps(&alpha) && !only_alphas.keeps(&amber));
         let no_alphas = Settings { keep_alphas: false, ..Settings::default() };
         assert!(!no_alphas.keeps(&alpha) && no_alphas.keeps(&amber));
+    }
+
+    /// What comes back stays on the map, picked up, whatever the switch says; what is found once goes by it.
+    #[test]
+    fn what_comes_back_is_never_taken_off() {
+        let pin = |respawn: Option<u32>| crate::world::Pin { x: 0.0, y: 0.0, layer: "items".into(), icon: 0, kind: 0, key: "a".into(), respawn, check: None, height: None, badge: None, rematch: 0, when: vec![] };
+        let gone = Settings { keep_items: false, ..Settings::default() };
+        assert!(gone.keeps(&pin(Some(28_800))) && !gone.keeps(&pin(Some(crate::world::NEVER))) && !gone.keeps(&pin(None)));
+        assert!(Settings::default().keeps(&pin(Some(crate::world::NEVER))));
     }
 
     #[test]

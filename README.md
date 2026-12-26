@@ -24,9 +24,9 @@ and come back as you zoom out). *Show pins on it too* on the plug-in's Map tab t
 
 Choose what to collect on the plug-in's page (chests, ambers, eggs, a plant, an Aniimo: anything with a pin) and it takes you
 from one to the next: a ring or an arrow on the map, the way there around cliffs and water with its length, and the next few after it. Press `]` in the game when
-you have it and `[` to skip it, each when you are next to it (both can be changed). What you marked gets a check mark on the map, or
-comes off it if you'd rather (*Keep when collected*, Pins tab); things whose respawn time is in the game's files come back by
-themselves when it has passed. With **Sync with my checklist on aniilogs.app** on (it is), one-time finds you mark
+you have it and `[` to skip it, each when you are next to it (both can be changed). A one-time find you
+marked gets a check mark on the map, or comes off it if you'd rather (*Keep when collected*, Pins tab). Things whose respawn
+time is in the game's files turn grey instead, and get their colour back when it has passed; the route leaves them out until then. With **Sync with my checklist on aniilogs.app** on (it is), one-time finds you mark
 here are marked on the site for the character you play, and the other way round (aLogs 0.1.42 or newer).
 
 ## What it reads, writes and sends

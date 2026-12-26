@@ -109,6 +109,8 @@ pub struct Shared {
     pub ticked: Mutex<Vec<(Arc<World>, Vec<usize>, &'static str)>>,
     /// Picked up by the game's prompt (prompt.rs): the map's id, and what.
     pub picked: Mutex<Vec<(&'static str, crate::prompt::Picked)>>,
+    /// What the pictures of the prompts showed in the last seconds, for the log (prompt.rs `pictures`).
+    pub glimpses: Mutex<Vec<crate::prompt::Glimpse>>,
     /// What the prompts named, for the main loop, which knows what is marked: it says how high the player is (prompt.rs height).
     pub offered: Mutex<Vec<Offered>>,
     /// What the main loop says for the pickups: something that can be marked is about the player, who is on this map and
@@ -1074,6 +1076,12 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
             };
             let turn = crate::prompt::Turn { now: t1, world: &world, trail: &trail, up: facing.seen_now().then_some(at), near: sh.to_pick_up.load(Ordering::Relaxed) };
             let picked = looks.turn(&turn, pressed, read, take, ask);
+            let new = looks.glimpses();
+            if !new.is_empty() {
+                let mut all = sh.glimpses.lock().unwrap();
+                all.retain(|g| t1.saturating_duration_since(g.taken) < Duration::from_secs(12));
+                all.extend(new);
+            }
             // (which pin it was, the nearest not collected yet, is for the main loop, which knows)
             if !picked.is_empty() {
                 sh.picked.lock().unwrap().extend(picked.into_iter().map(|p| (world.region.id, p)));

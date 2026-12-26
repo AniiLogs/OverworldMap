@@ -129,10 +129,9 @@ struct Prompt {
 }
 
 /// Who says that something was picked up: the prompt that went after a press of the button (this file), the game's loot
-/// message at the lower left (which nobody reads yet), or a mark that something else put on it: the player (the
+/// message at the lower left (loot.rs: only what comes back), or a mark that something else put on it: the player (the
 /// shortcut, the map's menu) or the game's green tick.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code)]
 pub enum By {
     Prompt,
     Loot,
@@ -506,11 +505,49 @@ pub struct Looks<P> {
     /// What was read, not counted yet; and when the minimap was seen last.
     read: VecDeque<(Vec<String>, Instant)>,
     seen: Option<Instant>,
+    /// What the pictures counted since the last turn showed (`seen_since`).
+    glimpses: Vec<Glimpse>,
+}
+
+/// What one picture of the prompts showed, for the log: kept for a while, and looked at when something was picked up that the
+/// prompts didn't tell of.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Glimpse {
+    pub taken: Instant,
+    pub names: Vec<String>,
+    /// Where the player was then isn't known: it wasn't counted.
+    pub nowhere: bool,
+    /// These had gone by then, and it was taken for the player walking on.
+    pub left: Vec<String>,
+}
+
+/// The pictures of the prompts between two times, for the log: which names stood there from when to when (seconds before
+/// `now`). Never a word of when anything was pressed: the player's keys are nobody's business. A name that is none of this
+/// map's pins isn't told either: it may be a player's.
+pub fn pictures(world: &crate::world::World, all: &[Glimpse], from: Instant, until: Instant, now: Instant) -> String {
+    let told = |names: &[String]| {
+        let names: Vec<&str> = names.iter().map(|n| if (0..world.pins.len()).any(|i| says(world, i) == Some(n)) { n.as_str() } else { "something else" }).collect();
+        if names.is_empty() { "nothing".to_string() } else { names.join(" and ") }
+    };
+    // (alike ones after each other are one)
+    let mut runs: Vec<(String, f64, f64)> = vec![];
+    for g in all.iter().filter(|g| (from..=until).contains(&g.taken)) {
+        let ago = after(now, g.taken) / 1e3;
+        let what = format!("{}{}{}", told(&g.names), if g.nowhere { " (place not known)" } else { "" }, if g.left.is_empty() { String::new() } else { format!(" ({} taken for left behind)", told(&g.left)) });
+        match runs.last_mut().filter(|r| r.0 == what) {
+            Some(r) => r.2 = ago,
+            None => runs.push((what, ago, ago)),
+        }
+    }
+    if runs.is_empty() {
+        return "none was read".into();
+    }
+    runs.iter().map(|(what, a, b)| format!("{what} {a:.1} to {b:.1} s ago")).collect::<Vec<_>>().join(", ")
 }
 
 impl<P> Default for Looks<P> {
     fn default() -> Self {
-        Looks { map: "", pickups: Pickups::default(), kept: VecDeque::new(), asked: None, sent: None, waiting: 0, looked: None, read: VecDeque::new(), seen: None }
+        Looks { map: "", pickups: Pickups::default(), kept: VecDeque::new(), asked: None, sent: None, waiting: 0, looked: None, read: VecDeque::new(), seen: None, glimpses: vec![] }
     }
 }
 
@@ -556,6 +593,8 @@ impl<P> Looks<P> {
         let mut picked = vec![];
         while let Some((names, taken)) = self.read.pop_front_if(|r| covered || t.up.is_some_and(|up| after(up, r.1) >= HOLDS)) {
             picked.extend(self.pickups.read(&names, taken, place(taken).map(|s| s.at), metre));
+            let left = self.pickups.lapsed.iter().filter(|l| l.1 == taken).map(|l| l.0.name.clone()).collect();
+            self.glimpses.push(Glimpse { taken, names, nowhere: self.pickups.way.at(taken).is_none(), left });
         }
         for p in &mut picked {
             p.height = place(p.when).and_then(|s| s.height);
@@ -589,6 +628,11 @@ impl<P> Looks<P> {
             }
         }
         picked
+    }
+
+    /// What the pictures counted since this was last asked showed.
+    pub fn glimpses(&mut self) -> Vec<Glimpse> {
+        std::mem::take(&mut self.glimpses)
     }
 
     /// Whether it is time for a picture, and how often one is wanted now: at every turn just after the button was
@@ -895,6 +939,28 @@ impl Ledger {
         let Some(name) = pins.first().and_then(|&i| says(world, i)) else { return };
         let marked = pins.iter().map(|&i| world.pins[i].key.clone()).collect();
         self.heard.push(Heard { map: world.region.id, told: vec![(By::Marked, now)], names: vec![name.into()], at, marked, itself: None, open: false });
+    }
+
+    /// The game's list of pickups told that these pins of one thing were picked up, seen there first `when`, and they are marked
+    /// for it `now`: the prompt telling of it marks no second one, before or after, and a press of the shortcut just after is
+    /// meant for it.
+    pub fn listed(&mut self, world: &crate::world::World, pins: &[usize], when: Instant, now: Instant) {
+        self.heard.retain(|h| after(now, h.told[0].1) < 10_000.0);
+        let Some((&i, name)) = pins.first().and_then(|i| Some((i, says(world, *i)?))) else { return };
+        let marked: Vec<String> = pins.iter().map(|&i| world.pins[i].key.clone()).collect();
+        let map = world.region.id;
+        // (something else was picked up since: a press is for that)
+        if self.loose.as_ref().is_some_and(|l| after(when, l.when) > 0.0) {
+            self.loose = None;
+        }
+        // (the prompt told of it, and nothing was marked for that)
+        if let Some(h) = self.heard.iter_mut().find(|h| h.map == map && h.marked.is_empty() && h.told.iter().all(|t| t.0 == By::Prompt) && after(when, h.told[0].1).abs() <= APART && h.names.iter().any(|n| like(n, name))) {
+            h.told.push((By::Loot, when));
+            (h.marked, h.itself, h.open) = (marked, Some(now), false);
+            return;
+        }
+        let at = (f64::from(world.pins[i].x), f64::from(world.pins[i].y));
+        self.heard.push(Heard { map, told: vec![(By::Loot, when)], names: vec![name.into()], at, marked, itself: Some(now), open: false });
     }
 
     /// A pickup nothing is marked for (`i`): what somebody else marked around that time, if that was it, is taken as its
@@ -1332,6 +1398,39 @@ mod tests {
         take(&mut l, "Zephyr Coin", Sure::Yes, 0.0, 0.0);
         assert_eq!(take(&mut l, "Coral Branch", Sure::Yes, 4.5, 10.0).mark, [3]);
         assert_eq!(press(&mut l, 5.0, 20.0, &[0, 1]), Ok(vec![1]));
+    }
+
+    /// The game's list told of a flower the prompts were silent about, and it was marked: the prompt told late marks no other
+    /// of its name, nor does the shortcut pressed just after; and what the prompt wasn't sure of is settled by it.
+    #[test]
+    fn what_the_list_told_is_one_pickup() {
+        let w = row_of(&[("Pearl-Strung Blossom", 0.0, 900), ("Pearl-Strung Blossom", 3.0, 900)]);
+        let (t, m) = (Instant::now() + Duration::from_secs(1), w.region.metre);
+        let s = |n: f64| t + Duration::from_secs_f64(n);
+        let told = |sure: Sure| Picked { names: said(&["Pearl-Strung Blossom"]), at: (0.2 * m, 0.0), went: 0.0, when: t, height: None, by: By::Prompt, sure };
+        let mut l = Ledger::default();
+        l.listed(&w, &[0], s(1.0), s(1.4));
+        assert_eq!(l.hear(&w, &told(Sure::Yes), None, |i| i == 0, s(1.5)), Do::default());
+        l.press(&w, Some((0.2 * m, 0.0)), None, s(1.9));
+        assert!(matches!(l.shortcut(&w, s(2.0), |at| beside(&w, at, None, &[], |i| i != 0)), Some(super::Shortcut::Had)));
+        let mut l = Ledger::default();
+        assert!(l.hear(&w, &told(Sure::No), None, |_| false, s(0.8)).mark.is_empty());
+        l.listed(&w, &[0], s(1.0), s(1.4));
+        assert_eq!(l.heard.len(), 1);
+        assert_eq!(l.hear(&w, &told(Sure::Yes), None, |i| i == 0, s(1.6)), Do::default());
+    }
+
+    /// The log's words on the pictures: runs of the same, no stranger's name, and nothing of the keys.
+    #[test]
+    fn the_pictures_are_told_for_the_log() {
+        let w = row_of(&[("Pearl-Strung Blossom", 0.0, 900)]);
+        let t = Instant::now() + Duration::from_secs(1);
+        let s = |n: f64| t + Duration::from_secs_f64(n);
+        let of = |at: f64, names: &[&str]| Glimpse { taken: s(at), names: said(names), nowhere: false, left: vec![] };
+        let gone = Glimpse { left: said(&["Pearl-Strung Blossom"]), ..of(2.0, &[]) };
+        let all = [of(0.0, &["too old"]), of(1.0, &["Pearl-Strung Blossom"]), of(1.5, &["Pearl-Strung Blossom"]), gone, Glimpse { nowhere: true, ..of(2.5, &["A Player"]) }];
+        assert_eq!(pictures(&w, &all, s(0.5), s(3.0), s(3.0)), "Pearl-Strung Blossom 2.0 to 1.5 s ago, nothing (Pearl-Strung Blossom taken for left behind) 1.0 to 1.0 s ago, something else (place not known) 0.5 to 0.5 s ago");
+        assert_eq!(pictures(&w, &[], s(0.5), s(3.0), s(3.0)), "none was read");
     }
 
     /// Why a press marks nothing, by the nearest that is on the map.

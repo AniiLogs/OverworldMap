@@ -349,10 +349,31 @@ fn main() {
                     proof::line(&format!("marked by {on} ({}): {}", world.region.name, kinds.iter().map(|(k, n)| format!("{n} {k}")).collect::<Vec<_>>().join(", ")));
                 }
             }
-            // what the game's list of pickups says was taken (taken.rs): told in the log alone, for now
+            // What the game's list of pickups says was taken (taken.rs). Marked by it is what comes back, where it can only be the
+            // one thing: a wrong mark of that is seen, grey, and goes by itself. What is found once, a clay pot too, is in the log
+            // alone: it would go to the player's checklist on the site and stay.
             let top = shared.world.lock().unwrap().clone();
-            for said in top.iter().flat_map(|top| shared.taken.judge(top, &route.done)) {
+            let judged = top.as_ref().map_or(vec![], |top| shared.taken.judge(top, &route.done));
+            for said in judged {
                 proof::line(&said.line());
+                let Some(top) = top.as_ref().filter(|_| said.why == loot::Why::One) else { continue };
+                let when = shared.taken.moment(said.at);
+                // (the map the player is on before the world's own; a thing has one number on both)
+                let maps = [world, top].into_iter().filter(|w| Arc::ptr_eq(&w.things.all, &top.things.all));
+                let found = maps.map(|w| (w, said.mark.iter().flat_map(|m| w.things.pins_of(m.thing)).filter(|&i| {
+                    let p = &w.pins[i];
+                    p.respawns() && p.check.is_none() && route.done.can(p) && !route.is_marked(w, i)
+                }).collect::<Vec<usize>>())).find(|f| !f.1.is_empty());
+                // the prompts had not told of it: what their pictures showed
+                let all = shared.glimpses.lock().unwrap().clone();
+                let ago = Duration::from_secs(1);
+                proof::line(&format!("not told of by the prompts so far; their pictures: {}", prompt::pictures(world, &all, shared.taken.moment(said.window.0) - ago, when + ago, Instant::now())));
+                if let Some((on, pins)) = found.filter(|_| file.now.ticks) {
+                    let pin = &on.pins[pins[0]];
+                    proof::line(&format!("marked by the game's list of pickups: {} (back in {} min)", on.kinds[pin.kind].name, pin.respawn.unwrap_or(0) / 60));
+                    route.mark_all(on, &pins, true);
+                    ledger.listed(on, &pins, when, Instant::now());
+                }
             }
             // the shortcuts: only for what the player is at (pressed by accident they did away with things far off; the
             // page's buttons are for those)

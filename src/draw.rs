@@ -282,13 +282,55 @@ fn page_mark(x: f64, y: f64, r: f64) -> (P2, f64) {
     ((x - r * 0.62, y - r * 0.62), r * 1.1)
 }
 
-/// A pin's picture at the size it is drawn (`across` its longer side), faint or not, made once and kept: drawn from
+/// How a pin's picture is drawn: as it is; faint, where the player can't walk to it from here (another level); or grey and
+/// dim, picked up and not back yet (the owner, 26 Dec 2026: "it should go greyscale and dim so that i know it's there").
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum Shade {
+    Plain,
+    Faint,
+    Grey,
+}
+
+impl Shade {
+    fn of(grey: bool, faint: bool) -> Shade {
+        if grey { Shade::Grey } else if faint { Shade::Faint } else { Shade::Plain }
+    }
+
+    /// (page/preview.js has the same numbers.)
+    fn opacity(self) -> f32 {
+        match self {
+            Shade::Plain => 1.0,
+            Shade::Faint => 0.4,
+            Shade::Grey => 0.65,
+        }
+    }
+}
+
+/// How bright a grey pin is, of what it was.
+const DIM: f32 = 0.7;
+
+/// A picture without its colours, and darker (its pixels are premultiplied: they stay below their alpha).
+fn greyed(from: &Pixmap) -> Pixmap {
+    let mut to = from.clone();
+    for p in to.data_mut().chunks_exact_mut(4) {
+        let light = (0.2126 * f32::from(p[0]) + 0.7152 * f32::from(p[1]) + 0.0722 * f32::from(p[2])) * DIM;
+        p[..3].fill(light as u8);
+    }
+    to
+}
+
+/// Picked up, and there again after a time: on the map meanwhile, grey, whatever is kept there of the rest.
+fn away(world: &World, done: &HashSet<usize>, i: usize) -> bool {
+    done.contains(&i) && world.pins[i].respawns()
+}
+
+/// A pin's picture at the size it is drawn (`across` its longer side), in one of its shades, made once and kept: drawn from
 /// the picture as it is, made smaller each time, a pin took 38 millionths of a second, 44 ms for the 1159 of a 4K map
 /// zoomed all the way out (full_map_drawing_cost, 22 Dec 2026).
-fn sprite(world: &World, icon: usize, across: f64, faint: bool) -> Option<Arc<Pixmap>> {
-    static KEPT: Mutex<Option<std::collections::HashMap<(usize, usize, u32, bool), Arc<Pixmap>>>> = Mutex::new(None);
+fn sprite(world: &World, icon: usize, across: f64, shade: Shade) -> Option<Arc<Pixmap>> {
+    static KEPT: Mutex<Option<std::collections::HashMap<(usize, usize, u32, Shade), Arc<Pixmap>>>> = Mutex::new(None);
     let from = world.icons.get(icon).and_then(Option::as_ref)?;
-    let key = (world.icons.as_ptr() as usize, icon, (across * 8.0).round() as u32, faint);
+    let key = (world.icons.as_ptr() as usize, icon, (across * 8.0).round() as u32, shade);
     let mut kept = KEPT.lock().unwrap();
     let kept = kept.get_or_insert_with(Default::default);
     if let Some(s) = kept.get(&key) {
@@ -300,8 +342,9 @@ fn sprite(world: &World, icon: usize, across: f64, faint: bool) -> Option<Arc<Pi
     }
     let k = (across / f64::from(from.width().max(from.height()))) as f32;
     let mut made = Pixmap::new(((f64::from(from.width()) * f64::from(k)).ceil() as u32).max(1), ((f64::from(from.height()) * f64::from(k)).ceil() as u32).max(1))?;
-    let paint = PixmapPaint { quality: FilterQuality::Bilinear, opacity: if faint { 0.4 } else { 1.0 }, ..PixmapPaint::default() };
+    let paint = PixmapPaint { quality: FilterQuality::Bilinear, opacity: shade.opacity(), ..PixmapPaint::default() };
     made.draw_pixmap(0, 0, from.as_ref(), &paint, Transform::from_scale(k, k), None);
+    let made = if shade == Shade::Grey { greyed(&made) } else { made };
     let made = Arc::new(made);
     kept.insert(key, made.clone());
     Some(made)
@@ -343,16 +386,18 @@ fn pins(to: &mut PixmapMut, world: &World, look: &Look, hidden: &HashSet<usize>,
 fn pins_as(to: &mut PixmapMut, world: &World, look: &Look, hidden: &HashSet<usize>, done: &HashSet<usize>, marks: &[i8], place: impl Fn(f64, f64) -> P2, stamped: bool) {
     let (w, h, r) = (f64::from(to.width()), f64::from(to.height()), look.pin / 2.0);
     let paint = PixmapPaint { quality: FilterQuality::Bilinear, ..PixmapPaint::default() };
-    let faint = PixmapPaint { opacity: 0.4, ..paint };
+    // (the grey ones of this drawing, by icon)
+    let mut greys: std::collections::HashMap<usize, Pixmap> = std::collections::HashMap::new();
     // (a picture `across` its longer side with its corner at (left, top): stamped, or drawn made smaller)
-    let put = |to: &mut PixmapMut, icon: usize, across: f64, left: f64, top: f64, pale: bool| {
+    let mut put = |to: &mut PixmapMut, icon: usize, across: f64, left: f64, top: f64, shade: Shade| {
         if stamped {
-            if let Some(s) = sprite(world, icon, across, pale) {
+            if let Some(s) = sprite(world, icon, across, shade) {
                 stamp(to, &s, left.round() as i32, top.round() as i32);
             }
         } else if let Some(from) = world.icons.get(icon).and_then(Option::as_ref) {
             let k = (across / f64::from(from.width().max(from.height()))) as f32;
-            to.draw_pixmap(0, 0, from.as_ref(), if pale { &faint } else { &paint }, Transform::from_translate(left as f32, top as f32).pre_scale(k, k), None);
+            let from = if shade == Shade::Grey { &*greys.entry(icon).or_insert_with(|| greyed(from)) } else { from };
+            to.draw_pixmap(0, 0, from.as_ref(), &PixmapPaint { opacity: shade.opacity(), ..paint }, Transform::from_translate(left as f32, top as f32).pre_scale(k, k), None);
         }
     };
     // what is being collected shows whatever its layer's switch says; collected ones don't
@@ -375,17 +420,20 @@ fn pins_as(to: &mut PixmapMut, world: &World, look: &Look, hidden: &HashSet<usiz
             let k = look.pin / f64::from(icon.width().max(icon.height()));
             // where the player can't walk to (a cave below, a ledge above; height.rs): faint, with which way
             let other = marks.get(i).copied().filter(|m| *m != 0);
-            put(to, p.icon, look.pin, x - f64::from(icon.width()) * k / 2.0, y - f64::from(icon.height()) * k / 2.0, other.is_some());
+            // picked up and not back yet: grey, on another level too (its arrow says that)
+            let grey = away(world, done, i);
+            let shade = Shade::of(grey, other.is_some());
+            put(to, p.icon, look.pin, x - f64::from(icon.width()) * k / 2.0, y - f64::from(icon.height()) * k / 2.0, shade);
             // an Alpha's or an Omega's badge, at its lower left as on the game's map
             if let Some((badge, b)) = p.badge.and_then(|b| Some((b, world.icons.get(b)?.as_ref()?))) {
                 let kb = look.pin * 0.55 / f64::from(b.width().max(b.height()));
-                put(to, badge, look.pin * 0.55, x - r * 1.05, y + r * 0.45 - f64::from(b.height()) * kb / 2.0, other.is_some());
+                put(to, badge, look.pin * 0.55, x - r * 1.05, y + r * 0.45 - f64::from(b.height()) * kb / 2.0, shade);
             }
             if let Some(d) = other {
                 updown(to, x + r * 0.62, y - r * 0.62, r * 0.42, d > 0);
             }
-            // done and kept on the map: the game's green tick at its lower right
-            if done.contains(&i) {
+            // found once, done and kept on the map: the game's green tick at its lower right
+            if done.contains(&i) && !grey {
                 tick(to, x + r * 0.62, y + r * 0.62, r * 0.42);
             }
         }
@@ -398,7 +446,7 @@ fn pins_as(to: &mut PixmapMut, world: &World, look: &Look, hidden: &HashSet<usiz
         let ((mx, my), wide) = page_mark(x, y, r);
         let k = wide / f64::from(icon.width().max(icon.height()));
         let pale = done.contains(&page) || marks.get(pin).is_some_and(|m| *m != 0);
-        put(to, p.icon, wide, mx - f64::from(icon.width()) * k / 2.0, my - f64::from(icon.height()) * k / 2.0, pale);
+        put(to, p.icon, wide, mx - f64::from(icon.width()) * k / 2.0, my - f64::from(icon.height()) * k / 2.0, Shade::of(false, pale));
     }
 }
 
@@ -411,7 +459,9 @@ pub struct Placed {
     pub badge: Option<usize>,
     /// 1 above the player, -1 below.
     pub level: i8,
+    /// Done and kept, with a tick; or picked up and not back yet, grey.
     pub done: bool,
+    pub grey: bool,
     /// A Journal's page given where another pin is: its small mark on that pin, which is the one at (x, y).
     pub on_pin: bool,
 }
@@ -438,14 +488,14 @@ pub fn placed(world: &World, s: &Settings, client: (i32, i32, i32, i32), at: P2,
         for (i, p) in world.pins.iter().enumerate() {
             let (x, y) = place(p);
             if p.page() == pages && near((x, y)) && shows(i) && !(pages && on.iter().any(|(page, _)| *page == i)) {
-                out.push(Placed { x, y, icon: p.icon, badge: p.badge, level: level(i), done: route.done.contains(&i), on_pin: false });
+                out.push(Placed { x, y, icon: p.icon, badge: p.badge, level: level(i), done: route.done.contains(&i) && !away(world, &route.done, i), grey: away(world, &route.done, i), on_pin: false });
             }
         }
     }
     for &(page, pin) in &on {
         let (x, y) = place(&world.pins[pin]);
         if near((x, y)) {
-            out.push(Placed { x, y, icon: world.pins[page].icon, badge: None, level: level(pin), done: route.done.contains(&page), on_pin: true });
+            out.push(Placed { x, y, icon: world.pins[page].icon, badge: None, level: level(pin), done: route.done.contains(&page), grey: false, on_pin: true });
         }
     }
     // none about here: the nearest one in the middle, for its size
@@ -455,7 +505,7 @@ pub fn placed(world: &World, s: &Settings, client: (i32, i32, i32, i32), at: P2,
             far(a.1).total_cmp(&far(b.1))
         })
     {
-        out.push(Placed { x: w as f64 / 2.0, y: h as f64 / 2.0, icon: p.icon, badge: p.badge, level: 0, done: false, on_pin: false });
+        out.push(Placed { x: w as f64 / 2.0, y: h as f64 / 2.0, icon: p.icon, badge: p.badge, level: 0, done: false, grey: false, on_pin: false });
     }
     out
 }
@@ -3478,6 +3528,32 @@ mod tests {
         let look = Look { scene: 3000, side: 140, scale: 1.0, pin: 16.0, settings: Settings::default(), route: 0, marks: 0, party: false };
         let under = |x: f64, y: f64| pin_under(&world, &look, &Shown::default(), (70.0, 70.0), 0.0, (x, y));
         assert_eq!((under(35.0, 35.0), under(41.0, 41.0), under(46.0, 44.0), under(100.0, 40.0), under(90.0, 40.0), under(70.0, 70.0)), (Some(2), Some(0), Some(0), Some(1), Some(3), None));
+    }
+
+    /// Picked up and not back yet: on the map without its colours and dim, no tick; on another level too, where only the arrow
+    /// says so. Over the full map the same, and in the page's picture. What is found once keeps its colours and gets the tick.
+    #[test]
+    fn what_comes_back_is_grey_until_then() {
+        let mut world = pages();
+        world.pins[0].respawn = Some(28_800);
+        let draw = |done: &[usize], marks: &[i8], stamped: bool| {
+            let look = Look { scene: 3000, side: 140, scale: 1.0, pin: 16.0, settings: Settings::default(), route: 0, marks: 0, party: false };
+            let mut to = Pixmap::new(140, 80).unwrap();
+            pins_as(&mut to.as_mut(), &world, &look, &HashSet::new(), &done.iter().copied().collect(), marks, |x, y| (x, y), stamped);
+            to
+        };
+        let at = |p: &Pixmap, x: u32, y: u32| { let c = p.pixel(x, y).unwrap(); (c.red(), c.green(), c.blue(), c.alpha()) };
+        for stamped in [false, true] {
+            let picked = draw(&[0, 1], &[], stamped);
+            let (r, g, b, a) = at(&picked, 40, 40);
+            assert!(r == g && g == b && r > 0 && (155..=176).contains(&a), "{stamped}: {:?}", (r, g, b, a));
+            assert_eq!(at(&picked, 45, 45), (r, g, b, a), "{stamped}: no tick");
+            assert_eq!(at(&picked, 100, 40), (255, 0, 0, 255), "{stamped}: found once");
+            assert_ne!(at(&picked, 105, 45), (255, 0, 0, 255), "{stamped}: its tick");
+            let above = draw(&[0], &[1, 0, 0, 0], stamped);
+            assert_eq!((at(&above, 40, 40), at(&above, 45, 35) != (r, g, b, a)), ((r, g, b, a), true), "{stamped}: grey, with the arrow");
+            assert_eq!(at(&draw(&[], &[], stamped), 40, 40), (255, 0, 0, 255), "{stamped}: back again");
+        }
     }
 
     #[test]
