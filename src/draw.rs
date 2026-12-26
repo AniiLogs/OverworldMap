@@ -910,8 +910,11 @@ struct Hand {
     /// The mouse as it took hold, and the game's picture then (`client`).
     with: Now,
     taken: (i32, i32, i32, i32),
-    /// It took hold there and has not moved since: a click so far, which changes nothing, whatever comes up under the map.
-    still: Option<(i32, i32)>,
+    /// Where the mouse was told last with what it holds, and the words' room under the map then.
+    told: (i32, i32),
+    words: i32,
+    /// It has not moved since it took hold: a click so far, which changes nothing, whatever comes up under the map.
+    still: bool,
     /// Where the mouse was at the last look: the frame and the pointer go by that.
     at: Option<(i32, i32)>,
     /// Changed, and not in the file yet, since.
@@ -1059,7 +1062,7 @@ impl Hand {
                     let far = 2 * near(side, ui_of(client)) as i32;
                     let saw = self.at.filter(|p| map == spot && on_map(map, client, *p) && (p.0 - x).abs() <= far && (p.1 - y).abs() <= far);
                     self.held = Some(Grip::at(map, client, saw.unwrap_or((x, y))).map_or(Held::Map(x - at.0, y - at.1), |g| Held::Corner(Grip { from: (x, y), ..g })));
-                    (self.with, self.taken, self.still) = (*now, client, Some((x, y)));
+                    (self.with, self.taken, self.still, self.told, self.words) = (*now, client, true, (x, y), spot.3);
                 }
                 Mouse::Move => self.follow(s, client, spot.3, (x, y)),
                 Mouse::Up => self.held = None,
@@ -1069,6 +1072,8 @@ impl Hand {
                     let up = what == Mouse::WheelUp;
                     if now.shift {
                         resize(s, client, up);
+                        // (a map in the hand grew about its middle, and its corner is elsewhere)
+                        self.anew(s, client, spot.3);
                     } else {
                         // to the hundredth the file keeps (settings::keep_hand): read back from it, the zoom is the same, and
                         // the map doesn't shift a hair a moment after the wheel stopped
@@ -1084,8 +1089,10 @@ impl Hand {
         let here = spot.zip(now.at);
         if self.with.button && !now.button || self.with.ours && !now.ours {
             self.held = None;
-        } else if now.button && let Some((spot, at)) = here {
-            self.follow(s, client, spot.3, at);
+        } else if let Some((spot, at)) = here {
+            // (with a game run as administrator nobody says whether the button is still down: the mouse is where it was told
+            // last then, and what it holds goes only by the words under the map)
+            self.follow(s, client, spot.3, if now.button { at } else { self.told });
         }
         self.at = here.map(|(_, at)| at);
         let on = here.filter(|(spot, at)| on_map(*spot, client, *at));
@@ -1100,17 +1107,23 @@ impl Hand {
 
     /// The mouse is there now, with what it holds (`words`: their room under the map).
     fn follow(&mut self, s: &mut Settings, client: (i32, i32, i32, i32), words: i32, (x, y): (i32, i32)) {
-        if self.still == Some((x, y)) {
+        if self.held.is_none() || self.still && self.told == (x, y) {
             return;
         }
-        self.still = None;
+        // Other words may have moved the map since the mouse was told last, and it goes on from where it is shown. (Not so with
+        // a corner that was pulled: what it has set, it goes on setting, and `Grip::over` has the words.)
+        if std::mem::take(&mut self.still) || self.words != words && self.grip().is_none() {
+            self.anew(s, client, words);
+        }
+        self.told = (x, y);
         let changed = match self.held {
-            // (at the picture's foot the words push the map up: as long as it is no higher and no lower than that, the place it
-            // has without them stays)
+            // (At the picture's foot the words push the map up, as high as it can be with them. While it is shown there, the
+            // place it has without them only goes further down: a click that shakes doesn't lose it the foot.)
             Some(Held::Map(hx, hy)) => {
                 let (side, to) = (side_of(s, client), (x - hx, y - hy));
                 let down = |high: usize| place_of(s, client, side, high).1;
-                let to = (to.0, if to.1 == down(side + words as usize) { down(side) } else { to.1 });
+                let pushed = down(side + words as usize);
+                let to = (to.0, if to.1 >= pushed && pushed < down(side) { to.1.max(down(side)) } else { to.1 });
                 drag(s, client, to)
             }
             Some(Held::Corner(g)) => pull(s, client, &g.over(words, client), (x, y)),
@@ -1119,6 +1132,17 @@ impl Hand {
         if changed {
             self.changed = Some(Instant::now());
         }
+    }
+
+    /// What it holds it holds from now on as the map is shown now, the mouse where it was told last.
+    fn anew(&mut self, s: &Settings, client: (i32, i32, i32, i32), words: i32) {
+        let (side, (x, y)) = (side_of(s, client), self.told);
+        let at = place_of(s, client, side, side + words as usize);
+        self.words = words;
+        self.held = self.held.map(|held| match held {
+            Held::Map(..) => Held::Map(x - at.0, y - at.1),
+            Held::Corner(g) => Held::Corner(Grip::of((at.0, at.1, side as i32, words), client, (g.right, g.under), (x, y))),
+        });
     }
 
     /// The corner of the map in the hand.
@@ -1170,15 +1194,20 @@ struct Grip {
 
 impl Grip {
     /// The corner the mouse is at, on a map that lies there (`Hand::step`).
-    fn at((x, y, side, words): (i32, i32, i32, i32), client: (i32, i32, i32, i32), (mx, my): (i32, i32)) -> Option<Grip> {
+    fn at(map: (i32, i32, i32, i32), client: (i32, i32, i32, i32), (mx, my): (i32, i32)) -> Option<Grip> {
+        let (x, y, side, _) = map;
         let near = near(side as usize, ui_of(client)) as i32;
         let end = |v: i32| if (-near..near).contains(&v) { Some(false) } else { (side - near..side + near).contains(&v).then_some(true) };
-        let (right, under) = (end(mx - x)?, end(my - y)?);
+        Some(Grip::of(map, client, (end(mx - x)?, end(my - y)?), (mx, my)))
+    }
+
+    /// This corner of it, right or left and under or over, taken hold of with the mouse there.
+    fn of((x, y, side, words): (i32, i32, i32, i32), client: (i32, i32, i32, i32), (right, under): (bool, bool), from: (i32, i32)) -> Grip {
         let stays = (if right { x } else { x + side }, if under { y } else { y + side });
         let across = if right { client.0 + client.2 - stays.0 } else { stays.0 - client.0 };
         // (the words under the map keep their room: they would push it up, and with it the corner that stays)
         let down = if under { client.1 + client.3 - words - stays.1 } else { stays.1 - client.1 };
-        Some(Grip { stays, right, under, from: (mx, my), side, most: across.min(down).min(side_at(SIZES.1, client) as i32).max(side) })
+        Grip { stays, right, under, from, side, most: across.min(down).min(side_at(SIZES.1, client) as i32).max(side) }
     }
 
     /// Where on the screen the map lies with a side this long.
@@ -1487,7 +1516,7 @@ struct Face {
     asked: bool,
     /// The map is seen in it.
     seen: bool,
-    /// It comes while the map is seen in its own window; and since when the map is seen in both.
+    /// The map is seen in its own window as this one comes; and since when it is seen in both.
     comes: bool,
     both: Option<Instant>,
     /// The one before, which goes: the map is still seen in it until its own window has shown it for a moment, since then.
@@ -1559,7 +1588,6 @@ impl Face {
         if self.win.is_none() && self.no.is_none_or(|(since, times)| since.elapsed() >= Face::pause(times)) {
             self.win = crate::card::Window::new().filter(|w| w.card() && w.hide_from_capture(true));
             self.no = if self.win.is_some() { None } else { Some((Instant::now(), self.no.map_or(1, |n| n.1 + 1))) };
-            self.comes = true;
             crate::proof::line(if self.no.is_some() { "Pickup Feed can't read behind the map for now: Windows gave no window that it keeps out of copies of the screen (tried again later)" } else {
                 "the map is drawn in a window that copies of the screen leave out: Pickup Feed reads behind it" });
         }
@@ -1577,8 +1605,9 @@ impl Face {
         self.seen && self.both.is_none_or(|since| since.elapsed() >= BOTH)
     }
 
-    /// The map's own window shows it.
+    /// The map's own window shows it: for all to see, unless it is seen in this one.
     fn own(&mut self) {
+        self.comes |= !self.seen;
         if let Some(g) = &mut self.goes {
             g.1.get_or_insert_with(Instant::now);
         }
@@ -1702,6 +1731,8 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
     let mut small: Option<std::fs::File> = None;
     while !sh.quit.load(Ordering::Relaxed) {
         turns.turn(did);
+        #[cfg(test)]
+        corner_tests::turned((!parked).then_some(alpha), face.both);
         did = "drawing: nothing shown";
         layered::pump();
         let events = layered::take_events();
@@ -1792,6 +1823,7 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
                     let place = (x, y, side as i32, side as i32);
                     let cover = hand.cover(&mut out, &mask.2, side, ui, 235);
                     surface.show(win.hwnd, &out, place, hand.room(place), cover, 235);
+                    face.own();
                     (alpha, parked, placing, spot, size) = (235, false, true, (x, y), side as i32);
                 }
                 // (moved or resized: as often as the map is drawn, with the screen's own frames)
@@ -1944,7 +1976,6 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
                 let room = hand.room(place);
                 // (the window copies leave out first: the map's own turns faint only once the map is seen there)
                 if face_on {
-                    face.comes &= !parked;
                     face.show(&out, place, room, s.opacity);
                 }
                 // (with the map in the other window its own is there for the mouse only: drawn again when it is to be elsewhere)
@@ -3789,12 +3820,25 @@ mod feed_tests {
             }
         };
         // it comes: the map's own stays as strong as it is for a moment
+        face.own();
         assert!(face.ready(true) && !face.alone());
         shown(&mut face);
         let early = face.both.unwrap().elapsed() < super::BOTH;
         assert!(face.seen && (!face.alone() || !early));
         wait(Duration::ZERO);
         assert!(face.alone(), "and is faint then");
+        // The map is taken off and comes back: seen in this one at once, it is seen in no other; but not so where its own had to
+        // show it first
+        face.park();
+        shown(&mut face);
+        assert!(face.alone());
+        face.park();
+        face.own();
+        shown(&mut face);
+        assert!(face.both.is_some());
+        wait(Duration::ZERO);
+        face.own();
+        assert!(face.alone(), "and it stays faint, wherever it is put");
         // it goes, but only once the map's own window has shown the map for a moment
         assert!(!face.ready(false) && face.win.is_none() && !face.turn() && !face.alone());
         wait(Duration::ZERO);
@@ -4162,6 +4206,94 @@ mod corner_tests {
                 }
             }
         }
+    }
+
+    /// A map or its corner held by a mouse that stands, while something else changes how it is shown: Shift and the wheel, words
+    /// that come up or go. With its first move, and with every one after, it goes on from where it is shown.
+    #[test]
+    fn what_is_held_goes_on_from_where_it_is_shown() {
+        for (w, h) in SCREENS {
+            let client = (-7, 31, w, h);
+            let some = [0.0, 28.0, 52.0].map(|v: f64| (v * ui_of(client)).ceil() as i32);
+            for (y, was, then, wheel) in [40.0, 100.0].into_iter().flat_map(|y| some.into_iter().flat_map(move |a| some.into_iter().flat_map(move |b| [0, 1, 6].map(|n| (y, a, b, n))))) {
+                let start = Settings { x: Some(40.0), y: Some(y), ..Settings::default() };
+                let spot = shown(&start, client, was);
+                let what = || format!("{w}x{h}, at {y}%, words {was} then {then}, the wheel {wheel} times");
+                // the map, in the hand still, and moved before
+                for before in [0, 1] {
+                    let at = (spot.0 + spot.2 / 2, spot.1 + spot.2 / 2);
+                    let mut g = Game::on(client, start.clone(), was);
+                    g.comes(at).press(at).to((at.0 + before, at.1));
+                    g.now.shift = true;
+                    for _ in 0..wheel {
+                        g.turn(&[(Mouse::WheelUp, (at.0 + before, at.1))]);
+                    }
+                    g.now.shift = false;
+                    g.words(then);
+                    let (is, x) = (g.spot.unwrap(), at.0 + before);
+                    assert_eq!(is.2, side_at(400.0 + 20.0 * f64::from(wheel), client) as i32, "{}", what());
+                    assert_eq!(g.to((x + 1, at.1)).spot.unwrap(), (is.0 + 1, is.1, is.2, then), "{}", what());
+                    assert_eq!(g.to((x + 3, at.1 - 2)).spot.unwrap(), (is.0 + 3, is.1 - 2, is.2, then), "{}", what());
+                }
+                // a corner in the hand still: a pixel out or in is a pixel of the map, where there is room
+                if wheel > 0 {
+                    continue;
+                }
+                for (right, under) in CORNERS {
+                    let at = end((spot.0 + 2, spot.1 + 2, spot.2 - 4, 0), right, under);
+                    let mut g = Game::on(client, start.clone(), was);
+                    g.comes(at).press(at).words(then);
+                    let is = g.spot.unwrap();
+                    g.to((at.0 + if right { -3 } else { 3 }, at.1 + if under { -3 } else { 3 }));
+                    let now = g.spot.unwrap();
+                    assert_eq!((now.2, end(now, !right, !under)), (is.2 - 3, end(is, !right, !under)), "{}, right {right}, under {under}", what());
+                }
+            }
+        }
+    }
+
+    /// A click that shakes by a pixel, at the picture's foot with words under the map that change meanwhile: the map is at the
+    /// foot once they are gone. And one dragged down there is no higher than it was shown.
+    #[test]
+    fn a_click_that_shakes_doesnt_lose_the_foot() {
+        for (w, h) in SCREENS {
+            let client = (-7, 31, w, h);
+            let some = [0.0, 28.0, 52.0].map(|v: f64| (v * ui_of(client)).ceil() as i32);
+            let start = Settings { x: Some(40.0), y: Some(100.0), ..Settings::default() };
+            for (was, then, down) in some.into_iter().flat_map(|a| some.into_iter().flat_map(move |b| [0, 1, 3].map(|d| (a, b, d)))) {
+                let spot = shown(&start, client, was);
+                let at = (spot.0 + spot.2 / 2, spot.1 + spot.2 / 2);
+                for late in [false, true] {
+                    let mut g = Game::on(client, start.clone(), was);
+                    g.comes(at).press(at);
+                    if late {
+                        g.words(then).to((at.0 + 1, at.1 + down)).up();
+                    } else {
+                        g.to((at.0 + 1, at.1 + down)).words(then).up();
+                    }
+                    assert_eq!((g.s.y, g.map().0), (Some(100.0), spot.0 + 1), "{w}x{h}, words {was} then {then}, {down} px down, late {late}");
+                }
+            }
+        }
+    }
+
+    /// The same with a game run as administrator, where all that is known of the button is that the map's window has the
+    /// mouse: words that come up under a corner that was pulled leave the one that stays, before the mouse moves again. And the
+    /// map goes only where the mouse is told to be: nobody may have said that it was let go of.
+    #[test]
+    fn words_leave_the_corner_that_stays_as_administrator_too() {
+        let mut g = Game::on(CLIENT, Settings { x: Some(40.0), y: Some(80.0), ..Settings::default() }, 0);
+        let start = g.spot.unwrap();
+        let at = end(start, true, true);
+        g.now = Now { at: Some(at), ours: true, ..Now::default() };
+        g.turn(&[(Mouse::Down, at)]).to((at.0 + 500, at.1 + 500));
+        let largest = g.spot.unwrap().2;
+        assert_eq!(start.1 + largest, 1080);
+        assert_eq!(g.words(28).spot.unwrap(), (start.0, start.1, largest - 28, 28));
+        assert_eq!(g.to((at.0 + 501, at.1 + 501)).spot.unwrap(), (start.0, start.1, largest - 28, 28));
+        assert_eq!(g.words(0).spot.unwrap(), (start.0, start.1, largest, 0));
+        g.now.at = Some((at.0 - 100, at.1 - 100));
+        assert_eq!(g.turn(&[]).spot.unwrap().2, largest, "nothing was told of that");
     }
 
     /// The hand, the main loop and the page at one settings file: what the hand did last is not taken back by what is read
@@ -4925,6 +5057,36 @@ mod corner_tests {
         told
     }
 
+    /// The map's own window by the drawing loop's turns: whether it is faint under the graphics card's, or there for all to see;
+    /// how often it turned from the second to the first, and how long the map had been seen in both where that was too short.
+    #[derive(Default)]
+    pub struct Turned {
+        faint: bool,
+        own: bool,
+        times: usize,
+        early: Vec<Duration>,
+    }
+
+    static TURNED: Mutex<Turned> = Mutex::new(Turned { faint: false, own: false, times: 0, early: vec![] });
+
+    /// Told at every turn: how strong the map's own window is while the map shows (-1: to be told anew), and since when the map
+    /// is seen in both.
+    pub fn turned(own: Option<i32>, both: Option<Instant>) {
+        if own == Some(-1) {
+            return;
+        }
+        let mut t = TURNED.lock().unwrap();
+        let faint = own == Some(1);
+        if t.own && faint {
+            t.times += 1;
+            let both = both.map_or(Duration::ZERO, |since| since.elapsed());
+            if both < BOTH {
+                t.early.push(both);
+            }
+        }
+        (t.faint, t.own) = (faint, own.is_some() && !faint);
+    }
+
     fn until(what: &str, mut so: impl FnMut() -> bool) {
         let since = Instant::now();
         while !so() {
@@ -5061,6 +5223,43 @@ mod corner_tests {
                 until(&format!("{what}: Pickup Feed is closed, and the map in its own window alone"), || there(less) == 1);
             }
         }
+    }
+
+    /// Pickup Feed runs, and the map is taken off and comes back, as at a loading screen and after the page's example. The
+    /// graphics card's window often has its first picture only after the map's own had to show it; that one never turns faint
+    /// before the other has shown the map for a moment.
+    #[cfg(windows)]
+    #[test]
+    fn a_map_that_comes_back_doesnt_blink() {
+        use windows_sys::Win32::{Foundation::CloseHandle, System::Threading::CreateEventW};
+        let _one = CLASS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::true_pixels();
+        if !(0..3).any(|_| Face::default().ready(true)) {
+            println!("no window of the graphics card to be had here: not tried");
+            return;
+        }
+        let name: Vec<u16> = FEED.encode_utf16().chain([0]).collect();
+        let feed = unsafe { CreateEventW(std::ptr::null(), 1, 0, name.as_ptr()) };
+        let world = Arc::new(made_up());
+        let there = || Seen { world: Some(world.clone()), client: Some((-20000, -20000, 1920, 1080)), place: Some((842.0, 760.0)), screen_copy: true, ..Seen::default() };
+        *TURNED.lock().unwrap() = Default::default();
+        let l = Loop::begin((-20000, -20000, 1920, 1080), there(), false, Shown::default());
+        let faint = || TURNED.lock().unwrap().faint;
+        until("the map is shown in the graphics card's window", faint);
+        for example in [false, true] {
+            for _ in 0..15 {
+                l.sh.placing.store(example, Ordering::Relaxed);
+                *l.sh.seen.lock().unwrap() = Seen { screen_copy: true, ..Seen::default() };
+                until("the map is taken off", || !faint());
+                std::thread::sleep(Duration::from_millis(30));
+                *l.sh.seen.lock().unwrap() = there();
+                until("and is back", faint);
+            }
+            let t = TURNED.lock().unwrap();
+            println!("example {example}: from window to window {} times, too early {:?}", t.times, t.early);
+            assert!(t.early.is_empty() && (!example || t.times >= 15), "example {example}: {} times, too early {:?}", t.times, t.early);
+        }
+        unsafe { CloseHandle(feed) };
     }
 
     /// Two turns of the wheel in the drawing loop, and the file with the first one read as the second is done already: both
