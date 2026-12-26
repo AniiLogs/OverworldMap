@@ -28,25 +28,29 @@ const APART: f64 = 136.0;
 const STANDS: f64 = 3.1;
 const MIND: f64 = 3.4;
 const GONE: f64 = 1.3;
-/// A name can be read when its row was first seen so long ago. Two looks at one row have its number begin within so many units.
+/// A name can be read when its row was first seen so long ago. Two looks at one row have its number begin within so many
+/// units, and rows a pause of the game's list apart come within so long.
 const READABLE: f64 = 0.4;
 const WIDE: u16 = 6;
-/// What speaks against a reading of the looks: a row more; a bar where its number began elsewhere; one missing below another
-/// that is there; a row gone too soon; a look at nothing while it stood. And a name told only after so many looks: another's.
+const NEXT: f64 = 0.1;
+/// What speaks against a reading of the looks: a row more; a bar that is rather another's, for its name is told after so many
+/// looks that couldn't tell it; a number that begins elsewhere (in one look that can be a mistake, in two it is another row);
+/// a bar missing below another that is there; a row gone too soon; a look at nothing while it stood.
 const NEW: u32 = 20;
 const OTHER: u32 = 24;
+const OFF: u32 = 12;
+const TRIES: u8 = 3;
 const MISSED: u32 = 12;
 const SOON: u32 = 10;
-const NEXT: f64 = 0.1;
 const SLIDE: u32 = 8;
-const TRIES: u8 = 3;
-/// So many readings are followed at a time, and over so many looks. What is found counts if none has it as found before that is
-/// so nearly as good.
+/// So many readings are followed at a time, over so many looks, and a row gone is known for so long. A row found before by
+/// another reading, worse by no more than this (less than a row), isn't counted again.
 const READINGS: usize = 12;
 const BACK: u32 = 40;
 const LONG: f64 = 5.0;
-const NEARLY: u32 = 12;
-/// No look for so long while rows stood: the rows new in the next one are not judged. For so long: none of before is left.
+const NEARLY: u32 = 19;
+/// No look for so long while rows stood (tried with 0.5 to 0.8: two looks a second need this much): the rows new in the next
+/// one are not judged. For so long: none of before is left.
 const PAUSE: f64 = 0.7;
 const EMPTY: f64 = 3.0;
 /// After a look that had the list full a find may have waited in line for so long. The looks of so long are kept.
@@ -452,8 +456,8 @@ struct Row {
     name: Option<u16>,
     counted: Option<u8>,
     number: Option<u8>,
-    /// The least and the most its number's beginning was seen at (Seen::wide).
-    wide: Option<(u16, u16)>,
+    /// The least and the most its number's beginning was seen at (Seen::wide), and in how many looks.
+    wide: Option<(u16, u16, u8)>,
     /// So many looks into its words didn't tell its name, and whether one ever did.
     tries: u8,
     told: bool,
@@ -470,7 +474,10 @@ struct Row {
 
 impl Row {
     fn new(first: f64, before: f64, since: f64, pause: bool) -> Row {
-        Row { first, before, since, quality: None, seen: f64::MIN, read: None, name: None, counted: None, number: None, wide: None, tries: 0, told: false, born: (0, 0), at: (0, 0), pause, done: false, strange: false, found: false }
+        Row {
+            first, before, since, quality: None, seen: f64::MIN, read: None, name: None, counted: None, number: None,
+            wide: None, tries: 0, told: false, born: (0, 0), at: (0, 0), pause, done: false, strange: false, found: false,
+        }
     }
 
     /// Whether this can be its bar.
@@ -503,11 +510,15 @@ impl Row {
         }
         self.told |= s.name.is_some();
         if let Some(w) = s.wide {
-            match self.wide {
-                Some((a, b)) if w > a + WIDE || w + WIDE < b => odd += OTHER,
-                Some((a, b)) => self.wide = Some((a.min(w), b.max(w))),
-                None => self.wide = Some((w, w)),
-            }
+            self.wide = match self.wide {
+                Some((a, b, n)) if w > a + WIDE || w + WIDE < b => {
+                    odd += OFF;
+                    // (known from one look only: that may have been the wrong one)
+                    Some(if n == 1 { (w, w, 1) } else { (a, b, n) })
+                }
+                Some((a, b, n)) => Some((a.min(w), b.max(w), n.saturating_add(1))),
+                None => Some((w, w, 1)),
+            };
         }
         odd
     }
@@ -600,7 +611,7 @@ struct Find {
     /// From when on its first row can have come.
     since: f64,
     number: u8,
-    /// Nothing waited in line before it, and no look was missing: it came just then.
+    /// All of the time it can have come in was watched.
     just: bool,
     /// Why it can't be judged.
     not: Option<Why>,
@@ -663,8 +674,10 @@ pub struct Loot {
     /// The rows, by all readings of the looks still possible: the best first, never none. And how many looks had any.
     readings: Vec<Reading>,
     number: u32,
-    /// The last looks: when, and whether the list was full and had any row. The last one that counted, and the last picture.
+    /// The last looks: when, whether something may have waited in line there and whether there was any row. When nobody knows
+    /// what was before a look (none for long, or the player's place isn't known). The last one that counted, and the last picture.
     looks: VecDeque<(f64, bool, bool)>,
+    dark: Option<f64>,
     last: Option<f64>,
     picture: f64,
     /// Which of the LISTS it was, its bars, and whether all of them are told.
@@ -690,7 +703,7 @@ pub struct Loot {
 
 impl Loot {
     pub fn new() -> Loot {
-        Loot { scene: 0, here: Here::default(), away: HashMap::new(), past: Past::default(), readings: vec![Reading::default()], number: 0, looks: VecDeque::new(), last: None, picture: f64::MIN,
+        Loot { scene: 0, here: Here::default(), away: HashMap::new(), past: Past::default(), readings: vec![Reading::default()], number: 0, looks: VecDeque::new(), dark: None, last: None, picture: f64::MIN,
             cards: 0, bars: vec![], all_told: false, counts: false, odd: vec![], team: f64::MIN, keyless: 0, button: false, witness: Witness::Prompt("nothing found by the list yet"),
             untold: 0, tries: vec![], asked: f64::MIN, silent: vec![] }
     }
@@ -713,6 +726,7 @@ impl Loot {
         }
         self.readings = vec![Reading::default()];
         self.looks.clear();
+        self.dark = None;
         self.tries.clear();
         self.silent.clear();
         (self.last, self.cards, self.untold, self.asked) = (None, 0, 0, f64::MIN);
@@ -799,6 +813,9 @@ impl Loot {
         let before = before.unwrap_or(at);
         // (no look for long, or none that says anything: where the player was isn't known either while a panel is open)
         let long = at - before > CROWDED || self.past.places.back().is_none_or(|p| at - p.0 > STRAIGHT);
+        if long {
+            self.dark = Some(at);
+        }
         let since = self.calm().unwrap_or(before).min(before);
         for w in &mut self.readings {
             while w.rows.get(w.mind).is_some_and(|r| at >= r.first + MIND) {
@@ -932,7 +949,7 @@ impl Loot {
             let r = &mut rows[i];
             r.strange = set.is_none();
             let since = r.since - if r.quality == Some(GOLD) { FLASHES } else { FADES };
-            let find = set.map(|set| Find { set, first: r.first, since, number, just: r.since >= r.before, not });
+            let find = set.map(|set| Find { set, first: r.first, since, number, just: !r.pause && self.dark.is_none_or(|d| d <= r.since), not });
             rows[i..i + of].iter_mut().for_each(|r| (r.done, r.found) = (true, set.is_some()));
             if find.is_some() {
                 // they are found, however the looks are read
@@ -1351,6 +1368,58 @@ mod tests {
         p.hidden = vec![(6.0, 7.0)];
         let said = p.run(14.0);
         assert!(!said.iter().any(|s| s.why == Why::One && p.marks[s.near[0].thing].since.is_none()), "{said:?}");
+    }
+
+    /// Rows from when to when, each with its quality, the label it is told as (0: never) and where its number begins (0: not
+    /// known): looked at every 0.17 s beside two leaf plants 3 m apart, the button pressed at 5.3 s.
+    fn listed(rows: &[(f64, f64, u8, u16, u16)], off: &[i32]) -> Vec<Said> {
+        let mut p = Play::new(&[(LEAF, 0.0, 0.0), (LEAF, 3.0, 0.0)]);
+        let mut said = vec![];
+        for n in 0..60u32 {
+            let t = 4.0 + 0.17 * f64::from(n);
+            p.loot.place(t, Some((1.0, 0.0)));
+            if n == 8 {
+                p.loot.key(5.3);
+            }
+            let there = rows.iter().filter(|r| r.0 <= t && t < r.1).enumerate().map(|(place, r)| Seen {
+                bar: Bar { place: PLACES.iter().position(|p| (p - 1544.0 - 136.0 * place as f64).abs() < 9.0).unwrap() as u8, quality: r.2 },
+                name: Some(r.3).filter(|l| *l > 0 && t > r.0 + 0.4),
+                number: Some(1).filter(|_| r.3 > 0 && t > r.0 + 0.4),
+                wide: Some(r.4).filter(|w| *w > 0).map(|w| (i32::from(w) + off[n as usize % off.len()]) as u16),
+            }).collect();
+            p.loot.look(&Look { at: t, rows: there });
+            said.extend(p.loot.judge(t, &|i| p.marks[i]));
+        }
+        said
+    }
+
+    #[test]
+    fn a_row_never_told_and_the_next_one_in_its_place() {
+        // other loot stands above the leaf, and both have the same colour
+        for (other, leaf) in [(0, 0), (500, 600), (500, 0), (600, 600)] {
+            let said = listed(&[(4.6, 7.1, 3, 0, other), (5.5, 8.4, 3, 301, leaf)], &[0]);
+            assert!(whys(&said) == [Why::Waits] && (5.5..5.7).contains(&said[0].at), "{other} {leaf}: {said:?}");
+        }
+    }
+
+    #[test]
+    fn a_row_too_old_and_those_below_it() {
+        // the first one's place is the second one's just when nobody can say it was the first one still
+        for wide in [[0, 0, 0], [500, 560, 600], [500, 500, 600]] {
+            let said = listed(&[(4.6, 7.55, 3, 0, wide[0]), (5.4, 8.3, 3, 0, wide[1]), (5.6, 8.5, 3, 301, wide[2])], &[0]);
+            assert_eq!(whys(&said).iter().filter(|w| **w == Why::Waits).count(), said.len(), "{wide:?}: {said:?}");
+            assert!(said.len() <= 1, "{wide:?}: {said:?}");
+        }
+    }
+
+    #[test]
+    fn where_a_number_begins_tells_two_rows_apart() {
+        // its name is told only once it has slid into the other one's place, too soon after for the untold looks to say so
+        let late = |wide: [u16; 2]| listed(&[(4.6, 5.9, 3, 0, wide[0]), (5.5, 8.4, 3, 301, wide[1])], &[0]);
+        assert!((5.5..5.7).contains(&late([500, 600])[0].at));
+        // and it is the same row for all that it is read a little off
+        let said = listed(&[(5.5, 8.4, 3, 301, 600)], &[0, 3, -3, 2, -2]);
+        assert_eq!(whys(&said), [Why::Waits], "{said:?}");
     }
 
     #[test]
