@@ -309,27 +309,31 @@ fn main() {
             }
             // the shortcuts: only for what the player is at (pressed by accident they did away with things far off; the
             // page's buttons are for those)
-            let open = |route: &route::Route, i: usize| { let p = &world.pins[i]; (file.now.shows(p) || file.now.kinds().contains(&world.kinds[p.kind].id)) && file.now.markable(p) && !route.is_marked(world, i) };
+            let open = |world: &world::World, route: &route::Route, i: usize| { let p = &world.pins[i]; (file.now.shows(p) || file.now.kinds().contains(&world.kinds[p.kind].id)) && (file.now.markable(p) || p.loose()) && !route.is_marked(world, i) };
             if away && pressed.done.swap(0, Ordering::Relaxed) + pressed.skip.swap(0, Ordering::Relaxed) > 0 {
-                proof::line("a shortcut pressed with another world's map open: nothing done");
+                proof::line("nothing done by the shortcuts: another world's map is open");
             }
             if pressed.done.swap(0, Ordering::Relaxed) > 0 {
-                ledger.press(world.region.id, found, prompt::down(), Instant::now());
+                ledger.press(world, found, prompt::down(), Instant::now());
             }
-            let shortcut = ledger.shortcut(world, Instant::now(), |at| prompt::beside(world, at, route.target(world), &heights_of(&way, world), |i| open(&route, i)));
+            // (into a cave or out of it since: it is for what is on the map they were on)
+            let top = shared.world.lock().unwrap().clone();
+            let there = ledger.pressed_on().filter(|m| *m != world.region.id).and_then(|m| top.iter().flat_map(|t| std::iter::once(t).chain(&t.floors)).find(|w| w.region.id == m));
+            let on = there.unwrap_or(world);
+            let shortcut = ledger.shortcut(on, Instant::now(), |at| prompt::beside(on, at, route.target(on), &heights_of(&way, on), |i| open(on, &route, i)));
             if let Some(prompt::Shortcut::Had) = shortcut {
-                proof::line("the shortcut pressed for what was picked up and marked by itself: nothing more is marked");
+                proof::line("nothing more marked by the shortcut: what was picked up is marked already");
             } else if let Some(prompt::Shortcut::Mark(me, at)) = shortcut {
-                let said = at.first().map(|&i| world.kinds[world.pins[i].kind].name.clone());
+                let said = at.first().map(|&i| on.kinds[on.pins[i].kind].name.clone());
                 for &i in &at {
-                    route.mark(world, i, true);
+                    route.mark(on, i, true);
                 }
                 if let Some(me) = me {
-                    ledger.marked(world, &at, me, Instant::now());
+                    ledger.marked(on, &at, me, Instant::now());
                 }
                 proof::line(&match said {
                     Some(name) => format!("marked by the shortcut: {name}"),
-                    None => "the shortcut pressed: nothing beside the player to mark".into(),
+                    None => "nothing marked by the shortcut: nothing to mark beside the player".into(),
                 });
             }
             if pressed.skip.swap(0, Ordering::Relaxed) > 0 {
@@ -339,8 +343,8 @@ fn main() {
                         route.skip(world);
                         format!("skipped by the shortcut: {}", name(i))
                     }
-                    Some(i) => format!("the shortcut to skip pressed: nothing done, the player isn't by the {} the route leads to", name(i)),
-                    None => "the shortcut to skip pressed: the route leads to nothing".into(),
+                    Some(i) => format!("nothing skipped by the shortcut: the player isn't by the {} the route leads to", name(i)),
+                    None => "nothing skipped by the shortcut: the route leads to nothing".into(),
                 });
             }
             sync.step(file.now.sync, &mut route.done.site);
@@ -411,7 +415,7 @@ fn main() {
             // (not of the next thing while the shortcut would still be taken for the last one)
             if let (Some(words), Some(at)) = (words, found.filter(|_| !ledger.just(world.region.id, Instant::now()))) {
                 let target = route.target(world);
-                if let Some(&i) = prompt::beside(world, at, target, &now.marks, |i| open(&route, i)).first() {
+                if let Some(&i) = prompt::beside(world, at, target, &now.marks, |i| open(world, &route, i)).first() {
                     let (p, name) = (&world.pins[i], &world.kinds[world.pins[i].kind].name);
                     now.at = Some(((f64::from(p.x), f64::from(p.y)), name.clone()));
                     // (the name is above it, unless the route leads to something else)

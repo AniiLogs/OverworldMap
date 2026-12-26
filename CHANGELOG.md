@@ -8,10 +8,10 @@ first; group under **New**, **Improved** and **Fixed**. The build fails when plu
 
 ### New
 - **Resize the map by its corners:** pull any corner of the small map, as you would with a window. The opposite corner stays where it is. It works in the game while you hold Alt, and after Move the map on the Map tab. A green frame shows when you can.
-- **More loose things on the map, with the Items pins on:** Starine, Large Starine, Charstone, Ferric Charstone, Mutant Truffle and Mint on Breezy Plains, and Zephyr Coins, Pennywisp Caps and 59 other pick-ups on Whisperwake Isles. Most can't be marked as collected, as it isn't known whether they come back.
+- **More loose things on the map, with the Items pins on:** Starine, Large Starine, Charstone, Ferric Charstone, Mutant Truffle and Mint on Breezy Plains, and Zephyr Coins, Pennywisp Caps and dozens of other pick-ups on Whisperwake Isles. Most can't be marked as collected, as it isn't known whether they come back.
 
 ### Fixed
-- **One pickup no longer marks two things:** if you picked something up and also pressed the shortcut to mark it as collected, the next one of its kind nearby could be marked too. Now both count as one, whichever comes first. Pressed right after a pickup, the shortcut takes up to a second to act, because the map first looks whether the pickup marks itself.
+- **One pickup no longer marks two things:** if you picked something up and also pressed the shortcut to mark it as collected, the next one of its kind nearby could be marked too. Now both count as one, whichever comes first. Pressed right after a pickup, the shortcut takes a second or so to act, because the map first looks whether the pickup marks itself.
 - **The small map stays exactly where you put it:** on a 4K screen it could shift by a pixel or two just after you let go of it.
 - **Clicking the small map no longer moves it:** at the very bottom of the screen, where the words under it push it up, a click could leave it a little higher.
 - **Every turn of the mouse wheel counts:** when you zoomed or resized the small map in short steps, one of them was now and then undone a moment later.
