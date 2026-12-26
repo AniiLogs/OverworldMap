@@ -1342,6 +1342,13 @@ fn place_of(s: &Settings, client: (i32, i32, i32, i32), side: usize, high: usize
     (client.0 + x.round() as i32, client.1 + (y.round() as i32).min((client.3 - high as i32).max(0)))
 }
 
+/// Whether the map there on the screen lies on the game's list of pickups.
+fn on_the_list(client: (i32, i32, i32, i32), map: (i32, i32, i32, i32)) -> bool {
+    let list = crate::rows::words_part((client.2, client.3));
+    let (x, y) = (map.0 - client.0, map.1 - client.1);
+    x < list.0 + list.2 && list.0 < x + map.2 && y < list.1 + list.3 && list.1 < y + map.3
+}
+
 /// The map dragged until its corner is `to` on the screen: that is the player's place for it from then on. False: it is
 /// there already. (Windows tells of moves of a mouse that stands, too: a click on the map doesn't take it from where it
 /// starts.)
@@ -1699,6 +1706,10 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
     let mut hand = Hand::default();
     let mut placing = false;
     let mut excluded = None;
+    // whether that worked: Windows 10 keeps no window like this one out of copies
+    let mut unseen = false;
+    // since when the map lies on the game's list of pickups in aLogs' copy of the screen, and whether the log has it
+    let mut on_list: Option<(Instant, bool)> = None;
     // aLogs was seen copying the screen
     let mut copied = false;
     let mut glide = Glide::default();
@@ -1772,7 +1783,7 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
         copied |= seen.screen_copy;
         let hide = !s.recordable || copied || alogs_sanctum::shared_capture::clean_now();
         if excluded != Some(hide) {
-            win.hide_from_capture(hide);
+            unseen = win.hide_from_capture(hide) && hide;
             excluded = Some(hide);
             crate::proof::line(match (hide, s.recordable, copied) {
                 (false, ..) => "the map is in screenshots and recordings",
@@ -1930,6 +1941,15 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
             // the words' room hangs under the map: the map itself stays where it is, unless it would push them off
             let high = look.side + strip(&way, ui_scale(client.2.max(1) as usize, client.3.max(1) as usize));
             let (x, y) = place_of(&s, client, look.side, high);
+            if copied && !unseen && !face_on && on_the_list(client, (x, y, look.side as i32, high as i32)) {
+                let (since, said) = on_list.get_or_insert((now, false));
+                // (not while the other window for it is still being made)
+                if since.elapsed() > Duration::from_secs(5) && !std::mem::replace(said, true) {
+                    crate::proof::line("loot: the map lies on the game's list of pickups, in aLogs' copy of the screen too: what it covers isn't read (it is with Pickup Feed on, or with the map elsewhere)");
+                }
+            } else if on_list.take().is_some_and(|l| l.1) {
+                crate::proof::line("loot: the map is off the game's list of pickups, or behind it can be read now");
+            }
             // the pin menu: opened by a right-click on a pin, chosen by a click on it, gone by one anywhere else
             let ui = ui_scale(client.2.max(1) as usize, client.3.max(1) as usize);
             if let Some((cx, cy)) = hand.right.take() {
@@ -2868,6 +2888,17 @@ fn down(key: i32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Whether the map lies on the game's list of pickups: any corner of it does, beside it not.
+    #[test]
+    fn the_map_on_the_list_of_pickups() {
+        for (w, h) in [(1280, 720), (1920, 1080), (2560, 1440), (3840, 2160)] {
+            let (client, l) = ((-7, 31, w, h), crate::rows::words_part((w, h)));
+            let at = |x: i32, y: i32| super::on_the_list(client, (x - 7, y + 31, 300, 320));
+            assert!(at(l.0, l.1) && at(l.0 + l.2 - 1, l.1 + l.3 - 1) && at(l.0 - 299, l.1 - 319));
+            assert!(!at(l.0 + l.2, l.1) && !at(l.0, l.1 + l.3) && !at(l.0 - 300, l.1) && !at(l.0, l.1 - 320));
+        }
+    }
 
     /// What is over the full map is told to the watch as it changes, what was there kept until it is too old to be in
     /// a picture; nothing there is told once.

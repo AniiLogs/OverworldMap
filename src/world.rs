@@ -163,6 +163,11 @@ impl Pin {
         ["misc", "teleports", "items"].contains(&self.layer.as_str()) && self.check.is_none() && self.respawn.is_none()
     }
 
+    /// One of those things: nobody knows whether it is still there, but the player may well be at it.
+    pub fn loose(&self) -> bool {
+        self.layer == "items" && self.stays()
+    }
+
     /// What the game's own map has a mark for: its map marks ("current-poi-<mark kind>"), its chests and its field
     /// bosses, by the site's ids for them. It may show its own icon there (fullmap.rs `shown_by_game`).
     pub fn marked(&self) -> bool {

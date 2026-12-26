@@ -203,7 +203,7 @@ impl Route {
         // (asked of the kinds, not of each of ten thousand pins: this runs ten times a second)
         let wanted: Vec<bool> = world.kinds.iter().map(|k| self.kinds.contains(&k.id)).collect();
         let any = wanted.contains(&true);
-        let all: Vec<usize> = (0..if any { world.pins.len() } else { 0 }).filter(|i| wanted[world.pins[*i].kind]).filter(|i| self.done.rematches_from > world.pins[*i].rematch).collect();
+        let all: Vec<usize> = (0..if any { world.pins.len() } else { 0 }).filter(|i| wanted[world.pins[*i].kind]).filter(|i| self.done.can(&world.pins[*i])).collect();
         let left: Vec<usize> = all.iter().copied().filter(|i| !self.hidden.contains(i)).collect();
         if self.target.is_none()
             && let Some(at) = at
@@ -542,6 +542,21 @@ mod tests {
         let kept = file.with_extension("before-reset.json");
         assert!(std::fs::read_to_string(&kept).unwrap().contains("k10") && !Done::open(file.clone()).is(w.region.id, &w.pins[0], now()));
         let _ = std::fs::remove_file(kept);
+        let _ = std::fs::remove_file(file);
+    }
+
+    /// What can't be marked (a thing nobody knows the time of, `Pin::loose`) is no stop: the way would lead there for good.
+    #[test]
+    fn it_leads_to_nothing_that_cannot_be_marked() {
+        let (mut w, kinds) = (world(), vec!["egg".to_string()]);
+        for p in &mut w.pins {
+            p.layer = "items".into();
+        }
+        (w.pins[0].check, w.pins[0].respawn) = (None, None);
+        assert!(w.pins[0].loose() && !w.pins[1].loose());
+        let (mut r, file) = route("loose");
+        let s = r.step(&w, Some((9.0, 0.0)), &kinds, &Default::default());
+        assert!((s.left, s.all) == (2, 2) && r.target(&w).is_some_and(|t| t != 0) && r.stops.iter().all(|i| *i != 0));
         let _ = std::fs::remove_file(file);
     }
 

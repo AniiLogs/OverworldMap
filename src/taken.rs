@@ -42,6 +42,9 @@ const RETRY: Duration = Duration::from_secs(300);
 /// The game's language is looked up again after so long: the player may change it as the game runs.
 const TONGUE: Duration = Duration::from_secs(10);
 
+/// How many rows were seen, and how well they were told, is in the log once in so many seconds.
+const COUNTED: f64 = 60.0;
+
 /// So much told and not asked for yet is seen to by who told it.
 const TOLD: usize = 2000;
 
@@ -65,6 +68,8 @@ struct Kept {
     would: HashMap<(i64, i64), f64>,
     /// Which witness it said was to be believed when it was last asked.
     witness: Option<Witness>,
+    /// When its rows were last counted for the log.
+    counted: f64,
 }
 
 /// What the follower and the watch of the keys tell. They leave it here and never wait for `Kept`: the list's own thread
@@ -88,7 +93,7 @@ pub struct Taken {
 
 impl Default for Taken {
     fn default() -> Taken {
-        let kept = Kept { loot: Loot::new(), scene: 0, things: None, would: HashMap::new(), witness: None };
+        let kept = Kept { loot: Loot::new(), scene: 0, things: None, would: HashMap::new(), witness: None, counted: 0.0 };
         Taken { began: Instant::now(), kept: Mutex::new(kept), told: Mutex::default(), out: Mutex::default(), off: AtomicBool::new(false) }
     }
 }
@@ -178,6 +183,10 @@ impl Taken {
             }
             true
         });
+        let none = pins.iter().filter(|i| world.pins.get(**i).is_some_and(|p| ["items", "eggs", "ambers"].contains(&p.layer.as_str())) && !world.things.pins.iter().any(|p| p.1 as usize == **i)).count();
+        if let Some(by) = by.filter(|_| known && none > 0) {
+            crate::proof::line(&format!("loot: {none} marked by {} without a thing of the game's: its list can't tell of that", by.says()));
+        }
         // (to compare what the list says with, by the game's own numbers of the things)
         if let Some(by) = by.filter(|_| known && !things.is_empty()) {
             let ids: Vec<String> = things.iter().take(12).map(|t| world.things.all[*t].id.to_string()).collect();
@@ -202,7 +211,7 @@ impl Taken {
             if !k.has(top) {
                 return vec![];
             }
-            let Kept { loot, scene, would, witness, .. } = k;
+            let Kept { loot, scene, would, witness, counted, .. } = k;
             let state = |thing: usize| marked(top, done, thing, now, unix, would.get(&(*scene, top.things.all[thing].id)).copied());
             let said = loot.judge(now, &state);
             for m in said.iter().flat_map(|s| &s.mark) {
@@ -214,6 +223,13 @@ impl Taken {
                     Witness::List => "loot: the list tells what was taken".to_string(),
                     Witness::Prompt(why) => format!("loot: the list isn't relied on: {why}"),
                 });
+            }
+            if now - *counted >= COUNTED {
+                *counted = now;
+                let [rows, untold, others] = loot.rows();
+                if rows > 0 {
+                    crate::proof::line(&format!("loot: {rows} rows since the last count, {untold} not told by name, {others} of nothing on this map"));
+                }
             }
             said
         })

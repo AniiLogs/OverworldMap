@@ -291,7 +291,7 @@
           l.append(c, said, m); under.append(l);
         }
       }
-      if (![...box.children].some((e) => e.dataset.layer)) { const p = document.createElement("p"); p.className = "note"; p.textContent = "Nothing by that name in this world."; box.append(p); }
+      if (![...box.children].some((e) => e.dataset.layer)) { const p = document.createElement("p"); p.className = "note"; p.textContent = "Nothing by that name to collect in this world."; box.append(p); }
       box.scrollTop = at;
       if (had) [...box.querySelectorAll("[data-id], [data-all], summary")].find((e) => (e.dataset.id || e.dataset.all || e.parentElement.dataset.list) === had)?.focus({ preventScroll: true });
     }

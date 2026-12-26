@@ -84,6 +84,9 @@ const SAME: f64 = 20.0;
 /// A find that could be several things waits so long, and no longer than this share of the time until one of them is back.
 const HOLDS: f64 = 600.0;
 const SHARE: f64 = 0.75;
+/// Nothing in the game is back sooner (the plants on the site's map: 60 s to a day). So long at least is what nobody knows
+/// the time of: what has no pin that can be marked may have been taken twice.
+const SOONEST: f64 = 60.0;
 /// A plant counts as standing again when this share of its time is left, and at least so many seconds.
 const EARLY: f64 = 0.1;
 const LEAST: f64 = 5.0;
@@ -699,13 +702,15 @@ pub struct Loot {
     tries: Vec<(usize, f64, f64)>,
     asked: f64,
     silent: Vec<usize>,
+    /// The rows looked into since this was last asked for: all, those not told by name, and those told that nothing here gives.
+    rows: [u32; 3],
 }
 
 impl Loot {
     pub fn new() -> Loot {
         Loot { scene: 0, here: Here::default(), away: HashMap::new(), past: Past::default(), readings: vec![Reading::default()], number: 0, looks: VecDeque::new(), dark: None, last: None, picture: f64::MIN,
             cards: 0, bars: vec![], all_told: false, counts: false, odd: vec![], team: f64::MIN, keyless: 0, button: false, witness: Witness::Prompt("nothing found by the list yet"),
-            untold: 0, tries: vec![], asked: f64::MIN, silent: vec![] }
+            untold: 0, tries: vec![], asked: f64::MIN, silent: vec![], rows: [0; 3] }
     }
 
     /// The scene the player is in: its things, and which label each item's row has (None: its name can never be told: cut
@@ -948,6 +953,7 @@ impl Loot {
             }
             let r = &mut rows[i];
             r.strange = set.is_none();
+            self.rows[2] += u32::from(r.strange && r.quality.is_some() && r.name.is_some());
             let since = r.since - if r.quality == Some(GOLD) { FLASHES } else { FADES };
             let find = set.map(|set| Find { set, first: r.first, since, number, just: !r.pause && self.dark.is_none_or(|d| d <= r.since), not });
             rows[i..i + of].iter_mut().for_each(|r| (r.done, r.found) = (true, set.is_some()));
@@ -1127,7 +1133,7 @@ impl Loot {
             }
         } else {
             let things: Vec<usize> = open.iter().map(|n| n.thing).chain(doubt).collect();
-            let back = things.iter().filter_map(|t| state(*t).back.map(|b| b.min(here.short(*t)))).fold(f64::INFINITY, f64::min);
+            let back = things.iter().map(|t| { let m = state(*t); m.back.filter(|_| m.pin).unwrap_or(SOONEST).min(here.short(*t)) }).fold(f64::INFINITY, f64::min);
             held.push(Held { at: f.first, things, until: f.first + (back * SHARE).min(HOLDS) });
             said.why = Why::Waits;
         }
@@ -1185,9 +1191,19 @@ impl Loot {
         if self.here.sets.is_empty() { Witness::Prompt("what things give isn't known") } else { self.witness }
     }
 
+    /// How many rows were looked into since the last time, how many of them weren't told by name, and how many that were are
+    /// of nothing on this map (what was fought for, a gift).
+    pub fn rows(&mut self) -> [u32; 3] {
+        std::mem::take(&mut self.rows)
+    }
+
     /// Whether the list is still read, by a row looked into: one that wasn't told though it should have been counts against it.
     fn told(&mut self, i: usize, state: &dyn Fn(usize) -> Marked) {
         let r = &self.readings[0].rows[i];
+        if r.quality.is_some() {
+            self.rows[0] += 1;
+            self.rows[1] += u32::from(r.name.is_none());
+        }
         if r.name.is_some() {
             self.untold = 0;
         } else if self.witness == Witness::List && r.seen - r.first >= THERE && self.expected(r, state) {
@@ -1768,6 +1784,28 @@ mod tests {
         p.takes(12.0, 0);
         assert_eq!(whys(&p.run(20.0)), [Why::Loose; 2]);
         assert!(p.marked().is_empty());
+        // found again two minutes later it may be the same one, back since: the one beside it wasn't touched
+        for sort in [LEAF, STUMP] {
+            let mut p = Play::new(&[(sort, 10.0, 0.0), (sort, 13.0, 0.0)]);
+            (p.marks[0].pin, p.marks[0].back) = (false, None);
+            p.takes(5.0, 0);
+            p.goes(20.0, 60.0, 0.0);
+            p.takes(125.0, 0);
+            assert_eq!(whys(&p.run(140.0)), [Why::Waits; 2]);
+            assert!(p.marked().is_empty());
+        }
+    }
+
+    /// The rows are counted for the log: all, those without a name, and those of nothing here.
+    #[test]
+    fn the_rows_are_counted() {
+        let mut p = Play::new(&[(LEAF, 10.0, 0.0), (STUMP, 40.0, 0.0)]);
+        p.takes(5.0, 0);
+        p.takes(15.0, 1);
+        assert_eq!(p.run(25.0).len(), 2);
+        let sorts = &p.things.gives.as_ref().unwrap().sorts;
+        let all = [LEAF, STUMP].iter().map(|s| sorts[usize::from(*s)].rows.len() as u32).sum();
+        assert_eq!((p.loot.rows(), p.loot.rows()), ([all, 0, 0], [0; 3]));
     }
 
     #[test]

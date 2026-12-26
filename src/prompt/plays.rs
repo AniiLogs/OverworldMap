@@ -672,7 +672,7 @@ fn now(s: &Stage, habit: Option<Habit>) -> Made {
         let due = shortcuts.iter().filter(|at| **at <= t).count();
         shortcuts.retain(|at| *at > t);
         if habit.is_some_and(|h| h.told) {
-            (0..due).for_each(|_| ledger.press(map, me, down, when(t)));
+            (0..due).for_each(|_| ledger.press(&s.world, me, down, when(t)));
             if let Some(Shortcut::Mark(Some(at), pins)) = ledger.shortcut(&s.world, when(t), |at| beside(&s.world, at, None, &[], |i| !out.marks.contains(&i))) {
                 ledger.marked(&s.world, &pins, at, when(t));
                 out.marks.extend(pins);
