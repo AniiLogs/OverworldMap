@@ -138,6 +138,8 @@ pub struct Shared {
     pub near: Mutex<crate::fullmap::Near>,
     /// The watch saw the map's picture change, before any look at it: it may be moving (glances begin).
     pub stir: AtomicBool,
+    /// The game's list of what was just picked up, and what it came from (taken.rs).
+    pub taken: crate::taken::Taken,
 }
 
 impl Shared {
@@ -1047,6 +1049,7 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
                 }
                 last_shown = Some((p, t1, world.clone()));
                 trail.keep(Step { when: at, map: world.region.id, at: p, height: sh.height.lock().unwrap().filter(|h| h.0 == world.region.id).map(|h| h.1) });
+                sh.taken.there(at, &top, world.region.to_game(p), game.handle, (game.client.2, game.client.3));
                 last_place.keep(&top, &world, p, t1);
             }
         }

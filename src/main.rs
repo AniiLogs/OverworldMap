@@ -42,6 +42,7 @@ mod settings;
 mod shake;
 mod stick;
 mod surface;
+mod taken;
 mod sync;
 mod ticks;
 mod tongue;
@@ -119,6 +120,10 @@ fn main() {
     if try_for.is_none() {
         let sh = shared.clone();
         std::thread::spawn(move || party::run(&sh));
+    }
+    {
+        let sh = shared.clone();
+        std::thread::spawn(move || taken::run(&sh));
     }
     let pressed = Arc::new(Pressed::default());
     {
@@ -218,9 +223,19 @@ fn main() {
         if let Some(world) = &world {
             for c in &asked {
                 match c["command"].as_str() {
-                    Some("collected") => route.collect(world),
+                    Some("collected") => {
+                        let target = route.target(world);
+                        route.collect(world);
+                        shared.taken.marked(world, target.as_slice(), Some(loot::By::Hand));
+                    }
                     Some("skip") => route.skip(world),
-                    Some("undo") => route.undo(),
+                    Some("undo") => {
+                        if let Some((map, keys)) = route.undo().filter(|u| u.0 == world.region.id) {
+                            let pins: Vec<usize> = world.pins.iter().enumerate().filter(|(_, p)| keys.contains(&p.key)).map(|(i, _)| i).collect();
+                            proof::line(&format!("undone on the page: {} on {map}", pins.len()));
+                            shared.taken.marked(world, &pins, None);
+                        }
+                    }
                     Some("start-over") => route.reset(world),
                     Some(c @ ("add-missing" | "drop-missing")) if sync.own() => {
                         proof::line(&format!("{} marked only on this PC: {}", route.done.only_here(world).len(), if c == "add-missing" { "put on the checklist" } else { "let go" }));
@@ -254,6 +269,7 @@ fn main() {
                 }
                 if let Some(i) = told.unmark.first() {
                     route.take_back(world, &told.unmark);
+                    shared.taken.marked(world, &told.unmark, None);
                     crate::proof::line(&format!("not picked up after all: {}, its prompt came back; its mark is taken back", world.kinds[world.pins[*i].kind].name));
                 }
                 let taken = told.mark;
@@ -261,6 +277,7 @@ fn main() {
                 if let Some(h) = taken.first().and_then(|i| world.pins[*i].height) {
                     stood = Some((map, p.at, h, Instant::now()));
                 }
+                shared.taken.marked(world, &taken, Some(loot::By::Prompt));
                 for i in taken {
                     route.mark(world, i, true);
                     let pin = &world.pins[i];
@@ -277,6 +294,7 @@ fn main() {
                     && (!on || !route.is_marked(world, i))
                 {
                     route.mark(world, i, on);
+                    shared.taken.marked(world, &[i], on.then_some(loot::By::Hand));
                     crate::proof::line(&format!("marked on the map: {} {}", world.kinds[world.pins[i].kind].name, if on { "done" } else { "not done" }));
                 }
             }
@@ -285,12 +303,18 @@ fn main() {
                 let new: Vec<usize> = pins.into_iter().filter(|&i| route.done.can(&world.pins[i]) && !route.is_marked(&world, i)).collect();
                 if !new.is_empty() {
                     route.mark_all(&world, &new, true);
+                    shared.taken.marked(&world, &new, Some(loot::By::Tick));
                     let mut kinds = std::collections::BTreeMap::<&str, usize>::new();
                     for &i in &new {
                         *kinds.entry(&world.kinds[world.pins[i].kind].name).or_default() += 1;
                     }
                     proof::line(&format!("marked by {on} ({}): {}", world.region.name, kinds.iter().map(|(k, n)| format!("{n} {k}")).collect::<Vec<_>>().join(", ")));
                 }
+            }
+            // what the game's list of pickups says was taken (taken.rs): told in the log alone, for now
+            let top = shared.world.lock().unwrap().clone();
+            for said in top.iter().flat_map(|top| shared.taken.judge(top, &route.done)) {
+                proof::line(&said.line());
             }
             // the shortcuts: only for what the player is at (pressed by accident they did away with things far off; the
             // page's buttons are for those)
@@ -305,6 +329,7 @@ fn main() {
                 for &i in &at {
                     route.mark(world, i, true);
                 }
+                shared.taken.marked(world, &at, Some(loot::By::Shortcut));
                 proof::line(&match said {
                     Some(name) => format!("marked by the shortcut: {name}"),
                     None => "the shortcut pressed: nothing beside the player to mark".into(),
@@ -532,13 +557,16 @@ struct Pressed {
 fn keys(sh: &follow::Shared, settings: &Mutex<settings::Settings>, pressed: &Pressed) {
     use alogs_sanctum::input::key_held;
     let (mut done, mut skip, mut on_pad, mut skip_pad) = (pads::Combo::default(), pads::Combo::default(), pads::Combo::default(), pads::Combo::default());
-    let (mut pads, mut using, mut pick_up) = (pads::Pads::default(), pads::Using::default(), prompt::Button::default());
+    let (mut pads, mut using, mut pick_up, mut watching) = (pads::Pads::default(), pads::Using::default(), prompt::Button::default(), false);
     while !sh.quit.load(Ordering::Relaxed) {
         let now = Instant::now();
         let (front, on) = { let s = sh.seen.lock().unwrap(); (s.client.is_some(), s.playing(now)) };
         let pad = if front { pads.look(now) } else { pads::Held::default() };
-        if front {
-            pick_up.look(pad.buttons, now);
+        if std::mem::replace(&mut watching, front) != front {
+            sh.taken.watched(now, front);
+        }
+        if front && pick_up.look(pad.buttons, now) {
+            sh.taken.key(now);
         }
         if !on {
             // a key already down when this starts isn't a press

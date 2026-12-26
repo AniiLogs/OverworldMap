@@ -653,15 +653,17 @@ pub struct Button {
 static CHANGES: std::sync::Mutex<Vec<(bool, Instant)>> = std::sync::Mutex::new(vec![]);
 
 impl Button {
-    /// One look of the watch of the keys, the controller's buttons given.
-    pub fn look(&mut self, pad: u32, now: Instant) {
+    /// One look of the watch of the keys, the controller's buttons given. Whether it went down since the last one.
+    pub fn look(&mut self, pad: u32, now: Instant) -> bool {
         let new = self.changes(f_key(), pad & crate::pads::Y != 0, now);
+        let down = new.iter().any(|c| c.0);
         if !new.is_empty() {
             let mut all = CHANGES.lock().unwrap();
             // (nobody takes them up while the game's ticks are switched off)
             all.retain(|c| now.saturating_duration_since(c.1) < Duration::from_secs(1));
             all.extend(new);
         }
+        down
     }
 
     /// What changed since the last look, by what Windows says of F and whether Y is down.
