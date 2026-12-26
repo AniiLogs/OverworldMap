@@ -200,9 +200,16 @@ fn main() {
         shared.full_map.store(file.now.full_map, Ordering::Relaxed);
         filter::want(file.now.full_map && file.now.full_map_other);
         let before = file.now.clone();
-        if file.reload() {
-            proof::line(&format!("settings changed: {}", settings::changes(&before, &file.now)));
-            *settings.lock().unwrap() = file.now.clone();
+        {
+            // (read with the settings held, as the hand on the map saves them, draw.rs: never an older file over what it just did)
+            let mut s = settings.lock().unwrap();
+            if file.reload() {
+                let changes = settings::changes(&before, &file.now);
+                if !changes.is_empty() {
+                    proof::line(&format!("settings changed: {changes}"));
+                }
+                s.clone_from(&file.now);
+            }
         }
         diagnostics.look(&data);
         // the map the player is followed on (a cave's or a floor's in one) with the place on it, taken together; the
