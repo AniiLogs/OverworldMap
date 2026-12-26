@@ -188,7 +188,7 @@ pub struct Mark {
 }
 
 impl Said {
-    /// The line for the log: numbers of the game's and none of the player's words.
+    /// The line for the log: numbers of the game's, none of the player's words, and nothing of their keys.
     pub fn line(&self) -> String {
         let number = if self.number > 1 { format!(" x{}", self.number) } else { String::new() };
         let near: Vec<String> = self.near.iter().take(6).map(|n| format!("{} at {:.1} m{}", n.id, n.far, if n.open { "" } else { " (marked)" })).collect();
@@ -201,7 +201,7 @@ impl Said {
             Why::Loose => "the one it can be is none to mark here".into(),
             Why::Chest => "a chest: the game's tick marks it".into(),
             Why::Nothing => "nothing with these rows near".into(),
-            Why::NoKey => "the button wasn't pressed: not this player's".into(),
+            Why::NoKey => "not this player's".into(),
             Why::Had => "all near are marked".into(),
             Why::Further => "a marked one is nearer".into(),
             Why::Before(by, ago) => format!("marked by {} {ago:.1} s before", match by { By::Hand => "hand", By::Shortcut => "the shortcut", By::Tick => "the game's tick", By::Prompt => "the prompt" }),
@@ -210,8 +210,8 @@ impl Said {
             Why::Strange => "a row beside it isn't told".into(),
             Why::Count => "how many isn't sure".to_string(),
         };
-        format!("loot: {}{number}, {} rows, taken {:.1} to {:.1} s before them, the button pressed {} times; {near}: {}{why}", self.what, self.rows,
-            self.at - self.window.0, self.at - self.window.1, self.keys, if ids.is_empty() { String::new() } else { format!("mark {}, ", ids.join(" and ")) })
+        format!("loot: {}{number}, {} rows, taken {:.1} to {:.1} s before them; {near}: {}{why}", self.what, self.rows,
+            self.at - self.window.0, self.at - self.window.1, if ids.is_empty() { String::new() } else { format!("mark {}, ", ids.join(" and ")) })
     }
 }
 
@@ -536,7 +536,7 @@ impl Loot {
             let before = std::mem::replace(&mut self.here, self.away.remove(&scene).unwrap_or_default());
             self.away.insert(std::mem::replace(&mut self.scene, scene), before);
             // (where the player was and what they pressed was in the other one)
-            self.past = Past::default();
+            self.past = Past { watch: std::mem::take(&mut self.past.watch), ..Past::default() };
         } else if self.known(&new) {
             return;
         }
