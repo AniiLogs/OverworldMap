@@ -1033,10 +1033,6 @@ pub(crate) fn repeats(s: &Value) -> bool {
 pub(crate) fn check_id(s: &Value, respawn: Option<u32>, sanctums: &HashSet<String>) -> Option<String> {
     let text = |k: &str| s[k].as_str().map(str::trim).unwrap_or("");
     let (marker, map, scene, key, item) = (text("marker_type"), text("map_id"), text("scene_id"), text("coordinate_key"), text("item_id"));
-    // an event that opens again (Vein Abundance): not found once
-    if s["event_windows"].as_array().is_some_and(|w| w.len() > 1) {
-        return None;
-    }
     let sanctum = marker == "teleport" && text("teleport_type") == "sanctum" && (scene == "3000" || sanctums.contains(&format!("{scene}:{key}")));
     let lumin = match marker {
         "lumin_amber" => Some("overworld"),
@@ -1769,10 +1765,9 @@ mod tests {
         assert_eq!(at("2026-12-28T07:59:59Z"), ("always unread box".into(), Some(t("2027-01-10T20:00:00Z"))));
         assert_eq!(at("2027-01-15T00:00:00Z"), ("always weeks unread box".into(), Some(t("2027-01-18T07:59:59Z"))));
         assert_eq!(at("2027-01-18T07:59:59Z"), ("always unread".into(), None));
-        // a gift box is there again the next day, and a challenger who comes for more than one week too: nothing for the
-        // checklist. One who comes once is
+        // a gift box is there again the next day, so it is nothing for the checklist; a challenger is
         assert_eq!((all[4].respawn, all[4].check.as_deref()), (Some(86_400), None));
-        assert_eq!((all[1].check.as_deref(), all[2].check.as_deref()), (Some("pin:astra:current-poi-10510:until:collected"), None));
+        assert_eq!(all[2].check.as_deref(), Some("pin:astra:current-poi-10510:weeks:collected"));
     }
 
     /// A mound with nothing in it is no dig spot (12 of a puzzle's on Whisperwake Isles were), in the copy here neither.
@@ -2012,7 +2007,6 @@ mod tests {
             s("lumin_amber", "current-poi-10505", "amber", serde_json::json!({ "layer_id": "ambers" })),
             s("lumin_event", "current-poi-10500", "again", serde_json::json!({ "layer_id": "ambers", "respawn_seconds": 600 })),
             s("collect_item", "14005", "ore", serde_json::json!({})),
-            s("teleport", "event:vein", "vein", serde_json::json!({ "layer_id": "teleports", "event_windows": [{ "starts_at": "2026-12-13T20:00:00Z", "ends_at": "2099-12-21T07:59:59Z" }, { "starts_at": "2099-12-22T20:00:00Z", "ends_at": "2099-12-28T07:59:59Z" }] })),
         ] });
         let (pins, _, kinds) = take_pins(&list, 4256.0, 3264.0, &HashSet::new());
         let mut w = World::of(&REGIONS[0], pins, kinds);
@@ -2050,7 +2044,7 @@ mod tests {
                     let text = |k: &str| s[k].as_str().unwrap_or("");
                     let item = site["items"].as_array().into_iter().flatten().find(|i| i["item_id"] == s["item_id"]);
                     let again = s["respawn_seconds"].as_u64().or_else(|| item.and_then(|i| i["respawn_seconds"].as_u64())).is_some_and(|n| n > 0) || repeats(s)
-                        || text("marker_type") == "aniimo_spawn" || s["event_windows"].as_array().is_some_and(|w| w.len() > 1) || text("item_id").starts_with("event_chest:") || of_key.get(format!("{}@{}", text("item_id"), text("coordinate_key")).as_str()).is_some_and(|p| p.respawns());
+                        || text("marker_type") == "aniimo_spawn" || text("item_id").starts_with("event_chest:") || of_key.get(format!("{}@{}", text("item_id"), text("coordinate_key")).as_str()).is_some_and(|p| p.respawns());
                     let ids = [text("completion_id").to_string(), format!("pin:{}:{}:{}:collected", text("map_id"), text("item_id"), text("coordinate_key"))];
                     back += usize::from(again);
                     if again && let Some(id) = ids.iter().find(|i| up.contains(*i)) {
