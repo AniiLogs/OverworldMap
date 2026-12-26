@@ -865,8 +865,10 @@ impl Ledger {
         }
         let apart = |h: &Heard| after(p.when, h.told[0].1).abs();
         let i = self.heard.iter().position(|h| h.map == map && h.told.contains(&me)).unwrap_or_else(|| {
-            // the nearest in time that only the other witness told of, or a new one
-            let other = (0..self.heard.len()).filter(|&i| { let h = &self.heard[i]; h.map == map && h.told[0].0 != By::Marked && h.told.iter().all(|t| t.0 != p.by) && apart(h) <= APART && h.names.iter().any(|n| p.names.iter().any(|m| like(n, m))) })
+            // the nearest in time that only the other witness told of, or a new one (what the game's list told of is marked: whether
+            // this is the same one goes by its place, `theirs`. Of two daisies side by side, taken one after the other, the
+            // second was had for the first)
+            let other = (0..self.heard.len()).filter(|&i| { let h = &self.heard[i]; h.map == map && h.told[0].0 != By::Marked && !(h.told[0].0 == By::Loot && !h.marked.is_empty()) && h.told.iter().all(|t| t.0 != p.by) && apart(h) <= APART && h.names.iter().any(|n| p.names.iter().any(|m| like(n, m))) })
                 .min_by(|&a, &b| apart(&self.heard[a]).total_cmp(&apart(&self.heard[b])));
             if let Some(i) = other { self.heard[i].told.push(me) } else { self.heard.push(Heard { map, told: vec![me], names: vec![], at: p.at, marked: vec![], itself: None, open: false }) }
             other.unwrap_or(self.heard.len() - 1)
@@ -953,8 +955,13 @@ impl Ledger {
         if self.loose.as_ref().is_some_and(|l| after(when, l.when) > 0.0) {
             self.loose = None;
         }
-        // (the prompt told of it, and nothing was marked for that)
-        if let Some(h) = self.heard.iter_mut().find(|h| h.map == map && h.marked.is_empty() && h.told.iter().all(|t| t.0 == By::Prompt) && after(when, h.told[0].1).abs() <= APART && h.names.iter().any(|n| like(n, name))) {
+        // The prompt told of it, and nothing was marked for that: of several the one pressed nearest to it, and none pressed
+        // clearly nearer to another of its name.
+        let off = |i: usize, at: P2| far((f64::from(world.pins[i].x), f64::from(world.pins[i].y)), at) / world.region.metre;
+        let first = |at: P2| (0..world.pins.len()).filter(|&j| says(world, j) == Some(name)).map(|j| off(j, at)).fold(f64::MAX, f64::min);
+        let told = self.heard.iter_mut().filter(|h| h.map == map && h.marked.is_empty() && h.told.iter().all(|t| t.0 == By::Prompt) && after(when, h.told[0].1).abs() <= APART
+            && h.names.iter().any(|n| like(n, name)) && off(i, h.at) <= first(h.at) + NEARER);
+        if let Some(h) = told.min_by(|a, b| off(i, a.at).total_cmp(&off(i, b.at)).then(after(when, a.told[0].1).abs().total_cmp(&after(when, b.told[0].1).abs()))) {
             h.told.push((By::Loot, when));
             (h.marked, h.itself, h.open) = (marked, Some(now), false);
             return;
@@ -963,7 +970,7 @@ impl Ledger {
         self.heard.push(Heard { map, told: vec![(By::Loot, when)], names: vec![name.into()], at, marked, itself: Some(now), open: false });
     }
 
-    /// A pickup nothing is marked for (`i`): what somebody else marked around that time, if that was it, is taken as its
+    /// A pickup nothing is marked for (`i`): what somebody else, or the game's list, marked around that time, if that was it, is taken as its
     /// mark. Where another pin of its name lies clearly nearer to where the button was pressed, it was that one. Says
     /// where the pickup is by then.
     fn theirs(&mut self, i: usize, world: &crate::world::World, p: &Picked, known: Option<f32>, marked: impl Fn(usize) -> bool) -> usize {
@@ -971,7 +978,7 @@ impl Ledger {
         let found = (0..self.heard.len()).filter(|&t| {
             let h = &self.heard[t];
             let names: Vec<String> = p.names.iter().filter(|m| h.names.iter().any(|n| like(n, m))).cloned().collect();
-            if h.map != world.region.id || h.told[0].0 != By::Marked || after(p.when, h.told[0].1).abs() > APART || names.is_empty() {
+            if h.map != world.region.id || !matches!(h.told[0].0, By::Marked | By::Loot) || after(p.when, h.told[0].1).abs() > APART || names.is_empty() {
                 return false;
             }
             let pins: Vec<usize> = h.marked.iter().filter_map(|k| world.pins.iter().position(|q| q.key == *k)).collect();
@@ -982,7 +989,7 @@ impl Ledger {
         let theirs = self.heard.remove(t);
         let i = i - usize::from(t < i);
         self.heard[i].told.extend(theirs.told);
-        self.heard[i].marked = theirs.marked;
+        (self.heard[i].marked, self.heard[i].itself) = (theirs.marked, theirs.itself);
         i
     }
 
@@ -1418,6 +1425,35 @@ mod tests {
         l.listed(&w, &[0], s(1.0), s(1.4));
         assert_eq!(l.heard.len(), 1);
         assert_eq!(l.hear(&w, &told(Sure::Yes), None, |i| i == 0, s(1.6)), Do::default());
+    }
+
+    /// Two alike side by side, taken one after the other: each is its own pickup, whoever told of the first.
+    #[test]
+    fn two_alike_taken_fast_are_two() {
+        let w = row_of(&[("Lunar Daisy", 0.0, 900), ("Lunar Daisy", 3.0, 900)]);
+        let (t, m) = (Instant::now() + Duration::from_secs(1), w.region.metre);
+        let s = |n: f64| t + Duration::from_secs_f64(n);
+        let told = |x: f64, when: f64, sure: Sure| Picked { names: said(&["Lunar Daisy"]), at: (x * m, 0.0), went: 0.0, when: s(when), height: None, by: By::Prompt, sure };
+        // the prompt of the first was missed, the list told of it
+        let mut l = Ledger::default();
+        l.listed(&w, &[0], s(1.0), s(1.2));
+        assert_eq!(l.hear(&w, &told(3.0, 1.5, Sure::Yes), None, |i| i == 0, s(1.9)).mark, [1]);
+        // the prompts weren't sure of either: the list's word is for the one that was pressed there
+        let mut l = Ledger::default();
+        assert!(l.hear(&w, &told(3.0, 1.0, Sure::No), None, |_| false, s(1.3)).mark.is_empty());
+        assert!(l.hear(&w, &told(0.0, 0.2, Sure::No), None, |_| false, s(1.3)).mark.is_empty());
+        l.listed(&w, &[0], s(1.2), s(1.5));
+        assert_eq!(l.hear(&w, &told(3.0, 1.0, Sure::Yes), None, |i| i == 0, s(1.9)).mark, [1]);
+        // only the second one's prompt was there: it isn't taken for the first's
+        let mut l = Ledger::default();
+        assert!(l.hear(&w, &told(3.0, 1.0, Sure::No), None, |_| false, s(1.3)).mark.is_empty());
+        l.listed(&w, &[0], s(1.2), s(1.5));
+        assert_eq!(l.hear(&w, &told(3.0, 1.0, Sure::Yes), None, |i| i == 0, s(1.9)).mark, [1]);
+        // taken for the list's by its place, it keeps the shortcut's habit
+        let mut l = Ledger::default();
+        l.listed(&w, &[0], s(1.0), s(1.2));
+        assert_eq!(l.hear(&w, &told(0.0, 0.4, Sure::Yes), None, |i| i == 0, s(1.5)), Do::default());
+        assert!(l.heard.len() == 1 && l.just(w.region.id, s(1.6)));
     }
 
     /// The log's words on the pictures: runs of the same, no stranger's name, and nothing of the keys.
