@@ -1042,7 +1042,7 @@ fn tallies(jobs: &[(usize, (f64, f64))], count: u64, sight: Sight) -> Vec<Tally>
     done.into_iter().map(|d| d.1).collect()
 }
 
-/// Some eighteen thousand plays, always the same: each way of playing does as well as it is said above to, and none is
+/// Some seventeen thousand plays, always the same: each way of playing does as well as it is said above to, and none is
 /// caught less often than before; all in all there are far fewer wrong marks. (More than before only for who rides through
 /// a whole field and presses all the while: 57 against 25 of 1705 taken, with 1571 caught against 1209.)
 #[test]
