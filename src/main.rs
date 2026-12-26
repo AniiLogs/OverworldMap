@@ -347,12 +347,10 @@ fn main() {
             if pressed.done.swap(0, Ordering::Relaxed) > 0 {
                 ledger.press(world.region.id, found, prompt::down(), Instant::now());
             }
-            let shortcut = ledger.shortcut(world.region.id, Instant::now());
+            let shortcut = ledger.shortcut(world, Instant::now(), |at| prompt::beside(world, at, route.target(world), &heights_of(&way, world), |i| open(&route, i)));
             if let Some(prompt::Shortcut::Had) = shortcut {
                 proof::line("the shortcut pressed for what was picked up and marked by itself: nothing more is marked");
-            } else if let Some(prompt::Shortcut::Mark(me)) = shortcut {
-                let levels = heights_of(&way, world);
-                let at = me.map_or(vec![], |at| prompt::beside(world, at, route.target(world), &levels, |i| open(&route, i)));
+            } else if let Some(prompt::Shortcut::Mark(me, at)) = shortcut {
                 let said = at.first().map(|&i| world.kinds[world.pins[i].kind].name.clone());
                 for &i in &at {
                     route.mark(world, i, true);
