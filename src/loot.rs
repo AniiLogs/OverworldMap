@@ -305,9 +305,17 @@ struct Here {
     /// Marks by others no find was taken for yet: when, which, by whom. And those made here.
     others: Vec<(f64, usize, By)>,
     mine: Vec<(f64, usize)>,
+    /// All marks these rules know of, their own too, as long as a find made before can wait. One they don't know of was made
+    /// where nobody told them (on the site, with the player in another world): it may be of the very pickup that waits.
+    told: Vec<(f64, usize)>,
 }
 
 impl Here {
+    /// Whether a mark was made that these rules know of.
+    fn knows(&self, thing: usize) -> bool {
+        self.told.iter().any(|t| t.1 == thing)
+    }
+
     fn new(things: &Things, label: &dyn Fn(u32) -> Option<u16>) -> Here {
         let Some(gives) = &things.gives else { return Here::default() };
         let mut sets: Vec<Set> = vec![];
@@ -1121,9 +1129,14 @@ impl Loot {
         let mut held = std::mem::take(&mut self.here.held);
         held.retain(|h| now < h.until);
         let here = &self.here;
+        // (marked just now, and nobody told of it: that may be this very pickup)
+        doubt.extend(said.near.iter().filter(|n| !n.open && !here.knows(n.thing) && state(n.thing).since.is_some_and(|s| f.first - s <= SAME)).map(|n| n.thing));
         let mut loose = vec![];
         let mut mark = |t: usize, (far, at): (f64, f64), said: &mut Said, taken: &mut Vec<usize>| {
             taken.push(t);
+            if !here.open(t, state(t), now) {
+                return;
+            }
             if state(t).pin && here.sort(t).is_some_and(|s| !s.a_chest()) { said.mark.push(Mark { thing: t, id: here.things.all[t].id, at, far }) } else { loose.push(t) }
         };
         let beyond = |n: &Near| n.far - here.sort(n.thing).map_or(0.0, |s| s.reach);
@@ -1140,10 +1153,11 @@ impl Loot {
             held.push(Held { at: f.first, things, until: f.first + (back * SHARE).min(HOLDS), near: said.near.iter().map(|n| (n.thing, n.far)).collect() });
             said.why = Why::Waits;
         }
-        // as many finds as things they can be: all of those were taken. That may settle others in turn
+        // as many finds as things they can be: all of those were taken. That may settle others in turn. (One marked meanwhile
+        // that nobody told of stays among them: without it the find would be its neighbour's)
         loop {
             for h in &mut held {
-                h.things.retain(|t| !taken.contains(t) && here.open(*t, state(*t), now));
+                h.things.retain(|t| !taken.contains(t) && (here.open(*t, state(*t), now) || !here.knows(*t)));
             }
             held.retain(|h| !h.things.is_empty());
             let Some((finds, things)) = (0..held.len()).find_map(|i| settled(&held, i)) else { break };
@@ -1164,11 +1178,15 @@ impl Loot {
         taken.retain(|t| !loose.contains(t));
         self.here.mine.retain(|m| now - m.0 <= SAME);
         self.here.mine.extend(said.mark.iter().map(|m| (now, m.thing)));
+        self.here.told.retain(|t| now - t.0 <= HOLDS);
+        self.here.told.extend(said.mark.iter().map(|m| (now, m.thing)));
         said
     }
 
     /// Marked by another: the player's hand or shortcut, the game's tick, the prompt.
     pub fn marked_by_another(&mut self, at: f64, thing: usize, by: By) {
+        self.here.told.retain(|t| at - t.0 <= HOLDS);
+        self.here.told.push((at, thing));
         // (the same pickup, marked here already)
         if self.here.mine.iter().any(|m| m.1 == thing && at - m.0 <= SAME) {
             return;
@@ -1184,6 +1202,7 @@ impl Loot {
     pub fn undone(&mut self, _at: f64, thing: usize) {
         self.here.mine.retain(|m| m.1 != thing);
         self.here.others.retain(|o| o.1 != thing);
+        self.here.told.retain(|t| t.1 != thing);
     }
 
     /// The shortcut was pressed with the player at this place. True: out of habit, for a mark just made here; it is to mark
@@ -1508,6 +1527,52 @@ mod tests {
         p.takes(140.0, 1);
         assert_eq!(whys(&p.run(150.0)), [Why::One]);
         assert_eq!(p.marked(), [0, 1]);
+    }
+
+    #[test]
+    fn a_mark_nobody_told_of() {
+        // one of two is taken and waits. It is marked on the site, with the player here or in another world: the other one stays
+        for scene in [false, true] {
+            let mut p = Play::new(&[(STUMP, 0.0, 0.0), (STUMP, 4.0, 0.0), (BERRY, 200.0, 0.0)]);
+            p.takes(5.0, 0);
+            let (one, other) = (p.things.clone(), Play::new(&[(LEAF, 0.0, 0.0)]).things);
+            if scene {
+                p.then(15.0, move |loot, _| loot.scene(3003, &other, &|i| Some(i as u16)));
+                p.then(25.0, move |loot, _| loot.scene(3000, &one, &|i| Some(i as u16)));
+            }
+            p.then(20.0, |_, marks| marks[0].since = Some(20.0));
+            p.takes(90.0, 2);
+            let said = p.run(100.0);
+            assert_eq!(p.marked(), [0, 2], "{said:?}");
+        }
+        // marked before its rows are there: they say nothing of the one beside it
+        let mut p = Play::new(&[(STUMP, 0.0, 0.0), (STUMP, 4.0, 0.0)]);
+        p.takes(5.0, 0);
+        p.then(5.5, |_, marks| marks[0].since = Some(5.5));
+        let said = p.run(15.0);
+        assert_eq!((whys(&said), p.marked()), (vec![Why::Waits], vec![0]), "{said:?}");
+        // and once the other one is taken too, that one is marked, and the first not again
+        let mut p = Play::new(&[(STUMP, 0.0, 0.0), (STUMP, 4.0, 0.0)]);
+        p.takes(5.0, 0);
+        p.then(20.0, |_, marks| marks[0].since = Some(20.0));
+        p.takes(60.0, 1);
+        let said = p.run(70.0);
+        assert_eq!(said.last().unwrap().mark.iter().map(|m| m.thing).collect::<Vec<_>>(), [1], "{said:?}");
+        // told of, and taken back: it is as if it had never been marked
+        let mut p = Play::new(&[(STUMP, 0.0, 0.0), (STUMP, 4.0, 0.0), (BERRY, 200.0, 0.0)]);
+        p.then(4.0, |loot, marks| {
+            marks[0].since = Some(4.0);
+            loot.marked_by_another(4.0, 0, By::Prompt);
+        });
+        p.then(4.5, |loot, marks| {
+            marks[0].since = None;
+            loot.undone(4.5, 0);
+        });
+        p.takes(5.0, 0);
+        p.then(20.0, |_, marks| marks[0].since = Some(20.0));
+        p.takes(90.0, 2);
+        let said = p.run(100.0);
+        assert_eq!(p.marked(), [0, 2], "{said:?}");
     }
 
     #[test]
