@@ -1006,6 +1006,17 @@ impl Ledger {
         self.heard.push(Heard { map: world.region.id, on: world.region, told: vec![(By::Marked, now)], from: now, names: vec![name.into()], at, marked, itself: None, open: false });
     }
 
+    /// The game's list of pickups told that something was picked up at `pressed` that it marks nothing for, this pin's: a press
+    /// of the shortcut just after is for that, and for no neighbour, though its prompt was missed.
+    pub fn listed_unmarked(&mut self, world: &crate::world::World, pin: usize, pressed: Instant) {
+        self.bring(world);
+        // (unless something was picked up after it)
+        let since = self.heard.iter().any(|h| !h.marked.is_empty() && after(h.from, pressed) > 0.0) || self.loose.as_ref().is_some_and(|l| after(l.when, pressed) > 0.0);
+        if let Some(p) = world.pins.get(pin).filter(|_| !since) {
+            self.loose = Some(Loose { map: world.region.id, key: p.key.clone(), when: pressed });
+        }
+    }
+
     /// The game's list of pickups told that these pins of one thing were picked up at `pressed`, seen there first `when`, and
     /// they are marked for it `now`: the prompt telling of it marks no second one, before or after, and a press of the shortcut just after is
     /// meant for it.
@@ -1590,6 +1601,13 @@ mod tests {
         assert_eq!(press(&mut l, 21.0, (5.0, 23.8), 9.0, None, &all, &none), Err(2), "nearer to the Starine");
         assert_eq!(press(&mut l, 21.0, (0.0, 20.0), 12.0, Some(3), &all, &none), Ok(vec![3]), "the route leads to the egg");
         assert_eq!(press(&mut l, 21.0, (0.0, 20.0), 15.0, None, &|i| i != 2, &none), Ok(vec![3]), "the Starine isn't on the map");
+        // the same with its prompt missed: the list told of it. Something marked since is what a press is for
+        let mut l = Ledger::default();
+        l.listed_unmarked(&w, 2, s(0.0));
+        assert_eq!(press(&mut l, 23.5, (0.0, 20.0), 1.0, None, &all, &none), Err(2));
+        l.listed(&w, &[3], s(4.0), s(4.5), s(4.5));
+        l.listed_unmarked(&w, 2, s(3.0));
+        assert!(l.loose(&w, Some((23.5 * m, 0.0)), s(5.0), all, none).is_none());
         // an Amber is walked through, without the button
         let mut w2 = row_of(&[("Starine", 0.0, 900), ("Lumin Amber", 4.0, never)]);
         w2.pins[0].respawn = None;

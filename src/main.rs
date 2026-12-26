@@ -360,6 +360,14 @@ fn main() {
             let judged = top.as_ref().map_or(vec![], |top| shared.taken.judge(top, &route.done));
             for said in judged {
                 proof::line(&said.line());
+                // (nothing here to mark by the list, but the shortcut is for that)
+                if let (loot::Why::Loose, Some(top), Some(near)) = (&said.why, &top, said.near.iter().find(|n| n.open)) {
+                    let (from, when) = (shared.taken.moment(said.window.0), shared.taken.moment(said.at));
+                    let one = [world, top].into_iter().filter(|w| Arc::ptr_eq(&w.things.all, &top.things.all)).find_map(|w| Some((w, w.things.pins_of(near.thing).find(|&i| !route.is_marked(w, i))?)));
+                    if let Some((on, pin)) = one {
+                        ledger.listed_unmarked(on, pin, prompt::down().filter(|d| (from..=when).contains(d)).unwrap_or(from));
+                    }
+                }
                 let Some(top) = top.as_ref().filter(|_| matches!(said.why, loot::Why::One | loot::Why::All)) else { continue };
                 // the prompts had not told of it: what their pictures showed
                 let all = shared.glimpses.lock().unwrap().clone();
