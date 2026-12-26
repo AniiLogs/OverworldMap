@@ -18,6 +18,9 @@ first; group under **New**, **Improved** and **Fixed**. The build fails when plu
 - **Fewer wrong marks from picking up:** walking off just before you pressed the button, breaking off a dig or a chest, or starting a talk beside a plant could mark something you never took. Now it hardly ever does, and if a prompt comes back, its mark goes by itself. Of two different things side by side, the one you took is marked, also when you chose the lower one in the list.
 - **Pins jumping on the full map with a controller:** when you moved the map with the stick, our pins came after it late and slid on past it when you let go. They now move with the map as you push the stick, as they already did with the mouse, and stay up while you zoom with the right stick.
 - **The small map's Opacity setting** was forgotten as soon as the map moved. It now holds.
+- **Ultrawide (21:9) screens:** the map now follows you, and what you pick up with F is marked. Before, it looked for the game's minimap in the wrong place.
+- **Your progress** on the Collection tab stayed at 0% while collected pins were kept on the map. It now counts what you've collected.
+- **Shortcut keys** such as Page Up or Tab are now called by their names on the Collection tab too, not by a number.
 
 ## 0.5.19
 
