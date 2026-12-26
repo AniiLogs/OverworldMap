@@ -41,6 +41,11 @@ pub fn once(map: &str, ids: HashSet<String>) {
     }
 }
 
+/// Whether this map's were told of yet.
+pub fn knows(map: &str) -> bool {
+    ONCE.read().unwrap_or_else(|e| e.into_inner()).1.contains_key(map)
+}
+
 fn once_changed() -> u64 {
     ONCE.read().unwrap_or_else(|e| e.into_inner()).0
 }
@@ -152,6 +157,8 @@ pub struct Sync {
     number: u64,
     /// Which of `once` what waits was looked at with.
     looked: u64,
+    /// A mark of the synced character's waits for a map that has it to be read.
+    pub waits: bool,
 }
 
 impl Sync {
@@ -159,7 +166,7 @@ impl Sync {
         let dir = data.join("checklist");
         let _ = std::fs::create_dir_all(&dir);
         let first = std::fs::read_to_string(dir.join("synced.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
-        Sync { dir, seen: None, state: String::new(), character: None, first, number: 0, looked: 0 }
+        Sync { dir, seen: None, state: String::new(), character: None, first, number: 0, looked: 0, waits: false }
     }
 
     fn write(&self, name: &str, value: &Value) -> bool {
@@ -235,6 +242,7 @@ impl Sync {
         }
         let mut all = self.later();
         self.looked = once_changed();
+        self.waits = false;
         let Some(waits) = all.remove(character) else { return };
         let (mut mine, mut on_wait) = (BTreeMap::new(), BTreeMap::new());
         for (id, on) in waits {
@@ -244,6 +252,7 @@ impl Sync {
                 _ => { mine.entry(id).or_insert(false); }
             }
         }
+        self.waits = !on_wait.is_empty();
         if mine.is_empty() {
             return;
         }

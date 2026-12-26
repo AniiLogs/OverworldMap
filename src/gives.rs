@@ -253,6 +253,9 @@ enum Its {
     Action(&'static [i64]),
     /// This very thing (a page of the Journal).
     Id(i64),
+    /// What lies there to be picked up, or in a jar, and gives this item where the pin says which: a chest to the game as well, but
+    /// none to open.
+    Loose(Option<u32>),
 }
 
 fn its(pin: &Pin, kind: &str) -> Option<Its> {
@@ -261,7 +264,12 @@ fn its(pin: &Pin, kind: &str) -> Option<Its> {
     if let Some(n) = number(what.strip_prefix("collect:").unwrap_or(what)) {
         return Some(Its::Sort(n));
     }
+    if let Some(n) = what.strip_prefix("item:") {
+        return Some(Its::Loose(Some(n.parse().ok()?)));
+    }
     Some(match what {
+        // (the site's pages of the Journal and curios lie there like the rest; its landscapes are nothing to take)
+        "source:pick_up" | "journal_writings" | "journal_curio" => Its::Loose(None),
         "journal" => Its::Id(number(pin.key.rsplit_once('_')?.1)?),
         "dig" | "dig_spot" | "source:wild_hiding_spot" => Its::Action(&[DIG]),
         "source:clay_pot" | "source:ornate_clay_pot" => Its::Action(&[POT]),
@@ -291,7 +299,12 @@ pub fn pins(world: &World, things: &[Thing], gives: &Gives) -> Vec<(u32, u32)> {
             let (cx, cz) = cell(x, z);
             (-1..=1).flat_map(|a| (-1..=1).map(move |b| (cx + a, cz + b))).filter_map(|c| there.get(&c)).flatten().copied().filter(|n| {
                 let (t, s) = (&things[*n], &gives.sorts[things[*n].sort as usize]);
-                let right = match its { Its::Sort(k) => !s.chest && s.id == k, Its::Action(a) => s.chest && a.contains(&s.action), Its::Id(_) => false };
+                let right = match its {
+                    Its::Sort(k) => !s.chest && s.id == k,
+                    Its::Action(a) => s.chest && a.contains(&s.action),
+                    Its::Loose(item) => s.chest && !OPEN.contains(&s.action) && item.map_or(![DIG, EGG].contains(&s.action), |i| s.rows.contains(&i)),
+                    Its::Id(_) => false,
+                };
                 right && p.height.is_none_or(|h| f64::from((h - t.height).abs()) <= LEVEL)
             }).map(|n| ((things[n].x - x).hypot(things[n].z - z), n)).filter(|t| t.0 <= NEAR).min_by(|a, b| a.0.total_cmp(&b.0))?.1
         };
@@ -396,6 +409,15 @@ mod tests {
         assert_eq!(t.pins_of(0).collect::<Vec<_>>(), vec![1, 2]);
         assert_eq!(t.pins_of(2).count(), 0);
         assert!(t.sort(1).unwrap().pot() && t.sort(0).unwrap().holder() && !t.sort(3).unwrap().holder());
+        // what lies there to be picked up: by the item it gives where the pin says which, else the nearest, a jar too; never what is
+        // dug up, nor an item that nothing there gives
+        let mut loose = kept();
+        loose["gives"]["sorts"].as_array_mut().unwrap().extend([json!([1, 19002, 222, 0, 2.0, 0.0, 0.0, [400001], 0]), json!([1, 12124, 25, 0, 2.0, 0.0, 1.25, [540210, 2], 0])]);
+        loose["scenes"]["3000"]["things"].as_array_mut().unwrap().extend([json!(["Chest", 8, 19002, 10.3, 20.0, 5.0, "Starine", 0]), json!(["Chest", 9, 12124, 10.6, 20.0, 5.0, "Pick Up", 0])]);
+        let world = World::of(r, vec![pin("item:400001@h", "items", (10.6, 20.0), Some(5.0)), pin("source:pick_up@i", "items", (10.6, 20.0), Some(5.0)), pin("item:540500@j", "items", (10.0, 20.0), Some(5.0)),
+            pin("journal_writings@k", "misc", (10.3, 20.0), None), pin("journal_landscapes@l", "misc", (10.3, 20.0), None), pin("item:x@m", "items", (10.3, 20.0), None), pin("source:pick_up@n", "items", (10.5, 20.0), None), pin("source:pick_up@o", "items", (9.6, 20.0), None)], vec![]);
+        let t = of_world(&world, &loose, 3000);
+        assert_eq!(t.pins.iter().map(|(thing, pin)| (t.all[*thing as usize].id, *pin)).collect::<Vec<_>>(), vec![(2, 6), (8, 0), (8, 3), (8, 7), (9, 1)]);
         // data kept without the table: no things, and nothing to go wrong
         assert!(of_world(&world, &json!({}), 3000).all.is_empty());
         let mut broken = kept();

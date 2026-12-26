@@ -28,14 +28,21 @@ const APART: f64 = 136.0;
 const STANDS: f64 = 3.1;
 const MIND: f64 = 3.4;
 const GONE: f64 = 1.3;
+/// The game can stand still for a moment, and its clock with it: then a row is there longer. But one that leaves takes 0.3 to
+/// fade, and then the others 0.12 to slide up. So a bar at its place, or above, is the same row however old if that was last
+/// seen this short ago; and sooner than STILL no row is gone and another at its place.
+const SWAPS: f64 = 0.4;
+const STILL: f64 = 0.25;
 /// A name can be read when its row was first seen so long ago. Two looks at one row have its number begin within so many
 /// units, and rows a pause of the game's list apart come within so long.
 const READABLE: f64 = 0.4;
 const WIDE: u16 = 6;
 const NEXT: f64 = 0.1;
 /// What speaks against a reading of the looks: a row more; a bar that is rather another's, for its name is told after so many
-/// looks that couldn't tell it; a number that begins elsewhere (in one look that can be a mistake, in two it is another row);
-/// a bar missing below another that is there; a row gone too soon; a look at nothing while it stood.
+/// looks that couldn't tell it; a number that begins elsewhere or a name told differently (in one look that can be a mistake,
+/// in two it is another row); a bar missing below another that is there; a row gone too soon; a look at nothing while it
+/// stood. And a row that stands too long (more than a new one: mostly it is one), or that is gone with a bar at its place in
+/// less time than that takes.
 const NEW: u32 = 20;
 const OTHER: u32 = 24;
 const OFF: u32 = 12;
@@ -43,6 +50,8 @@ const TRIES: u8 = 3;
 const MISSED: u32 = 12;
 const SOON: u32 = 10;
 const SLIDE: u32 = 8;
+const OLD: u32 = 32;
+const FAST: u32 = 40;
 /// So many readings are followed at a time, over so many looks, and a row gone is known for so long. A row found before by
 /// another reading, worse by no more than this (less than a row), isn't counted again.
 const READINGS: usize = 12;
@@ -50,7 +59,7 @@ const BACK: u32 = 40;
 const LONG: f64 = 5.0;
 const NEARLY: u32 = 19;
 /// No look for so long while rows stood (tried with 0.5 to 0.8: two looks a second need this much): the rows new in the next
-/// one are not judged. For so long: none of before is left.
+/// one are not judged. For so long at most a row can have been there before the first look.
 const PAUSE: f64 = 0.7;
 const EMPTY: f64 = 3.0;
 /// After a look that had the list full a find may have waited in line for so long. The looks of so long are kept.
@@ -84,8 +93,8 @@ const SAME: f64 = 20.0;
 /// A find that could be several things waits so long, and no longer than this share of the time until one of them is back.
 const HOLDS: f64 = 600.0;
 const SHARE: f64 = 0.75;
-/// Nothing in the game is back sooner (the plants on the site's map: 60 s to a day). So long at least is what nobody knows
-/// the time of: what has no pin that can be marked may have been taken twice.
+/// Nothing in the game is back sooner (the plants: three minutes to a day by the game's files). So long at least is what nobody
+/// knows the time of gone, and what has no pin that can be marked.
 const SOONEST: f64 = 60.0;
 /// A plant counts as standing again when this share of its time is left, and at least so many seconds.
 const EARLY: f64 = 0.1;
@@ -236,7 +245,10 @@ impl Said {
         let why = match self.why {
             Why::One => "the one it can be".into(),
             Why::All => "as many finds as things they can be".into(),
-            Why::Waits => format!("waits: it can be {}", self.near.iter().filter(|n| n.open).count()),
+            Why::Waits => match self.near.iter().filter(|n| n.open).count() {
+                1 => "waits: it can be the open one, one just marked or one further off".into(),
+                n => format!("waits: it can be {n}"),
+            },
             Why::Loose => "the one it can be is none to mark here".into(),
             Why::Chest => "a chest: the game's tick marks it".into(),
             Why::Nothing => "nothing with these rows near".into(),
@@ -302,20 +314,14 @@ struct Here {
     /// The set each sort's things give (Gives::sorts).
     set_of: Vec<Option<usize>>,
     held: Vec<Held>,
-    /// Marks by others no find was taken for yet: when, which, by whom. And those made here.
+    /// Marks by others that a find may come for yet: when, which, by whom. And those made here.
     others: Vec<(f64, usize, By)>,
     mine: Vec<(f64, usize)>,
-    /// All marks these rules know of, their own too, as long as a find made before can wait. One they don't know of was made
-    /// where nobody told them (on the site, with the player in another world): it may be of the very pickup that waits.
-    told: Vec<(f64, usize)>,
+    /// Those of others that their find has come for: when, and which.
+    explained: Vec<(f64, usize)>,
 }
 
 impl Here {
-    /// Whether a mark was made that these rules know of.
-    fn knows(&self, thing: usize) -> bool {
-        self.told.iter().any(|t| t.1 == thing)
-    }
-
     fn new(things: &Things, label: &dyn Fn(u32) -> Option<u16>) -> Here {
         let Some(gives) = &things.gives else { return Here::default() };
         let mut sets: Vec<Set> = vec![];
@@ -357,8 +363,8 @@ impl Here {
     fn open(&self, thing: usize, m: Marked, now: f64) -> bool {
         let Some(at) = m.since else { return true };
         match m.back {
-            // (one nobody knows the time of may be back at any moment)
-            None => true,
+            // (one nobody knows the time of may be back at any moment, but for the first minute)
+            None => now >= at + SOONEST,
             Some(b) if b.is_infinite() => false,
             Some(b) => {
                 let b = b.min(self.short(thing));
@@ -478,8 +484,9 @@ struct Row {
     /// The first look that had its bar and the last one, and at which place from the top.
     born: (u32, usize),
     at: (u32, usize),
-    /// It was new after a pause between the looks.
+    /// It was new after a pause between the looks; and it was out of sight for a while, so what is seen since may be another.
     pause: bool,
+    lost: bool,
     /// It was looked into; and then: it is of no set, or of a find.
     done: bool,
     strange: bool,
@@ -490,13 +497,14 @@ impl Row {
     fn new(first: f64, before: f64, since: f64, pause: bool) -> Row {
         Row {
             first, before, since, quality: None, seen: f64::MIN, read: None, name: None, counted: None, number: None,
-            wide: None, tries: 0, told: false, born: (0, 0), at: (0, 0), pause, done: false, strange: false, found: false,
+            wide: None, tries: 0, told: false, born: (0, 0), at: (0, 0), pause, lost: false, done: false, strange: false, found: false,
         }
     }
 
-    /// Whether this can be its bar.
-    fn fits(&self, at: f64, s: &Seen) -> bool {
-        at < self.first + STANDS && self.quality.is_none_or(|q| q == s.bar.quality) && (s.name.is_none() || self.read.is_none() || s.name == self.read)
+    /// Whether this can be its bar, at this place. (One told twice may be told wrongly for once: `see`.)
+    fn fits(&self, at: f64, place: usize, s: &Seen) -> bool {
+        (at < self.first + STANDS || at < self.seen + SWAPS && place <= self.at.1) && self.quality.is_none_or(|q| q == s.bar.quality)
+            && (s.name.is_none() || self.read.is_none() || s.name == self.read || self.name.is_some())
     }
 
     /// Its bar in one more look. `words`: its name was tried there. What speaks against its being this row.
@@ -504,9 +512,15 @@ impl Row {
         let mut odd = 0;
         if self.quality.is_none() {
             self.born = look;
+        } else {
+            self.lost |= at - self.seen >= SWAPS;
+            if self.lost && at >= self.first + STANDS && self.seen < self.first + STANDS {
+                odd += OLD;
+            }
         }
         (self.quality, self.seen, self.at) = (Some(s.bar.quality), at, look);
         if s.name.is_some() {
+            odd += if self.name.is_some() && s.name != self.name { OFF } else { 0 };
             self.name = self.name.or(s.name.filter(|_| s.name == self.read));
             self.read = s.name;
         }
@@ -554,12 +568,13 @@ struct Reading {
 impl Reading {
     /// The same with one look more, these bars from this row on. None: that can't be.
     fn with(&self, top: usize, look: u32, at: f64, list: &[Option<Seen>], words: bool, new: &Row) -> Option<Reading> {
-        if self.rows[top..].iter().zip(list).any(|(r, s)| s.as_ref().is_some_and(|s| !r.fits(at, s))) {
+        if self.rows[top..].iter().zip(list).enumerate().any(|(n, (r, s))| s.as_ref().is_some_and(|s| !r.fits(at, n, s))) {
             return None;
         }
         let mut w = self.clone();
         // rows gone sooner than they go; and rows below the lowest bar, which can't be gone before it
         w.odd += self.rows[self.mind..top].iter().filter(|r| r.quality.is_some() && at < r.before + GONE).count() as u32 * SOON;
+        w.odd += self.rows[self.mind..top].iter().filter(|r| at < r.seen + STILL && list[..list.len().min(r.at.1 + 1)].iter().any(Option::is_some)).count() as u32 * FAST;
         w.odd += self.rows[(top + list.len()).min(self.rows.len())..].iter().filter(|r| r.quality.is_some()).count() as u32 * MISSED;
         w.odd += (top + list.len()).saturating_sub(self.rows.len()) as u32 * NEW;
         w.rows.resize_with(w.rows.len().max(top + list.len()), || new.clone());
@@ -697,6 +712,7 @@ pub struct Loot {
     /// Which of the LISTS it was, its bars, and whether all of them are told.
     cards: usize,
     bars: Vec<Bar>,
+    list: Vec<Option<Seen>>,
     all_told: bool,
     /// Counts are read at all.
     counts: bool,
@@ -720,7 +736,7 @@ pub struct Loot {
 impl Loot {
     pub fn new() -> Loot {
         Loot { scene: 0, here: Here::default(), away: HashMap::new(), past: Past::default(), readings: vec![Reading::default()], number: 0, looks: VecDeque::new(), dark: None, last: None, picture: f64::MIN,
-            cards: 0, bars: vec![], all_told: false, counts: false, odd: vec![], team: f64::MIN, keyless: 0, button: false, witness: Witness::Prompt("nothing found by the list yet"),
+            cards: 0, bars: vec![], list: vec![], all_told: false, counts: false, odd: vec![], team: f64::MIN, keyless: 0, button: false, witness: Witness::Prompt("nothing found by the list yet"),
             untold: 0, tries: vec![], asked: f64::MIN, silent: vec![], rows: [0; 3] }
     }
 
@@ -747,6 +763,7 @@ impl Loot {
         self.silent.clear();
         (self.last, self.cards, self.untold, self.asked) = (None, 0, 0, f64::MIN);
         self.bars.clear();
+        self.list.clear();
     }
 
     /// Whether these are the things and names it has.
@@ -825,7 +842,8 @@ impl Loot {
             return;
         }
         let before = self.last.replace(at);
-        let pause = before.is_none_or(|b| at - b > PAUSE && at - b <= EMPTY && self.readings.iter().any(|w| w.mind < w.rows.len()));
+        // (however long: the game may have stood still, and the same rows stand there again)
+        let pause = before.is_none_or(|b| at - b > PAUSE && self.readings.iter().any(|w| w.mind < w.rows.len()));
         let before = before.unwrap_or(at);
         // (no look for long, or none that says anything: where the player was isn't known either while a panel is open)
         let long = at - before > CROWDED || self.past.places.back().is_none_or(|p| at - p.0 > STRAIGHT);
@@ -833,8 +851,11 @@ impl Loot {
             self.dark = Some(at);
         }
         let since = self.calm().unwrap_or(before).min(before);
-        for w in &mut self.readings {
-            while w.rows.get(w.mind).is_some_and(|r| at >= r.first + MIND) {
+        let place = |s: &Option<Seen>| s.map(|s| s.bar);
+        let still = at - before < STILL && !list.is_empty() && list.iter().map(place).eq(self.list.iter().map(place));
+        self.list.clone_from(&list);
+        for w in self.readings.iter_mut().filter(|_| !still) {
+            while w.rows.get(w.mind).is_some_and(|r| at >= r.first + MIND && at >= r.seen + SWAPS) {
                 w.mind += 1;
             }
         }
@@ -844,7 +865,11 @@ impl Loot {
             let bars: Vec<Bar> = look.rows.iter().map(|r| r.bar).collect();
             let words = self.to_read(&bars) && look.rows.iter().any(|r| r.name.is_some() || r.wide.is_some());
             let new = Row::new(at, before, since, pause);
-            let all = self.readings.iter().flat_map(|w| (w.mind..=w.rows.len()).filter_map(|top| w.with(top, self.number, at, &list, words, &new))).collect();
+            // the very bars of the look just before: no row came or went. Else any of them may have
+            let mut all: Vec<Reading> = if still { self.readings.iter().filter_map(|w| w.with(w.tops.last()?.1.try_into().ok()?, self.number, at, &list, words, &new)).collect() } else { vec![] };
+            if all.is_empty() {
+                all = self.readings.iter().flat_map(|w| (w.mind..=w.rows.len()).filter_map(|top| w.with(top, self.number, at, &list, words, &new))).collect();
+            }
             self.keep(all, at);
         } else if self.readings.iter().any(|w| w.mind < w.rows.len()) {
             let all = std::mem::take(&mut self.readings).into_iter().flat_map(|w| if w.mind < w.rows.len() { vec![w.clone().empty(true, at), w.empty(false, at)] } else { vec![w] }).collect();
@@ -857,7 +882,7 @@ impl Loot {
         }
         self.bars = look.rows.iter().map(|r| r.bar).collect();
         let best = &self.readings[0];
-        self.all_told = best.rows[best.mind..].iter().zip(&list).all(|(r, s)| s.is_none() || r.name.is_some_and(|n| r.number.is_some() || !self.counts || !self.counted(n)));
+        self.all_told = best.rows[best.mind..].iter().zip(&list).all(|(r, s)| s.is_none() || r.read == r.name && r.name.is_some_and(|n| r.number.is_some() || !self.counts || !self.counted(n)));
     }
 
     /// The best of these readings, one of each kind.
@@ -1106,14 +1131,19 @@ impl Loot {
         // told by name, and something near: the list is read well
         (self.witness, self.untold) = (Witness::List, 0);
         self.silent.clear();
-        // another has marked one of them just before: that was this pickup
+        // another has marked one of them just before: that was this pickup. (Unless a find waits that can be that thing, too:
+        // which of the two it was nobody knows)
         self.here.others.retain(|o| now - o.0 <= OTHERS);
-        if let Some(i) = said.near.iter().find_map(|n| self.here.others.iter().position(|o| o.1 == n.thing)) {
-            let (at, _, by) = self.here.others.remove(i);
+        self.here.held.retain(|h| now < h.until);
+        let open: Vec<Near> = said.near.iter().copied().filter(|n| n.open).collect();
+        let waits = |t: usize| !open.is_empty() && self.here.held.iter().any(|h| h.things.contains(&t));
+        if let Some(i) = said.near.iter().filter(|n| !waits(n.thing)).find_map(|n| self.here.others.iter().position(|o| o.1 == n.thing)) {
+            let (at, thing, by) = self.here.others.remove(i);
+            self.here.explained.retain(|e| e.1 != thing && now - e.0 <= OTHERS);
+            self.here.explained.push((now, thing));
             said.why = Why::Before(by, now - at);
             return said;
         }
-        let open: Vec<Near> = said.near.iter().copied().filter(|n| n.open).collect();
         if open.is_empty() {
             said.why = Why::Had;
             // marked, not due, and there again: it comes back sooner than the data says, or this was a gift
@@ -1125,12 +1155,14 @@ impl Loot {
             }
             return said;
         }
-        // (the finds that wait, without those past their end)
+        // what is marked, but only just, and not by the list: it can be this one still (whether anybody said so or not), unless
+        // another find was that already
+        let mine = |t: usize| taken.contains(&t) || self.here.mine.iter().any(|m| m.1 == t && now - m.0 <= OTHERS);
+        let explained = |t: usize| self.here.explained.iter().any(|e| e.1 == t && now - e.0 <= OTHERS);
+        let late = |t: usize| self.here.others.iter().any(|o| o.1 == t) || !explained(t) && state(t).since.is_some_and(|s| f.first - s <= SAME);
+        doubt.extend(said.near.iter().filter(|n| !n.open && !mine(n.thing) && late(n.thing)).map(|n| n.thing));
         let mut held = std::mem::take(&mut self.here.held);
-        held.retain(|h| now < h.until);
         let here = &self.here;
-        // (marked just now, and nobody told of it: that may be this very pickup)
-        doubt.extend(said.near.iter().filter(|n| !n.open && !here.knows(n.thing) && state(n.thing).since.is_some_and(|s| f.first - s <= SAME)).map(|n| n.thing));
         let mut loose = vec![];
         let mut mark = |t: usize, (far, at): (f64, f64), said: &mut Said, taken: &mut Vec<usize>| {
             taken.push(t);
@@ -1153,14 +1185,14 @@ impl Loot {
             held.push(Held { at: f.first, things, until: f.first + (back * SHARE).min(HOLDS), near: said.near.iter().map(|n| (n.thing, n.far)).collect() });
             said.why = Why::Waits;
         }
-        // as many finds as things they can be: all of those were taken. That may settle others in turn. (One marked meanwhile
-        // that nobody told of stays among them: without it the find would be its neighbour's)
+        // as many finds as things they can be: all of those were taken. That may settle others in turn. (What another marks
+        // meanwhile stays among them: it may be this find's or that one's. Only what the list itself found is taken off)
         loop {
             for h in &mut held {
-                h.things.retain(|t| !taken.contains(t) && (here.open(*t, state(*t), now) || !here.knows(*t)));
+                h.things.retain(|t| !taken.contains(t));
             }
             held.retain(|h| !h.things.is_empty());
-            let Some((finds, things)) = (0..held.len()).find_map(|i| settled(&held, i)) else { break };
+            let Some((finds, things)) = settled(&held) else { break };
             let at = finds.iter().map(|i| held[*i].at).fold(f64::MAX, f64::min);
             if said.why == Why::Waits && open.iter().any(|n| things.contains(&n.thing)) {
                 said.why = Why::All;
@@ -1174,35 +1206,30 @@ impl Loot {
             held.retain(|_| { i += 1; !finds.contains(&(i - 1)) });
         }
         self.here.held = held;
+        self.here.others.retain(|o| !taken.contains(&o.1));
         // (things without a pin are there again at once, as far as anyone knows)
         taken.retain(|t| !loose.contains(t));
-        self.here.mine.retain(|m| now - m.0 <= SAME);
+        self.here.mine.retain(|m| now - m.0 <= OTHERS);
         self.here.mine.extend(said.mark.iter().map(|m| (now, m.thing)));
-        self.here.told.retain(|t| now - t.0 <= HOLDS);
-        self.here.told.extend(said.mark.iter().map(|m| (now, m.thing)));
         said
     }
 
     /// Marked by another: the player's hand or shortcut, the game's tick, the prompt.
     pub fn marked_by_another(&mut self, at: f64, thing: usize, by: By) {
-        self.here.told.retain(|t| at - t.0 <= HOLDS);
-        self.here.told.push((at, thing));
         // (the same pickup, marked here already)
         if self.here.mine.iter().any(|m| m.1 == thing && at - m.0 <= SAME) {
             return;
         }
-        // a find that waits and can be this thing was it; else the next one that comes
-        match self.here.held.iter().position(|h| at < h.until && h.things.contains(&thing)) {
-            Some(i) => { self.here.held.remove(i); }
-            None => self.here.others.push((at, thing, by)),
-        }
+        // (a find that waits and can be this thing may be it, or the next one that comes: `weigh`)
+        self.here.others.retain(|o| o.1 != thing);
+        self.here.others.push((at, thing, by));
     }
 
     /// A mark was taken back, whoever made it.
     pub fn undone(&mut self, _at: f64, thing: usize) {
         self.here.mine.retain(|m| m.1 != thing);
         self.here.others.retain(|o| o.1 != thing);
-        self.here.told.retain(|t| t.1 != thing);
+        self.here.explained.retain(|e| e.1 != thing);
     }
 
     /// The shortcut was pressed with the player at this place. True: out of habit, for a mark just made here; it is to mark
@@ -1298,24 +1325,35 @@ impl Loot {
     }
 }
 
-/// The finds that share things with this one, directly or through others, and those things: if there are as many finds.
-fn settled(held: &[Held], i: usize) -> Option<(Vec<usize>, Vec<usize>)> {
-    let (mut finds, mut things) = (vec![i], held[i].things.clone());
-    while let Some(j) = (0..held.len()).find(|j| !finds.contains(j) && held[*j].things.iter().any(|t| things.contains(t))) {
-        finds.push(j);
-        for t in &held[j].things {
-            if !things.contains(t) {
-                things.push(*t);
+/// The first finds that share things, directly or through others, and those things, that are as many as the things.
+fn settled(held: &[Held]) -> Option<(Vec<usize>, Vec<usize>)> {
+    let mut seen = vec![false; held.len()];
+    for i in 0..held.len() {
+        if seen[i] {
+            continue;
+        }
+        let (mut finds, mut things) = (vec![i], held[i].things.clone());
+        seen[i] = true;
+        while let Some(j) = (0..held.len()).find(|j| !seen[*j] && held[*j].things.iter().any(|t| things.contains(t))) {
+            seen[j] = true;
+            finds.push(j);
+            for t in &held[j].things {
+                if !things.contains(t) {
+                    things.push(*t);
+                }
             }
         }
+        if finds.len() >= things.len() {
+            return Some((finds, things));
+        }
     }
-    (finds.len() >= things.len()).then_some((finds, things))
+    None
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::walks::{AMBER, BERRY, CHEST, DIG, EGG, JAR, LEAF, LIKE_CHEST, POT, Play, SHELL, STUMP};
+    use crate::walks::{AMBER, BERRY, CHEST, DIG, Dice, EGG, JAR, LEAF, LIKE_CHEST, POT, Play, SHELL, STUMP};
 
     /// What was said of each find.
     fn whys(said: &[Said]) -> Vec<Why> {
@@ -1347,6 +1385,19 @@ mod tests {
             assert!(own.len() == 2 && own.contains(&(0, said[0].at)) && own.contains(&(1, said[1].at)), "{own:?}");
             assert!(said[1].mark.iter().all(|m| m.far < 3.0));
             assert_eq!(p.marked(), [0, 1]);
+        }
+    }
+
+    #[test]
+    fn a_find_waits_only_so_long() {
+        // three quarters of the time until one of the two may be back, ten minutes at most: the next find may be the same again
+        for (sort, waits) in [(LEAF, 225.0), (STUMP, 600.0)] {
+            for (later, last) in [(waits - 5.0, Why::All), (waits + 5.0, Why::Waits)] {
+                let mut p = Play::new(&[(sort, 10.0, 0.0), (sort, 13.0, 0.0)]);
+                p.takes(5.0, 0);
+                p.takes(5.0 + later, 1);
+                assert_eq!(whys(&p.run(15.0 + later)), [Why::Waits, last], "{sort} after {later} s");
+            }
         }
     }
 
@@ -1415,13 +1466,18 @@ mod tests {
     /// Rows from when to when, each with its quality, the label it is told as (0: never) and where its number begins (0: not
     /// known): looked at every 0.17 s beside two leaf plants 3 m apart, the button pressed at 5.3 s.
     fn listed(rows: &[(f64, f64, u8, u16, u16)], off: &[i32]) -> Vec<Said> {
+        listed_at(0.17, 5.3, rows, off)
+    }
+
+    /// The same with another time from look to look and of the button.
+    fn listed_at(pace: f64, key: f64, rows: &[(f64, f64, u8, u16, u16)], off: &[i32]) -> Vec<Said> {
         let mut p = Play::new(&[(LEAF, 0.0, 0.0), (LEAF, 3.0, 0.0)]);
         let mut said = vec![];
-        for n in 0..60u32 {
-            let t = 4.0 + 0.17 * f64::from(n);
+        for n in 0..(10.2 / pace) as u32 {
+            let t = 4.0 + pace * f64::from(n);
             p.loot.place(t, Some((1.0, 0.0)));
-            if n == 8 {
-                p.loot.key(5.3);
+            if (key..key + pace).contains(&t) {
+                p.loot.key(key);
             }
             let there = rows.iter().filter(|r| r.0 <= t && t < r.1).enumerate().map(|(place, r)| Seen {
                 bar: Bar { place: PLACES.iter().position(|p| (p - 1544.0 - 136.0 * place as f64).abs() < 9.0).unwrap() as u8, quality: r.2 },
@@ -1445,6 +1501,26 @@ mod tests {
     }
 
     #[test]
+    fn a_row_two_readings_have_in_two_places_is_one() {
+        // other loot, never told, and the leaf that slides into its place: whichever row the leaf's name is first taken for,
+        // one leaf was picked up, and not both of those near
+        for rows in [[(4.62, 6.13, 3, 0, 0), (5.46, 7.93, 3, 301, 0)], [(4.64, 6.3, 3, 0, 0), (5.5, 8.5, 3, 301, 0)], [(4.61, 7.19, 3, 0, 0), (6.41, 8.82, 3, 301, 0)]] {
+            let said = listed(&rows, &[0]);
+            assert!(said.iter().filter(|s| s.why != Why::Strange).count() == 1 && said.iter().all(|s| s.mark.is_empty()), "{rows:?}: {said:?}");
+        }
+    }
+
+    #[test]
+    fn four_alike_are_told_apart_by_how_long_a_row_stands() {
+        // one of them never told: the other three, though each stands where the one before it stood
+        for rows in [[(4.69, 6.78, 3, 301, 500), (6.12, 8.84, 3, 301, 500), (7.64, 10.09, 3, 0, 500), (9.4, 12.25, 3, 301, 500)],
+            [(4.63, 6.95, 3, 301, 500), (5.78, 8.62, 3, 0, 0), (7.51, 9.71, 3, 301, 500), (9.22, 12.25, 3, 301, 500)]] {
+            let said = listed(&rows, &[0]);
+            assert_eq!(said.iter().filter(|s| s.why != Why::Strange).count(), 3, "{rows:?}: {said:?}");
+        }
+    }
+
+    #[test]
     fn a_row_too_old_and_those_below_it() {
         // the first one's place is the second one's just when nobody can say it was the first one still
         for wide in [[0, 0, 0], [500, 560, 600], [500, 500, 600]] {
@@ -1462,6 +1538,109 @@ mod tests {
         // and it is the same row for all that it is read a little off
         let said = listed(&[(5.5, 8.4, 3, 301, 600)], &[0, 3, -3, 2, -2]);
         assert_eq!(whys(&said), [Why::Waits], "{said:?}");
+    }
+
+    #[test]
+    fn a_row_gone_before_the_next_one_comes() {
+        // never seen together. The later one's name after so many looks that couldn't tell any says that it is another row
+        let said = listed_at(0.17, 6.2, &[(4.6, 6.2, 3, 0, 0), (6.6, 9.4, 3, 301, 0)], &[0]);
+        assert!(whys(&said) == [Why::Waits] && (6.6..6.8).contains(&said[0].at), "{said:?}");
+        // and with too few such looks where its number begins does
+        let said = listed_at(0.5, 6.0, &[(4.6, 6.1, 3, 0, 500), (6.55, 9.4, 3, 301, 600)], &[0]);
+        assert!(whys(&said) == [Why::Waits] && (6.5..7.1).contains(&said[0].at), "{said:?}");
+        // both told, and alike: the first one would stand too long
+        let said = listed_at(0.17, 7.4, &[(4.6, 7.5, 3, 301, 0), (7.85, 10.7, 3, 301, 0)], &[0]);
+        assert!(said.len() == 2 && (7.8..7.95).contains(&said[1].at), "{said:?}");
+    }
+
+    #[test]
+    fn a_name_told_wrongly_once() {
+        // in any one look: another plant's name, of the same colour
+        for wrong in 0..16 {
+            let mut p = Play::new(&[(LEAF, 0.0, 0.0), (LEAF, 3.0, 0.0), (BERRY, 5.0, 0.0)]);
+            let mut said = vec![];
+            for n in 0..60u32 {
+                let t = 4.0 + 0.17 * f64::from(n);
+                p.loot.place(t, Some((1.0, 0.0)));
+                p.loot.key(t - 0.05);
+                let mut rows = vec![];
+                if (18..35).contains(&n) {
+                    let name = Some(if n == 18 + wrong { 302 } else { 301 }).filter(|_| n > 20);
+                    rows = vec![Seen { bar: Bar { place: 0, quality: 3 }, name, number: name.map(|_| 1), wide: None }];
+                }
+                let bars: Vec<Bar> = rows.iter().map(|r| r.bar).collect();
+                p.loot.look(&Look { at: t, rows });
+                // (told already, and now differently: it is read once more, though nothing else in the list changes)
+                assert!(n != 18 + wrong || p.loot.to_read(&bars), "{wrong}");
+                said.extend(p.loot.judge(t, &|i| p.marks[i]));
+            }
+            assert!(said.len() == 1 && said[0].what == "plant 0" && said[0].why == Why::Waits, "{wrong}: {said:?}");
+        }
+    }
+
+    #[test]
+    fn a_game_that_stands_still_for_a_moment() {
+        // its rows stand longer than any row does. One plant of two was taken, and the button is pressed on and on
+        for pictures in [true, false] {
+            for long in [0.5, 0.8, 1.5, 2.5, 3.5, 5.0] {
+                for n in 0..30 {
+                    let from = 5.3 + 0.1 * f64::from(n);
+                    let mut p = Play::new(&[(LEAF, 0.0, 0.0), (LEAF, 3.0, 0.0)]);
+                    p.dice = Dice(n as u64 + 1);
+                    p.takes(5.0, 0);
+                    p.goes(9.0, 0.5, 0.0);
+                    p.still = vec![(from, long)];
+                    p.frames = pictures;
+                    p.mash = (0..30).map(|n| 5.0 + 0.125 * f64::from(n)).collect();
+                    let said = p.run(20.0);
+                    assert!(p.marked().is_empty(), "still from {from:.1} for {long}, pictures {pictures}: {said:?}");
+                    assert!(!pictures || said.len() <= 1, "still from {from:.1} for {long}: {said:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn three_of_four_and_a_moments_standstill() {
+        let mut wrong = vec![];
+        for n in 0..400 {
+            let mut d = Dice(n);
+            let mut p = Play::new(&[(LEAF, 0.0, 0.0), (LEAF, 2.0, 0.0), (LEAF, 0.0, 2.0), (LEAF, 2.0, 2.0)]);
+            let mut t = 5.0;
+            for thing in 0..3 {
+                p.takes(t, thing);
+                t += d.from(0.6, 1.4);
+            }
+            p.still = vec![(d.from(6.0, 9.5), d.from(0.3, 2.0))];
+            p.mash = (0..64).map(|n| 5.0 + 0.125 * f64::from(n)).collect();
+            p.dice = d;
+            let said = p.run(18.0);
+            if !p.marked().is_empty() {
+                wrong.push(format!("{n}, still from {:?}: {:?}", p.still, said.iter().map(|s| (s.at, s.why)).collect::<Vec<_>>()));
+            }
+        }
+        // (a few are left: it stood still just while the rows slid up, so for all that time there was no row to see)
+        assert!(wrong.len() <= 12, "{} of 400: {}", wrong.len(), wrong.join("\n"));
+    }
+
+    #[test]
+    fn no_looks_for_a_second() {
+        // the row there before is as old as rows get when it is looked at again: the same one or the next, nobody knows
+        let mut p = Play::new(&[(LEAF, 0.0, 0.0), (LEAF, 3.0, 0.0)]);
+        let mut said = vec![];
+        for n in 0..60u32 {
+            let t = 4.0 + 0.17 * f64::from(n);
+            p.loot.place(t, Some((1.0, 0.0)));
+            p.loot.key(t - 0.05);
+            if (12..19).contains(&n) || n > 25 {
+                let rows = vec![Seen { bar: Bar { place: 0, quality: 3 }, name: Some(301).filter(|_| n > 14), number: Some(1).filter(|_| n > 14), wide: None }];
+                p.loot.look(&Look { at: t, rows: if n < 32 { rows } else { vec![] } });
+            } else if n < 12 {
+                p.loot.look(&Look { at: t, rows: vec![] });
+            }
+            said.extend(p.loot.judge(t, &|i| p.marks[i]));
+        }
+        assert_eq!(whys(&said), [Why::Waits, Why::Pause], "{said:?}");
     }
 
     #[test]
@@ -1526,6 +1705,113 @@ mod tests {
         });
         p.takes(140.0, 1);
         assert_eq!(whys(&p.run(150.0)), [Why::One]);
+        assert_eq!(p.marked(), [0, 1]);
+    }
+
+    /// What the player, the tick or the prompt marks rightly brings no wrong mark beside it.
+    #[test]
+    fn a_true_mark_among_three_alike() {
+        // the middle one and the left one are taken, then the middle one is marked by hand
+        let mut p = Play::new(&[(STUMP, -5.0, 0.0), (STUMP, 0.0, 0.0), (STUMP, 5.0, 0.0), (BERRY, 300.0, 0.0)]);
+        p.takes(5.0, 0);
+        p.goes(12.0, 1.5, 0.0);
+        p.goes(12.5, 1.5, 0.0);
+        p.keys.push(12.2);
+        p.gives(12.3, 1);
+        p.then(20.0, |loot, marks| {
+            marks[1].since = Some(20.0);
+            loot.marked_by_another(20.0, 1, By::Hand);
+        });
+        p.takes(90.0, 3);
+        let said = p.run(100.0);
+        assert_eq!(p.marked(), [1, 3], "{said:?}");
+        // it is ticked before its rows come
+        let mut p = Play::new(&[(STUMP, -5.5, 0.0), (STUMP, 0.0, 0.0), (STUMP, 2.5, 0.0)]);
+        p.takes(5.0, 0);
+        p.goes(12.0, 1.0, 0.0);
+        p.goes(12.5, 1.0, 0.0);
+        p.keys.push(12.2);
+        p.gives(12.3, 1);
+        p.then(12.8, |loot, marks| {
+            marks[1].since = Some(12.8);
+            loot.marked_by_another(12.8, 1, By::Tick);
+        });
+        // and the third one, too, some time later: now it is all three
+        p.takes(60.0, 2);
+        p.then(59.0, |_, marks| assert!(marks[0].since.is_none() && marks[2].since.is_none()));
+        let said = p.run(70.0);
+        assert_eq!(p.marked(), [0, 1, 2], "{said:?}");
+        assert_eq!(said[2].mark.len(), 2, "{said:?}");
+        // or the player marks it a while before they take it
+        let mut p = Play::new(&[(STUMP, -5.5, 0.0), (STUMP, 0.0, 0.0), (STUMP, 2.5, 0.0)]);
+        p.takes(5.0, 0);
+        p.then(12.0, |loot, marks| {
+            marks[1].since = Some(12.0);
+            loot.marked_by_another(12.0, 1, By::Hand);
+        });
+        p.goes(44.0, 1.0, 0.0);
+        p.keys.push(45.0);
+        p.gives(45.1, 1);
+        let said = p.run(55.0);
+        assert_eq!(p.marked(), [1], "{said:?}");
+    }
+
+    #[test]
+    fn the_second_of_two_alike_whose_prompt_was_missed() {
+        // the first one's mark by another belongs to its own row: the next row can only be the second one's, however soon it comes
+        for sort in [LEAF, STUMP, POT] {
+            for by in [By::Prompt, By::Shortcut] {
+                for later in [3.0, 5.0, 10.0, 18.0, 25.0] {
+                    let mut p = Play::new(&[(sort, 10.0, 0.0), (sort, 13.0, 0.0)]);
+                    p.takes(5.0, 0);
+                    p.then(5.5, move |loot, marks| {
+                        marks[0].since = Some(5.5);
+                        loot.marked_by_another(5.5, 0, by);
+                    });
+                    p.takes(5.0 + later, 1);
+                    let said = p.run(20.0 + later);
+                    assert!(matches!(whys(&said)[..], [Why::Before(b, _), Why::One] if b == by), "{sort} {later}: {said:?}");
+                    assert_eq!(p.marked(), [0, 1]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_mark_taken_back_after_its_row() {
+        // marked by another, its row came, and then the player takes the mark back: of the two that stand either can be next
+        let mut p = Play::new(&[(LEAF, 10.0, 0.0), (LEAF, 13.0, 0.0)]);
+        p.takes(5.0, 0);
+        p.then(5.5, |loot, marks| {
+            marks[0].since = Some(5.5);
+            loot.marked_by_another(5.5, 0, By::Prompt);
+        });
+        p.then(8.0, |loot, marks| {
+            marks[0].since = None;
+            loot.undone(8.0, 0);
+        });
+        // (and marks it on the site again, of which the rules hear nothing)
+        p.then(9.0, |_, marks| marks[0].since = Some(9.0));
+        p.takes(12.0, 1);
+        let said = p.run(25.0);
+        assert!(matches!(whys(&said)[..], [Why::Before(..), Why::Waits]), "{said:?}");
+        assert_eq!(p.marked(), [0]);
+    }
+
+    #[test]
+    fn marked_here_and_ticked_later() {
+        // the tick is of the same pickup, so the next find is another's: the one beside it
+        let mut p = Play::new(&[(LEAF, 10.0, 0.0), (LEAF, 17.0, 0.0)]);
+        p.goes(4.0, 9.0, 0.0);
+        p.goes(5.5, 9.0, 0.0);
+        p.keys.push(5.0);
+        p.gives(5.1, 0);
+        p.then(9.0, |loot, _| loot.marked_by_another(9.0, 0, By::Tick));
+        p.goes(11.0, 15.5, 0.0);
+        p.goes(12.5, 15.5, 0.0);
+        p.keys.push(12.0);
+        p.gives(12.1, 1);
+        assert_eq!(whys(&p.run(20.0)), [Why::One; 2]);
         assert_eq!(p.marked(), [0, 1]);
     }
 
@@ -1603,6 +1889,22 @@ mod tests {
     }
 
     #[test]
+    fn a_gift_right_after_a_pickup() {
+        // the plant's own item once more, but the button was pressed for one alone
+        let mut p = Play::new(&[(LEAF, 10.0, 0.0), (LEAF, 13.0, 0.0)]);
+        p.takes(5.0, 0);
+        p.loot(5.5, &[301]);
+        assert_eq!(whys(&p.run(12.0)), [Why::Waits, Why::Count]);
+        assert!(p.marked().is_empty());
+        // and pressed long before it says nothing
+        let mut p = Play::new(&[(LEAF, 10.0, 0.0)]);
+        p.goes(1.0, 10.0, 0.0);
+        p.keys.push(3.5);
+        p.loot(6.0, &[301]);
+        assert_eq!(whys(&p.run(12.0)), [Why::NoKey]);
+    }
+
+    #[test]
     fn a_twin_on_the_other_map_at_a_caves_mouth() {
         // (both maps' things are one list: the one inside is as near as the one above it)
         let mut p = Play::new(&[(DIG, 10.0, 0.0), (DIG, 10.5, 0.5)]);
@@ -1615,14 +1917,16 @@ mod tests {
     fn a_chest_marks_nothing() {
         let mut p = Play::new(&[(CHEST, 10.0, 0.0), (LIKE_CHEST, 12.0, 0.0), (LEAF, 40.0, 0.0)]);
         p.takes(5.0, 0);
-        // the stump beside it gives the same: it waits, and the game's tick for the chest settles it
+        // the stump beside it gives the same: it waits, also when the game's tick says that it was the chest (or that the next
+        // one is), until the stump is taken too
         p.then(9.0, |loot, marks| {
             marks[0].since = Some(9.0);
             loot.marked_by_another(9.0, 0, By::Tick);
         });
         p.takes(12.0, 1);
         let said = p.run(20.0);
-        assert_eq!(whys(&said), [Why::Waits, Why::One]);
+        assert_eq!(whys(&said), [Why::Waits, Why::All]);
+        assert_eq!(said[1].mark.iter().map(|m| m.thing).collect::<Vec<_>>(), [1]);
         assert_eq!(p.marked(), [0, 1]);
         // and alone it is known as one
         let mut p = Play::new(&[(CHEST, 10.0, 0.0)]);
@@ -1707,6 +2011,52 @@ mod tests {
         p.takes(16.0, 1);
         let said = p.run(24.0);
         assert_eq!(whys(&said), [Why::Waits, Why::One, Why::All], "{said:?}");
+    }
+
+    #[test]
+    fn another_scene_right_after() {
+        // the rows come when the player is on the other island already, where one like it stands at just those metres
+        let mut p = Play::new(&[(LEAF, 10.0, 0.0)]);
+        let other = Play::new(&[(LEAF, 10.0, 0.0), (STUMP, 90.0, 0.0)]).things;
+        p.takes(5.0, 0);
+        p.drops[0].at = 5.7;
+        p.then(5.15, move |loot, _| loot.scene(3003, &other, &|i| Some(i as u16)));
+        assert_eq!(whys(&p.run(12.0)), [Why::NoKey]);
+        assert!(p.marked().is_empty());
+    }
+
+    #[test]
+    fn one_plant_taken_twice_while_the_other_stands() {
+        // back after a minute, or nobody knows when: the two finds are no two plants
+        for back in [Some(60.0), None] {
+            let mut p = Play::new(&[(LEAF, 0.0, 0.0), (LEAF, 4.0, 0.0)]);
+            p.marks.iter_mut().for_each(|m| m.back = back);
+            p.takes(5.0, 0);
+            p.takes(400.0, 0);
+            assert_eq!(whys(&p.run(420.0)), [Why::Waits; 2]);
+            assert!(p.marked().is_empty());
+        }
+        // marked a while ago it may stand again, if nobody knows when it does
+        let mut p = Play::new(&[(LEAF, 0.0, 0.0), (LEAF, 4.0, 0.0)]);
+        p.marks[0] = Marked { since: Some(-200.0), back: None, ..p.marks[0] };
+        p.takes(5.0, 0);
+        assert_eq!(whys(&p.run(12.0)), [Why::Waits]);
+    }
+
+    #[test]
+    fn one_that_is_back_nobody_knows_when() {
+        // for a minute it is gone, so its neighbour can only be the neighbour
+        let two = |later: f64, thing: usize| {
+            let mut p = Play::new(&[(LEAF, 10.0, 0.0), (LEAF, 13.0, 0.0)]);
+            (p.marks[0].back, p.marks[1].back, p.marks[0].since) = (None, None, Some(5.0));
+            p.takes(5.0 + later, thing);
+            let said = p.run(12.0 + later);
+            (whys(&said), p.marks[1].since.is_some())
+        };
+        assert_eq!(two(40.0, 1), (vec![Why::One], true));
+        // after that either may have been taken: the one marked an hour ago, too
+        assert_eq!(two(90.0, 1), (vec![Why::Waits], false));
+        assert_eq!(two(3600.0, 0), (vec![Why::Waits], false));
     }
 
     #[test]
@@ -1937,7 +2287,11 @@ mod tests {
         }
         p.drops.truncate(1);
         p.then(34.0, |loot, _| assert_eq!(loot.witness(), Witness::List));
-        p.then(39.0, |loot, _| assert!(matches!(loot.witness(), Witness::Prompt(_))));
+        p.then(39.0, |loot, _| {
+            let Witness::Prompt(why) = loot.witness() else { panic!("still the list") };
+            // (its words go into the log: nothing there of the player's keys)
+            assert!(!["press", "button", "key"].iter().any(|w| why.contains(w)), "{why}");
+        });
         p.takes(45.0, 5);
         p.run(55.0);
         assert_eq!(p.loot.witness(), Witness::List);

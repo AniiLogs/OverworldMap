@@ -116,11 +116,15 @@ pub struct Shared {
     /// What the main loop says for the pickups: something that can be marked is about the player, who is on this map and
     /// so high (None: not known).
     pub to_pick_up: AtomicBool,
+    /// Something picked up that is back nobody knows when lies about the player: its prompt says that it is.
+    pub grey_near: AtomicBool,
     pub height: Mutex<Option<(&'static str, f32)>>,
     /// Pins the game's minimap shows as on another level (ticks.rs): the map's id and the pin's key.
     pub other: Mutex<std::collections::HashSet<(&'static str, String)>>,
     /// The game's ticks on its minimap mark what was collected (the settings' switch).
     pub ticks: AtomicBool,
+    /// The game's list of pickups marks what it shows (the settings' switch).
+    pub listed: AtomicBool,
     /// The game's window: given the keyboard back after the map's menu.
     pub game: std::sync::atomic::AtomicUsize,
     /// Our pins over the game's own full map (the settings' switch), and what it shows (fullmap.rs).
@@ -1055,9 +1059,11 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
                 last_place.keep(&top, &world, p, t1);
             }
         }
-        // a pickup: F (Y on a controller) on a prompt, the prompt gone: the nearest pin of its name
+        // a pickup: F (Y on a controller) on a prompt, the prompt gone: the nearest pin of its name. (Without `ticks` nothing is
+        // marked by it; read all the same for what the list marks and what is grey here, which have their colours back by their prompt alone)
         let pressed = crate::prompt::changes(t1);
-        if sh.ticks.load(Ordering::Relaxed) {
+        let marks = sh.ticks.load(Ordering::Relaxed);
+        if marks || sh.listed.load(Ordering::Relaxed) || sh.grey_near.load(Ordering::Relaxed) {
             // (what the prompts named, for the player's height)
             let read = prompts.try_iter().inspect(|(names, taken)| {
                 if let Some(s) = trail.at(*taken).filter(|_| !names.is_empty() && taken.elapsed() < Duration::from_secs(1)) {
@@ -1083,7 +1089,7 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
                 all.extend(new);
             }
             // (which pin it was, the nearest not collected yet, is for the main loop, which knows)
-            if !picked.is_empty() {
+            if marks && !picked.is_empty() {
                 sh.picked.lock().unwrap().extend(picked.into_iter().map(|p| (world.region.id, p)));
             }
         }
