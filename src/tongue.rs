@@ -51,8 +51,10 @@ impl Tongue {
             return;
         }
         let all: BTreeSet<String> = names.iter().cloned().chain(self.wordings.keys().cloned()).collect();
+        let one = alone();
         let texts = self.pm.as_deref().and_then(|pm| texts(pm, &self.code));
         self.wordings = texts.map(|(en, own)| wordings(&en, &own, &all)).unwrap_or_default();
+        drop(one);
         for n in all {
             self.wordings.entry(n).or_default();
         }
@@ -95,18 +97,33 @@ fn texts(pm: &Path, code: &str) -> Option<(GameText, GameText)> {
 /// What the game calls these things in its language `code`, by the ids of its texts: the item names of its loot list
 /// (rows.rs). None where its texts can't be read.
 pub fn by_id(code: &str, pm: &Path, ids: impl Iterator<Item = u32>) -> Option<HashMap<u32, String>> {
-    if code == "en" {
-        let en = GameText::from_xdf(&gamewords::xdf_of(pm)?, "en").ok()?;
-        return Some(called(&en, None, ids));
-    }
-    let (en, own) = texts(pm, code)?;
-    Some(called(&en, Some(&own), ids))
+    let _alone = alone();
+    let x = gamewords::xdf_of(pm)?;
+    called(code, ids, |code| GameText::from_xdf(&x, code).ok())
 }
 
-fn called(en: &GameText, own: Option<&GameText>, ids: impl Iterator<Item = u32>) -> HashMap<u32, String> {
-    // (one it has no text of in this language, it shows in English)
-    let of = |t: &GameText, id: u32| t.get(id).map(plain).filter(|n| !n.is_empty());
-    ids.filter_map(|id| Some((id, own.and_then(|t| of(t, id)).or_else(|| of(en, id))?))).collect()
+/// One language after the other, each let go of before the next is read: all of a language's texts are about 90 MB. (One the
+/// game has no text of in this language, it shows in English: only for those is the English read, too.)
+fn called(code: &str, ids: impl Iterator<Item = u32>, read: impl Fn(&str) -> Option<GameText>) -> Option<HashMap<u32, String>> {
+    let mut lacking: Vec<u32> = ids.collect();
+    let mut all = HashMap::new();
+    for code in std::iter::once(code).chain((code != "en").then_some("en")) {
+        if lacking.is_empty() {
+            break;
+        }
+        let texts = read(code)?;
+        lacking.retain(|id| texts.get(*id).map(plain).filter(|n| !n.is_empty()).is_none_or(|n| {
+            all.insert(*id, n);
+            false
+        }));
+    }
+    Some(all)
+}
+
+/// Held while the game's texts are read: whoever else needs them waits, so that they are not in memory twice.
+fn alone() -> std::sync::MutexGuard<'static, ()> {
+    static READING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    READING.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// These English names in another language: the texts of the ids whose English they are, each wording once, the one most
@@ -182,12 +199,23 @@ mod tests {
 
     #[test]
     fn an_item_is_called_by_its_text() {
-        let en = text("en-id", serde_json::json!({ "1": "Voxel Coin", "2": "<b>Coral\u{2060} Branch</b>", "3": "", "4": "Egg" }));
-        let de = text("de-id", serde_json::json!({ "1": "Voxelm\u{fc}nze", "2": "", "3": "", "9": "Ei" }));
-        let own = called(&en, Some(&de), [1, 2, 3, 4, 5].into_iter());
+        let asked = std::cell::RefCell::new(vec![]);
+        let read = |code: &str| {
+            asked.borrow_mut().push(code.to_string());
+            Some(if code == "en" {
+                text("en-id", serde_json::json!({ "1": "Voxel Coin", "2": "<b>Coral\u{2060} Branch</b>", "3": "", "4": "Egg" }))
+            } else {
+                text("de-id", serde_json::json!({ "1": "Voxelm\u{fc}nze", "2": "", "3": "", "9": "Ei" }))
+            })
+        };
+        let own = called("de_DE", [1, 2, 3, 4, 5].into_iter(), read).unwrap();
         let found = |id: u32| own.get(&id).map(String::as_str);
         assert_eq!((found(1), found(2), found(3), found(4), found(5)), (Some("Voxelm\u{fc}nze"), Some("Coral Branch"), None, Some("Egg"), None), "its own, or the English");
-        assert_eq!(called(&en, None, [1].into_iter())[&1], "Voxel Coin");
+        assert_eq!(asked.take(), ["de_DE", "en"]);
+        assert_eq!(called("en", [1, 5].into_iter(), read).unwrap()[&1], "Voxel Coin");
+        assert_eq!(called("de_DE", [1, 9].into_iter(), read).unwrap()[&9], "Ei");
+        assert_eq!(asked.take(), ["en", "de_DE"], "the English only for what it lacks");
+        assert!(called("de_DE", [1].into_iter(), |_| None).is_none());
     }
 
     #[test]
