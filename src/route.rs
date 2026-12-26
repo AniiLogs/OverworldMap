@@ -457,8 +457,17 @@ impl Route {
     pub fn take_back(&mut self, world: &World, these: &[usize]) {
         for key in these.iter().filter_map(|i| world.pins.get(*i)).map(|p| &p.key) {
             if let Some(n) = self.marked.iter().rposition(|m| world_of(m.0) == world_of(world.region.id) && m.3 && m.1.iter().any(|b| b.1 == *key)) {
-                let mark = self.marked.remove(n);
-                self.restore(mark);
+                // only it, with what is one find with it: the rest of what was marked at one go stays, and so does its Undo
+                let (map, before, ids, on) = self.marked.remove(n);
+                let own = world.pins.iter().find(|p| p.key == *key).and_then(|p| p.check.as_ref());
+                let one: Vec<&String> = own.into_iter().chain(own.and_then(|id| world.links.get(id)).into_iter().flatten()).collect();
+                let of = |k: &str| k == key || world.pins.iter().any(|p| p.key == k && p.check.as_ref().is_some_and(|id| one.contains(&id)));
+                let (mine, rest): (Vec<Was>, Vec<Was>) = before.into_iter().partition(|b| of(&b.1));
+                let (my_ids, other_ids): (Vec<String>, Vec<String>) = ids.into_iter().partition(|id| one.contains(&id));
+                if !rest.is_empty() {
+                    self.marked.insert(n, (map, rest, other_ids, on));
+                }
+                self.restore((map, mine, my_ids, on));
             }
         }
     }
@@ -771,6 +780,18 @@ mod tests {
         assert_eq!([0, 1, 2].map(|i| r.is_marked(&w, i)), [false; 3]);
         assert!(!r.can_undo());
         r.take_back(&w, &[0]);
+        // of several ticked at one go only the one, and what is one find with it
+        let mut w = w;
+        w.links.insert("pin:w:10:collected".into(), vec!["pin:w:5:collected".into()]);
+        r.done.site.test_changes();
+        r.mark_all(&w, &[0, 1, 2], true);
+        r.done.site.test_changes();
+        r.take_back(&w, &[0]);
+        assert_eq!([0, 1, 2, 3].map(|i| r.is_marked(&w, i)), [false, true, true, false]);
+        assert_eq!(r.done.site.test_changes(), [(vec!["pin:w:10:collected".to_string(), "pin:w:5:collected".into()], false)]);
+        r.undo();
+        assert_eq!([1, 2].map(|i| r.is_marked(&w, i)), [false; 2]);
+        assert_eq!(r.done.site.test_changes(), [(vec!["pin:w:-15:collected".to_string()], false)]);
         assert!(!r.is_marked(&w, 0) && !Done::open(file.clone()).is(w.region.id, &w.pins[0], now()));
         let _ = std::fs::remove_file(file);
     }

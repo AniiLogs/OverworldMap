@@ -975,7 +975,10 @@ impl Ledger {
         let loose = first.filter(|_| mark.is_empty());
         h.marked = mark.iter().map(|&i| world.pins[i].key.clone()).collect();
         (h.itself, h.open) = ((!mark.is_empty()).then_some(now), mark.is_empty() && p.sure != Sure::Yes);
-        let unmark = had;
+        // (marked by the player's hand or by the game's own tick too: that stays, whatever the prompt says it was)
+        let theirs = h.told.iter().position(|t| t.0 == By::Marked).filter(|_| !had.is_empty()).map(|t| Heard { map, on: world.region, told: if h.told.len() > 1 { vec![h.told.remove(t)] } else { vec![h.told[t]] },
+            from: h.from, names: h.names.clone(), at: h.at, marked: had.iter().map(|&i| world.pins[i].key.clone()).collect(), itself: None, open: false });
+        let unmark = if theirs.is_some() { vec![] } else { had };
         // (one that stands there still for the player: they had gone on, or it can have been several. The nearest is as good
         // as any: a press is for it, and for no neighbour of another name)
         let left = || p.names.iter().find_map(|n| picked(world, std::slice::from_ref(n), h.at, 0.0, known, &marked).first().copied());
@@ -985,6 +988,7 @@ impl Ledger {
             // (something else was picked up since: a press is for that)
             self.loose = None;
         }
+        self.heard.extend(theirs);
         let why = if !mark.is_empty() || !unmark.is_empty() { "" } else if loose.is_some() { "the nearest of its name is none that can be marked" } else if p.sure == Sure::Yes || can.is_empty() { "no pin beside the player to mark" } else { "not sure enough to mark one" };
         Do { mark, unmark, loose, why }
     }
@@ -2048,6 +2052,28 @@ mod tests {
             Pin { x: (x * REGIONS[1].metre) as f32, y: 0.0, layer: "items".into(), icon: 0, kind, key: format!("{name}@{x}"), respawn: Some(respawn), check: None, height: None, badge: None, rematch: 0, when: vec![] }
         }).collect();
         World::of(&REGIONS[1], pins, kinds)
+    }
+
+    /// A prompt that could be of either; one of the two is ticked by the game, or marked by hand: when it turns out to have been
+    /// of the other one, that is marked and the tick stays. A mark of the prompt's own goes.
+    #[test]
+    fn a_tick_of_the_games_is_never_taken_back() {
+        let w = row_of(&[("Lunar Daisy", 0.0, crate::world::NEVER), ("Hollow Stump", 1.0, crate::world::NEVER)]);
+        let (t, m) = (Instant::now(), w.region.metre);
+        let s = |n: f64| t + Duration::from_secs_f64(n);
+        let told = |names: &[&str], sure: Sure| Picked { names: said(names), at: (0.4 * m, 0.0), went: 0.0, when: s(0.0), height: None, by: By::Prompt, sure };
+        let mut l = Ledger::default();
+        assert!(l.hear(&w, &told(&["Lunar Daisy", "Hollow Stump"], Sure::No), None, |_| false, s(0.2)).mark.is_empty());
+        l.marked(&w, &[0], (0.4 * m, 0.0), s(0.3));
+        let now = l.hear(&w, &told(&["Hollow Stump"], Sure::Yes), None, |i| i == 0, s(0.6));
+        assert_eq!((now.mark, now.unmark), (vec![1], vec![]));
+        // and told so again, nothing changes
+        let again = l.hear(&w, &told(&["Hollow Stump"], Sure::Yes), None, |_| true, s(0.7));
+        assert_eq!((again.mark, again.unmark), (vec![], vec![]));
+        let mut l = Ledger::default();
+        assert_eq!(l.hear(&w, &told(&["Lunar Daisy"], Sure::Yes), None, |_| false, s(0.2)).mark, [0]);
+        let now = l.hear(&w, &told(&["Hollow Stump"], Sure::Yes), None, |i| i == 0, s(0.6));
+        assert_eq!((now.mark, now.unmark), (vec![1], vec![0]));
     }
 
     /// Of a dig spot and a coral beside it, both hidden while one is taken, it is the one that isn't back; the uppermost
