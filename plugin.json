@@ -20,7 +20,7 @@
     "Shows where you are and which way you face, with the pins around you",
     "Puts the same pins on the game's full map",
     "Leads you from one thing you collect to the next, around cliffs and water",
-    "Keeps what you've collected off the map, and brings back what respawns when its time has passed",
+    "Checks off what you've collected, and brings back what respawns when its time has passed",
     "Marks one-time finds on your checklist on aniilogs.app, and the other way round",
     "Pins the Journey Journal's Writings, Landscapes and Curio"
   ]

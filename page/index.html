@@ -212,7 +212,7 @@
     <p class="note">Automatic picks what suits your PC, and does less while your PC is busy<span id="level"></span>. Lighter shows pins a little later and draws the small map at 30 FPS.</p>
     <label class="row">Frame rate <select data-key="fps" data-number><option value="60">60 FPS (smoother)</option><option value="30">30 FPS (less power)</option></select></label>
     <label class="check"><input type="checkbox" data-key="recordable"> Show the map in screenshots and recordings <span class="note">(on Windows 10 not while Pickup Feed is running)</span></label>
-    <p class="note">On some PCs, mostly with Windows 10, it stays out of them either way.</p>
+    <p class="note">On Windows 10 the small map shows in them even with this off, and the pins on the full map usually stay out even with it on.</p>
     <hr>
     <p class="buttons"><button type="button" id="reset">Restore default settings</button></p>
   </div>
@@ -241,7 +241,7 @@
       no_capture: "Waiting for aLogs' screen capture", instance: "Not available in matches or instances", no_map: "There's no map for this area yet", failed: "The map couldn't be loaded",
     };
     const LAYERS = { ambers: "Lumin", eggs: "Eggs", items: "Items", misc: "Explore", teleports: "Travel", aniimo: "Aniimo" };
-    const KEY = (c) => ({ 0: "", 186: ";", 187: "=", 188: ",", 189: "-", 190: ".", 191: "/", 192: "`", 219: "[", 220: "\\", 221: "]", 222: "'", 32: "Space", 13: "Enter", 35: "End", 36: "Home", 45: "Insert", 46: "Delete" }[c] ?? (c >= 112 && c <= 135 ? `F${c - 111}` : c >= 96 && c <= 105 ? `Num ${c - 96}` : c >= 48 && c <= 90 ? String.fromCharCode(c) : `key ${c}`));
+    const KEY = (c) => c ? keyName(c) : "";      // (settings.js)
     let chosen = new Set(), kinds = [], saving = 0, drawnAs = "";
     const listsOpen = new Set();      // the lists that are open, by layer; kept in the settings
     const formsOpen = new Set();      // the Aniimo whose forms are shown, while the page is open
@@ -318,7 +318,7 @@
     }
     async function keep(changes) {
       saving = Date.now();
-      try { await alogs.save(changes); } catch (e) { $("more").textContent = String(e.message || e); }
+      try { await alogs.save(whole(changes)); } catch (e) { $("more").textContent = String(e.message || e); }
     }
     $("kinds").addEventListener("change", (e) => {
       const ids = e.target.dataset.id ? [e.target.dataset.id] : e.target.ids;
@@ -416,7 +416,7 @@
         : !r.all ? `There are none of these in ${s.status.world}` : !r.left ? `All ${r.all} collected in ${s.status.world}` : "Finding your position";
       for (const b of document.querySelectorAll("[data-do]")) b.disabled = b.dataset.do === "undo" ? !r?.undo : !r?.target;
       $("over").disabled = !r?.away;
-      const [mark, skip] = shortcuts(s.settings || {});
+      const [mark, skip] = shortcuts(steps(s.settings || {}));
       $("keys").replaceChildren(...(r?.error ? [r.error] : skip.length ? ["To skip it in the game, stand next to it: ", ...skip, "."] : []));
       $("marking").replaceChildren("What you pick up in the game is marked by itself.", ...(mark.length ? [" To mark something yourself, stand next to it: ", ...mark, "."] : []), " Change it under Shortcuts.");
       list();
@@ -467,12 +467,12 @@
       $("places").textContent = now?.places ? `${now.places} per second (${now.place_ms} ms each)` : "–";
       $("score").textContent = now?.state === "following" ? `${Math.round(now.score * 100)}%` : "–";
     }
-    $("show").addEventListener("change", () => alogs.save({ show: $("show").checked }).catch((e) => { $("more").textContent = String(e.message || e); }));
+    $("show").addEventListener("change", () => alogs.save(whole({ show: $("show").checked })).catch((e) => { $("more").textContent = String(e.message || e); }));
     // look and place
     let placing = 0;
     function look_of(s) {
       if (Date.now() - saving < 2500) return;
-      const now = { shape: "square", size: 320, zoom: 0.5, ...(s.settings || {}) };
+      const now = { shape: "square", size: 400, zoom: 0.5, ...(s.settings || {}) };
       for (const b of document.querySelectorAll("[data-shape]")) b.setAttribute("aria-pressed", String(b.dataset.shape === now.shape));
       for (const id of ["size", "zoom"]) if (document.activeElement !== $(id)) { $(id).value = now[id]; said_of(id); }
     }

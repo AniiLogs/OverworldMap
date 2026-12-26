@@ -7,12 +7,14 @@ first; group under **New**, **Improved** and **Fixed**. The build fails when plu
 ## 0.5.20
 
 ### Improved
+- **The small map starts larger, and in a better place.** If you've never moved or resized it, it moves there once, by itself. One you placed or resized yourself stays as it is.
 - **Loot messages have moved to a plug-in of their own, Pickup Feed.** The option for them on the Map tab is gone; get Pickup Feed in aLogs to keep seeing them. It works without Idyll Helper too.
 - **Made to work with Pickup Feed on Windows 10:** while Pickup Feed is running, the map is left out of screenshots and recordings, so it can read the messages behind the map. Without Pickup Feed the map shows in them as before.
 - **No more marking or skipping by accident:** both shortcuts now work only when you're next to the thing and the game's minimap is showing, so not in menus or on the full map. The buttons on the Collection tab still work from anywhere.
 - **New default controller shortcuts:** press up on the D-pad twice to mark as collected, and down twice to skip. The game still switches Aniimo or scrolls its list with those presses. They were on the sticks' buttons, tapped and then held. Any you had chosen yourself stay as they are.
 
 ### Fixed
+- **Pins jumping on the full map with a controller:** when you moved the map with the stick, our pins came after it late and slid on past it when you let go. They now move with the map as you push the stick, as they already did with the mouse, and stay up while you zoom with the right stick.
 - **The small map's Opacity setting** was forgotten as soon as the map moved. It now holds.
 
 ## 0.5.19

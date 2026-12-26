@@ -7,34 +7,39 @@ Plains, Whisperwake Isles and Astra.
 > Unofficial fan tool, not affiliated with or endorsed by Pawprint Studio. Map art and icons come from the game and
 > belong to their owners.
 
-**Install:** aLogs › General Settings › Plug-ins › Idyll Helper › Install. Its switch is in aLogs' sidebar, its options on its own
-page there, under Settings. Move the map shows it over the game to be dragged; in the game it can be dragged any time the
-cursor shows (Alt). Scroll on it to zoom, Shift and scroll to resize it.
+**Install:** aLogs › General Settings › Plug-ins › Approved plug-ins › Idyll Helper › Install. Its switch is in aLogs' sidebar, its
+options on its own page there. The map starts at the lower left of the game, as large as suits your screen. Move the map shows
+it over the game to be dragged; in the game it can be dragged any time the cursor shows (Alt). Scroll on it to zoom, Shift
+and scroll to resize it. Restore default settings (More tab) puts it back where it started, with all other settings as
+they came; what you picked to collect stays.
 
 **On the game's full map (M)** the same pins show where you look, dragged and zoomed with it, with the same switches and
 the right-click menu. They show only once the part of the world on screen is found for sure, never under the game's
 own buttons, and only where the game's map shows nothing of its own: a chest, a Lumin or a Transporter the game already
 draws there is left to its icon (it draws most of them only when zoomed close in, so the pins step back as you zoom in
-and come back as you zoom out). *Also on the game's full map* on the plug-in's page turns them off.
+and come back as you zoom out). *Show pins on it too* on the plug-in's Map tab turns them off.
 
 ## Collection
 
 Choose what to collect on the plug-in's page (chests, ambers, eggs, a plant, an Aniimo: anything with a pin) and it takes you
 from one to the next: a ring or an arrow on the map, the way there around cliffs and water with its length, and the next few after it. Press `]` in the game when
-you have it and `[` to skip it, each when you are next to it (both can be changed). What you marked stays off the map; things whose respawn time is in the
-game's files come back by themselves when it has passed. With **Sync with my checklist on aniilogs.app** on (it is), one-time finds you mark
+you have it and `[` to skip it, each when you are next to it (both can be changed). What you marked gets a check mark on the map, or
+comes off it if you'd rather (*Keep when collected*, Pins tab); things whose respawn time is in the game's files come back by
+themselves when it has passed. With **Sync with my checklist on aniilogs.app** on (it is), one-time finds you mark
 here are marked on the site for the character you play, and the other way round (aLogs 0.1.42 or newer).
 
 ## What it reads, writes and sends
 
 - **Reads:** the minimap, and the game's full map when it is open (its coordinates put the map right; its picture says
   where to draw the pins on it), in the picture of the game aLogs already takes (its shared capture), and the game's own text log,
-  to know when you change worlds. Never the game's memory or network traffic, and it never presses anything. While you are
-  collecting, it watches its two keys (only with the map following you in the game).
+  to know when you change worlds. Never the game's memory or network traffic, and it never presses anything.
+- **Looks at, while it runs:** your keys, mouse and controller: for its shortcuts, for what you pick up, and to move the pins
+  with the game's full map. What you press is never kept or sent; its own log only notes what came of it (something marked
+  or skipped, the map moved).
 - **Reads, when you enter a space:** the bundle of scenes the game's log names for it, in the game's installed files, to know
   which world it is before the loading screen ends. It is only read.
-- **Reads, while you collect:** the ground in the game's installed files (`AssetsExtra\Voxel`), to lead you around cliffs and
-  water. They are only read.
+- **Reads, while it follows you:** the ground in the game's installed files (`AssetsExtra\Voxel`), to lead you around cliffs
+  and water and to tell what lies above or below you. They are only read.
 - **Writes:** its own data folder (`%LOCALAPPDATA%\aLogs\plugin-data\overworld-map`): settings, status, what you
   marked collected (`done.json`), and the maps it got (with their pixels and key points, `art.bgr` and `keys.bin`, made
   ready once).
