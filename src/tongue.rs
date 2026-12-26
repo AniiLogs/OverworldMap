@@ -43,7 +43,9 @@ impl Tongue {
     pub fn learn(&mut self, names: &BTreeSet<String>) {
         if self.english() {
             if self.font.is_none() {
-                self.font = self.game().and_then(|g| Font::load(&g, "en", None));
+                // (of its 13,000 letters the Latin ones, with their accents, and the marks between them)
+                let latin: HashSet<char> = ('\u{20}'..'\u{250}').chain('\u{2010}'..'\u{2060}').chain(['・']).collect();
+                self.font = self.game().and_then(|g| Font::load(&g, "en", Some(&latin)));
             }
             return;
         }

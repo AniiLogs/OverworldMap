@@ -1129,14 +1129,15 @@ pub fn around(world: &crate::world::World, at: P2) -> Vec<String> {
 const ALIKE: f64 = 0.82;
 /// A longer name is meant when it is as alike as the shorter it begins with, but for this much.
 const BESIDE: f64 = 0.06;
-/// The size prompts are written in, and where across this part of the picture their names begin (1080p pixels).
-const WRITTEN: f64 = 20.8;
-/// A name too wide for its room is written smaller, down to this, or on two lines, as high as the room at most (the
-/// game's own interface file: 52 and 40 of its units, 120 high). How wide the room is, is known but for a few pixels: 476
-/// of its units by the file, and a name of 199 px was read in its full size (26 Dec 2026).
-const SMALLEST: f64 = 16.0;
-const ROOM: ([f64; 3], f64) = ([198.4, 194.4, 190.4], 48.0);
+/// The size prompts are written in, and where across this part of the picture their names begin (1080p pixels). By four
+/// pictures of play (26 Dec 2026); the game's interface file has it a twentieth smaller.
+const WRITTEN: f64 = 21.84;
 const BEGINS: std::ops::Range<usize> = 85..126;
+/// A name wider than its room is written smaller, down to this, or on two lines where these fit larger. The room: its
+/// width by the same pictures ("Pearl-Strung Blossom" is written 20.2 large), its height by the file, as it is there and
+/// with that twentieth: nobody has seen a prompt of two lines yet.
+const SMALLEST: f64 = 16.8;
+const ROOMS: [(f64, f64); 2] = [(198.4, 48.0), (198.4, 50.4)];
 
 /// A name found on a prompt: how alike, how far down, what the game says for it and how wide that is in its full size.
 struct Found<'a> {
@@ -1159,8 +1160,8 @@ impl Found<'_> {
 /// A name as a prompt may show it: in its full size, or as it is fitted to the room there is.
 fn written(font: &crate::words::Font, name: &str) -> Option<Vec<crate::words::Line>> {
     let mut ways: Vec<(f64, Vec<String>)> = vec![];
-    for wide in ROOM.0 {
-        let way = font.fitted(name, (WRITTEN, SMALLEST), (wide, ROOM.1))?;
+    for room in ROOMS {
+        let way = font.fitted(name, (WRITTEN, SMALLEST), room)?;
         if !ways.iter().any(|w| w.1 == way.1 && (w.0 - way.0).abs() < 0.1) {
             ways.push(way);
         }

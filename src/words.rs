@@ -16,16 +16,15 @@ use alogs_unity::{CLASS_MONOBEHAVIOUR, CLASS_TEXTURE2D, Env};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-/// The font the game writes its prompts with in English (Latin letters; 0.9 MB and 0.2 MB of bundles).
+/// The letters of the game's European languages, where its other fonts haven't them.
 const LATIN: &str = "UI_Font_Europe";
 
-/// The fonts the game writes a language with, a letter from the first that has it. Its own font for a European language
-/// holds the letters with accents alone, the others are the Latin ones.
-fn fonts(code: &str) -> &'static [&'static str] {
-    match code {
-        "zh_CN" => &["UI_Font_Chinese", "UI_Font_Chinese_Other", LATIN],
-        "zh_TW" => &["UI_Font_Traditional_Chinese", "UI_Font_Chinese", "UI_Font_Chinese_Other", LATIN],
-        "ja_JP" => &["UI_Font_Japan", "UI_Font_Japan_Other", LATIN],
+/// The fonts the game writes its prompts with, a letter from the first that has it: those of its loot list (the prompt's
+/// interface file names the same one, and the game's table of fonts changes it for Japanese alone; its Latin letters fit
+/// four pictures at 0.95 to 0.96, `LATIN`'s at 0.92: 26 Dec 2026), then the language's own for the letters these lack.
+fn fonts(code: &str) -> Vec<&'static str> {
+    let own: &[&str] = match code {
+        "zh_TW" => &["UI_Font_Traditional_Chinese", LATIN],
         "ko_KR" => &["UI_Font_Korea", LATIN],
         "th_TH" => &["UI_Font_Thai", LATIN],
         "ru_RU" => &["UI_Font_Russian", LATIN],
@@ -36,7 +35,8 @@ fn fonts(code: &str) -> &'static [&'static str] {
         "pt_PT" => &["UI_Font_Portugal", LATIN],
         "id_ID" => &["UI_Font_Indonesian", LATIN],
         _ => &[LATIN],
-    }
+    };
+    row_fonts(code).iter().chain(own).copied().collect()
 }
 /// The fonts it writes its loot list with, by the row's own interface file: one for Japanese, one for all the others. The
 /// second of each has the letters the first hasn't, all the Latin ones among them.
@@ -112,6 +112,11 @@ pub struct Written {
     pub shade: Vec<i16>,
 }
 
+/// How wide a line of these letters is at this size (px): each stands a little `closer` to the one before it.
+fn across(line: &[&Glyph], px: f64) -> f64 {
+    (line.iter().map(|g| g.on / g.point - g.closer).sum::<f64>() + line.last().map_or(0.0, |g| g.closer)) * px
+}
+
 /// How far a line of these letters reaches up and down (shares of its size).
 fn reach(line: &[&Glyph]) -> (f64, f64) {
     line.iter().fold((0.0, 0.0), |r, g| (r.0.max(g.high.0), r.1.max(g.high.1)))
@@ -136,8 +141,8 @@ fn face(env: &Env, o: alogs_unity::Obj, f: &alogs_unity::value::V, only: Option<
     let (pad, point) = (n(f, "m_AtlasPadding")?, n(f.get("m_FaceInfo"), "m_PointSize").filter(|p| *p > 0.0)?);
     let (cap, closer) = (n(f.get("m_FaceInfo"), "m_CapLine")?, -n(f, "normalSpacingOffset").unwrap_or(0.0) / 100.0);
     let info = |k: &str| n(f.get("m_FaceInfo"), k).unwrap_or(0.0) / point;
-    let high = (info("m_AscentLine"), -info("m_DescentLine"));
-    let gap = info("m_LineHeight") - high.0 - high.1;
+    let reach = (info("m_AscentLine"), -info("m_DescentLine"));
+    let gap = info("m_LineHeight") - reach.0 - reach.1;
     let shapes: HashMap<i64, &alogs_unity::value::V> = f.get("m_GlyphTable").as_list().iter().filter_map(|g| Some((g.get("m_Index").as_i64()?, g))).collect();
     let letters = f.get("m_CharacterTable").as_list().iter().filter_map(|c| {
         let letter = char::from_u32(c.get("m_Unicode").as_i64()? as u32).filter(|c| only.is_none_or(|o| o.contains(c) || " '・".contains(*c)))?;
@@ -154,7 +159,7 @@ fn face(env: &Env, o: alogs_unity::Obj, f: &alogs_unity::value::V, only: Option<
         }
         let near = (y0..y1).flat_map(|y| &near[y * wide + x0..y * wide + x1]).copied().collect();
         let (left, top, on) = (n(m, "m_HorizontalBearingX")?, n(m, "m_HorizontalBearingY")?, n(m, "m_HorizontalAdvance")?);
-        Some((letter, Glyph { near, w: x1 - x0, h: y1 - y0, at: (at.0 - x0 as f64, at.1 - y0 as f64), pad, point, left, top, size, on, whole, cap, closer, high }))
+        Some((letter, Glyph { near, w: x1 - x0, h: y1 - y0, at: (at.0 - x0 as f64, at.1 - y0 as f64), pad, point, left, top, size, on, whole, cap, closer, high: reach }))
     }).collect();
     Some((letters, gap))
 }
@@ -175,7 +180,7 @@ impl Font {
     /// The letters the game writes a language with (its code), from the installed game (its `Aniimo_Data`): all of them,
     /// or those of `only` (Chinese has 13,000). None where they can't be read.
     pub fn load(game_data: &Path, code: &str, only: Option<&HashSet<char>>) -> Option<Font> {
-        Font::of(game_data, fonts(code), only)
+        Font::of(game_data, &fonts(code), only)
     }
 
     /// The letters it writes its loot list with.
@@ -219,7 +224,7 @@ impl Font {
     /// The same of a text the game breaks into these lines, one under the other as it writes them.
     pub fn lines(&self, texts: &[&str], px: f64, room: (usize, usize)) -> Option<Line> {
         let of: Vec<Vec<&Glyph>> = texts.iter().map(|t| self.letters(t)).collect::<Option<_>>()?;
-        let across = of.iter().map(|l| l.iter().map(|g| g.on * px / g.point).sum::<f64>()).fold(0.0, f64::max);
+        let across = of.iter().map(|l| across(l, px)).fold(0.0, f64::max);
         // (as high as Latin letters stand, or higher: a Thai vowel's tone over it, a Vietnamese capital's accents)
         let up = of.first()?.iter().map(|g| g.top * px / g.point).fold(0.80 * px, f64::max).ceil() as usize;
         let down = of.last()?.iter().map(|g| (g.size.1 - g.top) * px / g.point).fold(0.26 * px, f64::max).ceil() as usize;
@@ -232,7 +237,7 @@ impl Font {
         let mut lit = vec![0f32; w * h];
         for (y, g, pen) in of.iter().zip(&under).flat_map(|(l, y)| l.iter().scan(room.0 as f64, move |pen, g| {
             let at = *pen;
-            *pen += g.on * px / g.point;
+            *pen += (g.on / g.point - g.closer) * px;
             Some((*y, *g, at))
         })) {
             let k = px / g.point;
@@ -261,7 +266,7 @@ impl Font {
 
     /// How wide a line of text is at this size (px). None when the font has not all of its letters.
     pub fn wide(&self, text: &str, px: f64) -> Option<f64> {
-        Some(self.letters(text)?.iter().map(|g| g.on * px / g.point).sum())
+        Some(across(&self.letters(text)?, px))
     }
 
     /// How the game writes a text into a box this wide and high (px) when it may make it smaller, from `px` down to
@@ -291,17 +296,17 @@ impl Font {
 
     /// A text's lines at this size in a box this wide. None when one of its words alone is wider.
     fn broken(&self, text: &str, px: f64, w: f64) -> Option<Vec<String>> {
-        let each: Vec<(char, f64)> = text.chars().zip(self.letters(text)?).map(|(c, g)| (c, g.on * px / g.point)).collect();
+        let each: Vec<(char, f64, f64)> = text.chars().zip(self.letters(text)?).map(|(c, g)| (c, g.on * px / g.point, g.closer * px)).collect();
         let (mut lines, mut from, mut can, mut pen, mut i) = (vec![], 0, None, 0.0, 0);
         while i < each.len() {
-            let (c, on) = each[i];
+            let (c, on, closer) = each[i];
             if c != ' ' && pen + on > w {
                 let at = can.take()?;
                 lines.push(each[from..at].iter().map(|e| e.0).collect::<String>().trim_end().to_string());
                 (from, i, pen) = (at, at, 0.0);
                 continue;
             }
-            (pen, i) = (pen + on, i + 1);
+            (pen, i) = (pen + on - closer, i + 1);
             if matches!(c, ' ' | '-') || ('\u{2e80}'..='\u{9fff}').contains(&c) {
                 can = Some(i);
             }
@@ -549,7 +554,7 @@ pub mod tests {
     }
 
     /// A name too wide for its box is written smaller, or on two lines where these fit larger (the game's "Pearl-Strung
-    /// Blossom", 214 px in a box of 190 to 198, was never found: 26 Dec 2026). Looked for in its full size it isn't there.
+    /// Blossom", 215 px in a box of 198, was never found: 26 Dec 2026). Looked for in its full size it isn't there.
     #[test]
     fn a_name_too_wide_for_its_box_is_written_as_the_game_fits_it() {
         let font = made();
