@@ -61,7 +61,7 @@ const BARE: f64 = 27.0;
 /// Where a number is looked for, its x alone may be this far off at first, and once its place is known the x with its first
 /// figure this far; and so much further off any other place must be.
 const X_ABOUT: f64 = 1.0;
-const NUMBER_OFF: f64 = 0.65;
+const NUMBER_OFF: f64 = 0.6;
 const CLEARLY: f64 = 0.15;
 /// So far beside its place across the picture a row counts as standing there when its name's length is measured.
 const CREEPS: f64 = 1.5;
@@ -206,16 +206,22 @@ fn slid(m: &Mat, part: Part, size: (i32, i32), bar: Bar) -> Option<f64> {
     }
     let at = |x: usize, y: usize| <[u8; 3]>::try_from(&m.data[(y * m.w + x) * m.c..][..3]).unwrap_or_default().map(f64::from);
     let (column, room) = (column as usize, room as usize);
-    // how many pixels it has on one side of the one in its middle
-    let half = |x: &dyn Fn(usize) -> usize| {
+    // how much of a pixel beside the one in its middle it covers, `bare` being one of the ground beyond
+    let covers = |x: &dyn Fn(usize) -> usize, d: usize, bare: usize| {
         let (mut covered, mut all) = (0.0, 0.0);
         for y in first as usize..=last as usize {
-            let (bare, full) = (at(x(room), y), at(column, y));
-            let step: [f64; 3] = std::array::from_fn(|n| full[n] - bare[n]);
-            all += step.iter().map(|s| s * s).sum::<f64>();
-            covered += (1..room).map(|d| at(x(d), y)).map(|p| (0..3).map(|n| (p[n] - bare[n]) * step[n]).sum::<f64>()).sum::<f64>();
+            let (p, bare, full) = (at(x(d), y), at(x(bare), y), at(column, y));
+            covered += (0..3).map(|n| (p[n] - bare[n]) * (full[n] - bare[n])).sum::<f64>();
+            all += (0..3).map(|n| (full[n] - bare[n]).powi(2)).sum::<f64>();
         }
-        (all > 900.0 * (last - first + 1.0)).then(|| covered / all)
+        (all > 900.0 * (last - first + 1.0)).then(|| (covered / all).clamp(0.0, 1.0))
+    };
+    // how many pixels it has on that side: its edge is in the first it covers less than half of, or in the one before; the next is
+    // ground, and as near as it can be
+    let half = |x: &dyn Fn(usize) -> usize| {
+        let edge = (1..room).find(|&d| covers(x, d, room).is_some_and(|c| c < 0.5))?;
+        let before = if edge > 1 { edge as f64 - 2.0 + covers(x, edge - 1, edge + 1)? } else { 0.0 };
+        Some(before + covers(x, edge, edge + 1)?)
     };
     let (left, right) = (half(&|d| column - d)?, half(&|d| column + d)?);
     Some((f64::from(part.0) + column as f64 + 0.5 + (right - left) / 2.0) / k - BAR.0)
@@ -465,17 +471,18 @@ fn alike(font: &Font, names: &mut Vec<Name>, all: &[Name]) -> Vec<Vec<u32>> {
     let long = (LONG * SMALL).round() as usize;
     let mut rivals = vec![vec![]; names.len()];
     let own: Vec<Drawn> = names.iter().map(|n| Drawn::of(font, n, &at, 0.0, h, (0, 0))).collect();
+    // (what is left of a name the list cuts fills the box to its end or nearly so, in the smallest letters: next to one that just
+    // fits, in letters hardly larger, half a pixel is all there is between them)
+    let beside = |n: &Name| (-BESIDE..=BESIDE).map(|x| Drawn::of(font, n, &at, 0.0, h, (x, 0))).collect();
+    let near: Vec<Vec<Drawn>> = names.iter().map(|n| if n.wide >= BOX && !n.cut { beside(n) } else { vec![] }).collect();
     let mut known: HashMap<(String, bool), u32> = names.iter().enumerate().rev().map(|(i, n)| ((n.text.clone(), n.cut), i as u32)).collect();
     for other in all.iter().filter(|n| n.whole) {
         let drawn = Drawn::of(font, other, &at, 0.0, h, (0, 0));
-        // (what is left of a name the list cuts fills the box to its end or nearly so, in the smallest letters: next to one that
-        // just fits, in letters hardly larger, half a pixel is all there is between them)
-        let near: Vec<Drawn> = if other.cut { (-BESIDE..=BESIDE).map(|x| Drawn::of(font, other, &at, 0.0, h, (x, 0))).collect() } else { vec![] };
         for (l, own) in own.iter().enumerate() {
             if names[l].cut {
                 continue;
             }
-            if other.cut && names[l].wide >= BOX && near.iter().any(|d| own.looks_like(d, long)) {
+            if other.cut && near[l].iter().any(|own| own.looks_like(&drawn, long)) {
                 names[l].begun = true;
             } else if (&names[l].text, names[l].cut) != (&other.text, other.cut) && own.looks_like(&drawn, long) {
                 let n = *known.entry((other.text.clone(), other.cut)).or_insert_with(|| {
@@ -1115,7 +1122,7 @@ pub(crate) mod tests {
     #[test]
     fn a_name_too_long_for_the_list_is_never_told() {
         let long = "a chamomile branch on the red coral stone under a silver trace";
-        let begun = "a chamomile branch on the red coral stone 12";
+        let begun = "a chamomile branch on the red coral amber";
         let mut names = names(&[long, begun, "coral"], &[], 2);
         assert!(!names.readable(0) && names.readable(1) && names.readable(2) && !names.readable(7));
         assert!(names.names[1].size < LARGE && names.names[1].size >= LEAST, "in smaller letters");
