@@ -7,17 +7,17 @@ Plains, Whisperwake Isles and Astra.
 > Unofficial fan tool, not affiliated with or endorsed by Pawprint Studio. Map art and icons come from the game and
 > belong to their owners.
 
-**Install:** aLogs › General Settings › Plug-ins › Idyll Helper › Install. Its switch is in aLogs' sidebar, its options on its own
-page there, under Settings. The map starts at the lower left of the game, as large as suits your screen. Move the map shows
+**Install:** aLogs › General Settings › Plug-ins › Approved plug-ins › Idyll Helper › Install. Its switch is in aLogs' sidebar, its
+options on its own page there. The map starts at the lower left of the game, as large as suits your screen. Move the map shows
 it over the game to be dragged; in the game it can be dragged any time the cursor shows (Alt). Scroll on it to zoom, Shift
 and scroll to resize it. Restore default settings (More tab) puts it back where it started, with all other settings as
-they came.
+they came; what you picked to collect stays.
 
 **On the game's full map (M)** the same pins show where you look, dragged and zoomed with it, with the same switches and
 the right-click menu. They show only once the part of the world on screen is found for sure, never under the game's
 own buttons, and only where the game's map shows nothing of its own: a chest, a Lumin or a Transporter the game already
 draws there is left to its icon (it draws most of them only when zoomed close in, so the pins step back as you zoom in
-and come back as you zoom out). *Also on the game's full map* on the plug-in's page turns them off.
+and come back as you zoom out). *Show pins on it too* on the plug-in's Map tab turns them off.
 
 ## Collection
 
