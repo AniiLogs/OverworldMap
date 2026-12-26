@@ -656,9 +656,10 @@ static CHANGES: std::sync::Mutex<Vec<(bool, Instant)>> = std::sync::Mutex::new(v
 static DOWN: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
 
 impl Button {
-    /// One look of the watch of the keys, the controller's buttons given.
-    pub fn look(&mut self, pad: u32, now: Instant) {
+    /// One look of the watch of the keys, the controller's buttons given. Whether it went down since the last one.
+    pub fn look(&mut self, pad: u32, now: Instant) -> bool {
         let new = self.changes(f_key(), pad & crate::pads::Y != 0, now);
+        let down = new.iter().any(|c| c.0);
         if !new.is_empty() {
             if new.iter().any(|c| c.0) {
                 *DOWN.lock().unwrap() = Some(now);
@@ -668,6 +669,7 @@ impl Button {
             all.retain(|c| now.saturating_duration_since(c.1) < Duration::from_secs(1));
             all.extend(new);
         }
+        down
     }
 
     /// What changed since the last look, by what Windows says of F and whether Y is down.
@@ -715,8 +717,8 @@ struct Asked {
 pub enum Shortcut {
     /// It was for something picked up that this program has marked by itself.
     Had,
-    /// What is beside this place is to be marked (None: where the player was isn't known).
-    Mark(Option<P2>),
+    /// These pins are to be marked, pressed with the player there (None: that isn't known).
+    Mark(Option<P2>, Vec<usize>),
 }
 
 struct Heard {
@@ -754,6 +756,9 @@ const NEARER: f64 = 1.0;
 /// and again only pressed twice at once.
 const HABIT: f64 = 2000.0;
 const TWICE_AT_ONCE: f64 = 400.0;
+/// But so long after the pick-up button (milliseconds), with the player nearer to a clay pot, it is for that: they went on to
+/// it and broke it.
+const ONWARD: f64 = 1000.0;
 /// What was picked up is told of so long after the button was pressed, nearly always, and of two things side by side which
 /// it was so many milliseconds after: the shortcut pressed in between waits for it.
 const TOLD: Duration = Duration::from_millis(1200);
@@ -765,6 +770,19 @@ impl Heard {
         self.map == map && self.told[0].1 <= then && self.itself.is_some_and(|t| after(then, t) <= HABIT)
             && self.told.iter().all(|t| t.0 != By::Marked || after(then, t.1).abs() <= TWICE_AT_ONCE)
     }
+
+    /// Whether the shortcut was pressed for a clay pot since: for `pin`, which it would mark, nearer to where the player was by
+    /// then.
+    fn left(&self, world: &crate::world::World, asked: &Asked, pin: usize) -> bool {
+        let far = |i: usize| asked.at.map_or(f64::MAX, |at| far((f64::from(world.pins[i].x), f64::from(world.pins[i].y)), at));
+        breaks(&world.pins[pin]) && after(asked.when, self.told[0].1) >= ONWARD
+            && self.marked.iter().filter_map(|k| world.pins.iter().position(|q| q.key == *k)).all(|own| far(pin) < far(own))
+    }
+}
+
+/// A clay pot is broken and never picked up: it has no prompt, and nothing but the shortcut marks it.
+fn breaks(pin: &crate::world::Pin) -> bool {
+    pin.key.split_once('@').is_some_and(|(id, _)| ["source:clay_pot", "source:ornate_clay_pot"].contains(&id))
 }
 
 impl Ledger {
@@ -884,15 +902,18 @@ impl Ledger {
     }
 
     /// What the shortcut's last press comes to, told once. What it was for stays marked then, though its prompt may come
-    /// back.
-    pub fn shortcut(&mut self, map: &str, now: Instant) -> Option<Shortcut> {
+    /// back. `beside`: the pins it marks with the player at a place.
+    pub fn shortcut(&mut self, world: &crate::world::World, now: Instant, beside: impl Fn(P2) -> Vec<usize>) -> Option<Shortcut> {
+        let map = world.region.id;
         // (told of, but not which of two things side by side it was: that is known once one of them is offered again)
         let open = |a: &Asked| self.heard.iter().any(|h| h.map == map && h.open && h.told[0].1 <= a.when && after(now, h.told[0].1) <= SETTLED);
         let asked = self.asked.take_if(|a| a.map != map || now >= a.until && !open(a) || self.heard.iter().any(|h| h.meant(map, a.when)))?;
         if asked.map != map {
             return None;
         }
-        let Some(h) = self.heard.iter_mut().filter(|h| h.meant(map, asked.when)).max_by_key(|h| h.itself) else { return Some(Shortcut::Mark(asked.at)) };
+        let pins = asked.at.map_or(vec![], beside);
+        let had = self.heard.iter_mut().filter(|h| h.meant(map, asked.when)).max_by_key(|h| h.itself);
+        let Some(h) = had.filter(|h| pins.first().is_none_or(|&i| !h.left(world, &asked, i))) else { return Some(Shortcut::Mark(asked.at, pins)) };
         if h.told.iter().all(|t| t.0 != By::Marked) {
             h.told.push((By::Marked, asked.when));
         }
@@ -1464,7 +1485,7 @@ mod tests {
         let mut kinds: Vec<Kind> = vec![];
         let pins = things.iter().map(|&(name, x, respawn)| {
             let kind = kinds.iter().position(|k| k.name == name).unwrap_or_else(|| { kinds.push(Kind { id: format!("items|{name}"), name: name.into(), layer: "items".into() }); kinds.len() - 1 });
-            Pin { x: (x * REGIONS[1].metre) as f32, y: 0.0, layer: "items".into(), icon: 0, kind, key: format!("{name} {x}"), respawn: Some(respawn), check: None, height: None, badge: None, rematch: 0, when: vec![] }
+            Pin { x: (x * REGIONS[1].metre) as f32, y: 0.0, layer: "items".into(), icon: 0, kind, key: format!("{name}@{x}"), respawn: Some(respawn), check: None, height: None, badge: None, rematch: 0, when: vec![] }
         }).collect();
         World::of(&REGIONS[1], pins, kinds)
     }
@@ -1662,7 +1683,7 @@ mod tests {
         #[derive(Clone, Copy, PartialEq)]
         enum Told { Prompt(Sure, f64), Loot(f64), Shortcut(f64), Tick(usize) }
         use Told::{Loot, Prompt, Shortcut, Tick};
-        let world = row_of(&[("Coral Branch", 0.0, 900), ("Coral Branch", 3.0, 900), ("Coral Branch", 5.0, 900), ("Chest", 5.5, crate::world::NEVER)]);
+        let world = row_of(&[("Coral Branch", 0.0, 900), ("Coral Branch", 3.0, 900), ("Coral Branch", 5.0, 900), ("source:clay_pot", 5.5, crate::world::NEVER)]);
         let (t0, map, metre) = (Instant::now() + Duration::from_secs(1), world.region.id, world.region.metre);
         let ms = |n: u64| t0 + Duration::from_millis(n);
         // (each: what, and when: for the prompt and the loot when the button was pressed, and when it is told. The main loop
@@ -1689,8 +1710,7 @@ mod tests {
                         }
                     }
                 }
-                if let Some(super::Shortcut::Mark(Some(at))) = ledger.shortcut(map, ms(now)) {
-                    let pins = beside(&world, at, None, &[], |i| !marks.contains(&i));
+                if let Some(super::Shortcut::Mark(Some(at), pins)) = ledger.shortcut(&world, ms(now), |at| beside(&world, at, None, &[], |i| !marks.contains(&i))) {
                     ledger.marked(&world, &pins, at, ms(now));
                     marks.extend(pins);
                 }
@@ -1708,6 +1728,11 @@ mod tests {
         // pressed twice at once it is for the same, and later for the next
         assert_eq!(play(&[(Prompt(Yes, 0.5), 0, 600), (Shortcut(0.5), 900, 900), (Shortcut(0.5), 1100, 1100)]), [0]);
         assert_eq!(play(&[(Prompt(Yes, 0.5), 0, 600), (Shortcut(0.5), 900, 900), (Shortcut(1.8), 1900, 1900)]), [0, 1]);
+        // on to a pot since, and right beside it: it is for that; but not so soon after the button, nor nearer to what was
+        // picked up
+        assert_eq!(play(&[(Prompt(Yes, 5.0), 0, 600), (Shortcut(5.6), 1900, 1900)]), [2, 3]);
+        assert_eq!(play(&[(Prompt(Yes, 5.0), 0, 600), (Shortcut(5.6), 700, 700)]), [2]);
+        assert_eq!(play(&[(Prompt(Yes, 5.0), 0, 600), (Shortcut(5.1), 1900, 1900)]), [2]);
         // the button pressed for nothing: the shortcut does its work a moment later, for where it was pressed
         assert_eq!(play(&[(Prompt(No, 2.6), 0, 600), (Shortcut(2.6), 500, 500)]), [1]);
         // all three witnesses, in any order

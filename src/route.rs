@@ -77,6 +77,11 @@ impl Done {
         all
     }
 
+    /// How many seconds ago a pin was marked, while it is; as long as can be where only the checklist says so.
+    pub fn since(&self, world: &str, pin: &Pin, now: u64) -> Option<u64> {
+        self.is(world, pin, now).then(|| self.worlds.get(world).and_then(|w| w.get(&pin.key)).map_or(now, |at| now.saturating_sub(*at)))
+    }
+
     /// Whether this pin is collected and not back yet.
     pub fn is(&self, world: &str, pin: &Pin, now: u64) -> bool {
         // (one marked before 0.5.10 isn't any more)
@@ -296,11 +301,13 @@ impl Route {
         }
     }
 
-    /// The last one marked wasn't: it is the target again (the nearest then, where the player stands).
-    pub fn undo(&mut self) {
-        if let Some(last) = self.marked.pop() {
-            self.restore(last);
-        }
+    /// The last one marked wasn't: it is the target again (the nearest then, where the player stands). Which it was: the
+    /// map's id, and the pins' keys.
+    pub fn undo(&mut self) -> Option<(&'static str, Vec<String>)> {
+        let last = self.marked.pop()?;
+        let which = (last.0, last.1.iter().map(|b| b.0.clone()).collect());
+        self.restore(last);
+        Some(which)
     }
 
     /// Pins marked for a pickup that was none, as if they had never been: whatever was marked since stays, and Undo knows

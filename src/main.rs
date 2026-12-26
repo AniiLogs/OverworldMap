@@ -12,10 +12,13 @@ mod cost;
 mod draw;
 mod filter;
 mod follow;
+mod gives;
 mod ground;
 mod journal;
 mod keyed;
 mod live;
+#[allow(dead_code)] // (some of it only the marks themselves will ask for)
+mod loot;
 mod height;
 mod icons;
 mod fullmap;
@@ -35,18 +38,23 @@ mod place;
 mod prompt;
 mod proof;
 mod route;
+#[allow(dead_code)]
+mod rows;
 mod scenes;
 mod settings;
 #[cfg(all(test, windows))]
 mod shake;
 mod stick;
 mod surface;
+mod taken;
 mod sync;
 mod ticks;
 mod tongue;
 mod track;
 mod tracker;
 mod trail;
+#[cfg(test)]
+mod walks;
 mod words;
 mod world;
 
@@ -119,6 +127,10 @@ fn main() {
         let sh = shared.clone();
         std::thread::spawn(move || party::run(&sh));
     }
+    {
+        let sh = shared.clone();
+        std::thread::spawn(move || taken::run(&sh));
+    }
     let pressed = Arc::new(Pressed::default());
     {
         let (sh, s, p) = (shared.clone(), settings.clone(), pressed.clone());
@@ -186,6 +198,7 @@ fn main() {
         // the whole checklist, with the word the player typed: whatever world they are in, or none
         if asked.iter().any(|c| c["command"] == "reset-checklist" && c["typed"] == "RESET") {
             route.reset_all();
+            shared.taken.forgotten();
             proof::line("the whole checklist was reset from the page");
         }
         if make_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(3)) {
@@ -200,9 +213,16 @@ fn main() {
         shared.full_map.store(file.now.full_map, Ordering::Relaxed);
         filter::want(file.now.full_map && file.now.full_map_other);
         let before = file.now.clone();
-        if file.reload() {
-            proof::line(&format!("settings changed: {}", settings::changes(&before, &file.now)));
-            *settings.lock().unwrap() = file.now.clone();
+        {
+            // (read with the settings held, as the hand on the map saves them, draw.rs: never an older file over what it just did)
+            let mut s = settings.lock().unwrap();
+            if file.reload() {
+                let changes = settings::changes(&before, &file.now);
+                if !changes.is_empty() {
+                    proof::line(&format!("settings changed: {changes}"));
+                }
+                s.clone_from(&file.now);
+            }
         }
         diagnostics.look(&data);
         // the map the player is followed on (a cave's or a floor's in one) with the place on it, taken together; the
@@ -217,10 +237,23 @@ fn main() {
         if let Some(world) = &world {
             for c in &asked {
                 match c["command"].as_str() {
-                    Some("collected") => route.collect(world),
+                    Some("collected") => {
+                        let target = route.target(world);
+                        route.collect(world);
+                        shared.taken.marked(world, target.as_slice(), Some(loot::By::Hand));
+                    }
                     Some("skip") => route.skip(world),
-                    Some("undo") => route.undo(),
-                    Some("start-over") => route.reset(world),
+                    Some("undo") => {
+                        if let Some((map, keys)) = route.undo().filter(|u| u.0 == world.region.id) {
+                            let pins: Vec<usize> = world.pins.iter().enumerate().filter(|(_, p)| keys.contains(&p.key)).map(|(i, _)| i).collect();
+                            proof::line(&format!("undone on the page: {} on {map}", pins.len()));
+                            shared.taken.marked(world, &pins, None);
+                        }
+                    }
+                    Some("start-over") => {
+                        route.reset(world);
+                        shared.taken.forgotten();
+                    }
                     Some(c @ ("add-missing" | "drop-missing")) if sync.own() => {
                         proof::line(&format!("{} marked only on this PC: {}", route.done.only_here(world).len(), if c == "add-missing" { "put on the checklist" } else { "let go" }));
                         route.settle(world, c == "add-missing");
@@ -253,6 +286,7 @@ fn main() {
                 }
                 if let Some(i) = told.unmark.first() {
                     route.take_back(world, &told.unmark);
+                    shared.taken.marked(world, &told.unmark, None);
                     crate::proof::line(&format!("not picked up after all: {}, its prompt came back; its mark is taken back", world.kinds[world.pins[*i].kind].name));
                 }
                 let taken = told.mark;
@@ -260,6 +294,7 @@ fn main() {
                 if let Some(h) = taken.first().and_then(|i| world.pins[*i].height) {
                     stood = Some((map, p.at, h, Instant::now()));
                 }
+                shared.taken.marked(world, &taken, Some(loot::By::Prompt));
                 for i in taken {
                     route.mark(world, i, true);
                     let pin = &world.pins[i];
@@ -268,7 +303,8 @@ fn main() {
                 }
             }
             // marked or unmarked on the map (its right-click menu)
-            for (map, key, on) in std::mem::take(&mut *shared.marking.lock().unwrap()) {
+            let marking = std::mem::take(&mut *shared.marking.lock().unwrap());
+            for (map, key, on) in marking {
                 // (on the full map it may be a pin of the world beside this one)
                 let other = if map == world.region.id { None } else { shared.full.lock().unwrap().as_ref().and_then(|f| f.also.iter().map(|a| &a.0).chain([&f.world]).find(|w| w.region.id == map).cloned()) };
                 let world = other.as_deref().unwrap_or(world);
@@ -276,6 +312,7 @@ fn main() {
                     && (!on || !route.is_marked(world, i))
                 {
                     route.mark(world, i, on);
+                    shared.taken.marked(world, &[i], on.then_some(loot::By::Hand));
                     if let Some(at) = found.filter(|at| on && prompt::by(world, *at, i)) {
                         ledger.marked(world, &[i], at, Instant::now());
                     }
@@ -283,10 +320,12 @@ fn main() {
                 }
             }
             // what the game itself shows as had, by the green tick on its icon
-            for (world, pins, on) in std::mem::take(&mut *shared.ticked.lock().unwrap()) {
+            let ticked = std::mem::take(&mut *shared.ticked.lock().unwrap());
+            for (world, pins, on) in ticked {
                 let new: Vec<usize> = pins.into_iter().filter(|&i| route.done.can(&world.pins[i]) && !route.is_marked(&world, i)).collect();
                 if !new.is_empty() {
                     route.mark_all(&world, &new, true);
+                    shared.taken.marked(&world, &new, Some(loot::By::Tick));
                     // (of something that is beside the player its prompt may tell, too)
                     if let Some(at) = found {
                         for i in new.iter().filter(|&&i| prompt::by(&world, at, i)) {
@@ -300,6 +339,11 @@ fn main() {
                     proof::line(&format!("marked by {on} ({}): {}", world.region.name, kinds.iter().map(|(k, n)| format!("{n} {k}")).collect::<Vec<_>>().join(", ")));
                 }
             }
+            // what the game's list of pickups says was taken (taken.rs): told in the log alone, for now
+            let top = shared.world.lock().unwrap().clone();
+            for said in top.iter().flat_map(|top| shared.taken.judge(top, &route.done)) {
+                proof::line(&said.line());
+            }
             // the shortcuts: only for what the player is at (pressed by accident they did away with things far off; the
             // page's buttons are for those)
             let open = |route: &route::Route, i: usize| { let p = &world.pins[i]; (file.now.shows(p) || file.now.kinds().contains(&world.kinds[p.kind].id)) && file.now.markable(p) && !route.is_marked(world, i) };
@@ -309,16 +353,15 @@ fn main() {
             if pressed.done.swap(0, Ordering::Relaxed) > 0 {
                 ledger.press(world.region.id, found, prompt::down(), Instant::now());
             }
-            let shortcut = ledger.shortcut(world.region.id, Instant::now());
+            let shortcut = ledger.shortcut(world, Instant::now(), |at| prompt::beside(world, at, route.target(world), &heights_of(&way, world), |i| open(&route, i)));
             if let Some(prompt::Shortcut::Had) = shortcut {
                 proof::line("the shortcut pressed for what was picked up and marked by itself: nothing more is marked");
-            } else if let Some(prompt::Shortcut::Mark(me)) = shortcut {
-                let levels = heights_of(&way, world);
-                let at = me.map_or(vec![], |at| prompt::beside(world, at, route.target(world), &levels, |i| open(&route, i)));
+            } else if let Some(prompt::Shortcut::Mark(me, at)) = shortcut {
                 let said = at.first().map(|&i| world.kinds[world.pins[i].kind].name.clone());
                 for &i in &at {
                     route.mark(world, i, true);
                 }
+                shared.taken.marked(world, &at, Some(loot::By::Shortcut));
                 if let Some(me) = me {
                     ledger.marked(world, &at, me, Instant::now());
                 }
@@ -550,13 +593,16 @@ struct Pressed {
 fn keys(sh: &follow::Shared, settings: &Mutex<settings::Settings>, pressed: &Pressed) {
     use alogs_sanctum::input::key_held;
     let (mut done, mut skip, mut on_pad, mut skip_pad) = (pads::Combo::default(), pads::Combo::default(), pads::Combo::default(), pads::Combo::default());
-    let (mut pads, mut using, mut pick_up) = (pads::Pads::default(), pads::Using::default(), prompt::Button::default());
+    let (mut pads, mut using, mut pick_up, mut watching) = (pads::Pads::default(), pads::Using::default(), prompt::Button::default(), false);
     while !sh.quit.load(Ordering::Relaxed) {
         let now = Instant::now();
         let (front, on) = { let s = sh.seen.lock().unwrap(); (s.client.is_some(), s.playing(now)) };
         let pad = if front { pads.look(now) } else { pads::Held::default() };
-        if front {
-            pick_up.look(pad.buttons, now);
+        if std::mem::replace(&mut watching, front) != front {
+            sh.taken.watched(now, front);
+        }
+        if front && pick_up.look(pad.buttons, now) {
+            sh.taken.key(now);
         }
         if !on {
             // a key already down when this starts isn't a press

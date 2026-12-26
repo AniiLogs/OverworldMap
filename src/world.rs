@@ -233,6 +233,8 @@ pub struct World {
     pub twins: HashMap<usize, usize>,
     /// When the next event's pins come or go (UTC seconds): what is kept is read anew then (follow.rs).
     pub turns: Option<i64>,
+    /// What gives loot here, and which pins stand for it (gives.rs).
+    pub things: crate::gives::Things,
 }
 
 impl World {
@@ -290,7 +292,7 @@ fn halved(a: &Mat) -> Mat {
 impl World {
     pub fn of(region: &'static Region, pins: Vec<Pin>, kinds: Vec<Kind>) -> World {
         let art = Arc::new(Mat::filled(64, 64, 3, 90));
-        let mut world = World { region, small: crate::place::Small::new(&art), half: half(region, &art), art, pins, icons: vec![], kinds, links: HashMap::new(), floors: vec![], outline: vec![], within: None, beside: vec![], said: HashMap::new(), twins: HashMap::new(), turns: None };
+        let mut world = World { region, small: crate::place::Small::new(&art), half: half(region, &art), art, pins, icons: vec![], kinds, links: HashMap::new(), floors: vec![], outline: vec![], within: None, beside: vec![], said: HashMap::new(), twins: HashMap::new(), turns: None, things: Default::default() };
         pair_pages(&mut world);
         world
     }
@@ -589,6 +591,7 @@ fn assemble(data: &Path, region: &'static Region, game: impl FnOnce() -> Value, 
             pair_pages(&mut world);
             pair_digs(&mut world);
             name_things(&mut world, &game, region.scene);
+            world.things = crate::gives::of_world(&world, &game, region.scene);
             if let Some(h) = picture {
                 (world.art, world.small, world.half) = h.join().map_err(|_| "the kept map can't be read")??;
             }
@@ -610,6 +613,7 @@ fn assemble(data: &Path, region: &'static Region, game: impl FnOnce() -> Value, 
             pair_pages(&mut w);
             pair_digs(&mut w);
             name_things(&mut w, game, region.scene);
+            w.things = crate::gives::of_floor(&w, &world.things);
             Arc::new(w)
         })).collect();
         runs.into_iter().filter_map(|h| h.join().ok()).collect()
@@ -1217,7 +1221,7 @@ fn pins_of(home: &Path, region: &'static Region) -> Result<World, String> {
         runs.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
     });
     let art = Arc::new(Mat { w: 0, h: 0, c: 3, data: vec![] });
-    Ok(World { region, half: None, art, small: crate::place::Small::of(&Mat { w: 4, h: 4, c: 3, data: vec![0; 48] }), pins, icons, kinds, links, floors: vec![], outline: vec![], within: None, beside: vec![], said: HashMap::new(), twins: HashMap::new(), turns })
+    Ok(World { region, half: None, art, small: crate::place::Small::of(&Mat { w: 4, h: 4, c: 3, data: vec![0; 48] }), pins, icons, kinds, links, floors: vec![], outline: vec![], within: None, beside: vec![], said: HashMap::new(), twins: HashMap::new(), turns, things: Default::default() })
 }
 
 /// The `art.png` kept in `home`, `size` big, as place.rs reads art. Decoding the PNG takes seconds (Whisperwake's about
@@ -2383,10 +2387,14 @@ fn spots_of(data: &Path, pm: &Path) -> Option<Value> {
             s["things"] = things;
         }
     }
+    // what all of it gives (gives.rs)
+    let placed: std::collections::BTreeSet<(bool, i64)> = scenes.values().flat_map(|s| s["things"].as_array().into_iter().flatten())
+        .filter_map(|t| Some((match t[0].as_str()? { "Chest" => true, "CollectItem" => false, _ => return None }, t[2].as_i64()?))).collect();
+    let gives = crate::gives::read(&mut pm_data, &placed);
     // the Journey Journal's pages, where the open world gives them (journal.rs)
     let scene_ids: Vec<i64> = REGIONS.iter().map(|r| r.scene).collect();
     let journal = crate::journal::rows_of(&crate::journal::finds(&mut |t| pm_data.table(t).ok(), &scene_ids));
-    let v = serde_json::json!({ "build": stamp, "scenes": scenes, "journal": journal, "icons": crate::live::icons(&mut pm_data), "worlds": pm_data.table("scene_data").map(|t| crate::news::worlds(&t)).unwrap_or_default() });
+    let v = serde_json::json!({ "build": stamp, "scenes": scenes, "journal": journal, "gives": gives, "icons": crate::live::icons(&mut pm_data), "worlds": pm_data.table("scene_data").map(|t| crate::news::worlds(&t)).unwrap_or_default() });
     // the copies of older game data go, once what the update brought is told (news.rs)
     let (mut last, mut older): (Option<(std::time::SystemTime, PathBuf)>, Vec<PathBuf>) = (None, vec![]);
     for old in std::fs::read_dir(data.join("maps")).into_iter().flatten().flatten() {
@@ -2419,7 +2427,7 @@ fn dug_up(chests: &alogs_pyval::Value) -> HashSet<i64> {
 }
 
 /// What the kept copy of the game's data holds: a new one is read when this changes.
-const GAME_FORMAT: u32 = 9;
+const GAME_FORMAT: u32 = 10;
 
 #[cfg(test)]
 mod live_by_hand {
@@ -2483,6 +2491,9 @@ mod live_by_hand {
         let mut d = alogs_gamedata::pmdata::PmData::open(&pm).unwrap();
         let chests = d.table("chest_data").unwrap();
         let dig = dug_up(&chests);
+        // (gives.rs tells them by the action they are taken by: the two must name the same ones)
+        let act: HashSet<i64> = chests.as_dict().unwrap().iter().filter(|(_, v)| v.get("actionPrototypeId").as_i64() == Some(crate::gives::DIG)).filter_map(|(k, _)| k.as_i64()).collect();
+        println!("only by name: {:?}, only by action: {:?}", dig.difference(&act).collect::<Vec<_>>(), act.difference(&dig).collect::<Vec<_>>());
         for scene in [3000, 3003, 501] {
             let ents = d.table(&format!("Scene.{scene}.scene_entity_data")).unwrap();
             let mut count: BTreeMap<i64, usize> = BTreeMap::new();
