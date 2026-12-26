@@ -627,10 +627,12 @@ fn half_of_all_taken_with_all_that_goes_wrong() {
     assert!(came.wrong * 500 <= came.finds && came.once() > 0.75, "{came:?}");
 }
 
-/// By hand: how the rules bear fewer looks, bars missed, and a team-mate; a number of walks each.
+/// By hand: how the rules bear fewer looks, bars missed, and a team-mate; 40 walks each (`OW_FROM`: the first of them,
+/// `OW_WHICH`: only what has this in its name).
 #[test]
 #[ignore]
 fn what_the_walks_say_by_hand() {
+    let from: u64 = std::env::var("OW_FROM").ok().and_then(|s| s.parse().ok()).unwrap_or(100);
     for (what, share, mates, looks, flaws) in [
         ("half, good", 0.5, false, LOOKS, GOOD),
         ("all, good", 1.0, false, LOOKS, GOOD),
@@ -661,7 +663,7 @@ fn what_the_walks_say_by_hand() {
     ] {
         if what.contains(&std::env::var("OW_WHICH").unwrap_or_default()) {
             println!("== {what}");
-            walks(100..140, share, mates, looks, flaws);
+            walks(from..from + 40, share, mates, looks, flaws);
         }
     }
 }

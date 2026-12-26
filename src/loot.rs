@@ -33,11 +33,12 @@ const GONE: f64 = 1.3;
 const READABLE: f64 = 0.4;
 const WIDE: u16 = 6;
 const NEXT: f64 = 0.1;
-/// What speaks against a reading of the looks: a row more; a bar that is rather another's (its number begins elsewhere, or
-/// its name is told after so many looks that couldn't tell it); one missing below another that is there; a row gone too soon;
-/// a look at nothing while it stood.
+/// What speaks against a reading of the looks: a row more; a bar that is rather another's, for its name is told after so many
+/// looks that couldn't tell it; a number that begins elsewhere (in one look that can be a mistake, in two it is another row);
+/// a bar missing below another that is there; a row gone too soon; a look at nothing while it stood.
 const NEW: u32 = 20;
 const OTHER: u32 = 24;
+const OFF: u32 = 12;
 const TRIES: u8 = 3;
 const MISSED: u32 = 12;
 const SOON: u32 = 10;
@@ -444,8 +445,8 @@ struct Row {
     name: Option<u16>,
     counted: Option<u8>,
     number: Option<u8>,
-    /// The least and the most its number's beginning was seen at (Seen::wide).
-    wide: Option<(u16, u16)>,
+    /// The least and the most its number's beginning was seen at (Seen::wide), and in how many looks.
+    wide: Option<(u16, u16, u8)>,
     /// So many looks into its words didn't tell its name, and whether one ever did.
     tries: u8,
     told: bool,
@@ -498,11 +499,15 @@ impl Row {
         }
         self.told |= s.name.is_some();
         if let Some(w) = s.wide {
-            match self.wide {
-                Some((a, b)) if w > a + WIDE || w + WIDE < b => odd += OTHER,
-                Some((a, b)) => self.wide = Some((a.min(w), b.max(w))),
-                None => self.wide = Some((w, w)),
-            }
+            self.wide = match self.wide {
+                Some((a, b, n)) if w > a + WIDE || w + WIDE < b => {
+                    odd += OFF;
+                    // (known from one look only: that may have been the wrong one)
+                    Some(if n == 1 { (w, w, 1) } else { (a, b, n) })
+                }
+                Some((a, b, n)) => Some((a.min(w), b.max(w), n.saturating_add(1))),
+                None => Some((w, w, 1)),
+            };
         }
         odd
     }
