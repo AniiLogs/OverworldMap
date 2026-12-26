@@ -434,7 +434,7 @@ mod tests {
     /// list would have marked counts like one marked.
     #[test]
     fn what_the_maps_say_of_a_thing() {
-        let mut top = world(0, vec![pin("a", Some(900)), pin("b", Some(NEVER)), pin("c", None), pin("d", Some(900)), Pin { check: Some("e".into()), ..pin("e", None) }], &[(0, 0), (1, 1), (2, 2), (4, 3), (3, 4)]);
+        let mut top = world(0, vec![pin("a", Some(900)), pin("b", Some(NEVER)), pin("c", None), pin("d", Some(900)), Pin { check: Some("e".into()), ..pin("e", None) }], &[(0, 0), (1, 1), (2, 2), (3, 4), (4, 3)]);
         let mut floor = world(1, vec![pin("a2", Some(900))], &[(0, 0)]);
         floor.things.all = top.things.all.clone();
         top.floors = vec![Arc::new(floor)];
