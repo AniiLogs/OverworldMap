@@ -4,6 +4,21 @@ Each `## x.y.z` section is that version's patch notes: aLogs shows them (General
 the build puts them on the GitHub release. Write for players: what is different for them, not how it was done. Newest
 first; group under **New**, **Improved** and **Fixed**. The build fails when plugin.json's version has no section.
 
+## 0.5.22
+
+### New
+- **Everything that comes back can be marked:** Starines, Red Caps, Vein Abundance, Catch Abnormal Aniimo and others couldn't be marked, because nothing says when they return. Now they turn grey like the rest, and the route leaves them out. They get their colours back when you stand by them and the game offers them again.
+- **A word when the small map is in the way:** if it covers the game's list of what you just picked up, Idyll Helper can't read that list to mark your pickups. The Map tab now tells you so, and what to do about it.
+
+### Improved
+- **Right times for plants:** nearly 300 plants on Breezy Plains and Whisperwake Isles were listed as back after 60 seconds, which was wrong. Those with a time of their own in the game's files now have it (between 3 and 15 minutes), and the others stay grey until you see them again.
+- **Your height next to cliffs:** at the foot of a cliff the map often took you to be on top of it. It now keeps you at the bottom, and shows an arrow on pins that are high above you.
+
+### Fixed
+- **Two of the same plant side by side,** picked up while running past: neither was marked. Now one is.
+- **No mark for the wrong thing for a moment:** when you picked up something with another thing's prompt under it, that other one could be marked for a blink.
+- **Marks that waited for the website** now go up without you having to open the world they're in. Those in caves still wait until you go there.
+
 ## 0.5.21
 
 ### New

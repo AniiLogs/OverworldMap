@@ -955,6 +955,8 @@ pub struct Drawn {
     pub fps: u32,
     pub ms: f64,
     pub shown: bool,
+    /// The map lies on the game's list of pickups, and Pickup Feed isn't there to read behind it.
+    pub covers: bool,
 }
 
 /// The mouse on the map: dragged it moves, a corner of it pulled makes it bigger or smaller, and so do Shift and the wheel;
@@ -1814,7 +1816,7 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
         if since.elapsed() >= Duration::from_secs(1) {
             let t = since.elapsed().as_secs_f64();
             let ms = if frames == 0 { 0.0 } else { (spent.as_secs_f64() * 100_000.0 / f64::from(frames)).round() / 100.0 };
-            *drawn.lock().unwrap() = Drawn { fps: (f64::from(frames) / t).round() as u32, ms, shown: !parked };
+            *drawn.lock().unwrap() = Drawn { fps: (f64::from(frames) / t).round() as u32, ms, shown: !parked, covers: !parked && on_list.is_some_and(|l| l.1) };
             (since, frames, spent) = (now, 0, Duration::ZERO);
         }
         let (window, unlocked) = (*sh.window.lock().unwrap(), sh.placing.load(Ordering::Relaxed));

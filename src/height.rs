@@ -41,8 +41,10 @@ fn standable(levels: &[f32], within: Option<(f32, f32)>, outdoors: bool) -> Vec<
 pub fn choose(levels: &[f32], within: Option<(f32, f32)>, before: Option<f32>, hint: Option<f32>, outdoors: bool) -> Option<f32> {
     let here = standable(levels, within, outdoors);
     if outdoors {
-        // the world's own map shows the ground's top: on it, or above it flying
-        return here.first().copied();
+        // the world's own map shows the ground's top: on it, or above it flying. Whoever comes in under a rock on foot is under
+        // it still: not on top for as long as something lies there within a climb of where they were
+        let top = here.first().copied()?;
+        return Some(before.filter(|b| top - b > CLIMB).and_then(|b| levels.iter().copied().filter(|l| (l - b).abs() <= CLIMB).min_by(|a, c| (a - b).abs().total_cmp(&(c - b).abs()))).unwrap_or(top));
     }
     match (here.as_slice(), before.or(hint)) {
         ([], _) => None,
@@ -110,6 +112,12 @@ pub fn mark(me: f32, h: f32, reached: Option<&[f32]>, all: &[f32], near: bool, o
     // near by and not walked to: another level, unless about as high (behind a wall: can't be told); further than the
     // ground is followed: can't be told either
     if near && d.abs() > ON { sign(d) } else { 0 }
+}
+
+/// Out of doors: whether a pin `h` high and `off` metres away is right above a player who is at most `high` up: a cliff's top
+/// or a rock's, that no slope leads to. (The daisy the owner stood under, 26 Dec 2026.)
+fn overhead(high: f32, h: f32, off: f64) -> bool {
+    h - high > UNDER && f64::from(h - high) > off
 }
 
 /// The player's height by a prompt of the game's (prompt.rs): the map's id, where, how high, and when.
@@ -202,8 +210,9 @@ impl Heights {
                     vec![]
                 };
                 let low = mays.iter().copied().reduce(f32::min).or(me);
-                let sure = me.zip(low).is_some_and(|(m, l)| m - l <= ON);
-                let key = me.zip(low).map(|(h, l)| (region.id, from, (h * 2.0).round() as i32, (l * 2.0).round() as i32));
+                let high = mays.iter().copied().reduce(f32::max).or(me);
+                let sure = high.zip(low).is_some_and(|(h, l)| h - l <= ON);
+                let key = high.zip(low).map(|(h, l)| (region.id, from, (h * 2.0).round() as i32, (l * 2.0).round() as i32));
                 if key != walked || out.map != region.id {
                     walked = key;
                     let mut marks = vec![0i8; world.pins.len()];
@@ -217,6 +226,9 @@ impl Heights {
                             // (out of doors only near by: a far pin's ground isn't read)
                             let all = if outdoors { top.and_then(|_| ground.at(c)).map(|g| g.levels().collect()).unwrap_or_default() } else { ground.at(c).map(|g| standable(&g.levels().collect::<Vec<_>>(), within, false)).unwrap_or_default() };
                             marks[i] = mark(if outdoors { low.unwrap_or(me) } else { me }, h, cells.get(&c).map(Vec::as_slice), &all, near, outdoors, top);
+                            if outdoors && overhead(high.unwrap_or(me), h, (pat.0 - at.0).hypot(pat.1 - at.1) / region.metre) {
+                                marks[i] = 1;
+                            }
                         }
                     }
                     if *marks != *out.marks || out.me != me || out.sure != sure || out.map != region.id {
@@ -298,6 +310,21 @@ mod tests {
         // out of doors: only what is in the ground
         assert_eq!(mark(70.0, 40.0, None, &[72.0, 40.0], true, true, Some(72.0)), -1);
         assert_eq!(mark(70.0, 95.0, None, &[], true, true, Some(72.0)), 0);
+    }
+
+    /// Out of doors along the foot of a cliff, under what hangs over it: the height stays the foot's (26 Dec 2026, near -1479,1288:
+    /// 32, 50.8, 32.1, 58, 34.2, 59 m within a minute). On top of it once no ground is left under it, or by a prompt.
+    #[test]
+    fn the_height_doesnt_jump_onto_the_cliff() {
+        let mut before = None;
+        let along: Vec<f32> = [&[32.0][..], &[50.8, 32.1], &[32.1], &[58.0, 34.2], &[59.0, 36.0], &[58.5]].iter().map(|l| { before = choose(l, None, before, None, true); before.unwrap() }).collect();
+        assert_eq!(along, [32.0, 32.1, 32.1, 34.2, 36.0, 58.5]);
+        // over a cave: on the ground; nothing known: the same
+        assert_eq!(choose(&[70.0, 10.0], None, Some(69.0), None, true), Some(70.0));
+        assert_eq!(choose(&[70.0, 64.5], None, Some(66.0), None, true), Some(70.0));
+        assert_eq!(choose(&[50.8, 32.1], None, None, None, true), Some(50.8));
+        // what is on the cliff is above them; up a slope, or a step higher, it isn't
+        assert!(overhead(32.0, 50.0, 8.0) && !overhead(32.0, 50.0, 25.0) && !overhead(32.0, 37.0, 1.0) && !overhead(50.0, 32.0, 1.0));
     }
 
     /// Out of doors under a rock (the owner's coral, 22 Dec 2026: "the plug-in thinks I'm 15 m above").

@@ -243,6 +243,9 @@ const WITHSTOOD: usize = 2;
 /// A prompt is back within this long when what it stood for wasn't taken after all: the game hides all of them while
 /// something is carried out (1.4 s for a dig spot) and brings them back when that was broken off, or was for another.
 const BACK: f64 = 2200.0;
+/// All prompts of a list go for a moment while one of them is taken, and the others come back: of several names none counts as
+/// taken before this long without any of them. (26 Dec 2026: a bloom under a Starine was marked twice for a tenth of a second.)
+const WHOLE: f64 = 600.0;
 /// The prompts of one list come back within this long of each other.
 const LIST: f64 = 150.0;
 /// So long after a talk or a menu the prompts are up again.
@@ -333,6 +336,8 @@ impl Pickups {
         let still = |from: Instant, until: Instant| self.way.strayed(from, until).is_some_and(|d| d <= STILL * metre);
         let later = none + ms(HOLDS);
         let stood = if covered { self.presses.iter().any(|p| far(p.at, here) <= SAME * metre) } else { still(seen - ms(400.0), none) || self.way.last().is_some_and(|l| l.when >= later) && still(seen, later) };
+        // (two or more of one name gone at once, and nothing left: taking one does that. Left behind they go one by one)
+        let whole = gone.len() > 1 && gone.len() == list.len() && after(none, seen) <= LIST && gone.iter().all(|&i| like(&list[i].name, &list[gone[0]].name));
         let mut taken: Vec<(Prompt, Press, bool)> = vec![];
         let mut upper = None;
         for &i in gone {
@@ -350,7 +355,7 @@ impl Pickups {
             // the button is for the uppermost, and that is there still: this one was left behind, unless they chose it
             let other = (0..i).filter(|j| !gone.contains(j)).map(|j| &list[j]).find(|u| !stood && !like(&u.name, &g.name) && can.iter().all(|p| after(p.when, u.first) >= -UP));
             upper = upper.or(other.map(|u| u.name.clone()));
-            taken.push((g.clone(), on.unwrap_or(last), stood || !covered && !withstood && other.is_none() && (on.is_some() || two || early)));
+            taken.push((g.clone(), on.unwrap_or(last), stood || !covered && !withstood && other.is_none() && (on.is_some() || two || early || whole && soon(&last))));
         }
         let hit = taken.iter().any(|t| t.2);
         let Some(first) = taken.iter().filter(|t| t.2 == hit).map(|t| t.1).min_by_key(|p| p.when) else { return };
@@ -393,6 +398,7 @@ impl Pickups {
             // (one press that another prompt went for since, too: it was for that)
             let alone = of.iter().filter(|w| **w == press).count() < 2;
             let twice = g.presses.len() > 1;
+            let one_name = g.lost.iter().all(|n| like(n, &g.lost[0]));
             for (i, (p, told)) in g.presses.iter_mut().enumerate() {
                 let sure = if i >= all {
                     Sure::No
@@ -408,6 +414,8 @@ impl Pickups {
                     Sure::Yes
                 } else if g.back.is_some() {
                     Sure::No
+                } else if !one_name && after(taken, g.none) < WHOLE {
+                    continue;
                 } else {
                     Sure::One
                 };
@@ -1198,6 +1206,25 @@ pub fn height(world: &crate::world::World, names: &[String], at: P2, known: Opti
         (far + if known.is_some_and(|k| (k - h).abs() > LEVEL * 2.0) { ELSEWHERE } else { 0.0 }, own, h)
     }).min_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1))).map(|b| b.2)
 }
+
+/// What is there again by what the prompts name to a player at `at`: of the pins that are `away` (marked, and nobody knows when
+/// they come back) the nearest of a name, where more prompts say it than unmarked pins within reach can.
+pub fn seen_again(world: &crate::world::World, names: &[String], at: P2, marked: impl Fn(usize) -> bool, away: impl Fn(usize) -> bool) -> Vec<usize> {
+    let mut back = vec![];
+    for (n, name) in names.iter().enumerate().filter(|(n, name)| !names[..*n].contains(name)) {
+        let prompts = names[n..].iter().filter(|m| *m == name).count();
+        let (gone, open): (Vec<usize>, Vec<usize>) = (0..world.pins.len()).filter(|&i| by(world, at, i) && says(world, i) == Some(name)).partition(|&i| marked(i));
+        let off = |i: usize| far((f64::from(world.pins[i].x), f64::from(world.pins[i].y)), at);
+        let mut gone: Vec<usize> = gone.into_iter().filter(|&i| away(i)).collect();
+        gone.sort_by(|&a, &b| off(a).total_cmp(&off(b)));
+        back.extend(gone.into_iter().take(prompts.saturating_sub(open.len())));
+    }
+    back
+}
+
+/// How far a player goes from a thing (metres) for its place to be loaded anew as they come back, and the thing with it. None:
+/// not known to bring anything back (asked of the owner, 26 Dec 2026: a Lunar Daisy, from far off and back again).
+pub const LOADED_ANEW: Option<f64> = None;
 
 /// Whether something the game's prompts name that isn't `marked` yet lies about the player at `at`, as far as `around`
 /// looks: the prompts are worth a closer watch there.
@@ -2052,6 +2079,58 @@ mod tests {
             Pin { x: (x * REGIONS[1].metre) as f32, y: 0.0, layer: "items".into(), icon: 0, kind, key: format!("{name}@{x}"), respawn: Some(respawn), check: None, height: None, badge: None, rematch: 0, when: vec![] }
         }).collect();
         World::of(&REGIONS[1], pins, kinds)
+    }
+
+    /// The prompt of a daisy that was picked is seen: it is back. Not while another beside it can be the one, and of two the nearer.
+    #[test]
+    fn a_prompt_seen_brings_its_pin_back() {
+        let w = row_of(&[("Lunar Daisy", 0.0, crate::world::UNSURE), ("Lunar Daisy", 3.0, crate::world::UNSURE), ("Red Cap", 1.0, 900), ("Lunar Daisy", 90.0, crate::world::UNSURE)]);
+        let names = |n: &[&str]| n.iter().map(|s| s.to_string()).collect::<Vec<String>>();
+        let see = |n: &[&str], marked: &[usize], settled: &[usize]| seen_again(&w, &names(n), (0.5 * w.region.metre, 0.0), |i| marked.contains(&i), |i| settled.contains(&i));
+        assert_eq!(see(&["Lunar Daisy"], &[0, 1, 2, 3], &[0, 1, 3]), [0]);
+        assert_eq!(see(&["Lunar Daisy", "Red Cap", "Lunar Daisy"], &[0, 1, 2, 3], &[0, 1, 3]), [0, 1]);
+        assert!(see(&["Lunar Daisy"], &[0], &[0]).is_empty(), "the other one's");
+        assert!(see(&["Lunar Daisy"], &[0, 1], &[]).is_empty(), "just marked");
+        assert!(see(&["Red Cap"], &[0, 1, 2], &[0, 1]).is_empty());
+    }
+
+    /// Something is taken and the whole list goes for a moment, then the other prompt is back: nothing is said of either before.
+    /// Where neither comes back it was one of them.
+    #[test]
+    fn a_list_gone_for_a_moment_says_nothing_yet() {
+        let run = |back: bool| {
+            let (mut p, t) = (Pickups::default(), Instant::now());
+            let ms = |n: u64| t + Duration::from_millis(n);
+            let mut got = vec![];
+            for n in (0..=2700).step_by(100) {
+                let names: &[&str] = match n { 0..=500 => &["Starine", "Dreamtide Bloom"], 1000.. if back => &["Dreamtide Bloom"], _ => &[] };
+                got.extend(p.read(&said(names), ms(n), Some((0.0, 0.0)), 1.0).into_iter().map(|g| (n, g)));
+                if n == 300 { p.step(true, Some((0.0, 0.0)), 1.0, ms(330)); p.step(false, Some((0.0, 0.0)), 1.0, ms(380)); }
+            }
+            got
+        };
+        let (back, gone) = (run(true), run(false));
+        assert!(back.iter().all(|(_, g)| g.sure != Sure::One) && back.iter().any(|(_, g)| g.sure == Sure::Yes && g.names == said(&["Starine"])), "{back:?}");
+        assert!(gone.iter().any(|(n, g)| g.sure == Sure::One && (1200..=1300).contains(n)), "{gone:?}");
+    }
+
+    /// Two daisies side by side, passed on the run and pressed at once: both prompts go together, so one was taken. They go one
+    /// after the other where the player only passed.
+    #[test]
+    fn two_alike_gone_at_once_are_one_taken() {
+        let daisies = |n: usize| vec!["Lunar Daisy".to_string(); n];
+        let run = |second: usize| {
+            let (mut p, t) = (Pickups::default(), Instant::now());
+            let ms = |n: u64| t + Duration::from_millis(n);
+            let at = |n: u64| Some((n as f64 * 0.006, 0.0));
+            let mut got = vec![];
+            for (n, names) in [(0, 0), (100, 1), (200, 2), (290, second), (330, 0), (430, 0), (1000, 0), (2700, 0)] {
+                got.extend(p.read(&daisies(names), ms(n), at(n), 1.0));
+                if n == 200 { p.step(true, at(265), 1.0, ms(265)); p.step(false, at(275), 1.0, ms(275)); }
+            }
+            got.iter().filter(|g| matches!(g.sure, Sure::One | Sure::Yes)).count()
+        };
+        assert!(run(2) > 0 && run(1) == 0, "{} {}", run(2), run(1));
     }
 
     /// A prompt that could be of either; one of the two is ticked by the game, or marked by hand: when it turns out to have been
