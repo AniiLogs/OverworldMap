@@ -6,7 +6,7 @@
 use alogs_sanctum::vision::P2;
 use std::time::{Duration, Instant};
 
-/// Where the prompts can be, in 1080p pixels of the game's picture: left, top, width, height.
+/// Where the prompts can be, in the pixels of a 1920 x 1080 picture of the game: left, top, width, height.
 const PART: (f64, f64, f64, f64) = (1160.0, 400.0, 440.0, 320.0);
 /// F pressed, the prompt must be gone within this long.
 const WITHIN: Duration = Duration::from_secs(5);
@@ -21,12 +21,11 @@ const SAME: f64 = 1.0;
 /// The pin picked up lies within this many metres of the player.
 pub const REACH: f64 = 6.0;
 
-/// The prompts' part of the game's picture (client pixels), its `size` and interface scale given.
-pub fn part((w, h): (i32, i32), ui: f64) -> (i32, i32, i32, i32) {
-    let _ = h;
-    let k = ui;
-    let x = (f64::from(w) / 2.0 + (PART.0 - 960.0) * k) as i32;
-    (x, (PART.1 * k) as i32, (PART.2 * k) as i32, (PART.3 * k) as i32)
+/// The prompts' part of the game's picture (client pixels), its `size` and interface scale given. The game hangs them
+/// at the window's right edge, however wide it is: counted from the middle of a 16:9 window put against that edge.
+pub fn part(size: (i32, i32), ui: f64) -> (i32, i32, i32, i32) {
+    let middle = f64::from(size.0) - crate::follow::as_16_9(size) / 2.0;
+    ((middle + (PART.0 - 960.0) * ui) as i32, (PART.1 * ui) as i32, (PART.2 * ui) as i32, (PART.3 * ui) as i32)
 }
 
 /// The names read in the prompts' part, the one F acts on first: its line starts with the key ("F"), as OCR reads it.
@@ -419,6 +418,18 @@ mod tests {
         assert_eq!(names("Lunar Daisy\nF Threadstar Plant\n"), ["Threadstar Plant", "Lunar Daisy"]);
         assert_eq!(names("F Dig"), ["Dig"]);
         assert_eq!(names("~\n"), Vec::<String>::new());
+    }
+
+    /// As far from the window's right edge on a 21:9 window as on a 16:9 one as high; up to 16:9 where they were always
+    /// looked for.
+    #[test]
+    fn the_prompts_are_at_the_right_edge_of_any_window() {
+        for (size, at) in [
+            ((1280, 720), (773, 266, 293, 213)), ((1920, 1080), (1160, 400, 440, 320)), ((1920, 1200), (1160, 400, 440, 320)), ((2560, 1440), (1546, 533, 586, 426)), ((3840, 2160), (2320, 800, 880, 640)),
+            ((2560, 1080), (1800, 400, 440, 320)), ((3440, 1440), (2426, 533, 586, 426)), ((5120, 2160), (3600, 800, 880, 640)),
+        ] {
+            assert_eq!(part(size, alogs_sanctum::vision::ui_scale(size.0 as usize, size.1 as usize)), at, "{size:?}");
+        }
     }
 
     /// What OCR makes of a prompt is taken for the name it is nearest to, and for no other.
