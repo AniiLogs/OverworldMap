@@ -484,6 +484,12 @@ impl Came {
     fn once(&self) -> f64 {
         self.once.1 as f64 / self.once.0 as f64
     }
+
+    /// Wrong marks of what is found once, as far as they reach the player's checklist: of pots only those near enough (main.rs).
+    /// By hand 5 beside 124,000 right ones: one stump in five kinds of walk, the player's place read 8 m off just then.
+    fn listed_wrongly(&self) -> usize {
+        [self.one[1], self.one[3], self.rest[1], self.rest[3]].iter().map(|c| c.1).sum()
+    }
 }
 
 /// A scene of a few hundred things of all sorts, many of them beside one like it.
@@ -717,19 +723,19 @@ const TOLD: Flaws = Flaws { alike: false, ..GOOD };
 #[test]
 fn half_of_all_taken_with_good_places() {
     let came = walks(1..9, 0.5, false, LOOKS, TOLD);
-    assert!(came.wrong == 0 && came.once() > 0.78, "{came:?}");
+    assert!(came.wrong == 0 && came.listed_wrongly() == 0 && came.once() > 0.78, "{came:?}");
 }
 
 #[test]
 fn everything_taken_with_good_places() {
     let came = walks(11..15, 1.0, false, LOOKS, TOLD);
-    assert!(came.wrong == 0 && came.once() > 0.9, "{came:?}");
+    assert!(came.wrong == 0 && came.listed_wrongly() == 0 && came.once() > 0.9, "{came:?}");
 }
 
 #[test]
 fn half_of_all_taken_with_all_that_goes_wrong() {
     let came = walks(21..29, 0.5, false, LOOKS, FLAWED);
-    assert!(came.wrong * 500 <= came.finds && came.once() > 0.75, "{came:?}");
+    assert!(came.wrong * 500 <= came.finds && came.listed_wrongly() == 0 && came.once() > 0.75, "{came:?}");
 }
 
 /// By hand: how the rules bear fewer looks, bars missed, and a team-mate; 40 walks each (`OW_FROM`: the first of them,
