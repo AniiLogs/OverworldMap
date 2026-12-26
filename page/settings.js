@@ -113,6 +113,7 @@ function whole(changes) {
   return changes;
 }
 window.whole = whole;
+window.keyName = keyName;
 async function save(changes) {
   touched = Date.now();
   changes = whole(changes);

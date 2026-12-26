@@ -329,6 +329,15 @@ pub fn key_name(code: i32) -> String {
 mod tests {
     use super::*;
 
+    /// A key has one name: the program's is the page's, and the page has one list of them for all its tabs.
+    #[test]
+    fn a_key_is_called_the_same_everywhere() {
+        let list = include_str!("../page/settings.js").split("const NAMES = { 0: \"None\", ").nth(1).and_then(|t| t.split("\" };").next()).unwrap();
+        let names: Vec<(i32, String)> = list.split("\", ").map(|e| e.split_once(": \"").map(|(code, name)| (code.parse().unwrap(), name.replace("\\\\", "\\"))).unwrap()).collect();
+        assert!(names.len() > 30 && names.iter().all(|(code, name)| key_name(*code) == *name), "{names:?}");
+        assert!(!include_str!("../page/index.html").contains("\"Insert\""), "the Collection tab with names of its own: Page Up was \"key 33\" there");
+    }
+
     #[test]
     fn a_combination_counts_once_and_only_with_the_other_held() {
         let (mut c, now) = (Combo::default(), Instant::now());

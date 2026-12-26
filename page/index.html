@@ -241,7 +241,7 @@
       no_capture: "Waiting for aLogs' screen capture", instance: "Not available in matches or instances", no_map: "There's no map for this area yet", failed: "The map couldn't be loaded",
     };
     const LAYERS = { ambers: "Lumin", eggs: "Eggs", items: "Items", misc: "Explore", teleports: "Travel", aniimo: "Aniimo" };
-    const KEY = (c) => ({ 0: "", 186: ";", 187: "=", 188: ",", 189: "-", 190: ".", 191: "/", 192: "`", 219: "[", 220: "\\", 221: "]", 222: "'", 32: "Space", 13: "Enter", 35: "End", 36: "Home", 45: "Insert", 46: "Delete" }[c] ?? (c >= 112 && c <= 135 ? `F${c - 111}` : c >= 96 && c <= 105 ? `Num ${c - 96}` : c >= 48 && c <= 90 ? String.fromCharCode(c) : `key ${c}`));
+    const KEY = (c) => c ? keyName(c) : "";      // (settings.js)
     let chosen = new Set(), kinds = [], saving = 0, drawnAs = "";
     const listsOpen = new Set();      // the lists that are open, by layer; kept in the settings
     const formsOpen = new Set();      // the Aniimo whose forms are shown, while the page is open
