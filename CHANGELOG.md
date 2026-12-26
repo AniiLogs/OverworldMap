@@ -24,6 +24,7 @@ first; group under **New**, **Improved** and **Fixed**. The build fails when plu
 - **Every turn of the mouse wheel counts:** when you zoomed or resized the small map in short steps, one of them was now and then undone a moment later.
 - **No more blink of the small map on Windows 10** when Pickup Feed starts or closes, or when the map comes back after a loading screen.
 - **Letting go of the small map always works:** if a loading screen came up while you were dragging it, it could stick to the mouse afterwards. It now stays where you had it, also when you let go of Alt first.
+- **The words under the small map are there on 1440p screens too:** what marks the thing you're at was never shown on them.
 - **12 Dig Spots on Whisperwake Isles are gone from the map:** there was never anything to dig up at them. The 119 real ones are still there.
 
 ## 0.5.20

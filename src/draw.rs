@@ -750,11 +750,17 @@ pub(crate) fn picture(world: &World, s: &Settings, client: (i32, i32, i32, i32),
 /// Room under the map for the target's name and distance (or, without a route, those of what the player is at), while
 /// there is one, and for the shortcut that marks it.
 fn strip(route: &Shown, ui: f64) -> usize {
-    name_room(route, ui) + if route.room || !route.hint.is_empty() { (24.0 * ui).ceil() as usize } else { 0 }
+    name_room(route, ui) + if route.room || !route.hint.is_empty() { high(24.0, ui) } else { 0 }
+}
+
+/// So many units of the interface in whole pixels, the same for a scale that went through an f32: at 1440p 24 of them were 32
+/// px here and 33 there, and the shortcut's line was never drawn (0.5.10 to 0.5.20).
+fn high(units: f64, ui: f64) -> usize {
+    (units * ui - 1e-3).ceil() as usize
 }
 
 fn name_room(route: &Shown, ui: f64) -> usize {
-    if route.stops.is_empty() && route.at.is_none() { 0 } else { (28.0 * ui).ceil() as usize }
+    if route.stops.is_empty() && route.at.is_none() { 0 } else { high(28.0, ui) }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3553,6 +3559,22 @@ mod tests {
             let above = draw(&[0], &[1, 0, 0, 0], stamped);
             assert_eq!((at(&above, 40, 40), at(&above, 45, 35) != (r, g, b, a)), ((r, g, b, a), true), "{stamped}: grey, with the arrow");
             assert_eq!(at(&draw(&[], &[], stamped), 40, 40), (255, 0, 0, 255), "{stamped}: back again");
+        }
+    }
+
+    /// The line under the map is there on a screen of any height.
+    #[test]
+    fn the_words_are_drawn_at_every_size() {
+        let world = pages();
+        for (w, h) in [(1280, 720), (1366, 768), (1600, 900), (1920, 1080), (1920, 1200), (2560, 1440), (3440, 1440), (2560, 1600), (3840, 2160)] {
+            for at in [None, Some(((0.0, 0.0), "Here".to_string()))] {
+                let named = at.is_some();
+                let route = Shown { hint: "] to mark as collected".into(), at, ..Shown::default() };
+                let p = picture(&world, &Settings::default(), (0, 0, w, h), (50.0, 50.0), Some(0.0), None, &route).unwrap();
+                // (its last line of pixels but a few is the hint's: some of it is written on)
+                let room = high(24.0, ui_scale(w as usize, h as usize)) * p.width() as usize;
+                assert!(p.pixels()[p.pixels().len() - room..].iter().any(|c| c.alpha() > 200), "{w}x{h} {named}");
+            }
         }
     }
 
