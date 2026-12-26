@@ -861,7 +861,7 @@ mod tests {
         let mut d = proof::Switch::new(&data);
         time("diagnostics", &mut || d.look(&data));
         let (mut sync, mut site) = (sync::Sync::new(&data), sync::Site::default());
-        time("the checklist", &mut || sync.step(true, &mut site));
+        time("the checklist", &mut || { sync.step(true, &mut site); });
         time("which controller, every 3 s", &mut || { std::hint::black_box(pads::make()); });
         time("the status written, every second", &mut || { let _ = write_whole(&hosted.join("status-test.json"), &[b' '; 9000]); });
         time("what is built, every second", &mut || { std::hint::black_box(build::told(&data)); });
