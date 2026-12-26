@@ -469,8 +469,8 @@ fn main() {
                     }
                 }
             }
-            if file.now.sync && sync.wants(world.region.id) {
-                let here = route.done.checked(world);
+            // (once only: not before what is marked here could be read)
+            if file.now.sync && sync.wants(world.region.id) && let Some(here) = route.done.checked(world) {
                 sync.raise(world.region.id, here, &mut route.done.site);
             }
             if said.elapsed() >= Duration::from_secs(1) && file.now.sync && sync.own() {

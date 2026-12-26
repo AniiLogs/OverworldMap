@@ -144,10 +144,12 @@ impl Done {
         std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, &self.file)).map_err(|e| format!("what you collected couldn't be saved: {e}"))
     }
 
-    /// What is marked here, on any map of this one's world, of the pins that are on the checklist, by their ids there.
-    pub fn checked(&self, world: &World) -> Vec<String> {
+    /// What is marked here, on any map of this one's world, of the pins that are on the checklist, by their ids there. None
+    /// while that couldn't be read.
+    pub fn checked(&self, world: &World) -> Option<Vec<String>> {
         let kin = self.kin(world.region.id);
-        world.pins.iter().filter(|p| kin.iter().any(|w| w.contains_key(&p.key))).filter_map(|p| p.check.clone()).collect()
+        let ids = world.pins.iter().filter(|p| kin.iter().any(|w| w.contains_key(&p.key))).filter_map(|p| p.check.clone()).collect::<Vec<_>>();
+        (!self.unread).then_some(ids)
     }
 
     /// The pins marked on this PC, for good, that the synced checklist doesn't have: their keys here and ids there.
@@ -682,7 +684,7 @@ mod tests {
         let (w, (mut r, file)) = (world(), route("caveup"));
         r.done.worlds.entry("map-3000-layer-2-level--1-variant-0".into()).or_default().extend([("k10".to_string(), 5), ("k20".into(), 5)]);
         r.done.worlds.entry("astra".into()).or_default().insert("k5".into(), 5);
-        assert_eq!(r.done.checked(&w), ["pin:w:10:collected"]);
+        assert_eq!(r.done.checked(&w).unwrap(), ["pin:w:10:collected"]);
         assert!(r.done.only_here(&w).is_empty());
         r.done.site.test_state("c", &[]);
         assert_eq!(r.done.only_here(&w), [("k10".to_string(), "pin:w:10:collected".to_string())]);
@@ -906,7 +908,7 @@ mod tests {
         r.mark(&w, 0, true);
         assert!(r.error.is_some() && file.is_dir() && r.is_marked(&w, 0));
         r.reset_all();
-        assert!(r.is_marked(&w, 0) && file.is_dir());
+        assert!(r.is_marked(&w, 0) && file.is_dir() && r.done.checked(&w).is_none());
         std::fs::remove_dir(&file).unwrap();
         std::fs::write(&file, r#"{"country-of-time":{"k-15":5},"astra":{"x":1}}"#).unwrap();
         r.looked = None;
