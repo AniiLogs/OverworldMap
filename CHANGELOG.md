@@ -11,6 +11,7 @@ first; group under **New**, **Improved** and **Fixed**. The build fails when plu
 - **More loose things on the map, with the Items pins on:** Starine, Large Starine, Charstone, Ferric Charstone, Mutant Truffle and Mint on Breezy Plains, and Zephyr Coins, Pennywisp Caps and 59 other pick-ups on Whisperwake Isles. Most can't be marked as collected, as it isn't known whether they come back.
 
 ### Fixed
+- **One pickup no longer marks two things:** if you picked something up and also pressed the shortcut to mark it as collected, the next one of its kind nearby could be marked too. Now both count as one, whichever comes first. Pressed right after a pickup, the shortcut takes up to a second to act, because the map first looks whether the pickup marks itself.
 - **The small map stays exactly where you put it:** on a 4K screen it could shift by a pixel or two just after you let go of it.
 - **Letting go of the small map always works:** if a loading screen came up while you were dragging it, it could stick to the mouse afterwards. It now stays where you had it, also when you let go of Alt first.
 - **12 Dig Spots on Whisperwake Isles are gone from the map:** there was never anything to dig up at them. The 119 real ones are still there.
