@@ -570,6 +570,15 @@ mod tests {
         assert!(include_str!("../page/settings.js").contains(&format!("const VERSION = {VERSION}, PADS = 3,")));
         let s = read(r#"{"settings_version": 3, "pad_hold": 0, "pad_press": 64, "pad_how": "double_hold", "pad_skip_hold": 0, "pad_skip": 2, "pad_skip_how": "double", "size": 320, "x": 3, "y": 67}"#);
         assert_eq!((pad(&s), s.size, s.x, s.y), ((0, 64, "double_hold".into(), 0, 2, "double".into()), 400.0, None, None));
+        // until then it shows them as these steps will leave them, and takes them itself for that (`steps` there): with the
+        // same shortcuts of before, and up to the same version
+        let page = include_str!("../page/settings.js");
+        let (rb, rt, xbox, ls, rs) = (crate::pads::RB, crate::pads::RT, crate::pads::XBOX, crate::pads::LS, crate::pads::RS);
+        for step in [format!("version < 2 && !step({{ pad_hold: {rb}, pad_press: {xbox}, pad_skip_hold: {rt}, pad_skip: {xbox} }})"),
+            format!("step({{ pad_hold: 0, pad_press: {ls}, pad_how: \"double_hold\" }}, mark)"), format!("step({{ pad_skip_hold: 0, pad_skip: {rs}, pad_skip_how: \"double_hold\" }}, skip)"),
+            "version < PADS && PAD.some((k) => k in changes)".into(), "fill(steps(stored))".into()] {
+            assert!(page.contains(&step), "{step}");
+        }
         // chosen again on this version: kept
         let s = read(r#"{"settings_version": 3, "pad_press": 64, "pad_how": "double_hold"}"#);
         assert_eq!((s.pad_press, &*s.pad_how), (64, "double_hold"));

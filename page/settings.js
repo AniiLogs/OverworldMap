@@ -99,17 +99,38 @@ let waiting = {}, timer = 0;
 // - Into an empty file, a new install's: with the version. All that isn't in it is as it comes now.
 // - The map's size, where size and place are as they came before version 4 (WAS): with the place, null, where it starts
 //   now. With the size alone changed the map would stay where it started then.
-// - A controller shortcut into a file of version 2: with all parts of both, as they are shown, and the version that was
-//   about them (PADS). Not this one: the program would leave out the steps after that, for the map's size and place.
-//   (Files older than 2 have more to be brought up; they are left to the program.)
+// - A controller shortcut into a file older than version 3: with all parts of both, as they are shown (`steps`), and the
+//   version that was about them (PADS). Not this one: the program would leave out the steps after that, for the map's
+//   size and place. (The one step before them is the switch for screenshots, turned on once.)
 const VERSION = 4, PADS = 3, PAD = ["pad_hold", "pad_press", "pad_how", "pad_skip_hold", "pad_skip", "pad_skip_how"], WAS = { size: 320, x: 3, y: 67 };
 let stored = null;
+// The controller's shortcuts as the program will have them once it has started with this file: its own two steps for them
+// (migrate in src/settings.rs). Left as they came they are the ones of now; of one changed in part, the rest is as it came
+// then.
+function steps(file) {
+  const version = file.settings_version || 0, all = { ...file };
+  const step = (was, stays) => {
+    const had = { ...all }, left = !stays && Object.keys(was).every((k) => (had[k] ?? was[k]) === was[k]);
+    for (const k in was) if (left) delete all[k]; else all[k] ??= was[k];
+    return left;
+  };
+  // up to 0.5.13: RB and RT, each with the Xbox button
+  if (version < 2 && !step({ pad_hold: 512, pad_press: 1024, pad_skip_hold: 131072, pad_skip: 1024 })) all.pad_how = all.pad_skip_how = "press";
+  // up to 0.5.19: the sticks' buttons, tapped and then held; one stays where the other shortcut has the button it would get
+  if (version < PADS) {
+    const mark = [all.pad_skip_hold, all.pad_skip].includes(DEFAULTS.pad_press), skip = [all.pad_hold, all.pad_press].includes(DEFAULTS.pad_skip);
+    step({ pad_hold: 0, pad_press: 64, pad_how: "double_hold" }, mark);
+    step({ pad_skip_hold: 0, pad_skip: 128, pad_skip_how: "double_hold" }, skip);
+  }
+  return all;
+}
+window.steps = steps;
 function whole(changes) {
   if (!stored) return changes;
   if (!Object.keys(stored).length) return { settings_version: VERSION, ...changes };
   const version = stored.settings_version || 0;
   if (version < 4 && "size" in changes && Object.keys(WAS).every((k) => (stored[k] ?? WAS[k]) === WAS[k])) changes = { x: null, y: null, ...changes };
-  if (version === 2 && PAD.some((k) => k in changes)) changes = { settings_version: PADS, ...Object.fromEntries(PAD.map((k) => [k, value(fields.find((f) => f.dataset.key === k))])), ...changes };
+  if (version < PADS && PAD.some((k) => k in changes)) changes = { settings_version: PADS, ...(version < 1 && { recordable: true }), ...Object.fromEntries(PAD.map((k) => [k, value(fields.find((f) => f.dataset.key === k))])), ...changes };
   return changes;
 }
 window.whole = whole;
@@ -134,5 +155,5 @@ window.controls_of = (s) => {
   const c = s.status?.controls; if (c?.keys) game = c;
   const p = s.status?.performance; document.getElementById("level").textContent = p && value(document.querySelector('[data-key="performance"]')) === "auto" ? ` (now: ${p})` : "";
 };
-window.settings_of = (s) => { stored = s || {}; if (Date.now() - touched > 2500) fill(s); };
+window.settings_of = (s) => { stored = s || {}; if (Date.now() - touched > 2500) fill(steps(stored)); };
 })();

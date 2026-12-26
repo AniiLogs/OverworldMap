@@ -416,7 +416,7 @@
         : !r.all ? `There are none of these in ${s.status.world}` : !r.left ? `All ${r.all} collected in ${s.status.world}` : "Finding your position";
       for (const b of document.querySelectorAll("[data-do]")) b.disabled = b.dataset.do === "undo" ? !r?.undo : !r?.target;
       $("over").disabled = !r?.away;
-      const [mark, skip] = shortcuts(s.settings || {});
+      const [mark, skip] = shortcuts(steps(s.settings || {}));
       $("keys").replaceChildren(...(r?.error ? [r.error] : skip.length ? ["To skip it in the game, stand next to it: ", ...skip, "."] : []));
       $("marking").replaceChildren("What you pick up in the game is marked by itself.", ...(mark.length ? [" To mark something yourself, stand next to it: ", ...mark, "."] : []), " Change it under Shortcuts.");
       list();
