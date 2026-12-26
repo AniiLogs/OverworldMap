@@ -209,7 +209,18 @@ impl Sync {
         if site.dropped {
             mine.clear();
         }
-        mine.extend(site.later.iter().flat_map(|(ids, on)| ids.iter().map(|id| (id.clone(), *on))));
+        for (ids, on) in &site.later {
+            // a mark that still waits, taken back: as if it had never been. (As a clear it would take off what the player had
+            // ticked on the site.) Its ids of before go with it
+            let back: Vec<&String> = ids.iter().filter(|id| !on && mine.get(*id) == Some(&true)).collect();
+            for id in ids {
+                if back.contains(&id) {
+                    mine.remove(id);
+                } else if !back.iter().any(|b| olds_of(b, |olds| olds.contains(id))) {
+                    mine.insert(id.clone(), *on);
+                }
+            }
+        }
         if self.write("later.json", &json!(all)) {
             (site.dropped, site.later) = (false, vec![]);
         }
@@ -438,7 +449,7 @@ mod tests {
         sync.step(true, &mut site);
         assert_eq!(["a", "b", "x"].map(|id| site.marked(id)), [Some(true), Some(false), Some(false)]);
         assert!(sync.own());
-        assert_eq!(changes(&dir), [json!({ "character": "c1", "set": ["a"], "clear": ["b", "x"] })]);
+        assert_eq!(changes(&dir), [json!({ "character": "c1", "set": ["a"], "clear": ["x"] })]);
         let (mut again, mut fresh) = (Sync::new(dir.parent().unwrap()), Site::default());
         again.step(true, &mut fresh);
         assert!(changes(&dir).is_empty());
@@ -464,6 +475,29 @@ mod tests {
         assert_eq!(left, json!({ "c": { "once-daisy": true }, "d": { "once-egg": true } }));
         sync.step(true, &mut site);
         assert!(changes(&dir).is_empty());
+    }
+
+    /// Marked while signed out and taken back again, at once or after a restart: what the player has on the site stays, by its
+    /// ids of before too. One they mark as not done is cleared there.
+    #[test]
+    fn a_waiting_mark_taken_back_clears_nothing_on_the_site() {
+        let (mut sync, mut site, dir) = setup("back");
+        once("back", ["back-1", "back-2", "back-3"].map(String::from).into());
+        were([("back-2".to_string(), vec!["back-2-old".to_string()])].into());
+        sync.first.last = Some("c".into());
+        sync.step(true, &mut site);
+        for (id, on) in [("back-1", true), ("back-1", false), ("back-2", true), ("back-3", false)] {
+            site.change(&[id.into()], on);
+        }
+        sync.step(true, &mut site);
+        let (mut sync, mut site) = (Sync::new(dir.parent().unwrap()), Site::default());
+        sync.first.last = Some("c".into());
+        site.change(&["back-2".into()], false);
+        sync.step(true, &mut site);
+        alogs_says(&mut sync, &dir, json!({ "state": "ok", "character": "c", "completed": ["back-1", "back-2-old", "back-3"] }));
+        sync.step(true, &mut site);
+        assert_eq!(changes(&dir), [json!({ "character": "c", "set": [], "clear": ["back-3"] })]);
+        assert_eq!(["back-1", "back-2", "back-3"].map(|id| site.marked(id)), [Some(true), Some(true), Some(false)]);
     }
 
     /// Marked before the site gave the find another id: marked still. Taken off, it is off under both; marked anew, it goes
