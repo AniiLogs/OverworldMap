@@ -20,7 +20,11 @@ static OLDS: RwLock<BTreeMap<String, Vec<String>>> = RwLock::new(BTreeMap::new()
 /// all of them.
 pub fn were(olds: HashMap<String, Vec<String>>) {
     if !olds.is_empty() {
-        OLDS.write().unwrap_or_else(|e| e.into_inner()).extend(olds);
+        let mut all = OLDS.write().unwrap_or_else(|e| e.into_inner());
+        for (id, olds) in olds {
+            let of = all.entry(id).or_default();
+            of.extend(olds.into_iter().filter(|o| !of.contains(o)).collect::<Vec<_>>());
+        }
     }
 }
 

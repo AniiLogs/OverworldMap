@@ -615,6 +615,7 @@ fn assemble(data: &Path, region: &'static Region, game: impl FnOnce() -> Value, 
             // the floor's own pins get the game's respawn times; its dig spots come from the world's, with the rest
             spots(&mut w, game, region.scene, &|_, _, _| false);
             take_in(world, &mut w);
+            one_with(world, &mut w);
             game_icons(&mut w, game, pictures, Some(world));
             pair_pages(&mut w);
             pair_digs(&mut w);
@@ -1946,6 +1947,28 @@ mod tests {
         assert_eq!(wrong, 0);
     }
 
+    fn a_pin(key: &str, x: f32, check: Option<&str>) -> Pin {
+        Pin { x, y: 0.0, layer: "items".into(), icon: 0, kind: 0, key: key.into(), respawn: None, check: check.map(str::to_string), height: Some(0.0), badge: None, rematch: 0, when: vec![] }
+    }
+
+    /// The same find on a cave's map by the site's id for it there: by the world's from now on; marked under the other one
+    /// it is marked, and off under both.
+    #[test]
+    fn a_caves_find_has_the_worlds_id() {
+        let kind = || vec![Kind { id: "items|Egg".into(), name: "Egg".into(), layer: "items".into() }];
+        let top = World::of(&REGIONS[0], vec![a_pin("egg@1", 0.0, Some("one-now")), a_pin("egg@2", 50.0, Some("two"))], kind());
+        let mut cave = World::of(&REGIONS[0], vec![a_pin("egg@1", 0.0, Some("one-cave")), a_pin("egg@2", 50.0, Some("two")), a_pin("egg@3", 90.0, Some("three"))], kind());
+        cave.links.insert("one-cave".into(), vec!["other".into()]);
+        one_with(&top, &mut cave);
+        assert_eq!(cave.pins.iter().map(|p| p.check.as_deref().unwrap()).collect::<Vec<_>>(), ["one-now", "two", "three"]);
+        assert_eq!(cave.links["one-now"], ["other"]);
+        let mut site = crate::sync::Site::default();
+        site.test_state("c", &["one-cave"]);
+        assert_eq!([site.marked("one-now"), site.marked("two")], [Some(true), Some(false)]);
+        site.change(&["one-now".into()], false);
+        assert_eq!(site.test_changes(), [(vec!["one-now".to_string(), "one-cave".into()], false)]);
+    }
+
     /// By hand (`OW_DATA`: a copy of the data folder with the lists to look at as its `site.json`s): the pins made of them,
     /// kind by kind: how many, how many for the checklist, and how many nothing can be marked at. Asks the site for nothing.
     #[test]
@@ -2043,6 +2066,24 @@ fn take_in(top: &World, floor: &mut World) {
         let icon = *icons.entry(p.icon).or_insert_with(|| { floor.icons.push(top.icons.get(p.icon).cloned().flatten()); floor.icons.len() - 1 });
         floor.pins.push(Pin { x: x as f32, y: y as f32, kind: k, icon, ..p.clone() });
     }
+}
+
+/// A cave's map has the world's own finds: by the same key, so with the same id on the checklist, which the site's list for
+/// the cave gives 42 of them otherwise (26 Dec 2026). What was marked by that is marked still.
+fn one_with(top: &World, floor: &mut World) {
+    let of: HashMap<&str, &Pin> = top.pins.iter().map(|p| (p.key.as_str(), p)).collect();
+    let mut olds: HashMap<String, Vec<String>> = HashMap::new();
+    for p in &mut floor.pins {
+        let Some(q) = of.get(p.key.as_str()).filter(|q| q.check != p.check) else { continue };
+        if let Some((now, was)) = q.check.clone().zip(p.check.take()) {
+            if let Some(l) = floor.links.remove(&was) {
+                floor.links.entry(now.clone()).or_default().extend(l);
+            }
+            olds.entry(now).or_default().push(was);
+        }
+        p.check.clone_from(&q.check);
+    }
+    crate::sync::were(olds);
 }
 
 /// The dig spots and every gatherable's respawn time from the game's own data (assets/spots.json, made from a dump of
