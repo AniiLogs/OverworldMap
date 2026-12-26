@@ -3084,7 +3084,11 @@ impl Watch {
             };
             let mut there = None;
             // (at its zoom; the other zooms beside the search all over the art, or here where there is none)
-            let followed = had.and_then(|v| follow_at(&pic, art, v, settled).or_else(|| borne_out(&pic, art, v).filter(|_| settled)).or_else(|| if fading { foretold(&pic, art, v) } else { None }).or_else(|| if quick || few { follow_zoomed(&pic, art, v, &AtomicBool::new(false)) } else { None })
+            // (Not where the pins have it: where the last look had it. They may be wrong, and stayed so with every look begun
+            // from them: a list of the game's scrolled with the wheel or the right stick, the map under it standing.)
+            let followed = had.and_then(|v| follow_at(&pic, art, v, settled).or_else(|| borne_out(&pic, art, v).filter(|_| settled)).or_else(|| if fading { foretold(&pic, art, v) } else { None })
+                .or_else(|| own.filter(|o| near != Some(*o)).and_then(|o| follow_at(&pic, art, on(o, lies), false)))
+                .or_else(|| if quick || few { follow_zoomed(&pic, art, v, &AtomicBool::new(false)) } else { None })
                 .or_else(|| written.filter(|_| first == 0).and_then(|p| follow_written(&pic, art, v.by, p, settled))));
             let mut got = match followed {
                 // where it was: the view is kept as it was
@@ -3904,6 +3908,43 @@ mod tests {
         let about = |z: f64| View { by: 0.6 * z, at: (900.0 + 0.6 * 1920.0 * (1.0 - z), 700.0 + 0.6 * 1080.0 * (1.0 - z)) };
         assert!(stands(had, about(1.0004), (3840, 2160)) && stands(had, about(0.9996), (3840, 2160)));
         assert!(!stands(had, about(1.0015), (3840, 2160)));
+    }
+
+    /// The pins are astray, at a zoom the map never had (a list of the game's was scrolled with the wheel or the right stick,
+    /// and the picture is another there), the map stands: a look has it where it was.
+    #[test]
+    fn a_map_that_stands_is_found_with_the_pins_astray() {
+        let (region, size) = (&crate::world::REGIONS[0], (1920usize, 1080usize));
+        let art = Arc::new(keys(3000, 2400));
+        let v = View { by: 0.625, at: (900.0, 860.0) };
+        // (as small as the watch has it: a panel at the right, and in it a list that was scrolled since)
+        let with_list = |off: usize| {
+            let mut m = picture(View { by: 2.0 * v.by, at: v.at }, (960, 540));
+            for (x, y) in (60..500).flat_map(|y| (720..940).map(move |x| (x, y))) {
+                m.data[y * 960 + x] = if (750..920).contains(&x) && (130..460).contains(&y) && (y + off) % 26 < 12 { 70 } else { 228 };
+            }
+            cv::gray2bgr(&m)
+        };
+        let world = Arc::new(World::of(region, vec![], vec![]));
+        let game = GameWindow { client: (0, 0, 1920, 1080), handle: 1 };
+        for astray in [2.4, 1.0 / 2.4] {
+            let seen = Seen { view: v, followed: true, agree: 0, matched: 0, alike: 1.0, parts: 99, parted: true, clear: 1.0 };
+            let steady = Steady { same: SAME, ..Steady::after(None, region.id, with_list(0), &[], &seen, Instant::now()) };
+            let mut watch = Watch { keys: Some((region.id, art.clone())), beside: Some((region.id, vec![])), had: Some(v), settled: (true, 0), sure: true, steady: Some(steady), ..Default::default() };
+            let t = Instant::now();
+            let shown = Shown { world: world.clone(), view: v, size, taken: t, alive: t, free: Arc::default(), also: vec![], menus: Arc::default(), arts: Arc::default(), blind: false };
+            let full = Arc::new(Mutex::new(Some(shown)));
+            let by = v.by * astray;
+            let pins = View { by, at: (v.at.0 + (v.by - by) * 960.0, v.at.1 + (v.by - by) * 540.0) };
+            *crate::part::PLAYED.lock().unwrap() = Some((with_list(9), Instant::now()));
+            while full.lock().unwrap().as_ref().unwrap().taken == t && t.elapsed() < Duration::from_secs(4) {
+                watch.step(&full, &Mutex::default(), (&Mutex::new(Near::from([(pins, Instant::now())])), &Default::default()), false, Path::new(""), &world, &game, true, true, false);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let f = full.lock().unwrap().clone().unwrap();
+            assert!(f.taken > t && !f.blind && stands(v, f.view, size), "the pins {astray} times as far: {:?}, {} new", f.view, f.taken > t);
+        }
+        *crate::part::PLAYED.lock().unwrap() = None;
     }
 
     #[test]
