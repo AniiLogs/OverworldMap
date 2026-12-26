@@ -445,8 +445,8 @@ fn status(sh: &follow::Shared, d: &draw::Drawn, s: &settings::Settings) -> Value
 
 /// What the page's collecting part shows: the kinds of this world with how many are left, and the route.
 fn collecting(status: &mut Value, world: &Arc<world::World>, way: &route::Shown, route: &route::Route, counted: &mut Option<Counted>) {
-    let of = counted.take().filter(|c| Arc::ptr_eq(&c.0, world) && Arc::ptr_eq(&c.1, &way.hidden) && c.2 == route.done.rematches_from);
-    let of = of.unwrap_or_else(|| (world.clone(), way.hidden.clone(), route.done.rematches_from, kinds_left(world, way, route)));
+    let of = counted.take().filter(|c| Arc::ptr_eq(&c.0, world) && Arc::ptr_eq(&c.1, &way.done) && c.2 == route.done.rematches_from);
+    let of = of.unwrap_or_else(|| (world.clone(), way.done.clone(), route.done.rematches_from, kinds_left(world, way, route)));
     status["world"] = world.region.name.into();
     status["kinds"] = of.3.clone();
     *counted = Some(of);
@@ -454,7 +454,7 @@ fn collecting(status: &mut Value, world: &Arc<world::World>, way: &route::Shown,
         "away": route.away(world), "undo": route.can_undo(), "error": route.error });
 }
 
-/// The kinds as the page has them (`kinds_left`), and what they were counted for: the map, the pins not drawn, and which
+/// The kinds as the page has them (`kinds_left`), and what they were counted for: the map, the pins done, and which
 /// Pathfinders are never done.
 type Counted = (Arc<world::World>, Arc<std::collections::HashSet<usize>>, u8, Value);
 
@@ -469,7 +469,7 @@ fn kinds_left(world: &world::World, way: &route::Shown, route: &route::Route) ->
         rank[p.kind] = Some(if count[p.kind].0 == 0 || rank[p.kind] == Some(is) { is } else { "" });
         count[p.kind].0 += 1;
         once[p.kind] &= p.check.is_some() && !p.respawns();
-        count[p.kind].1 += u32::from(!way.hidden.contains(&i));
+        count[p.kind].1 += u32::from(!way.done.contains(&i));
     }
     world.kinds.iter().zip(&count).enumerate().filter(|(_, (_, count))| count.0 > 0).map(|(n, (k, (all, left)))| {
         // (the site calls it by its bare name, beside "Blazen (Basic Form)")
@@ -615,6 +615,32 @@ mod tests {
         let told = kinds_left(&w, &route::Shown::default(), &route);
         assert_eq!(told.as_array().unwrap().iter().map(|k| (k[0].as_str().unwrap(), k[1].as_str().unwrap())).collect::<Vec<_>>(),
             [("aniimo|Blazen", "Blazen (Alpha)"), ("aniimo|Blazen (Basic Form)", "Blazen (Basic Form)"), ("aniimo|Tuckin", "Tuckin")]);
+    }
+
+    /// How many are left goes by what is done, not by what is off the map: as the settings come, done ones stay on it,
+    /// with a tick.
+    #[test]
+    fn what_is_done_is_counted_though_it_stays_on_the_map() {
+        let kinds = vec![world::Kind { id: "items|A".into(), name: "A".into(), layer: "items".into() }];
+        let w = Arc::new(world::World::of(&world::REGIONS[0], ["a", "b", "c"].map(|k| world::Pin { check: Some(k.into()), ..pin(k, 1.0) }).into(), kinds));
+        let file = std::env::temp_dir().join(format!("ow-counted-{}.json", std::process::id()));
+        let mut route = route::Route::new(route::Done::open(file.clone()));
+        let mut counted = None;
+        let mut left = |route: &mut route::Route| {
+            let mut way = route.step(&w, None, &[], &Default::default());
+            // (as the loop above has it)
+            way.hidden = Arc::new(way.done.iter().copied().filter(|i| !settings::Settings::default().keeps(&w.pins[*i])).collect());
+            assert!(way.hidden.is_empty(), "all of them on the map");
+            let mut status = json!({});
+            collecting(&mut status, &w, &way, route, &mut counted);
+            (status["kinds"][0][3].as_u64().unwrap(), status["kinds"][0][4].as_u64().unwrap())
+        };
+        assert_eq!(left(&mut route), (3, 3));
+        route.mark(&w, 1, true);
+        assert_eq!(left(&mut route), (3, 2), "one of three done");
+        route.undo();
+        assert_eq!(left(&mut route), (3, 3), "and not done after all");
+        let _ = std::fs::remove_file(file);
     }
 
     #[test]
