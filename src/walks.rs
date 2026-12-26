@@ -1,0 +1,493 @@
+//! Made-up play for the rules of loot.rs, for tests only: things, a player among them, the game's list as the game runs it,
+//! and looks at it as the reader takes them. And, by hand, walks another program made over the game's real places.
+
+use crate::gives::{Gives, Item, Sort, Thing, Things};
+use crate::loot::{Look, Loot, Marked, Said, Seen, Why};
+use crate::rows::{Bar, PLACES};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+
+pub type P2 = (f64, f64);
+
+/// The sorts of things, as the game takes them (gives.rs); their items are made up. An item's colour is its number's hundreds.
+pub const LEAF: u16 = 0;
+pub const BERRY: u16 = 1;
+pub const EGG: u16 = 2;
+pub const STUMP: u16 = 3;
+pub const SHELL: u16 = 4;
+pub const DIG: u16 = 5;
+pub const POT: u16 = 6;
+pub const JAR: u16 = 7;
+pub const AMBER: u16 = 8;
+pub const CHEST: u16 = 9;
+/// A stump that gives just what a chest gives.
+pub const LIKE_CHEST: u16 = 10;
+/// More of them for the walk: plants, then stumps, dig spots, pots and chests.
+const PLANTS: std::ops::Range<u16> = 11..23;
+const BOXES: std::ops::Range<u16> = 23..33;
+
+fn sorts() -> Vec<Sort> {
+    let sort = |id: usize, chest, action, itself, reach, takes, opens, rows: &[u32]| Sort { chest, id: id as i64, action, itself, reach, takes, opens, rows: rows.to_vec(), more: false };
+    let mut all: Vec<Sort> = vec![];
+    let plant = |id, item| sort(id, false, 1, false, 2.0, 0.0, 0.0, &[item]);
+    let stump = |id, rows: &[u32]| sort(id, true, 25, false, 2.0, 0.0, 1.25, rows);
+    let dig = |id, rows: &[u32]| sort(id, true, 780, false, 2.5, 1.4, 1.25, rows);
+    let pot = |id, rows: &[u32]| sort(id, true, 781, true, 20.0, 0.3, 1.25, rows);
+    let chest = |id, rows: &[u32]| sort(id, true, 59, false, 2.0, 1.2, 1.25, rows);
+    all.extend([plant(0, 301), plant(1, 302), sort(2, true, 120, false, 2.5, 0.0, 0.0, &[403]), stump(3, &[501, 401, 303, 201]), stump(4, &[404, 304, 202])]);
+    all.extend([dig(5, &[502, 405, 305, 203]), pot(6, &[306, 204, 101]), pot(7, &[406, 307, 205, 102]), sort(8, true, 174, true, 1.2, 0.0, 1.0, &[407])]);
+    all.extend([chest(9, &[408, 308, 206]), stump(10, &[408, 308, 206])]);
+    all.extend((0..12).map(|k| plant(11 + k, [309, 210, 111][k % 3] + 3 * k as u32)));
+    let rows = |k: u32| [450 + k, 350 + k, 250 + k, 150 + k];
+    for k in 0..10 {
+        let (id, rows) = (23 + k, &rows(k as u32)[..3 + k % 2]);
+        all.push(match k { 0..5 => stump(id, rows), 5..7 => dig(id, rows), 7..9 => pot(id, rows), _ => chest(id, rows) });
+    }
+    all
+}
+
+/// Random numbers, the same ones for the same seed.
+pub struct Dice(pub u64);
+
+impl Dice {
+    /// From 0 to 1.
+    pub fn roll(&mut self) -> f64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let z = (self.0 ^ (self.0 >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        let z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        ((z ^ (z >> 31)) >> 11) as f64 / (1u64 << 53) as f64
+    }
+
+    pub fn from(&mut self, a: f64, b: f64) -> f64 {
+        a + (b - a) * self.roll()
+    }
+
+    fn of(&mut self, n: usize) -> usize {
+        ((self.roll() * n as f64) as usize).min(n - 1)
+    }
+
+    fn around(&mut self, p: P2, near: f64, far: f64) -> P2 {
+        let (a, d) = (self.from(0.0, std::f64::consts::TAU), self.from(near * near, far * far).sqrt());
+        (p.0 + d * a.cos(), p.1 + d * a.sin())
+    }
+}
+
+/// What the game's server answers: when, how long the thing takes to open, who gives it, and the items.
+pub struct Drop {
+    pub at: f64,
+    pub opens: f64,
+    pub giver: usize,
+    pub items: Vec<u16>,
+}
+
+/// A row as the game shows it: from when to when, and from when on at which place from the top.
+struct Shown {
+    item: u16,
+    number: u8,
+    born: f64,
+    till: f64,
+    stands: f64,
+    places: Vec<(f64, usize)>,
+}
+
+/// Seconds a row takes to leave, to slide up, and to come in (a gold one flashes white first).
+const LEAVES: f64 = 0.3;
+const SLIDES: f64 = 0.12;
+const COMES: f64 = 0.15;
+const FLASH: f64 = 0.7;
+
+fn gold(item: u16) -> bool {
+    item / 100 == 5
+}
+
+/// The list as the game runs it (PropObtainItem.lua, ItemBatchComponent.lua). Answers within 0.1 s of the first are put together
+/// by who gives them, the same item added up. One such group waits for the one before it. Four rows stand at most, two under a
+/// card. A row comes 0.05 s after the one before and stands 3 s, half a second less for each that has to wait, 1.5 at least; it
+/// takes 0.3 s to leave, then the others slide up. What hides the list ends its rows; the others wait.
+fn shown(mut drops: Vec<Drop>, cards: &dyn Fn(f64) -> usize, hidden: &[(f64, f64)]) -> Vec<Shown> {
+    drops.sort_by(|a, b| a.at.total_cmp(&b.at));
+    let mut groups: Vec<(f64, f64, Vec<(u16, u8)>)> = vec![];
+    let mut i = 0;
+    while i < drops.len() {
+        let n = drops[i..].iter().take_while(|d| d.at <= drops[i].at + 0.1).count();
+        let mut givers: Vec<usize> = vec![];
+        for d in &drops[i..i + n] {
+            if !givers.contains(&d.giver) {
+                givers.push(d.giver);
+            }
+        }
+        for g in givers {
+            let of: Vec<&Drop> = drops[i..i + n].iter().filter(|d| d.giver == g).collect();
+            let mut items: Vec<(u16, u8)> = vec![];
+            for item in of.iter().flat_map(|d| &d.items) {
+                match items.iter_mut().find(|i| i.0 == *item) {
+                    Some(i) => i.1 += 1,
+                    None => items.push((*item, 1)),
+                }
+            }
+            if of.len() > 1 {
+                items.sort_by_key(|i| (std::cmp::Reverse(i.0 / 100), i.0));
+            }
+            groups.push((of[0].at, of[0].at + of.iter().map(|d| d.opens).fold(0.0, f64::max), items));
+        }
+        i += n;
+    }
+    let (mut rows, mut run): (Vec<Shown>, Vec<Shown>) = (vec![], vec![]);
+    let mut waiting: std::collections::VecDeque<(f64, std::collections::VecDeque<(u16, u8)>)> = Default::default();
+    let mut groups = groups.into_iter().peekable();
+    let (mut now, mut next) = (groups.peek().map_or(0.0, |g| g.0), 0.0);
+    while groups.peek().is_some() || !waiting.is_empty() || !run.is_empty() {
+        if let Some(h) = hidden.iter().find(|h| (h.0..h.1).contains(&now)) {
+            rows.extend(run.drain(..).map(|mut r| { r.till = r.till.min(now); r }));
+            now = h.1;
+        }
+        while let Some(g) = groups.next_if(|g| g.0 <= now) {
+            waiting.push_back((g.1, g.2.into()));
+        }
+        let room = [4, 2, 1][cards(now)];
+        let over = (run.len() + waiting.iter().map(|w| w.1.len()).sum::<usize>()).saturating_sub(room);
+        for r in run.iter_mut().filter(|r| r.till == f64::MAX) {
+            r.stands = (3.0 - 0.5 * over as f64).max(1.5);
+            if now >= r.born + r.stands {
+                r.till = now;
+            }
+        }
+        while run.first().is_some_and(|r| now >= r.till + LEAVES) {
+            rows.push(run.remove(0));
+            run.iter_mut().enumerate().for_each(|(n, r)| r.places.push((now, n)));
+        }
+        if let Some(w) = waiting.front_mut().filter(|w| now >= w.0 && now >= next && run.len() < room) {
+            let (item, number) = w.1.pop_front().unwrap();
+            run.push(Shown { item, number, born: now, till: f64::MAX, stands: 3.0, places: vec![(now, run.len())] });
+            next = now + 0.05;
+            if w.1.is_empty() {
+                waiting.pop_front();
+            }
+        }
+        now += 0.02;
+    }
+    rows.sort_by(|a, b| a.born.total_cmp(&b.born));
+    rows
+}
+
+type Act = Box<dyn FnOnce(&mut Loot, &mut Vec<Marked>)>;
+
+/// A scene, what happens in it, and how it is looked at.
+pub struct Play {
+    pub loot: Loot,
+    pub things: Things,
+    /// What the map says of each thing.
+    pub marks: Vec<Marked>,
+    /// Where the player truly is, and from when on the place known is off by so much (None: it isn't known).
+    pub way: Vec<(f64, P2)>,
+    pub off: Vec<(f64, Option<P2>)>,
+    pub keys: Vec<f64>,
+    pub drops: Vec<Drop>,
+    /// From when on how many cards for things to use at once stand over the list; and when something hides it.
+    pub cards: Vec<(f64, usize)>,
+    pub hidden: Vec<(f64, f64)>,
+    /// Seconds from look to look, with nothing there and with rows; and the shares of bars missed and of rows never told.
+    pub looks: (f64, f64),
+    pub missed: f64,
+    pub unread: f64,
+    /// Items whose names are never told, and from when on none is.
+    pub never: Vec<u16>,
+    pub until: Option<f64>,
+    /// What else is done, and when.
+    pub acts: Vec<(f64, Act)>,
+    pub dice: Dice,
+}
+
+/// The value from the last time on that has come.
+fn since<T: Copy>(list: &[(f64, T)], t: f64, before: T) -> T {
+    list[..list.partition_point(|x| x.0 <= t)].last().map_or(before, |x| x.1)
+}
+
+impl Play {
+    /// Things by sort and place, all with a pin and none marked.
+    pub fn new(things: &[(u16, f64, f64)]) -> Play {
+        let sorts = sorts();
+        let items = sorts.iter().flat_map(|s| &s.rows).map(|i| (*i, Item { quality: (i / 100) as u8, name: *i })).collect();
+        let marks = things.iter().map(|t| Marked { pin: true, since: None, back: Some(if sorts[usize::from(t.0)].chest { f64::INFINITY } else { 300.0 }) }).collect();
+        let all = things.iter().enumerate().map(|(n, t)| Thing { id: n as i64, x: t.1, z: t.2, height: 0.0, sort: t.0 }).collect();
+        let things = Things { gives: Some(Arc::new(Gives { sorts, items, names: vec![] })), all: Arc::new(all), pins: vec![] };
+        let mut loot = Loot::new();
+        loot.scene(3000, &things, &|i| Some(i as u16));
+        loot.watched(0.0, true);
+        Play { loot, things, marks, way: vec![(0.0, (0.0, 0.0))], off: vec![(0.0, Some((0.0, 0.0)))], keys: vec![], drops: vec![], cards: vec![], hidden: vec![], looks: (0.25, 0.17), missed: 0.0, unread: 0.0, never: vec![], until: None, acts: vec![], dice: Dice(1) }
+    }
+
+    fn sort(&self, thing: usize) -> Sort {
+        self.things.sort(thing).unwrap().clone()
+    }
+
+    /// The player at a place at a moment.
+    pub fn goes(&mut self, at: f64, x: f64, z: f64) {
+        self.way.push((at, (x, z)));
+    }
+
+    /// The player walks up to a thing and takes it at this moment, by the button if it needs one.
+    pub fn takes(&mut self, at: f64, thing: usize) {
+        let (t, s) = (&self.things.all[thing], self.sort(thing));
+        let p = (t.x + 0.5, t.z);
+        self.way.extend([(at, p), (at + s.takes, p)]);
+        if !s.itself {
+            self.keys.push(at);
+        }
+        self.gives(at + s.takes + if s.pot() { 0.6 } else { 0.1 }, thing);
+    }
+
+    /// The server's answer for a thing, whoever took it.
+    pub fn gives(&mut self, at: f64, thing: usize) {
+        let s = self.sort(thing);
+        self.drops.push(Drop { at, opens: s.opens, giver: usize::from(s.opens > 0.5), items: s.rows.iter().map(|i| *i as u16).collect() });
+    }
+
+    /// Other loot.
+    pub fn loot(&mut self, at: f64, items: &[u16]) {
+        self.drops.push(Drop { at, opens: 0.0, giver: 2 + self.drops.len(), items: items.to_vec() });
+    }
+
+    pub fn then(&mut self, at: f64, act: impl FnOnce(&mut Loot, &mut Vec<Marked>) + 'static) {
+        self.acts.push((at, Box::new(act)));
+    }
+
+    /// Where the player is at a moment, as it is known.
+    fn place(&self, t: f64) -> Option<P2> {
+        let i = self.way.partition_point(|k| k.0 <= t).max(1);
+        let (a, p) = self.way[i - 1];
+        let (b, q) = *self.way.get(i).unwrap_or(&(a, p));
+        let s = if b > a { ((t - a) / (b - a)).clamp(0.0, 1.0) } else { 0.0 };
+        since(&self.off, t, Some((0.0, 0.0))).map(|o| (p.0 + (q.0 - p.0) * s + o.0, p.1 + (q.1 - p.1) * s + o.1))
+    }
+
+    /// The bars there are to see at a moment, and the rows they are of.
+    fn bars<'a>(&self, rows: &'a [Shown], t: f64) -> Vec<(Bar, &'a Shown)> {
+        let top = [1544.0, 1864.0, 2074.0][since(&self.cards, t, 0)];
+        let near = rows.partition_point(|r| r.born < t - 4.0)..rows.partition_point(|r| r.born <= t);
+        rows[near].iter().filter(|r| t >= r.born + COMES + if gold(r.item) { FLASH } else { 0.0 } && t < r.till + 0.04).filter_map(|r| {
+            let i = r.places.partition_point(|p| p.0 <= t) - 1;
+            let slides = if i > 0 { (1.0 - (t - r.places[i].0) / SLIDES).max(0.0) * (r.places[i - 1].1 - r.places[i].1) as f64 } else { 0.0 };
+            let unit = top + 136.0 * (r.places[i].1 as f64 + slides);
+            let place = PLACES.iter().position(|p| (p - unit).abs() <= 9.0)?;
+            Some((Bar { place: place as u8, quality: (r.item / 100) as u8 }, r))
+        }).collect()
+    }
+
+    /// All that happens up to a moment, and what the rules said of it.
+    pub fn run(&mut self, until: f64) -> Vec<Said> {
+        self.way.sort_by(|a, b| a.0.total_cmp(&b.0));
+        self.keys.sort_by(f64::total_cmp);
+        self.acts.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let cards = self.cards.clone();
+        let rows = shown(std::mem::take(&mut self.drops), &|t| since(&cards, t, 0), &self.hidden);
+        let never: Vec<bool> = rows.iter().map(|r| self.dice.roll() < self.unread || self.never.contains(&r.item) || self.until.is_some_and(|t| r.born > t)).collect();
+        let (mut acts, mut keys) = (std::mem::take(&mut self.acts).into_iter().peekable(), std::mem::take(&mut self.keys).into_iter().peekable());
+        let (mut said, mut placed) = (vec![], 0u32);
+        let mut t = self.dice.from(0.0, self.looks.0);
+        while t < until {
+            while f64::from(placed) * 0.05 <= t {
+                let at = f64::from(placed) * 0.05;
+                self.loot.place(at, self.place(at));
+                placed += 1;
+            }
+            while let Some(k) = keys.next_if(|k| *k <= t) {
+                self.loot.key(k);
+            }
+            while let Some(a) = acts.next_if(|a| a.0 <= t) {
+                a.1(&mut self.loot, &mut self.marks);
+            }
+            let mut stands = false;
+            if !self.hidden.iter().any(|h| (h.0..h.1).contains(&t)) {
+                let mut bars = self.bars(&rows, t);
+                bars.retain(|_| self.dice.roll() >= self.missed);
+                bars.sort_by(|a, b| PLACES[usize::from(a.0.place)].total_cmp(&PLACES[usize::from(b.0.place)]));
+                let only: Vec<Bar> = bars.iter().map(|b| b.0).collect();
+                let wanted = if self.loot.to_read(&only) { self.loot.wanted(t) } else { vec![] };
+                let look: Vec<Seen> = bars.iter().map(|(bar, r)| {
+                    let clear = t >= r.born + 0.4 + if gold(r.item) { 0.5 } else { 0.0 } && !never[rows.partition_point(|x| x.born < r.born)];
+                    let name = Some(r.item).filter(|n| clear && wanted.contains(n));
+                    Seen { bar: *bar, name, number: name.filter(|n| self.loot.counted(*n)).map(|_| r.number) }
+                }).collect();
+                stands = !look.is_empty();
+                self.loot.look(&Look { at: t, rows: look });
+            }
+            for s in self.loot.judge(t, &|i| self.marks[i]) {
+                for m in &s.mark {
+                    self.marks[m.thing].since = Some(m.at);
+                }
+                said.push(s);
+            }
+            t += self.dice.from(0.95, 1.1) * if stands { self.looks.1 } else { self.looks.0 };
+        }
+        said
+    }
+
+    /// The things marked by now.
+    pub fn marked(&self) -> Vec<usize> {
+        (0..self.marks.len()).filter(|i| self.marks[*i].since.is_some()).collect()
+    }
+}
+
+/// By hand: the walks another program made over the game's real places, with what it says of each find by the same rules and
+/// what was truly taken (`OW_WALKS`: their folder, kept off this repository; `OW_WHICH`: only files with this in their name).
+#[test]
+#[ignore]
+fn the_models_walks_by_hand() {
+    let dir = std::path::PathBuf::from(std::env::var("OW_WALKS").unwrap());
+    let which = std::env::var("OW_WHICH").unwrap_or_default();
+    let read = |p: &std::path::Path| -> serde_json::Value { serde_json::from_slice(&std::fs::read(p).unwrap()).unwrap() };
+    let mut files: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.path()).filter(|p| { let n = p.file_name().unwrap().to_string_lossy().to_string(); !n.contains("things") && n.contains(&which) }).collect();
+    files.sort();
+    let mut sums: BTreeMap<String, BTreeMap<String, usize>> = BTreeMap::new();
+    for file in files {
+        let name = file.file_stem().unwrap().to_string_lossy().to_string();
+        let (map, rest) = name.split_once('-').unwrap();
+        let t = read(&dir.join(format!("{map}-things.json")));
+        let f = |v: &serde_json::Value| v.as_f64().unwrap();
+        let own = t["own"].as_u64().unwrap();
+        let sorts: Vec<Sort> = t["sorts"].as_array().unwrap().iter().enumerate().map(|(n, s)| Sort { chest: f(&s[0]) > 0.0, id: n as i64, action: s[1].as_i64().unwrap(), itself: f(&s[2]) > 0.0, reach: f(&s[3]), takes: f(&s[4]), opens: f(&s[5]),
+            rows: s[6].as_array().unwrap().iter().map(|r| r.as_u64().unwrap() as u32).collect(), more: false }).collect();
+        let items: HashMap<u32, Item> = t["qualities"].as_array().unwrap().iter().enumerate().map(|(n, q)| (n as u32, Item { quality: q.as_i64().unwrap().max(0) as u8, name: n as u32 })).collect();
+        let all: Vec<Thing> = t["things"].as_array().unwrap().iter().enumerate().map(|(n, x)| Thing { id: n as i64, x: f(&x[0]), z: f(&x[1]), height: 0.0, sort: x[2].as_u64().unwrap() as u16 }).collect();
+        let pin: Vec<bool> = t["things"].as_array().unwrap().iter().map(|x| f(&x[3]) > 0.0).collect();
+        let back: Vec<f64> = t["things"].as_array().unwrap().iter().map(|x| x[4].as_f64().unwrap_or(f64::INFINITY)).collect();
+        let kind: Vec<&str> = t["things"].as_array().unwrap().iter().map(|x| x[5].as_str().unwrap()).collect();
+        let things = Things { gives: Some(Arc::new(Gives { sorts, items, names: vec![] })), all: Arc::new(all), pins: vec![] };
+        let w = read(&file);
+        let list = |k: &str| w[k].as_array().unwrap();
+        let way: Vec<(f64, P2)> = list("way").iter().map(|k| (f(&k[0]), (f(&k[1]), f(&k[2])))).collect();
+        let offs: Vec<(f64, P2)> = list("off").iter().map(|k| (f(&k[0]), (f(&k[1]), f(&k[2])))).collect();
+        let holes: Vec<(f64, f64)> = list("holes").iter().map(|k| (f(&k[0]), f(&k[1]))).collect();
+        let step = f(&w["step"]);
+        let keys: Vec<f64> = list("keys").iter().map(f).collect();
+        let place = |t: f64| {
+            let i = way.partition_point(|k| k.0 <= t);
+            let p = if i == 0 { way[0].1 } else if i >= way.len() { way[i - 1].1 } else {
+                let ((a, p), (b, q)) = (way[i - 1], way[i]);
+                let s = if b <= a { 0.0 } else { (t - a) / (b - a) };
+                (p.0 + s * (q.0 - p.0), p.1 + s * (q.1 - p.1))
+            };
+            let o = offs[offs.partition_point(|k| k.0 <= t).saturating_sub(1)].1;
+            (p.0 + o.0, p.1 + o.1)
+        };
+        // as the other program knows names (all of them), or as the plug-in will (what is worth trying, while it isn't told)
+        for wired in [false, true] {
+            let mut loot = Loot::new();
+            loot.scene(3000, &things, &|i| Some(i as u16));
+            let mut marked: Vec<Option<f64>> = vec![None; pin.len()];
+            list("start").iter().for_each(|i| marked[i.as_u64().unwrap() as usize] = Some(-1e9));
+            let (mut n, mut k) = (0i64, 0);
+            let mut said: Vec<(f64, Said)> = vec![];
+            let mut watch = std::time::Duration::ZERO;
+            let looks = list("looks");
+            for (i, l) in looks.iter().enumerate() {
+                let at = f(&l[0]);
+                while n as f64 * step <= at {
+                    let t = n as f64 * step;
+                    let h = holes.partition_point(|h| h.0 <= t);
+                    loot.place(t, (h == 0 || holes[h - 1].1 < t).then(|| place(t)));
+                    n += 1;
+                }
+                while keys.get(k).is_some_and(|t| *t <= at) {
+                    loot.key(keys[k]);
+                    k += 1;
+                }
+                let bars: Vec<(Bar, &serde_json::Value)> = l.as_array().unwrap()[1..].iter().enumerate().filter(|r| !r.1.is_null()).map(|(p, r)| (Bar { place: p as u8, quality: r[0].as_i64().unwrap().max(0) as u8 }, r)).collect();
+                let only: Vec<Bar> = bars.iter().map(|b| b.0).collect();
+                let (wanted, to_read) = if wired { (loot.wanted(at), loot.to_read(&only)) } else { (vec![], true) };
+                let rows = bars.iter().map(|(bar, r)| {
+                    let name = r[1].as_u64().filter(|n| if wired { to_read && *n < own && wanted.contains(&(*n as u16)) } else { true }).map(|n| n as u16);
+                    Seen { bar: *bar, name, number: name.and_then(|_| r[2].as_u64()).map(|n| n as u8) }
+                }).collect();
+                let began = std::time::Instant::now();
+                loot.look(&Look { at, rows });
+                let to = looks.get(i + 1).map_or(at + 10.0, |l| f(&l[0]));
+                let mut now = at;
+                while now < to {
+                    let new = loot.judge(now, &|t| Marked { pin: pin[t], since: marked[t], back: Some(if marked[t].is_some() { f64::INFINITY } else { back[t] }) });
+                    for s in new {
+                        s.mark.iter().for_each(|m| marked[m.thing] = Some(m.at));
+                        said.push((now, s));
+                    }
+                    now += 1.0;
+                }
+                watch += began.elapsed();
+            }
+            // against the truth
+            let when: Vec<Option<f64>> = list("when").iter().map(serde_json::Value::as_f64).collect();
+            let mates: Vec<usize> = list("mates").iter().map(|m| m.as_u64().unwrap() as usize).collect();
+            let sum = sums.entry(format!("{} {}", rest.split('-').next().unwrap(), if wired { "as wired" } else { "as the model" })).or_default();
+            let mut add = |k: &str, n: usize| *sum.entry(k.to_string()).or_default() += n;
+            let mut wrong = vec![];
+            for (now, s) in &said {
+                for m in &s.mark {
+                    if when[m.thing].is_none_or(|t| t > *now) {
+                        wrong.push(format!("{:.2} {}", now, s.line()));
+                    }
+                }
+            }
+            add("finds", said.len());
+            add("wrong", wrong.len());
+            for i in (0..pin.len()).filter(|i| pin[*i] && when[*i].is_some() && !mates.contains(i) && things.sort(*i).is_some_and(|s| !s.a_chest())) {
+                let k = if kind[i] == "plants" { "plants" } else { "once" };
+                add(&format!("{k} taken"), 1);
+                add(&format!("{k} marked"), usize::from(marked[i].is_some()));
+            }
+            // against the other program, find by find
+            let names = |s: &Said| -> Vec<u64> { things.gives.as_ref().unwrap().sorts[s.what.rsplit(' ').next().unwrap().parse::<usize>().unwrap()].rows.iter().map(|r| u64::from(*r)).collect() };
+            let mut mine: BTreeMap<(u64, Vec<u64>), std::collections::VecDeque<&Said>> = BTreeMap::new();
+            said.iter().for_each(|s| mine.entry((s.1.at.to_bits(), names(&s.1))).or_default().push_back(&s.1));
+            let mut other: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            for t in list("said") {
+                let key = (f(&t[0]).to_bits(), t[4].as_array().unwrap().iter().map(|n| n.as_u64().unwrap()).collect::<Vec<_>>());
+                for v in t[5].as_array().unwrap() {
+                    let (why, marks) = (v[0].as_str().unwrap(), { let mut m: Vec<usize> = v[1].as_array().unwrap().iter().map(|x| x.as_u64().unwrap() as usize).filter(|t| pin[*t]).collect(); m.sort(); m });
+                    let Some(s) = mine.get_mut(&key).and_then(std::collections::VecDeque::pop_front) else { other.entry(format!("{why} / not found")).or_default().push(format!("{:.4} {:?}", f(&t[0]), key.1)); continue };
+                    let mut m: Vec<usize> = s.mark.iter().map(|m| m.thing).collect();
+                    m.sort();
+                    // (chests are left out over there: here they may be what it was)
+                    let chest = s.near.iter().any(|n| things.sort(n.thing).is_some_and(|s| s.a_chest()));
+                    if chest && why == "nothing fits" && m.is_empty() && marks.is_empty() {
+                        add("chests", 1);
+                        continue;
+                    }
+                    let same = match s.why {
+                        Why::One | Why::Loose => why == "marked",
+                        Why::All | Why::Waits => why == "held",
+                        Why::Had => why.starts_with("all near"),
+                        Why::Further => why.starts_with("a marked"),
+                        Why::Nothing | Why::NoKey | Why::Chest => why == "nothing fits",
+                        Why::Place => why.starts_with("place"),
+                        Why::Pause => why == "pause",
+                        Why::Strange => why == "strange",
+                        Why::Count => why == "count",
+                        Why::Before(..) => false,
+                    };
+                    if !same || m != marks {
+                        other.entry(format!("{why}{} / {:?}{}", if same { "" } else { " (other)" }, s.why, if m == marks { "" } else { ", other marks" })).or_default().push(format!("{:.4} model {marks:?} here {}", f(&t[0]), s.line()));
+                    } else {
+                        add("the same", 1);
+                    }
+                }
+            }
+            for (k, v) in mine {
+                for s in v {
+                    other.entry(format!("not found / {:?}", s.why)).or_default().push(format!("{:.4} {:?} {}", f64::from_bits(k.0), k.1, s.line()));
+                }
+            }
+            println!("{name} {}: {} finds, {} wrong; {:.0} ms for {} looks", if wired { "as wired" } else { "as the model" }, said.len(), wrong.len(), watch.as_secs_f64() * 1000.0, looks.len());
+            wrong.iter().for_each(|w| println!("   WRONG {w}"));
+            for (k, v) in &other {
+                add(k, v.len());
+                println!("   {k}: {}", v.len());
+                v.iter().for_each(|v| println!("      {v}"));
+            }
+        }
+    }
+    for (k, v) in sums {
+        println!("== {k}: {}", v.iter().map(|(a, b)| format!("{a} {b}")).collect::<Vec<_>>().join("; "));
+        let share = |a: &str, b: &str| 100.0 * v.get(a).copied().unwrap_or(0) as f64 / v.get(b).copied().unwrap_or(1) as f64;
+        println!("   once {:.1} %, plants {:.1} %", share("once marked", "once taken"), share("plants marked", "plants taken"));
+    }
+}

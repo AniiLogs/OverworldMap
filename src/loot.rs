@@ -1062,3 +1062,580 @@ fn settled(held: &[Held], i: usize) -> Option<(Vec<usize>, Vec<usize>)> {
     }
     (finds.len() >= things.len()).then_some((finds, things))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::walks::{AMBER, BERRY, CHEST, DIG, EGG, JAR, LEAF, LIKE_CHEST, POT, Play, SHELL, STUMP};
+
+    /// What was said of each find.
+    fn whys(said: &[Said]) -> Vec<Why> {
+        said.iter().map(|s| s.why).collect()
+    }
+
+    // The cases of the design (K), one small world each.
+
+    #[test]
+    fn two_things_within_a_second_are_each_marked() {
+        let mut p = Play::new(&[(LEAF, 10.0, 0.0), (BERRY, 12.0, 0.0)]);
+        p.takes(5.0, 0);
+        p.takes(5.6, 1);
+        assert_eq!(whys(&p.run(12.0)), [Why::One, Why::One]);
+        assert_eq!(p.marked(), [0, 1]);
+    }
+
+    #[test]
+    fn two_alike_side_by_side_wait_until_both_are_taken() {
+        for sort in [LEAF, STUMP, DIG] {
+            let mut p = Play::new(&[(sort, 10.0, 0.0), (sort, 13.0, 0.0)]);
+            p.takes(5.0, 0);
+            p.then(12.0, |_, marks| assert!(marks.iter().all(|m| m.since.is_none()), "one of two"));
+            p.takes(13.0, 1);
+            let said = p.run(22.0);
+            assert_eq!(whys(&said), [Why::Waits, Why::All]);
+            // (both with the time of the first find)
+            assert!(said[1].mark.len() == 2 && said[1].mark.iter().all(|m| m.at == said[0].at));
+            assert_eq!(p.marked(), [0, 1]);
+        }
+    }
+
+    #[test]
+    fn a_pot_broken_from_8_m_away() {
+        let mut p = Play::new(&[(POT, 10.0, 0.0), (JAR, 14.0, 0.0)]);
+        p.goes(5.0, 2.0, 0.0);
+        p.gives(5.9, 0);
+        assert_eq!(whys(&p.run(12.0)), [Why::One]);
+        assert_eq!(p.marked(), [0]);
+    }
+
+    #[test]
+    fn two_pots_broken_by_one_blow_are_left_alone() {
+        // (the game adds them up into one set of rows: it fits both)
+        let mut p = Play::new(&[(POT, 10.0, 0.0), (POT, 12.0, 0.0)]);
+        p.goes(5.0, 9.0, 0.0);
+        p.gives(5.9, 0);
+        p.gives(5.95, 1);
+        assert_eq!(whys(&p.run(12.0)), [Why::Waits]);
+        assert!(p.marked().is_empty());
+    }
+
+    #[test]
+    fn a_fights_loot_beside_a_plant() {
+        // the plant's own item among others: without the button, and with it
+        for pressed in [false, true] {
+            let mut p = Play::new(&[(LEAF, 10.0, 0.0)]);
+            p.goes(5.0, 10.0, 0.0);
+            p.loot(5.8, &[430, 301, 230]);
+            if pressed {
+                p.keys.push(5.5);
+            }
+            let said = p.run(12.0);
+            assert!(p.marked().is_empty(), "{said:?}");
+        }
+    }
+
+    #[test]
+    fn a_row_that_comes_after_running_15_m_on() {
+        let mut p = Play::new(&[(LEAF, 10.0, 0.0), (LEAF, 25.0, 0.0)]);
+        p.takes(5.0, 0);
+        p.goes(6.2, 25.0, 0.0);
+        p.drops[0].at = 5.95;
+        assert_eq!(whys(&p.run(12.0)), [Why::One]);
+        assert_eq!(p.marked(), [0]);
+    }
+
+    #[test]
+    fn rows_held_back_by_a_panel() {
+        // a panel opens right after the pickup and stays longer than any row
+        let mut p = Play::new(&[(STUMP, 10.0, 0.0), (LEAF, 11.0, 0.0)]);
+        p.takes(5.0, 0);
+        p.hidden = vec![(5.4, 11.0)];
+        assert_eq!(whys(&p.run(18.0)), [Why::One]);
+        assert_eq!(p.marked(), [0]);
+        // one that is gone sooner: what is new right after it isn't judged
+        let mut p = Play::new(&[(LEAF, 10.0, 0.0), (BERRY, 10.0, 1.0)]);
+        p.takes(5.0, 0);
+        p.takes(5.6, 1);
+        p.hidden = vec![(6.0, 7.0)];
+        let said = p.run(14.0);
+        assert!(!said.iter().any(|s| s.why == Why::One && p.marks[s.near[0].thing].since.is_none()), "{said:?}");
+    }
+
+    #[test]
+    fn two_rows_at_a_time_under_a_card() {
+        let mut p = Play::new(&[(STUMP, 10.0, 0.0), (DIG, 14.0, 0.0), (LEAF, 18.0, 0.0)]);
+        p.cards = vec![(1.0, 1)];
+        p.takes(5.0, 0);
+        p.takes(8.0, 1);
+        p.takes(12.0, 2);
+        assert_eq!(whys(&p.run(30.0)), [Why::One; 3]);
+        assert_eq!(p.marked(), [0, 1, 2]);
+    }
+
+    #[test]
+    fn a_list_pushed_down_and_back() {
+        let mut p = Play::new(&[(STUMP, 10.0, 0.0), (SHELL, 14.0, 0.0)]);
+        p.cards = vec![(7.2, 1), (8.6, 0)];
+        p.takes(5.0, 0);
+        p.takes(12.0, 1);
+        let said = p.run(24.0);
+        assert_eq!(whys(&said), [Why::One; 2], "{said:?}");
+        assert_eq!(p.marked(), [0, 1]);
+    }
+
+    #[test]
+    fn marked_by_hand_before() {
+        let two = [(LEAF, 10.0, 0.0), (LEAF, 12.0, 0.0)];
+        // within two minutes: the find is that mark's
+        let mut p = Play::new(&two);
+        p.then(5.05, |loot, marks| {
+            marks[0].since = Some(5.05);
+            loot.marked_by_another(5.05, 0, By::Hand);
+        });
+        p.takes(5.0, 0);
+        let said = p.run(12.0);
+        assert!(matches!(said[..], [Said { why: Why::Before(By::Hand, _), .. }]), "{said:?}");
+        assert_eq!(p.marked(), [0]);
+        // long before: that one isn't there, so it was the other
+        let mut p = Play::new(&two);
+        p.then(5.0, |loot, marks| {
+            marks[0].since = Some(5.0);
+            loot.marked_by_another(5.0, 0, By::Hand);
+        });
+        p.takes(140.0, 1);
+        assert_eq!(whys(&p.run(150.0)), [Why::One]);
+        assert_eq!(p.marked(), [0, 1]);
+    }
+
+    #[test]
+    fn the_prompt_and_the_loot_of_one_pickup() {
+        // the prompt first, or the loot first: one mark, and the neighbour like it stays
+        let mut p = Play::new(&[(LEAF, 10.0, 0.0), (LEAF, 12.0, 0.0), (BERRY, 30.0, 0.0), (BERRY, 40.0, 0.0)]);
+        p.takes(5.0, 0);
+        p.then(5.1, |loot, marks| {
+            marks[0].since = Some(5.1);
+            loot.marked_by_another(5.1, 0, By::Prompt);
+        });
+        p.takes(12.0, 2);
+        p.then(14.0, |loot, _| loot.marked_by_another(14.0, 2, By::Tick));
+        p.takes(18.0, 3);
+        let said = p.run(25.0);
+        assert!(matches!(whys(&said)[..], [Why::Before(By::Prompt, _), Why::One, Why::One]), "{said:?}");
+        assert_eq!(p.marked(), [0, 2, 3]);
+    }
+
+    #[test]
+    fn another_players_pickup_marks_nothing() {
+        let mut p = Play::new(&[(LEAF, 10.0, 0.0), (STUMP, 11.0, 0.0)]);
+        p.goes(5.0, 10.0, 0.0);
+        p.gives(6.0, 0);
+        p.gives(10.0, 1);
+        assert_eq!(whys(&p.run(20.0)), [Why::NoKey; 2]);
+        assert!(p.marked().is_empty());
+    }
+
+    #[test]
+    fn a_twin_on_the_other_map_at_a_caves_mouth() {
+        // (both maps' things are one list: the one inside is as near as the one above it)
+        let mut p = Play::new(&[(DIG, 10.0, 0.0), (DIG, 10.5, 0.5)]);
+        p.takes(5.0, 1);
+        assert_eq!(whys(&p.run(14.0)), [Why::Waits]);
+        assert!(p.marked().is_empty());
+    }
+
+    #[test]
+    fn a_chest_marks_nothing() {
+        let mut p = Play::new(&[(CHEST, 10.0, 0.0), (LIKE_CHEST, 12.0, 0.0), (LEAF, 40.0, 0.0)]);
+        p.takes(5.0, 0);
+        // the stump beside it gives the same: it waits, and the game's tick for the chest settles it
+        p.then(9.0, |loot, marks| {
+            marks[0].since = Some(9.0);
+            loot.marked_by_another(9.0, 0, By::Tick);
+        });
+        p.takes(12.0, 1);
+        let said = p.run(20.0);
+        assert_eq!(whys(&said), [Why::Waits, Why::One]);
+        assert_eq!(p.marked(), [0, 1]);
+        // and alone it is known as one
+        let mut p = Play::new(&[(CHEST, 10.0, 0.0)]);
+        p.takes(5.0, 0);
+        assert_eq!(whys(&p.run(12.0)), [Why::Chest]);
+        assert!(p.marked().is_empty());
+    }
+
+    #[test]
+    fn two_looks_a_second() {
+        let mut p = Play::new(&[(LEAF, 10.0, 0.0), (STUMP, 14.0, 0.0), (BERRY, 20.0, 0.0), (BERRY, 22.0, 0.0)]);
+        p.looks = (0.47, 0.47);
+        p.takes(5.0, 0);
+        p.takes(10.0, 1);
+        p.takes(16.0, 2);
+        p.takes(20.0, 3);
+        let said = p.run(30.0);
+        assert_eq!(p.marked(), [0, 1, 2, 3], "{said:?}");
+    }
+
+    #[test]
+    fn one_taken_before_but_not_marked_stands() {
+        // the player knows it is gone, the map doesn't: the one beside it stays open rather than a guess
+        let mut p = Play::new(&[(LEAF, 10.0, 0.0), (LEAF, 12.0, 0.0)]);
+        p.takes(5.0, 1);
+        assert_eq!(whys(&p.run(12.0)), [Why::Waits]);
+        assert!(p.marked().is_empty());
+    }
+
+    // The further ones.
+
+    #[test]
+    fn five_finds_in_three_seconds_with_a_full_list() {
+        let mut p = Play::new(&[(STUMP, 10.0, 0.0), (LEAF, 11.0, 0.0), (SHELL, 12.0, 0.0), (BERRY, 13.0, 0.0), (EGG, 14.0, 0.0)]);
+        for (n, at) in [5.0, 5.7, 6.4, 7.1, 7.8].into_iter().enumerate() {
+            p.takes(at, n);
+        }
+        let said = p.run(30.0);
+        assert_eq!(whys(&said), [Why::One; 5], "{said:?}");
+        assert_eq!(p.marked(), [0, 1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn one_bar_not_told_and_two() {
+        for (never, marked) in [(&[401][..], true), (&[401, 303][..], false)] {
+            let mut p = Play::new(&[(STUMP, 10.0, 0.0)]);
+            p.never = never.to_vec();
+            p.takes(5.0, 0);
+            let said = p.run(14.0);
+            assert_eq!(!p.marked().is_empty(), marked, "{said:?}");
+        }
+    }
+
+    #[test]
+    fn the_place_isnt_known() {
+        // while the button was pressed: longer than the player's way can be guessed
+        let mut p = Play::new(&[(LEAF, 10.0, 0.0)]);
+        p.takes(5.0, 0);
+        p.off = vec![(0.0, Some((0.0, 0.0))), (3.5, None), (7.0, Some((0.0, 0.0)))];
+        assert_eq!(whys(&p.run(12.0)), [Why::Place]);
+        // for less than a second on either side, standing about: both places count
+        let mut p = Play::new(&[(LEAF, 10.0, 0.0)]);
+        p.goes(4.0, 10.0, 1.0);
+        p.takes(5.0, 0);
+        p.off = vec![(0.0, Some((0.0, 0.0))), (4.3, None), (5.5, Some((0.0, 0.0)))];
+        assert_eq!(whys(&p.run(12.0)), [Why::One]);
+    }
+
+    #[test]
+    fn two_maps_with_a_find_waiting_on_one() {
+        let mut p = Play::new(&[(LEAF, 10.0, 0.0), (LEAF, 12.0, 0.0)]);
+        // (the other island, by its own metres: the same place there is another)
+        let other = Play::new(&[(LEAF, 10.0, 0.0), (STUMP, 10.0, 1.0)]).things;
+        let one = p.things.clone();
+        p.takes(5.0, 0);
+        p.then(9.0, move |loot, _| loot.scene(3003, &other, &|i| Some(i as u16)));
+        p.goes(9.5, 10.0, 0.0);
+        p.keys.push(10.0);
+        p.gives(10.1, 0);
+        p.then(14.0, move |loot, _| loot.scene(3000, &one, &|i| Some(i as u16)));
+        p.then(14.0, |_, marks| marks[0].since = None);
+        p.takes(16.0, 1);
+        let said = p.run(24.0);
+        assert_eq!(whys(&said), [Why::Waits, Why::One, Why::All], "{said:?}");
+    }
+
+    #[test]
+    fn a_plant_back_after_a_minute() {
+        let mut p = Play::new(&[(LEAF, 10.0, 0.0)]);
+        p.marks[0].back = Some(60.0);
+        p.takes(5.0, 0);
+        p.takes(65.0, 0);
+        let said = p.run(75.0);
+        assert_eq!(whys(&said), [Why::One; 2]);
+        assert_eq!(p.marks[0].since, Some(said[1].at));
+    }
+
+    #[test]
+    fn back_sooner_than_the_data_says() {
+        // it says five minutes, and it is one. The first time that shows nothing changes (it may have been a gift)
+        let mut p = Play::new(&[(LEAF, 10.0, 0.0), (LEAF, 60.0, 0.0)]);
+        for (n, at) in [5.0, 70.0, 140.0, 210.0].into_iter().enumerate() {
+            p.takes(at, 0);
+            p.takes(at + 30.0, 1);
+            // (of another sort's mark this says nothing)
+            assert!(n < 4);
+        }
+        let said = p.run(260.0);
+        // both are marked, then found twice too soon in all; from then on each counts as back
+        assert_eq!(whys(&said), [Why::One, Why::One, Why::Had, Why::Had, Why::One, Why::One, Why::One, Why::One], "{said:?}");
+    }
+
+    #[test]
+    fn one_stray_find_changes_nothing() {
+        let mut p = Play::new(&[(LEAF, 10.0, 0.0)]);
+        p.takes(5.0, 0);
+        p.takes(35.0, 0);
+        p.takes(80.0, 0);
+        p.takes(290.0, 0);
+        // (a gift 30 s after the mark; 75 s after it, it still counts as gone; after 285 of 300 s as back)
+        let said = p.run(300.0);
+        assert_eq!(whys(&said), [Why::One, Why::Had, Why::Had, Why::One], "{said:?}");
+    }
+
+    #[test]
+    fn an_older_mark_that_is_nearer() {
+        let mut p = Play::new(&[(STUMP, 10.0, 0.0), (STUMP, 15.0, 0.0)]);
+        p.marks[0].since = Some(-1000.0);
+        p.takes(5.0, 0);
+        assert_eq!(whys(&p.run(14.0)), [Why::Further]);
+        assert!(p.marked() == [0]);
+    }
+
+    #[test]
+    fn another_key_than_f() {
+        let far: Vec<(u16, f64, f64)> = (0..8).map(|n| (LEAF, 30.0 * n as f64, 0.0)).collect();
+        let play = |keyed: Option<usize>, watched: bool| {
+            let mut p = Play::new(&far);
+            for n in 0..8 {
+                let at = 5.0 + 10.0 * n as f64;
+                p.takes(at, n);
+                if keyed != Some(n) {
+                    p.keys.retain(|k| *k != at);
+                }
+            }
+            if !watched {
+                p.loot.watched(0.1, false);
+            }
+            p.run(90.0);
+            p.marked()
+        };
+        // from the fourth find on the way counts
+        assert_eq!(play(None, true), [3, 4, 5, 6, 7]);
+        // not once F was seen, and not if nobody watches the keys
+        assert_eq!(play(Some(5), true), [3, 4, 5]);
+        assert_eq!(play(Some(1), true), [1]);
+        assert!(play(None, false).is_empty());
+    }
+
+    #[test]
+    fn a_team_mate_about() {
+        // two dig spots opened by somebody far away, then pots: near ones count, others don't for ten minutes
+        let things = [(DIG, 500.0, 0.0), (DIG, 600.0, 0.0), (POT, 10.0, 0.0), (POT, 100.0, 0.0), (JAR, 200.0, 0.0), (POT, 1000.0, 0.0)];
+        let mut p = Play::new(&things);
+        p.goes(1.0, 0.0, 0.0);
+        p.gives(5.0, 0);
+        p.gives(12.0, 1);
+        let mut pot = |at: f64, thing: usize, away: f64| {
+            p.goes(at - 0.5, things[thing].1 - away, 0.0);
+            p.goes(at + 2.0, things[thing].1 - away, 0.0);
+            p.gives(at + 0.9, thing);
+        };
+        pot(30.0, 2, 10.0);
+        pot(60.0, 2, 4.0);
+        pot(90.0, 4, 4.0);
+        pot(800.0, 5, 10.0);
+        let said = p.run(810.0);
+        // 10 m off: nothing near. 4 m off with nothing like it within 60 m: that one. Ten minutes later 10 m will do again
+        assert_eq!(whys(&said), [Why::NoKey, Why::NoKey, Why::Nothing, Why::One, Why::One, Why::One], "{said:?}");
+        assert_eq!(p.marked(), [2, 4, 5]);
+        // and one like it within 60 m makes it doubtful
+        let mut p = Play::new(&[(DIG, 500.0, 0.0), (DIG, 600.0, 0.0), (POT, 10.0, 0.0), (POT, 50.0, 0.0)]);
+        p.gives(5.0, 0);
+        p.gives(12.0, 1);
+        p.goes(20.0, 8.0, 0.0);
+        p.gives(30.0, 2);
+        assert_eq!(whys(&p.run(40.0)), [Why::NoKey, Why::NoKey, Why::Waits]);
+    }
+
+    #[test]
+    fn no_other_key_with_a_mate_about() {
+        let mut p = Play::new(&(0..6).map(|n| (LEAF, 30.0 * n as f64, 0.0)).chain([(DIG, 500.0, 0.0), (DIG, 600.0, 0.0)]).collect::<Vec<_>>());
+        p.gives(2.0, 6);
+        p.gives(8.0, 7);
+        for n in 0..6 {
+            p.takes(20.0 + 10.0 * n as f64, n);
+        }
+        p.keys.clear();
+        p.run(90.0);
+        assert!(p.marked().is_empty());
+    }
+
+    #[test]
+    fn undone_it_stands_again() {
+        let mut p = Play::new(&[(LEAF, 10.0, 0.0)]);
+        p.takes(5.0, 0);
+        p.then(12.0, |loot, marks| {
+            marks[0].since = None;
+            loot.undone(12.0, 0);
+        });
+        p.then(14.0, |_, marks| assert!(marks[0].since.is_none(), "the find is not judged again"));
+        p.takes(20.0, 0);
+        assert_eq!(whys(&p.run(28.0)), [Why::One; 2]);
+        assert_eq!(p.marked(), [0]);
+    }
+
+    #[test]
+    fn one_without_a_pin_beside_one_with() {
+        let mut p = Play::new(&[(LEAF, 10.0, 0.0), (LEAF, 12.0, 0.0)]);
+        p.marks[1].pin = false;
+        p.takes(5.0, 1);
+        p.then(12.0, |_, marks| assert!(marks[0].since.is_none()));
+        p.takes(13.0, 0);
+        let said = p.run(20.0);
+        assert_eq!(whys(&said), [Why::Waits, Why::All]);
+        assert_eq!(said[1].mark.iter().map(|m| m.thing).collect::<Vec<_>>(), [0]);
+        // alone it is never marked, however often it is found
+        let mut p = Play::new(&[(LEAF, 10.0, 0.0)]);
+        p.marks[0].pin = false;
+        p.takes(5.0, 0);
+        p.takes(12.0, 0);
+        assert_eq!(whys(&p.run(20.0)), [Why::Loose; 2]);
+        assert!(p.marked().is_empty());
+    }
+
+    #[test]
+    fn two_added_up_with_two_key_downs_and_with_one() {
+        for (keys, why) in [(2, vec![Why::Waits, Why::All]), (1, vec![Why::Count])] {
+            let mut p = Play::new(&[(LEAF, 10.0, 0.0), (LEAF, 11.0, 0.0)]);
+            p.takes(5.0, 0);
+            p.takes(5.08, 1);
+            p.keys.truncate(keys);
+            let said = p.run(12.0);
+            assert_eq!(whys(&said), why);
+            assert_eq!(p.marked().len(), if keys == 2 { 2 } else { 0 });
+            assert_eq!(said[0].number, 2);
+        }
+    }
+
+    #[test]
+    fn an_amber_beside_an_unknown_row_in_the_next_look() {
+        // a fight's loot with an amber's name in it, 0.05 s from row to row: it may fall between two looks
+        for shift in 0..12 {
+            let mut p = Play::new(&[(AMBER, 10.0, 0.0)]);
+            p.goes(5.0, 10.0, 0.5);
+            p.loot(7.0 + 0.02 * f64::from(shift), &[430, 407, 230]);
+            let said = p.run(14.0);
+            assert!(p.marked().is_empty(), "{said:?}");
+        }
+        // by itself it is marked, without a button
+        let mut p = Play::new(&[(AMBER, 10.0, 0.0)]);
+        p.takes(5.0, 0);
+        assert_eq!(whys(&p.run(12.0)), [Why::One]);
+        assert_eq!(p.marked(), [0]);
+    }
+
+    #[test]
+    fn the_shortcut_out_of_habit() {
+        let mut p = Play::new(&[(LEAF, 10.0, 0.0)]);
+        p.takes(5.0, 0);
+        let said = p.run(8.0);
+        let marked = said[0].at + 0.4;
+        let mark = p.loot.here.mine[0].0;
+        assert!((mark - marked).abs() < 0.5);
+        assert!(p.loot.shortcut(mark + 1.0, (12.0, 0.0)), "a second after, beside it");
+        assert!(!p.loot.shortcut(mark + 3.0, (12.0, 0.0)), "three seconds after");
+        assert!(!p.loot.shortcut(mark + 1.0, (20.0, 0.0)), "ten metres on");
+    }
+
+    #[test]
+    fn who_is_asked_which_things() {
+        let mut p = Play::new(&[(LEAF, 10.0, 0.0), (LEAF, 40.0, 0.0), (LEAF, 70.0, 0.0), (LEAF, 100.0, 0.0), (CHEST, 130.0, 0.0), (LEAF, 160.0, 0.0)]);
+        assert!(matches!(p.loot.witness(), Witness::Prompt(_)));
+        assert!(p.loot.tells(0) && !p.loot.tells(4));
+        p.takes(5.0, 0);
+        p.then(9.0, |loot, _| assert_eq!(loot.witness(), Witness::List));
+        // the button at three things and no row at all
+        for (n, at) in [(1, 15.0), (2, 25.0), (3, 35.0)] {
+            p.takes(at, n);
+        }
+        p.drops.truncate(1);
+        p.then(34.0, |loot, _| assert_eq!(loot.witness(), Witness::List));
+        p.then(39.0, |loot, _| assert!(matches!(loot.witness(), Witness::Prompt(_))));
+        p.takes(45.0, 5);
+        p.run(55.0);
+        assert_eq!(p.loot.witness(), Witness::List);
+        assert_eq!(p.marked(), [0, 5]);
+    }
+
+    #[test]
+    fn eight_rows_not_told() {
+        let mut p = Play::new(&(0..12).map(|n| (LEAF, 30.0 * n as f64, 0.0)).collect::<Vec<_>>());
+        p.takes(5.0, 0);
+        for n in 1..12 {
+            p.takes(5.0 + 8.0 * n as f64, n);
+        }
+        // from the second on nothing is told; other loot's rows say nothing about it
+        p.then(9.0, |_, _| {});
+        p.loot(30.0, &[430, 230]);
+        p.until = Some(9.0);
+        p.then(5.0 + 8.0 * 7.0, |loot, _| assert_eq!(loot.witness(), Witness::List));
+        p.run(110.0);
+        assert!(matches!(p.loot.witness(), Witness::Prompt(_)));
+    }
+
+    // Rows counted from looks.
+
+    fn seen(place: f64, quality: u8, name: Option<u16>) -> Seen {
+        Seen { bar: Bar { place: PLACES.iter().position(|p| *p == place).unwrap() as u8, quality }, name, number: None }
+    }
+
+    #[test]
+    fn the_recorded_slide() {
+        // two rows; the upper one leaves, and in one look the lower one is on its way up, at no place
+        let mut loot = Loot::new();
+        let (a, b) = (seen(1544.0, 3, None), seen(1680.0, 3, None));
+        for (at, rows) in [(110.0, vec![]), (110.356, vec![a, b]), (110.498, vec![b]), (110.639, vec![]), (110.779, vec![a])] {
+            loot.look(&Look { at, rows });
+        }
+        assert_eq!(loot.rows.len(), 2);
+    }
+
+    #[test]
+    fn a_bar_in_mid_slide_at_a_pushed_place() {
+        let mut loot = Loot::new();
+        loot.look(&Look { at: 1.0, rows: vec![] });
+        loot.look(&Look { at: 1.2, rows: vec![seen(1544.0, 3, None), seen(1680.0, 3, None), seen(1816.0, 2, None)] });
+        // (all others are between their places, too)
+        loot.look(&Look { at: 1.4, rows: vec![seen(1864.0, 2, None)] });
+        loot.look(&Look { at: 1.6, rows: vec![seen(1544.0, 3, None), seen(1680.0, 2, None)] });
+        assert_eq!(loot.rows.len(), 3);
+        // twice in a row it is a list pushed down
+        loot.look(&Look { at: 5.8, rows: vec![seen(1864.0, 2, None)] });
+        loot.look(&Look { at: 6.0, rows: vec![seen(1864.0, 2, None)] });
+        assert_eq!(loot.rows.len(), 4);
+    }
+
+    #[test]
+    fn rows_are_counted_once_however_often_it_looks() {
+        for (a_second, least) in [(7.0, 39), (4.0, 39), (2.0, 34)] {
+            let mut p = Play::new(&[(LEAF, 0.0, 0.0)]);
+            p.looks = (1.0 / a_second, 1.0 / a_second);
+            // one row each time, the next while the one before still stands, equal ones too
+            let mut at = 3.0;
+            for _ in 0..40 {
+                p.loot(at, &[301]);
+                at += p.dice.from(0.4, 3.5);
+            }
+            let rows = p.run(at + 10.0).len();
+            assert!((least..=40).contains(&rows), "{rows} of 40 at {a_second} looks a second");
+        }
+    }
+
+    #[test]
+    fn two_equal_rows_one_after_the_other_at_one_place() {
+        // the second comes just as the first has gone
+        for wait in 0..20 {
+            let mut p = Play::new(&[(LEAF, 0.0, 0.0)]);
+            p.loot(3.0, &[301]);
+            p.loot(6.3 + 0.03 * f64::from(wait), &[301]);
+            let said = p.run(15.0);
+            assert_eq!(said.len(), 2, "{said:?}");
+        }
+    }
+
+    #[test]
+    fn the_line_for_the_log() {
+        let mut p = Play::new(&[(STUMP, 10.0, 0.0), (STUMP, 13.0, 0.0)]);
+        p.marks[1].since = Some(-100.0);
+        p.takes(5.0, 0);
+        let line = p.run(14.0)[0].line();
+        assert!(line.starts_with("loot: stump or shell 3, 4 rows, taken ") && line.ends_with(" near: 0 at 0.5 m, 1 at 2.5 m (marked): mark 0, the one it can be"), "{line}");
+    }
+}

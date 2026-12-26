@@ -51,6 +51,8 @@ mod ticks;
 mod tongue;
 mod track;
 mod tracker;
+#[cfg(test)]
+mod walks;
 mod words;
 mod world;
 
