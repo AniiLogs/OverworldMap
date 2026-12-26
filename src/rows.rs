@@ -63,6 +63,8 @@ const BARE: f64 = 27.0;
 const X_ABOUT: f64 = 1.0;
 const NUMBER_OFF: f64 = 0.65;
 const CLEARLY: f64 = 0.15;
+/// So far beside its place across the picture a row counts as standing there when its name's length is measured.
+const CREEPS: f64 = 1.5;
 /// The words stand a little lower than the interface's files have them (measured on the recorded rows, all alike).
 const LOWER: f64 = 0.9;
 /// A name is looked at from this far above the row's middle to this far below it.
@@ -190,6 +192,33 @@ fn as_wide(m: &Mat, column: usize, line: usize, q: u8, k: f64, left: i32) -> boo
     // (a pixel its edge covers half has another colour: a bar looks up to two narrower than it is)
     let (wide, middle) = ((b - a) as f64, f64::from(left) + (a + b) as f64 / 2.0);
     a > 0 && b < m.w && of(column) && wide > BAR.1 * k - 2.0 && wide < (BAR.1 + 2.5) * k + 0.75 && (middle - BAR.0 * k).abs() < 2.5 * k + 1.0
+}
+
+/// How far right of its place a row's bar stands (units), to a part of a pixel: by how much of the pixels at its two edges it
+/// covers. None where the ground beside it has its colour.
+fn slid(m: &Mat, part: Part, size: (i32, i32), bar: Bar) -> Option<f64> {
+    let k = scale(size);
+    let (column, middle) = ((BAR.0 * k).floor() - f64::from(part.0), (PLACES[bar.place as usize] + lower(size)) * k - f64::from(part.1));
+    let room = ((BAR.1 / 2.0 + 3.0) * k + 2.0).ceil();
+    let (first, last) = ((middle - 24.0 * k).ceil(), (middle + 24.0 * k).floor());
+    if first < 0.0 || last >= m.h as f64 || column < room || column + room >= m.w as f64 {
+        return None;
+    }
+    let at = |x: usize, y: usize| <[u8; 3]>::try_from(&m.data[(y * m.w + x) * m.c..][..3]).unwrap_or_default().map(f64::from);
+    let (column, room) = (column as usize, room as usize);
+    // how many pixels it has on one side of the one in its middle
+    let half = |x: &dyn Fn(usize) -> usize| {
+        let (mut covered, mut all) = (0.0, 0.0);
+        for y in first as usize..=last as usize {
+            let (bare, full) = (at(x(room), y), at(column, y));
+            let step: [f64; 3] = std::array::from_fn(|n| full[n] - bare[n]);
+            all += step.iter().map(|s| s * s).sum::<f64>();
+            covered += (1..room).map(|d| at(x(d), y)).map(|p| (0..3).map(|n| (p[n] - bare[n]) * step[n]).sum::<f64>()).sum::<f64>();
+        }
+        (all > 900.0 * (last - first + 1.0)).then(|| covered / all)
+    };
+    let (left, right) = (half(&|d| column - d)?, half(&|d| column + d)?);
+    Some((f64::from(part.0) + column as f64 + 0.5 + (right - left) / 2.0) / k - BAR.0)
 }
 
 /// Whether thirteen pixels down a bar run through the sixth quality's colours.
@@ -380,6 +409,10 @@ impl Names {
     /// told.
     pub fn wide(&self, m: &Mat, part: Part, size: (i32, i32), bar: Bar) -> Option<u16> {
         if bar.place as usize >= PLACES.len() || !fits(m, part) {
+            return None;
+        }
+        // (a row that still creeps the last of its way has its number elsewhere, too)
+        if slid(m, part, size, bar)?.abs() > CREEPS {
             return None;
         }
         let band = Band::from(m, part, size, bar, (BEGINS - 2.0, BEGINS + BOX + BEHIND + X + FIGURE))?;
@@ -1027,9 +1060,9 @@ pub(crate) mod tests {
         assert!(bars(&Mat::new(4, 4, 3), bars_part(size), size).is_empty(), "another picture than the one asked for");
     }
 
-    /// The part of the game's picture with the words of a row at this height, and little more.
+    /// The part of the game's picture with the row at this height, and little more.
     fn around(size: (i32, i32), middle: f64) -> Part {
-        part(size, (276.0, middle - 40.0, 1210.0, middle + 40.0))
+        part(size, (ROWS.0, middle - 40.0, ROWS.2, middle + 40.0))
     }
 
     /// What is read of a row, the bar given.
@@ -1270,6 +1303,16 @@ pub(crate) mod tests {
                 }
             }
             assert!(told * 10 >= all * 8, "{told} of {all} found: {size:?}");
+            // of one that has not come all the way none, or where it will be
+            for (n, text) in texts.iter().enumerate() {
+                let r = Row { slid: [0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 8.0][n], ..row(1, [1, 4, 5, 6][n % 4], text) };
+                let m = picture(&font, size, words_part(size), std::slice::from_ref(&r), World::Calm, n as u64);
+                let bar = Bar { place: 1, quality: r.quality };
+                let beside = slid(&m, words_part(size), size, bar);
+                assert!(n > 6 || beside.is_some_and(|b| (b + r.slid).abs() < 0.8), "{size:?} {} {beside:?}", r.slid);
+                let wide = names.wide(&m, words_part(size), size, bar);
+                assert!(wide.is_none_or(|w| (f64::from(w) - name(&font, text).x()).abs() <= 3.0), "{text} {size:?} {}: {wide:?}", r.slid);
+            }
             // and none where no row is
             let part = words_part(size);
             let m = picture(&font, size, part, &[], World::Busy, 3);
@@ -1574,9 +1617,13 @@ pub(crate) mod tests {
             }
             let part = words_part(size);
             let m = picture(&names.font, size, part, &rows, World::Calm, 1);
+            let bar = Bar { place: 2, quality: 4 };
+            let own = names.labels.iter().position(|l| l.text == rows[2].text).unwrap() as u16;
+            assert!(names.wide(&m, part, size, bar).is_some() && names.number(&m, part, size, bar, own).is_none());
+            timed("where a row's number begins", Box::new(|| { std::hint::black_box(names.wide(&m, part, size, bar)); }));
+            timed("a number", Box::new(|| { std::hint::black_box(names.number(&m, part, size, bar, own)); }));
             for many in [1, 5, 20, 60] {
                 let ask: Vec<u16> = readable.iter().copied().filter(|l| l % 7 == 0).chain(readable.iter().copied()).take(many.max(5)).skip(if many == 1 { 2 } else { 0 }).take(many).collect();
-                let bar = Bar { place: 2, quality: 4 };
                 names.drawn.clear();
                 let t = std::time::Instant::now();
                 let told = names.tell(&m, part, size, bar, &ask);
