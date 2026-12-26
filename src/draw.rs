@@ -1660,6 +1660,8 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
         }
         moved |= shots.1.is_some();
         let (Some(client), Some(world), Some(at), true) = (seen.client, &seen.world, glide.at, s.show) else {
+            // (the pin menu goes with the map it is on: the mouse on the example clicks nothing of it, it has the map)
+            (popup, hand.popup, hand.pick, hand.right) = (None, None, None, None);
             if let (true, Some(client)) = (unlocked, window) {
                 let (ui, side) = (ui_scale(client.2.max(1) as usize, client.3.max(1) as usize), side_of(&s, client));
                 let circle = s.shape != "square";
@@ -1681,7 +1683,7 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
                 }
                 // (moved or resized: as often as the map is drawn, with the screen's own frames)
                 if hand.held.is_some() {
-                    pace.wait(s.fps);
+                    pace.wait(crate::perf::frames(s.fps));
                 } else {
                     std::thread::sleep(Duration::from_millis(10));
                 }
@@ -4579,6 +4581,27 @@ mod corner_tests {
                 l.sh.placing.store(true, Ordering::Relaxed);
                 frames(true);
                 frames(false);
+                // the menu of the pin nearest to the player is open as the game goes to the back: the mouse gets hold of the
+                // example then, not of a menu that is no longer there
+                let look = Look::new(&l.settings.lock().unwrap(), &world, client, 0, 0);
+                let off = |p: &Pin| ((f64::from(p.x) - at.0) * look.scale, (f64::from(p.y) - at.1) * look.scale);
+                let pin = world.pins.iter().map(off).min_by(|a, b| a.0.hypot(a.1).total_cmp(&b.0.hypot(b.1))).unwrap();
+                l.mouse(on((less.0 + 220 + pin.0.round() as i32, less.1 + 220 + pin.1.round() as i32), false), &[Mouse::Right]);
+                frames(true);
+                let from = corners(less)[3];
+                l.mouse(on(from, false), &[]);
+                frames(false);
+                assert_eq!(l.pointer(), Some(Pointer::Plain), "{what}: the menu is open, and closed by the next click");
+                *l.sh.seen.lock().unwrap() = Seen::default();
+                until(&format!("{what}: the example"), || windows().contains(&(less.0, less.1, less.2, less.2)));
+                l.mouse(on(from, true), &[Mouse::Down]);
+                l.mouse(on((from.0 + 20, from.1 + 20), true), &[Mouse::Move]);
+                until(&format!("{what}: the example pulled"), || map() == (less.0, less.1, less.2 + 20, words));
+                l.mouse(on((from.0 + 20, from.1 + 20), false), &[Mouse::Up]);
+                // (the next loop's window has this one's pointer: their class is the same)
+                l.mouse(Now::default(), &[]);
+                until(&format!("{what}: the arrow again"), || l.pointer() == Some(Pointer::Plain));
+                assert!(l.sh.marking.lock().unwrap().is_empty(), "{what}");
             }
             if !feed.is_null() {
                 unsafe { CloseHandle(feed) };
