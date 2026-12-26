@@ -414,8 +414,9 @@ impl Pickups {
                     Sure::Yes
                 } else if g.back.is_some() {
                     Sure::No
+                // (told of all the same: the shortcut waits for it, `Ledger::shortcut`)
                 } else if !one_name && after(taken, g.none) < WHOLE {
-                    continue;
+                    Sure::No
                 } else {
                     Sure::One
                 };
@@ -906,9 +907,14 @@ impl Ledger {
         }
     }
 
-    /// `known`: how high the player was. `marked`: whether a pin is marked, or can't be. `now`: when what is to be marked
-    /// is marked.
+    #[cfg(test)]
     pub fn hear(&mut self, world: &crate::world::World, p: &Picked, known: Option<f32>, marked: impl Fn(usize) -> bool, now: Instant) -> Do {
+        self.hear_with(world, p, known, marked, |_| false, now)
+    }
+
+    /// `known`: how high the player was. `marked`: whether a pin is marked, or can't be; `away`: one that may be there again
+    /// (Route::is_away). `now`: when what is to be marked is marked.
+    pub fn hear_with(&mut self, world: &crate::world::World, p: &Picked, known: Option<f32>, marked: impl Fn(usize) -> bool, away: impl Fn(usize) -> bool, now: Instant) -> Do {
         self.bring(world);
         let nothing = |why| Do { why, ..Do::default() };
         // (what can't be marked may still be what was picked up: then nothing is marked for it)
@@ -942,7 +948,12 @@ impl Ledger {
         let can = |at: P2, went: f64, marked: &dyn Fn(usize) -> bool| {
             let mut can: Vec<Vec<usize>> = vec![];
             for n in &p.names {
-                let pins = picked(world, std::slice::from_ref(n), at, went, known, marked);
+                let mut pins = picked(world, std::slice::from_ref(n), at, went, known, marked);
+                // (one of the name that is back, and that much nearer: its mark is made anew, and its neighbour's none)
+                let again = picked(world, std::slice::from_ref(n), at, went, known, |i| !away(i) || says(world, i) != Some(n));
+                if again.first().is_some_and(|&b| pins.first().is_none_or(|&i| reached(world, b, at, known) + NEARER < reached(world, i, at, known))) {
+                    pins = again;
+                }
                 if !pins.is_empty() && !can.contains(&pins) {
                     can.push(pins);
                 }
@@ -1208,22 +1219,25 @@ pub fn height(world: &crate::world::World, names: &[String], at: P2, known: Opti
 }
 
 /// What is there again by what the prompts name to a player at `at`: of the pins that are `away` (marked, and nobody knows when
-/// they come back) the nearest of a name, where more prompts say it than unmarked pins within reach can.
+/// they come back) the nearest of a name, where more prompts say it than others here can: the unmarked ones near enough to be
+/// offered, and what was marked only just now (by the player's hand, and its prompt is up still).
 pub fn seen_again(world: &crate::world::World, names: &[String], at: P2, marked: impl Fn(usize) -> bool, away: impl Fn(usize) -> bool) -> Vec<usize> {
     let mut back = vec![];
     for (n, name) in names.iter().enumerate().filter(|(n, name)| !names[..*n].contains(name)) {
         let prompts = names[n..].iter().filter(|m| *m == name).count();
         let (gone, open): (Vec<usize>, Vec<usize>) = (0..world.pins.len()).filter(|&i| by(world, at, i) && says(world, i) == Some(name)).partition(|&i| marked(i));
         let off = |i: usize| far((f64::from(world.pins[i].x), f64::from(world.pins[i].y)), at);
-        let mut gone: Vec<usize> = gone.into_iter().filter(|&i| away(i)).collect();
+        let open = open.into_iter().filter(|&i| off(i) <= OFFERED * world.region.metre).count();
+        let (mut gone, fresh): (Vec<usize>, Vec<usize>) = gone.into_iter().partition(|&i| away(i));
         gone.sort_by(|&a, &b| off(a).total_cmp(&off(b)));
-        back.extend(gone.into_iter().take(prompts.saturating_sub(open.len())));
+        back.extend(gone.into_iter().take(prompts.saturating_sub(open + fresh.len())));
     }
     back
 }
 
-/// How far a player goes from a thing (metres) for its place to be loaded anew as they come back, and the thing with it. None:
-/// not known to bring anything back (asked of the owner, 26 Dec 2026: a Lunar Daisy, from far off and back again).
+/// How far a player goes from a thing (metres) for its place to be loaded anew as they come back, and the thing with it: what
+/// stands in the world by itself (world.rs PLAIN), never what a puzzle sets out. None: not known to bring anything back
+/// (asked of the owner, 26 Dec 2026: a Lunar Daisy, from well over 256 m off, where they were for 20 s and more).
 pub const LOADED_ANEW: Option<f64> = None;
 
 /// Whether something the game's prompts name that isn't `marked` yet lies about the player at `at`, as far as `around`
@@ -1326,7 +1340,7 @@ pub fn shown(tongue: &crate::tongue::Tongue, m: &alogs_sanctum::cv::Mat, ui: f64
 /// can't be marked, `Pin::loose`, is among them as long as `marked` doesn't say no to it.)
 pub fn picked(world: &crate::world::World, names: &[String], at: P2, went: f64, known: Option<f32>, marked: impl Fn(usize) -> bool) -> Vec<usize> {
     let far = |i: usize| (f64::from(world.pins[i].x) - at.0).hypot(f64::from(world.pins[i].y) - at.1);
-    let by = |i: usize| far(i) + if known.zip(world.pins[i].height).is_some_and(|(k, h)| (k - h).abs() > LEVEL * 2.0) { ELSEWHERE * world.region.metre } else { 0.0 };
+    let by = |i: usize| reached(world, i, at, known);
     let near: Vec<usize> = (0..world.pins.len()).filter(|&i| far(i) <= REACH * world.region.metre && !marked(i)
         && (went <= STOOD || world.pins[i].loose() || world.pins[i].respawn.is_some_and(|s| s < crate::world::NEVER))).collect();
     names.iter().find_map(|name| {
@@ -1336,6 +1350,12 @@ pub fn picked(world: &crate::world::World, names: &[String], at: P2, went: f64, 
         let first = near.iter().copied().filter(|&i| best > 0.0 && fits(i) >= best).min_by(|a, b| by(*a).total_cmp(&by(*b)))?;
         Some(with(world, first, &near))
     }).unwrap_or_default()
+}
+
+/// How far a pin is from a player at `at` (metres), one on another level than theirs that much further.
+fn reached(world: &crate::world::World, i: usize, at: P2, known: Option<f32>) -> f64 {
+    let p = &world.pins[i];
+    far((f64::from(p.x), f64::from(p.y)), at) / world.region.metre + if known.zip(p.height).is_some_and(|(k, h)| (k - h).abs() > LEVEL * 2.0) { ELSEWHERE } else { 0.0 }
 }
 
 /// A pin, and of these others the ones that are the very same thing (a Journal's page and the chest that gives it).
@@ -2092,6 +2112,63 @@ mod tests {
         assert!(see(&["Lunar Daisy"], &[0], &[0]).is_empty(), "the other one's");
         assert!(see(&["Lunar Daisy"], &[0, 1], &[]).is_empty(), "just marked");
         assert!(see(&["Red Cap"], &[0, 1, 2], &[0, 1]).is_empty());
+        // one marked by hand, its prompt still up: that is its own, not that of the one long gone beside it
+        assert!(see(&["Lunar Daisy"], &[0, 1], &[1]).is_empty(), "the one just marked");
+        // an unmarked one further off than the game offers anything
+        let w = row_of(&[("Red Cap", 0.0, crate::world::UNSURE), ("Red Cap", 5.0, crate::world::UNSURE)]);
+        assert_eq!(seen_again(&w, &names(&["Red Cap"]), (0.3 * w.region.metre, 0.0), |i| i == 0, |i| i == 0), [0]);
+    }
+
+    /// A plant that is back beside one of its name that was never picked: picked again, its own mark is made anew. The one long
+    /// gone is not meant where the other is as near.
+    #[test]
+    fn a_plant_picked_again_marks_no_neighbour() {
+        let w = row_of(&[("Red Cap", 0.0, crate::world::UNSURE), ("Red Cap", 3.5, crate::world::UNSURE)]);
+        let picked = |x: f64, away: bool| {
+            let t = Instant::now();
+            let p = Picked { names: said(&["Red Cap"]), at: (x * w.region.metre, 0.0), went: 0.0, when: t, height: None, by: By::Prompt, sure: Sure::Yes };
+            Ledger::default().hear_with(&w, &p, None, |i| i == 0, |i| away && i == 0, t).mark
+        };
+        assert_eq!((picked(0.3, true), picked(3.0, true), picked(1.6, true)), (vec![0], vec![1], vec![1]));
+        assert_eq!(picked(0.3, false), [1], "only just marked");
+    }
+
+    /// The upper of two prompts is taken, the list goes for a while, and the shortcut is pressed out of habit: it waits for what
+    /// the prompt says, and never marks the chest that still stands there. As the plug-in runs: a picture each 100 ms, told 400
+    /// ms later.
+    #[test]
+    fn the_shortcut_waits_while_the_list_is_gone() {
+        let w = row_of(&[("Red Cap", 1.5, 900), ("Chest", 0.5, crate::world::NEVER)]);
+        let m = w.region.metre;
+        let play = |goes: u64, back: Option<u64>, short: u64, walk: f64| {
+            let t0 = Instant::now() + Duration::from_secs(1);
+            let ms = |n: u64| t0 + Duration::from_millis(n);
+            let gone = 1000 + goes;
+            let x = |n: u64| n.saturating_sub(gone) as f64 / 1000.0 * walk;
+            let (mut p, mut l, mut marks) = (Pickups::default(), Ledger::default(), Vec::<usize>::new());
+            for n in (0..6000u64).step_by(10) {
+                let at = (x(n) * m, 0.0);
+                p.step((1000..1060).contains(&n), Some(at), m, ms(n));
+                if let Some(t) = n.checked_sub(400).filter(|t| t % 100 == 0) {
+                    let names: &[&str] = if t < gone { &["Red Cap", "Chest"] } else if back.is_some_and(|b| t >= gone + b) && x(t) < 2.5 { &["Chest"] } else { &[] };
+                    for g in p.read(&said(names), ms(t), Some((x(t) * m, 0.0)), m) {
+                        let d = l.hear(&w, &g, None, |i| marks.contains(&i), ms(n));
+                        marks.retain(|k| !d.unmark.contains(k));
+                        marks.extend(d.mark);
+                    }
+                }
+                if n >= 1000 { l.button(&w, Some((0.0, 0.0)), ms(1000)); }
+                if n == 1000 + short { l.press(&w, Some(at), Some(ms(1000)), ms(n)); }
+                if let Some(Shortcut::Mark(at, pins)) = l.shortcut(&w, ms(n), None, |_| true, |i| marks.contains(&i), |at| beside(&w, at, None, &[], |i| !marks.contains(&i))) {
+                    marks.extend(&pins);
+                    if let Some(at) = at { l.marked(&w, &pins, at, ms(n)); }
+                }
+            }
+            marks
+        };
+        for walk in [0.0, 5.0] { for back in [Some(200), Some(400), Some(600), Some(1400), None] { for goes in [60, 150, 250, 400] { for short in [300, 600, 900, 1100, 1300, 1600] {
+            assert!(!play(goes, back, short, walk).contains(&1), "gone after {goes} ms, back {back:?}, pressed after {short}, at {walk} m/s");
+        } } } }
     }
 
     /// Something is taken and the whole list goes for a moment, then the other prompt is back: nothing is said of either before.

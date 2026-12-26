@@ -121,6 +121,8 @@ pub struct Shared {
     pub other: Mutex<std::collections::HashSet<(&'static str, String)>>,
     /// The game's ticks on its minimap mark what was collected (the settings' switch).
     pub ticks: AtomicBool,
+    /// The game's list of pickups marks what it shows (the settings' switch).
+    pub listed: AtomicBool,
     /// The game's window: given the keyboard back after the map's menu.
     pub game: std::sync::atomic::AtomicUsize,
     /// Our pins over the game's own full map (the settings' switch), and what it shows (fullmap.rs).
@@ -1055,9 +1057,11 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
                 last_place.keep(&top, &world, p, t1);
             }
         }
-        // a pickup: F (Y on a controller) on a prompt, the prompt gone: the nearest pin of its name
+        // a pickup: F (Y on a controller) on a prompt, the prompt gone: the nearest pin of its name. (Without `ticks` nothing is
+        // marked by it; read all the same for what the list marks, which has its colour back by its prompt alone)
         let pressed = crate::prompt::changes(t1);
-        if sh.ticks.load(Ordering::Relaxed) {
+        let marks = sh.ticks.load(Ordering::Relaxed);
+        if marks || sh.listed.load(Ordering::Relaxed) {
             // (what the prompts named, for the player's height)
             let read = prompts.try_iter().inspect(|(names, taken)| {
                 if let Some(s) = trail.at(*taken).filter(|_| !names.is_empty() && taken.elapsed() < Duration::from_secs(1)) {
@@ -1083,7 +1087,7 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
                 all.extend(new);
             }
             // (which pin it was, the nearest not collected yet, is for the main loop, which knows)
-            if !picked.is_empty() {
+            if marks && !picked.is_empty() {
                 sh.picked.lock().unwrap().extend(picked.into_iter().map(|p| (world.region.id, p)));
             }
         }

@@ -215,6 +215,7 @@ fn main() {
         placing = placing.filter(|t| t.elapsed() < Duration::from_secs(8));
         shared.placing.store(placing.is_some(), Ordering::Relaxed);
         shared.ticks.store(file.now.ticks, Ordering::Relaxed);
+        shared.listed.store(file.now.listed, Ordering::Relaxed);
         shared.full_map.store(file.now.full_map, Ordering::Relaxed);
         filter::want(file.now.full_map && file.now.full_map_other);
         let before = file.now.clone();
@@ -288,7 +289,7 @@ fn main() {
                 }
             }
             if let (Some(away), Some(at)) = (prompt::LOADED_ANEW, found) {
-                let gone: Vec<usize> = (0..world.pins.len()).filter(|&i| { let p = &world.pins[i]; (f64::from(p.x) - at.0).hypot(f64::from(p.y) - at.1) > away * world.region.metre && route.is_away(world, i) }).collect();
+                let gone: Vec<usize> = (0..world.pins.len()).filter(|&i| { let p = &world.pins[i]; (f64::from(p.x) - at.0).hypot(f64::from(p.y) - at.1) > away * world.region.metre && p.respawn == Some(world::PLAIN) && route.is_away(world, i) }).collect();
                 there_again(world, &gone, &mut route, &shared.taken, "the player went far from it");
             }
             // picked up in the game (prompt.rs)
@@ -297,7 +298,7 @@ fn main() {
                 if map != world.region.id {
                     continue;
                 }
-                let told = ledger.hear(world, &p, known(&stood, p.at, p.height), |i| route.is_marked(world, i) || !route.done.can(&world.pins[i]), Instant::now());
+                let told = ledger.hear_with(world, &p, known(&stood, p.at, p.height), |i| route.is_marked(world, i) || !route.done.can(&world.pins[i]), |i| route.is_away(world, i), Instant::now());
                 // (what the prompt said is in the log only when it is a pin's name: it may be a player's else)
                 if !told.why.is_empty() {
                     crate::proof::line(&format!("a prompt gone ({:.0} m on), nothing marked for it: {}", p.went, told.why));

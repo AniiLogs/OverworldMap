@@ -1407,6 +1407,24 @@ fn on_the_list(client: (i32, i32, i32, i32), map: (i32, i32, i32, i32)) -> bool 
     x < list.0 + list.2 && list.0 < x + map.2 && y < list.1 + list.3 && list.1 < y + map.3
 }
 
+/// Whether the map's place, where the player has it now, is on that list, with both of them in use.
+fn in_the_way(s: &Settings, client: (i32, i32, i32, i32), words: usize) -> bool {
+    let side = side_of(s, client);
+    let (x, y) = place_of(s, client, side, side + words);
+    s.show && s.listed && on_the_list(client, (x, y, side as i32, (side + words) as i32))
+}
+
+/// The line of a pin's menu. One that nothing gives its colour back by itself says so.
+fn menu_words(world: &World, i: usize, done: bool) -> String {
+    let p = &world.pins[i];
+    let (name, what) = (&world.kinds[p.kind].name, p.done_word());
+    match done {
+        false => format!("{name}: mark as {what}"),
+        true if p.unsure() && p.when.is_empty() && crate::prompt::says(world, i).is_none() => format!("{name}: mark as not {what} (grey until you do, or Start over)"),
+        true => format!("{name}: mark as not {what}"),
+    }
+}
+
 /// The map dragged until its corner is `to` on the screen: that is the player's place for it from then on. False: it is
 /// there already. (Windows tells of moves of a mouse that stands, too: a click on the map doesn't take it from where it
 /// starts.)
@@ -1768,6 +1786,8 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
     let mut unseen = false;
     // since when the map lies on the game's list of pickups in aLogs' copy of the screen, and whether the log has it
     let mut on_list: Option<(Instant, bool)> = None;
+    // the map is in that list's way where the player has it, for the page: also while the game is behind (`in_the_way`)
+    let mut covers = false;
     // aLogs was seen copying the screen
     let mut copied = false;
     let mut glide = Glide::default();
@@ -1816,7 +1836,7 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
         if since.elapsed() >= Duration::from_secs(1) {
             let t = since.elapsed().as_secs_f64();
             let ms = if frames == 0 { 0.0 } else { (spent.as_secs_f64() * 100_000.0 / f64::from(frames)).round() / 100.0 };
-            *drawn.lock().unwrap() = Drawn { fps: (f64::from(frames) / t).round() as u32, ms, shown: !parked, covers: !parked && on_list.is_some_and(|l| l.1) };
+            *drawn.lock().unwrap() = Drawn { fps: (f64::from(frames) / t).round() as u32, ms, shown: !parked, covers };
             (since, frames, spent) = (now, 0, Duration::ZERO);
         }
         let (window, unlocked) = (*sh.window.lock().unwrap(), sh.placing.load(Ordering::Relaxed));
@@ -1858,6 +1878,7 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
         let mut moved = glide.step(&seen, now, dt);
         if looked.is_none_or(|t| t.elapsed() >= Duration::from_millis(500)) {
             (looked, feeding) = (Some(now), feed_runs(&feed()));
+            covers = copied && !unseen && !feeding && window.is_some_and(|client| in_the_way(&s, client, words as usize));
         }
         let face_on = face.ready(feeding && s.show && copied);
         if face_on != faced {
@@ -2015,9 +2036,7 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
                 popup = pin_under(world, &look, &way, at, turn, (f64::from(cx - spot.0), f64::from(cy - spot.1))).map(|i| {
                     let p = &world.pins[i];
                     let done = way.done.contains(&i);
-                    let what = p.done_word();
-                    let name = &world.kinds[p.kind].name;
-                    let words = if done { format!("{name}: mark as not {what}") } else { format!("{name}: mark as {what}") };
+                    let words = menu_words(world, i, done);
                     Popup::new(world.region.id, p.key.clone(), !done, words, (cx - spot.0, cy - spot.1), look.side, ui)
                 });
                 // (the map's own window takes the clicks, and only where its picture has something: it gets the menu too)
@@ -2629,9 +2648,7 @@ impl Over {
             self.popup = at.map(|(world, done, i, _)| {
                 let p = &world.pins[i];
                 let is_done = done.contains(&i);
-                let what = p.done_word();
-                let name = &world.kinds[p.kind].name;
-                let words = if is_done { format!("{name}: mark as not {what}") } else { format!("{name}: mark as {what}") };
+                let words = menu_words(world, i, is_done);
                 Popup::within(world.region.id, p.key.clone(), !is_done, words, (mx, my), (client.2 as usize, client.3 as usize), ui)
             });
             changed = true;
@@ -2946,6 +2963,18 @@ fn down(key: i32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Told of by where the player has the map, and only with both of them in use.
+    #[test]
+    fn the_map_in_the_lists_way() {
+        let client = (0, 0, 3840, 2160);
+        let s = crate::settings::Settings::default();
+        assert!(super::in_the_way(&s, client, 0));
+        assert!(!super::in_the_way(&crate::settings::Settings { show: false, ..s.clone() }, client, 0) && !super::in_the_way(&crate::settings::Settings { listed: false, ..s.clone() }, client, 0));
+        let mut away = s;
+        super::put(&mut away, client, (3000.0, 100.0));
+        assert!(!super::in_the_way(&away, client, 0));
+    }
 
     /// Whether the map lies on the game's list of pickups: any corner of it does, beside it not.
     #[test]

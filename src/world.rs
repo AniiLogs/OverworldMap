@@ -152,10 +152,22 @@ impl Pin {
         self.respawn.is_some_and(|s| s < NEVER)
     }
 
+    /// The same, where the game's files say after how many seconds.
+    pub fn seconds(&self) -> Option<u32> {
+        self.respawn.filter(|s| *s < UNSURE)
+    }
+
+    /// It comes back, and nobody knows when.
+    pub fn unsure(&self) -> bool {
+        matches!(self.respawn, Some(UNSURE | PLAIN))
+    }
+
     /// When it is there again, for the log.
     pub fn back(&self) -> String {
         match self.respawn {
-            Some(UNSURE) => "back some time".into(),
+            Some(UNSURE | PLAIN) => "back some time".into(),
+            Some(DAILY) => "back at the server's next day".into(),
+            Some(WEEKLY) => "back at the server's next week".into(),
             Some(s) if s < NEVER => format!("back in {} min", s / 60),
             _ => "found once".into(),
         }
@@ -836,7 +848,7 @@ fn build_of(list: &str) -> Option<&str> {
 }
 
 /// Raised when what is made of the same list and the same game changes: kept files of another are made again.
-const RULE: u32 = 14;
+const RULE: u32 = 15;
 
 /// The kept pins (pins.json) from the site's list, with the kinds in live.rs read from the game's data (`game`, from
 /// live_spots) when there is one; remade when the list or the game's data changes. Icons not kept yet are fetched.
@@ -1166,7 +1178,16 @@ pub(crate) fn take_pins(data: &Value, w: f64, h: f64, sanctums: &HashSet<String>
             // an event's chests: new ones each day (the game's event_chest_refresh_data), in some of their places
             .or_else(|| s["item_id"].as_str().is_some_and(|i| i.starts_with("event_chest:")).then_some(24 * 60 * 60));
         let check = check_id(s, respawn, sanctums);
-        let respawn = if comes_again(s, layer) && check.is_none() { Some(UNSURE) } else { respawn };
+        // (the site's 60 s for a plant are no time of its own: `comes_again`)
+        let own = respawn.filter(|_| s["respawn_config_kind"] != "spawn_type_default");
+        let respawn = match s["return_rule"].as_str().or_else(|| item["return_rule"].as_str()) {
+            Some("daily") => Some(DAILY),
+            Some("weekly") => Some(WEEKLY),
+            Some("plain_spawn") => own.or(Some(PLAIN)),
+            Some("puzzle") => own.or(Some(UNSURE)),
+            _ if check.is_none() && comes_again(s, layer) => own.or(Some(UNSURE)),
+            _ => respawn,
+        };
         let key = format!("{}@{}", s["item_id"].as_str().unwrap_or(""), s["coordinate_key"].as_str().map_or_else(|| format!("{x:.5},{y:.5}"), str::to_string));
         pins.push(Pin { x: (x * w) as f32, y: (y * h) as f32, layer: layer.to_string(), icon: n, kind, key, respawn, check, height: s["height_y"].as_f64().map(|h| h as f32), badge, rematch: rematch(s), when: when(s) });
     }
@@ -1857,11 +1878,23 @@ mod tests {
         assert_eq!(w.pins.iter().map(|p| (p.respawn, p.check.is_some())).collect::<Vec<_>>(),
             [(Some(UNSURE), false), (None, false), (None, false), (Some(UNSURE), false), (Some(UNSURE), false), (Some(UNSURE), false), (Some(UNSURE), false)]);
         assert!(w.pins[0].respawns() && !w.pins[0].stays() && w.pins[1].stays() && w.pins[0].back() == "back some time");
+        // how each comes back, where the list says so; a time the game gives stays
+        let rule = |r: &str| serde_json::json!({ "repeats_each_run": true, "return_rule": r });
+        let list = serde_json::json!({ "spawns": [s("event_chest:30041", "misc", rule("daily")), s("current-poi-10203", "misc", rule("weekly")), s("14004", "items", rule("plain_spawn")), s("14004", "items", rule("puzzle")),
+            s("14004", "items", serde_json::json!({ "respawn_seconds": 200, "return_rule": "plain_spawn" })), s("14004", "items", serde_json::json!({ "respawn_seconds": 60, "respawn_config_kind": "spawn_type_default", "return_rule": "plain_spawn" }))] });
+        let (pins, _, kinds) = take_pins(&list, 4256.0, 3264.0, &HashSet::new());
+        let mut ruled = World::of(&REGIONS[0], pins, kinds);
+        for_checklist(&mut ruled);
+        assert_eq!(ruled.pins.iter().map(|p| p.respawn).collect::<Vec<_>>(), [Some(DAILY), Some(WEEKLY), Some(PLAIN), Some(UNSURE), Some(200), Some(PLAIN)]);
+        assert!(ruled.pins.iter().all(|p| p.respawns() && p.check.is_none() && !p.loose()));
         // and a plant the game gives no time, whatever the site has
         let (ax, ay) = REGIONS[0].to_art((10.0, 20.0));
         let mut w = World::of(&REGIONS[0], vec![Pin { x: ax as f32, y: ay as f32, key: "14004@A".into(), respawn: None, check: Some("id".into()), ..w.pins[5].clone() }], w.kinds.clone());
         spots(&mut w, &serde_json::json!({ "scenes": { "3000": { "collect": [[10.0, 20.0, 0.0, 14004, null]] } } }), 3000, &|_, _, _| true);
         assert_eq!((w.pins[0].respawn, w.pins[0].check.is_none()), (Some(UNSURE), true));
+        w.pins[0].respawn = Some(PLAIN);
+        spots(&mut w, &serde_json::json!({ "scenes": { "3000": { "collect": [[10.0, 20.0, 0.0, 14004, null]] } } }), 3000, &|_, _, _| true);
+        assert_eq!(w.pins[0].respawn, Some(PLAIN), "a plant that stands there by itself");
     }
 
     /// A loose pin on a thing the game lets be taken once is done once marked, without an id for the checklist; one on another
@@ -2277,6 +2310,12 @@ const SPOTS: &str = include_str!("../assets/spots.json");
 pub const NEVER: u32 = u32::MAX / 2;
 /// It comes back, and nobody knows when: marked, it is grey until its prompt is seen again.
 pub const UNSURE: u32 = u32::MAX / 4;
+/// The same, of a plant that stands in the world by itself, not in a puzzle (the list's `return_rule`): it may be there again
+/// once its place is loaded anew (prompt.rs LOADED_ANEW).
+pub const PLAIN: u32 = UNSURE + 1;
+/// There again with the server's next day, or its next week (route.rs `next_turn`).
+pub const DAILY: u32 = UNSURE + 2;
+pub const WEEKLY: u32 = UNSURE + 3;
 pub const DIG: &str = "Dig Spot";
 
 /// Where each pin is by its id on the site's checklist (the first, where two have the same).
@@ -2328,7 +2367,8 @@ fn spots(world: &mut World, all: &Value, scene: i64, inside: &dyn Fn(&World, (f6
         {
             // it comes back: not a one-time find, so not on the checklist
             let p = &mut world.pins[i];
-            (p.check, p.respawn) = (None, seconds.or(Some(UNSURE)));
+            let unsure = p.respawn.filter(|_| p.unsure()).or(Some(UNSURE));
+            (p.check, p.respawn) = (None, seconds.or(unsure));
         }
     }
     let digs: Vec<(f64, f64, f64)> = here["dig"].as_array().into_iter().flatten().filter_map(|d| Some((d[0].as_f64()?, d[1].as_f64()?, d[2].as_f64()?))).collect();

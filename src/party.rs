@@ -4,8 +4,8 @@
 //! hour, written for each region): the Americas UTC-4, Europe UTC, Asia UTC+8, summer and winter.
 
 use crate::follow::Shared;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const SCENE: i64 = 501;
 /// From and until, in seconds of the server's day.
@@ -41,6 +41,13 @@ fn clock(region: &str) -> Option<i64> {
     }
 }
 
+/// The same of the server the player is on; until the game's log named one, the Americas', whose days begin last.
+static AHEAD: AtomicI64 = AtomicI64::new(-4);
+
+pub fn ahead() -> i64 {
+    AHEAD.load(Ordering::Relaxed)
+}
+
 /// Whether it is on at `now` (UTC seconds) on a server whose clock is so many hours ahead.
 fn on_at(now: i64, ahead: i64) -> bool {
     let of_day = (now + ahead * 3600).rem_euclid(86400);
@@ -53,9 +60,21 @@ pub fn run(sh: &Shared) {
     let path = crate::follow::player_log();
     let mut log = alogs_gamelog::net::Follower::new(path.clone());
     let mut said = None;
+    // (elsewhere only until the server is known: what comes back with its day does so there too, route.rs)
+    let (mut known, mut asked) = (false, None::<Instant>);
     while !sh.quit.load(Ordering::Relaxed) {
-        if sh.world.lock().unwrap().as_ref().is_some_and(|w| w.region.scene == SCENE) {
+        let scene = sh.world.lock().unwrap().as_ref().map(|w| w.region.scene);
+        let astra = scene == Some(SCENE);
+        if astra || scene.is_some() && !known && asked.is_none_or(|t| t.elapsed() >= Duration::from_secs(60)) {
+            asked = Some(Instant::now());
             log.refresh(&path);
+            let region = log.log.message.as_ref().and_then(|s| s.region());
+            if let Some(ahead) = region.as_deref().and_then(clock) {
+                AHEAD.store(ahead, Ordering::Relaxed);
+                known = true;
+            }
+        }
+        if astra {
             let region = log.log.message.as_ref().and_then(|s| s.region());
             let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
             let on = region.as_deref().and_then(clock).map(|ahead| on_at(now, ahead));

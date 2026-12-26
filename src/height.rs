@@ -120,6 +120,70 @@ fn overhead(high: f32, h: f32, off: f64) -> bool {
     h - high > UNDER && f64::from(h - high) > off
 }
 
+/// Where the player stands: how high, the lowest and the highest they may be, and whether that is one height.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Stand {
+    me: Option<f32>,
+    low: Option<f32>,
+    high: Option<f32>,
+    sure: bool,
+}
+
+/// What a prompt said, for a player who is there or a little further.
+#[derive(Clone, Copy)]
+struct Told {
+    high: f32,
+    /// Seen just now, and here (SAID).
+    now: bool,
+    /// The game's ground has no level near it where it was seen.
+    odd: bool,
+}
+
+/// The player's height followed over one map, from place to place (the game's metres).
+#[derive(Default)]
+struct Followed {
+    last: Option<((f64, f64), f32)>,
+    /// Out of doors: that height came from a place with one level only, or from a prompt, and was kept since.
+    firm: bool,
+    /// Out of doors: the heights they may have been at last, and where.
+    maybe: Option<((f64, f64), Vec<f32>)>,
+}
+
+impl Followed {
+    /// At `at` now, where one can stand at these `levels`; `water`: its surface there; `by`: what a prompt within FAR said.
+    fn step(&mut self, at: (f64, f64), levels: &[f32], water: Option<f32>, by: Option<Told>, within: Option<(f32, f32)>, hint: Option<f32>) -> Stand {
+        let outdoors = within.is_none();
+        let near = |p: (f64, f64)| (p.0 - at.0).hypot(p.1 - at.1) <= FAR;
+        let before = self.last.filter(|l| near(l.0)).map(|l| l.1);
+        // by a prompt just seen here: that high, on the level there if the ground has one
+        let told = by.filter(|b| b.now).map(|b| levels.iter().copied().filter(|l| (l - b.high).abs() <= ON).min_by(|a, c| (a - b.high).abs().total_cmp(&(c - b.high).abs())).unwrap_or(b.high));
+        let me = told.or_else(|| choose(levels, within, before, hint, outdoors));
+        if let Some(h) = me {
+            self.last = Some((at, h));
+        }
+        self.firm = outdoors && (told.is_some() || levels.len() == 1 || self.firm && before.is_some_and(|b| me.is_none_or(|m| (m - b).abs() <= CLIMB)));
+        let me = me.or(before);
+        if !outdoors {
+            return Stand { me, low: me, high: me, sure: me.is_some() };
+        }
+        let mut mays = told.map_or_else(|| may_be(levels, self.maybe.as_ref().filter(|m| near(m.0)).map(|m| m.1.as_slice())), |h| vec![h]);
+        let most = mays.iter().copied().reduce(f32::max);
+        // (a prompt of before: they may be that high where the ground has nothing there, else they have gone on from it)
+        let odd = by.filter(|b| told.is_none() && b.odd).map(|b| b.high);
+        if told.is_none() {
+            mays.extend(by.map(|b| b.high));
+        }
+        if !mays.is_empty() {
+            self.maybe = Some((at, mays.clone()));
+        }
+        let low = mays.iter().copied().reduce(f32::min).or(me);
+        // on the water, not on its bed
+        let high = if self.firm { me } else { most.or(me) }.into_iter().chain(odd).chain(water.filter(|_| told.is_none())).reduce(f32::max);
+        let top = told.or(levels.first().copied()).or(me);
+        Stand { me, low, high, sure: top.zip(low).is_some_and(|(t, l)| t - l <= ON) }
+    }
+}
+
 /// The player's height by a prompt of the game's (prompt.rs): the map's id, where, how high, and when.
 pub type Stood = (&'static str, P2, f32, Instant);
 
@@ -162,11 +226,9 @@ impl Heights {
         std::thread::spawn(move || {
             crate::follow::below_normal();
             let mut level: Option<(&'static str, Option<Level>)> = None;
-            let mut last: Option<(&'static str, (f64, f64), f32)> = None;
+            let mut followed: (&'static str, Followed) = Default::default();
             // what was walked last: from where, at what height, on which map
-            let mut walked: Option<(&'static str, Cell, i32, i32)> = None;
-            // out of doors: the heights they may have been at last, and where
-            let mut maybe: Option<(&'static str, (f64, f64), Vec<f32>)> = None;
+            let mut walked: Option<(&'static str, Cell, [Option<i32>; 3], bool)> = None;
             let mut out = Levels::default();
             let mut turns = crate::cost::Turns::default();
             turns.turn("heights");
@@ -188,31 +250,19 @@ impl Heights {
                 };
                 let game = region.to_game(at);
                 let from = ground::cell_of(region, at);
-                let before = last.filter(|l| l.0 == region.id && (l.1.0 - game.0).hypot(l.1.1 - game.1) <= FAR).map(|l| l.2);
-                let levels: Vec<f32> = ground.at(from).map(|g| g.levels().collect()).unwrap_or_default();
-                // by a prompt just seen here: that high, on the level there if the ground has one
-                let by = stood.filter(|s| s.0 == region.id).map(|s| ((s.1.0 - at.0).hypot(s.1.1 - at.1) / region.metre, s.2, s.3)).filter(|s| s.0 <= FAR);
-                let told = by.filter(|s| s.2.elapsed() <= SAID.0 && s.0 <= SAID.1).map(|s| levels.iter().copied().filter(|l| (l - s.1).abs() <= ON).min_by(|a, b| (a - s.1).abs().total_cmp(&(b - s.1).abs())).unwrap_or(s.1));
-                let me = told.or_else(|| choose(&levels, within, before, hint, outdoors));
-                last = me.map(|h| (region.id, game, h)).or(last.filter(|l| l.0 == region.id));
-                let me = me.or(before);
-                let mays = if let Some(h) = told {
-                    maybe = Some((region.id, game, vec![h]));
-                    vec![h]
-                } else if outdoors {
-                    let mut m = may_be(&levels, maybe.as_ref().filter(|m| m.0 == region.id && (m.1.0 - game.0).hypot(m.1.1 - game.1) <= FAR).map(|m| m.2.as_slice()));
-                    m.extend(by.map(|s| s.1));
-                    if !m.is_empty() {
-                        maybe = Some((region.id, game, m.clone()));
-                    }
-                    m
-                } else {
-                    vec![]
-                };
-                let low = mays.iter().copied().reduce(f32::min).or(me);
-                let high = mays.iter().copied().reduce(f32::max).or(me);
-                let sure = high.zip(low).is_some_and(|(h, l)| h - l <= ON);
-                let key = high.zip(low).map(|(h, l)| (region.id, from, (h * 2.0).round() as i32, (l * 2.0).round() as i32));
+                if followed.0 != region.id {
+                    followed = (region.id, Followed::default());
+                }
+                let here = ground.at(from);
+                let levels: Vec<f32> = here.map(|g| g.levels().collect()).unwrap_or_default();
+                let water = here.filter(|g| g.water).map(|g| g.height);
+                let by = stood.filter(|s| s.0 == region.id).map(|s| ((s.1.0 - at.0).hypot(s.1.1 - at.1) / region.metre, s)).filter(|s| s.0 <= FAR).map(|(off, s)| Told {
+                    high: s.2,
+                    now: s.3.elapsed() <= SAID.0 && off <= SAID.1,
+                    odd: !ground.at(ground::cell_of(region, s.1)).is_some_and(|g| g.levels().any(|l| (l - s.2).abs() <= ON)),
+                });
+                let Stand { me, low, high, sure } = followed.1.step(game, &levels, water, by, within, hint);
+                let key = me.map(|_| (region.id, from, [me, low, high].map(|h| h.map(|h| (h * 2.0).round() as i32)), sure));
                 if key != walked || out.map != region.id {
                     walked = key;
                     let mut marks = vec![0i8; world.pins.len()];
@@ -325,6 +375,45 @@ mod tests {
         assert_eq!(choose(&[50.8, 32.1], None, None, None, true), Some(50.8));
         // what is on the cliff is above them; up a slope, or a step higher, it isn't
         assert!(overhead(32.0, 50.0, 8.0) && !overhead(32.0, 50.0, 25.0) && !overhead(32.0, 37.0, 1.0) && !overhead(50.0, 32.0, 1.0));
+    }
+
+    /// Down from a plant whose prompt was seen: the height is sure again, and what is over them there has its arrow.
+    #[test]
+    fn a_prompt_left_behind_says_no_more_how_high() {
+        let mut f = Followed::default();
+        let told = |now: bool, odd: bool| Some(Told { high: 50.0, now, odd });
+        let up = f.step((0.0, 0.0), &[50.0], None, told(true, false), None, None);
+        assert_eq!((up.me, up.sure), (Some(50.0), true));
+        let down = f.step((10.0, 0.0), &[45.0], None, told(false, false), None, None);
+        assert!(down.sure && down.me == Some(45.0) && overhead(down.high.unwrap(), 60.0, 2.0), "{down:?}");
+        // under rock the game's ground knows nothing of, they may be there still
+        let mut f = Followed::default();
+        f.step((0.0, 0.0), &[155.0, 40.0], None, Some(Told { high: 96.0, now: true, odd: true }), None, None);
+        let on = f.step((10.0, 0.0), &[155.0, 40.0], None, Some(Told { high: 96.0, now: false, odd: true }), None, None);
+        assert!(!on.sure && on.low.unwrap() <= 96.0 && on.high.unwrap() >= 96.0, "{on:?}");
+    }
+
+    /// Swimming: as high as the water, also where the ground has nothing one can stand on under it.
+    #[test]
+    fn on_the_water_not_on_its_bed() {
+        let mut f = Followed::default();
+        let bed = f.step((0.0, 0.0), &[88.0], Some(100.0), None, None, None);
+        let deep = f.step((2.0, 0.0), &[], Some(100.0), None, None, None);
+        for s in [bed, deep] {
+            assert!(!overhead(s.high.unwrap(), 100.0, 2.0) && s.low == Some(88.0) && s.me == Some(88.0), "{s:?}");
+        }
+    }
+
+    /// Along the foot of a cliff, whose top is in the player's own cell here and there: the arrow stays.
+    #[test]
+    fn the_arrow_stays_along_the_foot_of_a_cliff() {
+        let mut f = Followed::default();
+        for (i, levels) in [&[32.0][..], &[50.8, 32.1], &[32.0], &[50.8, 31.5]].into_iter().enumerate() {
+            let s = f.step((i as f64 * 2.0, 0.0), levels, None, None, None, None);
+            assert!(overhead(s.high.unwrap(), 50.8, 4.0), "{i}: {s:?}");
+        }
+        // come to by a teleport, nothing known: they may be on top
+        assert!(!overhead(Followed::default().step((0.0, 0.0), &[50.8, 32.1], None, None, None, None).high.unwrap(), 50.8, 4.0));
     }
 
     /// Out of doors under a rock (the owner's coral, 22 Dec 2026: "the plug-in thinks I'm 15 m above").

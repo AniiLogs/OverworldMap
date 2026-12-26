@@ -2,10 +2,10 @@
 //! `done.json` in the plug-in's data folder, by world; a thing whose respawn time the game's files tell comes back on the
 //! route by itself when that has passed.
 
-use crate::world::{Pin, UNSURE, World};
+use crate::world::{DAILY, PLAIN, Pin, UNSURE, WEEKLY, World};
 use alogs_sanctum::vision::P2;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// How many of the nearest are put in a good order at a time: the way through them is worked out again at every stop.
@@ -52,11 +52,39 @@ pub struct Done {
     unread: bool,
     /// Marked while the site had no id for it, by world: goes to the checklist once it has (`Route::has_id_now`). None: not read yet.
     bare: Option<BTreeMap<String, BTreeSet<String>>>,
+    /// Since when a mark on what comes back nobody knows when counts (unix seconds): the first start of a version that keeps
+    /// it so (0.5.22). Before, it was back after a minute, and a mark made then says nothing.
+    from: u64,
+}
+
+/// See `Done::from`: kept beside the marks, written once.
+fn first_start(done: &Path) -> u64 {
+    let file = done.with_extension("unsure-from.txt");
+    match std::fs::read_to_string(&file) {
+        Ok(t) => t.trim().parse().unwrap_or(0),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let at = now();
+            let _ = std::fs::write(&file, at.to_string());
+            at
+        }
+        Err(_) => 0,
+    }
+}
+
+/// When the server's next day, or week, begins after `at` (unix seconds): at 04:00 by its clock (`ahead` hours of UTC), a week
+/// on a Monday. (The game's getDayRefreshTime and getWeekRefreshDayOfWeek, 26 Dec 2026.)
+fn next_turn(at: u64, week: bool, ahead: i64) -> u64 {
+    let off = (ahead - 4) * 3600;
+    let day = (at as i64 + off).div_euclid(86_400);
+    // (day 0, 1 Jan 1970, was a Thursday)
+    let next = if week { day + 7 - (day + 3).rem_euclid(7) } else { day + 1 };
+    (next * 86_400 - off).max(0) as u64
 }
 
 impl Done {
     pub fn open(file: PathBuf) -> Done {
-        let mut done = Done { file, worlds: BTreeMap::new(), site: crate::sync::Site::default(), rematches_from: u8::MAX, unread: true, bare: None };
+        let from = first_start(&file);
+        let mut done = Done { from, file, worlds: BTreeMap::new(), site: crate::sync::Site::default(), rematches_from: u8::MAX, unread: true, bare: None };
         // (a virus scanner or a backup may have it for a moment)
         for _ in 0..10 {
             if done.read_again() {
@@ -199,9 +227,14 @@ impl Done {
         if let Some(marked) = pin.check.as_deref().and_then(|id| self.site.marked(id)) {
             return marked;
         }
-        // (an event that opens again: there anew with each of its times)
-        let since = |at: u64| pin.respawn != Some(UNSURE) || !pin.when.iter().any(|w| u64::try_from(w.0).is_ok_and(|from| at < from && from <= now));
-        kin.iter().filter_map(|w| w.get(&pin.key)).max().is_some_and(|at| pin.respawn.is_none_or(|s| now < at + u64::from(s)) && since(*at))
+        kin.iter().filter_map(|w| w.get(&pin.key)).max().is_some_and(|&at| match pin.respawn {
+            None => true,
+            Some(s @ (DAILY | WEEKLY)) => now < next_turn(at, s == WEEKLY, crate::party::ahead()),
+            Some(UNSURE | PLAIN) if pin.when.is_empty() => at >= self.from,
+            // (an event that opens again: there anew with each of its times)
+            Some(UNSURE | PLAIN) => !pin.when.iter().any(|w| u64::try_from(w.0).is_ok_and(|from| at < from && from <= now)),
+            Some(s) => now < at + u64::from(s),
+        })
     }
 }
 
@@ -491,10 +524,10 @@ impl Route {
         self.again();
     }
 
-    /// Whether a pin was marked, a while ago, that comes back nobody knows when.
+    /// Whether a pin was marked, a while ago, that comes back nobody knows when, or with the server's day or week.
     pub fn is_away(&self, world: &World, i: usize) -> bool {
         let p = &world.pins[i];
-        p.respawn == Some(UNSURE) && self.done.since(world.region.id, p, now()).is_some_and(|s| s >= SETTLED)
+        (p.respawns() && p.seconds().is_none()) && self.done.since(world.region.id, p, now()).is_some_and(|s| s >= SETTLED)
     }
 
     /// These are there again: seen by the player. (Nothing of it for Undo.)
@@ -933,11 +966,50 @@ mod tests {
         let t = now();
         assert!(r.done.is(w.region.id, &w.pins[0], t + 1_000_000) && !r.is_away(&w, 0), "just marked");
         r.done.worlds.get_mut(w.region.id).unwrap().insert(w.pins[0].key.clone(), t - 2 * SETTLED);
+        // (a mark from before this version began says nothing of it)
+        assert!(!r.is_marked(&w, 0));
+        r.done.from = t - 3 * SETTLED;
         assert!(r.is_away(&w, 0));
         r.back(&w, &[0]);
         assert!(!r.is_marked(&w, 0) && r.is_marked(&w, 1));
         w.pins[1].when = vec![(t as i64 - 500, t as i64 + 100), (t as i64 + 600, t as i64 + 900)];
         assert!(r.done.is(w.region.id, &w.pins[1], t + 50) && !r.done.is(w.region.id, &w.pins[1], t + 700));
+        let _ = std::fs::remove_file(file);
+    }
+
+    /// Since when a mark counts is written once, at the first start, and stays so.
+    #[test]
+    fn the_first_start_is_kept() {
+        let (r, file) = route("first-start");
+        let beside = file.with_extension("unsure-from.txt");
+        assert!(r.done.from > 0 && std::fs::read_to_string(&beside).unwrap() == r.done.from.to_string());
+        std::fs::write(&beside, "1234").unwrap();
+        assert_eq!(Done::open(file.clone()).from, 1234);
+        let _ = std::fs::remove_file(beside);
+        let _ = std::fs::remove_file(file);
+    }
+
+    /// The server's day begins at 04:00 by its own clock, its week on a Monday.
+    #[test]
+    fn the_servers_day_and_week() {
+        let t = |s: &str| chrono::DateTime::parse_from_rfc3339(s).unwrap().timestamp() as u64;
+        let day = |at: &str, ahead: i64| next_turn(t(at), false, ahead);
+        // the Americas: 08:00 UTC. Europe: 04:00. Asia: 20:00
+        assert_eq!((day("2026-12-26T07:59:59Z", -4), day("2026-12-26T08:00:00Z", -4)), (t("2026-12-26T08:00:00Z"), t("2026-12-27T08:00:00Z")));
+        assert_eq!((day("2026-12-26T12:00:00Z", 0), day("2026-12-26T19:00:00Z", 8)), (t("2026-12-27T04:00:00Z"), t("2026-12-26T20:00:00Z")));
+        let week = |at: &str, ahead: i64| next_turn(t(at), true, ahead);
+        // (26 Dec 2026 is a Saturday)
+        assert_eq!((week("2026-12-26T12:00:00Z", -4), week("2026-12-28T07:59:59Z", -4), week("2026-12-28T08:00:00Z", -4)), (t("2026-12-28T08:00:00Z"), t("2026-12-28T08:00:00Z"), t("2027-01-04T08:00:00Z")));
+        assert_eq!((week("2026-12-26T12:00:00Z", 0), week("2026-12-27T21:00:00Z", 8)), (t("2026-12-28T04:00:00Z"), t("2027-01-03T20:00:00Z")));
+        // and a mark on such a pin lasts until then
+        let (mut w, at) = (world(), t("2026-12-26T12:00:00Z"));
+        let (mut r, file) = route("day");
+        for (p, back) in w.pins.iter_mut().zip([DAILY, WEEKLY]) {
+            (p.check, p.respawn) = (None, Some(back));
+            r.done.worlds.entry(w.region.id.into()).or_default().insert(p.key.clone(), at);
+        }
+        let is = |i: usize, s: &str| r.done.is(w.region.id, &w.pins[i], t(s));
+        assert!(is(0, "2026-12-26T19:00:00Z") && !is(0, "2026-12-27T08:00:00Z") && is(1, "2026-12-27T08:00:00Z") && !is(1, "2026-12-28T08:00:00Z"));
         let _ = std::fs::remove_file(file);
     }
 

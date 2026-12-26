@@ -7,7 +7,8 @@ first; group under **New**, **Improved** and **Fixed**. The build fails when plu
 ## 0.5.22
 
 ### New
-- **Everything that comes back can be marked:** Starines, Red Caps, Vein Abundance, Catch Abnormal Aniimo and others couldn't be marked, because nothing says when they return. Now they turn grey like the rest, and the route leaves them out. They get their colours back when you stand by them and the game offers them again.
+- **More of what comes back can be marked:** Starines and other loose things can be marked now. Red Caps, Vein Abundance, Catch Abnormal Aniimo and others that come back no longer count as found once: marked, they turn grey, the route leaves them out, and they aren't on your checklist. What you marked of them before this version has its colours again.
+- **When they get their colours back:** plants and loose things without a known time do when you stand by them and the game offers them again. After the map's next data update, Starfrost Gifts and Celebration Giftboxes return at 4:00 server time each day, and Catch Abnormal Aniimo and Gather Abnormal Gatherable at 4:00 on Mondays. For others, such as Omega Aniimo, the game doesn't say when: they stay grey until you unmark them or press Start over.
 - **A word when the small map is in the way:** if it covers the game's list of what you just picked up, Idyll Helper can't read that list to mark your pickups. The Map tab now tells you so, and what to do about it.
 
 ### Improved

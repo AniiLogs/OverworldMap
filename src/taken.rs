@@ -285,7 +285,8 @@ fn marked(top: &World, done: &Done, thing: usize, now: f64, unix: u64, would: Op
             m.pin = true;
             // (what is on the checklist is found once)
             let back = match w.pins[i].respawn {
-                Some(crate::world::UNSURE) => None,
+                // (by nobody knows what, or by the server's day or week)
+                Some(s) if (crate::world::UNSURE..NEVER).contains(&s) => None,
                 Some(s) if s < NEVER => Some(f64::from(s)),
                 None if w.pins[i].check.is_none() => None,
                 _ => Some(f64::INFINITY),
