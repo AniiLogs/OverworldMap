@@ -597,6 +597,7 @@ fn assemble(data: &Path, region: &'static Region, game: impl FnOnce() -> Value, 
             pair_digs(&mut world);
             taken_once(&mut world, &game, region.scene);
             name_things(&mut world, &game, region.scene);
+            for_checklist(&mut world);
             world.things = crate::gives::of_world(&world, &game, region.scene);
             if let Some(h) = picture {
                 (world.art, world.small, world.half) = h.join().map_err(|_| "the kept map can't be read")??;
@@ -621,6 +622,7 @@ fn assemble(data: &Path, region: &'static Region, game: impl FnOnce() -> Value, 
             pair_digs(&mut w);
             taken_once(&mut w, game, region.scene);
             name_things(&mut w, game, region.scene);
+            for_checklist(&mut w);
             w.things = crate::gives::of_floor(&w, &world.things);
             Arc::new(w)
         })).collect();
@@ -1975,6 +1977,84 @@ mod tests {
         assert_eq!(site.test_changes(), [(vec!["one-now".to_string(), "one-cave".into()], false)]);
     }
 
+    /// Every pin of a map marked, kind by kind, by the one way all marks go (`Route::mark_all`): what goes to the checklist.
+    fn gone_up(w: &World, file: &Path) -> HashSet<String> {
+        let mut route = crate::route::Route::new(crate::route::Done::open(file.into()));
+        route.done.site.test_state("c", &[]);
+        for k in 0..w.kinds.len() {
+            let these: Vec<usize> = (0..w.pins.len()).filter(|i| w.pins[*i].kind == k).collect();
+            route.mark_all(w, &these, true);
+        }
+        route.done.site.test_changes().into_iter().flat_map(|c| c.0).collect()
+    }
+
+    /// The checklist gets what is found once, and nothing that comes back: by the site's word, by the game's, or by nobody
+    /// knowing; nor what is one find with it.
+    #[test]
+    fn nothing_that_comes_back_goes_up() {
+        let s = |marker: &str, item: &str, key: &str, more: Value| {
+            let mut v = serde_json::json!({ "marker_type": marker, "item_id": item, "map_id": "country-of-time", "scene_id": "3000", "coordinate_key": key, "layer_id": "items", "icon": "a.png", "display_name": item, "normalized": { "x": 0.5, "y": 0.5 } });
+            v.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            v
+        };
+        let list = serde_json::json!({ "spawns": [
+            s("treasure_chest", "chest:treasure", "chest", serde_json::json!({})),
+            s("collect_item", "14004", "plant", serde_json::json!({ "respawn_seconds": 900 })),
+            s("collect_item", "item:400010", "starine", serde_json::json!({ "repeats_each_run": true, "chest_type_id": "19001" })),
+            s("collect_item", "item:15011", "truffle", serde_json::json!({ "chest_type_id": "19002" })),
+            s("aniimo_spawn", "aniimo:1", "aniimo", serde_json::json!({})),
+            s("treasure_chest", "event_chest:1", "event", serde_json::json!({})),
+            s("lumin_amber", "current-poi-10505", "amber", serde_json::json!({ "layer_id": "ambers" })),
+            s("lumin_event", "current-poi-10500", "again", serde_json::json!({ "layer_id": "ambers", "respawn_seconds": 600 })),
+            s("collect_item", "14005", "ore", serde_json::json!({})),
+        ] });
+        let (pins, _, kinds) = take_pins(&list, 4256.0, 3264.0, &HashSet::new());
+        let mut w = World::of(&REGIONS[0], pins, kinds);
+        assert!(w.pins[7].check.is_some(), "the site would have it");
+        // the game says of the ore that it comes back, whatever the site gave it
+        w.pins[8].respawn = Some(1800);
+        w.links = [("amber:overworld:country-of-time:3000:amber:collected".to_string(), vec!["amber:event:country-of-time:3000:again:collected".to_string()])].into();
+        for_checklist(&mut w);
+        let file = std::env::temp_dir().join(format!("overworld-goes-up-{}.json", std::process::id()));
+        let mut up: Vec<String> = gone_up(&w, &file).into_iter().collect();
+        up.sort();
+        assert_eq!(up, ["amber:overworld:country-of-time:3000:amber:collected", "pin:country-of-time:chest:treasure:chest:collected", "pin:country-of-time:item:15011:truffle:collected"]);
+        let _ = (std::fs::remove_file(file.with_extension("no-id.json")), std::fs::remove_file(file));
+    }
+
+    /// By hand (`OW_DATA`: a copy of the data folder with the site's lists of now): the same over every kind of the worlds and
+    /// their caves as the plug-in loads them, held against the site's lists themselves.
+    #[test]
+    #[ignore]
+    fn nothing_that_comes_back_goes_up_on_the_real_lists() {
+        let data = PathBuf::from(std::env::var("OW_DATA").unwrap());
+        for region in &REGIONS {
+            let top = load(&data, region, &|_| {}).unwrap();
+            for w in std::iter::once(&top).chain(top.floors.iter().map(|f| &**f)) {
+                let home = if w.region.id == region.id { data.join("maps").join(region.id) } else { data.join("maps").join(region.id).join("floors").join(w.region.id) };
+                let site: Value = serde_json::from_slice(&std::fs::read(home.join("site.json")).unwrap()).unwrap();
+                let up = gone_up(w, &home.join("goes-up.json"));
+                // what each of the site's pins would be on the checklist by, if it were found once
+                let of_key: HashMap<&str, &Pin> = w.pins.iter().map(|p| (p.key.as_str(), p)).collect();
+                let (mut back, mut wrong) = (0, vec![]);
+                for s in site["spawns"].as_array().unwrap() {
+                    let text = |k: &str| s[k].as_str().unwrap_or("");
+                    let item = site["items"].as_array().into_iter().flatten().find(|i| i["item_id"] == s["item_id"]);
+                    let again = s["respawn_seconds"].as_u64().or_else(|| item.and_then(|i| i["respawn_seconds"].as_u64())).is_some_and(|n| n > 0) || repeats(s)
+                        || text("marker_type") == "aniimo_spawn" || text("item_id").starts_with("event_chest:") || of_key.get(format!("{}@{}", text("item_id"), text("coordinate_key")).as_str()).is_some_and(|p| p.respawns());
+                    let ids = [text("completion_id").to_string(), format!("pin:{}:{}:{}:collected", text("map_id"), text("item_id"), text("coordinate_key"))];
+                    back += usize::from(again);
+                    if again && let Some(id) = ids.iter().find(|i| up.contains(*i)) {
+                        wrong.push(id.clone());
+                    }
+                }
+                let once = w.pins.iter().filter(|p| p.check.is_some()).count();
+                println!("UP {}: {} pins, {once} with an id, {} ids gone up; {back} of the site's come back, {} of them gone up", w.region.id, w.pins.len(), up.len(), wrong.len());
+                assert!(wrong.is_empty() && !w.pins.iter().any(|p| p.respawns() && p.check.is_some()), "{wrong:?}");
+            }
+        }
+    }
+
     /// By hand (`OW_DATA`: a copy of the data folder with the lists to look at as its `site.json`s): the pins made of them,
     /// kind by kind: how many, how many for the checklist, and how many nothing can be marked at. Asks the site for nothing.
     #[test]
@@ -2074,17 +2154,29 @@ fn take_in(top: &World, floor: &mut World) {
     }
 }
 
+/// The checklist is of what is found once: what comes back by itself has no id for it, whoever says otherwise. The ids left
+/// are those that may go up (sync.rs `once`), with what is one find with them.
+fn for_checklist(world: &mut World) {
+    let back: HashSet<String> = world.pins.iter_mut().filter(|p| p.respawns()).filter_map(|p| p.check.take()).collect();
+    if !back.is_empty() {
+        world.links.retain(|id, _| !back.contains(id));
+        world.links.values_mut().for_each(|l| l.retain(|id| !back.contains(id)));
+    }
+    let ids = world.pins.iter().filter_map(|p| p.check.as_ref()).flat_map(|id| std::iter::once(id).chain(world.links.get(id).into_iter().flatten())).cloned().collect();
+    crate::sync::once(world.region.id, ids);
+}
+
 /// A cave's map has the world's own finds: by the same key, so with the same id on the checklist, which the site's list for
 /// the cave gives 42 of them otherwise (26 Dec 2026). What was marked by that is marked still.
 fn one_with(top: &World, floor: &mut World) {
     let of: HashMap<&str, &Pin> = top.pins.iter().map(|p| (p.key.as_str(), p)).collect();
     let mut olds: HashMap<String, Vec<String>> = HashMap::new();
     // a dig spot in the site's list for the cave has a key of its own there: it is the world's right at its place
-    let digs: Vec<(P2, &Pin)> = top.pins.iter().filter(|q| q.key.starts_with("dig@")).map(|q| (floor.region.to_art(top.region.to_game((f64::from(q.x), f64::from(q.y)))), q)).collect();
+    let digs: Vec<((f64, f64), &Pin)> = top.pins.iter().filter(|q| q.key.starts_with("dig@")).map(|q| (floor.region.to_art(top.region.to_game((f64::from(q.x), f64::from(q.y)))), q)).collect();
     let mut keys = HashMap::new();
     for p in &mut floor.pins {
         if p.key.starts_with("dig_spot@") {
-            let off = |at: P2| (f64::from(p.x) - at.0).hypot(f64::from(p.y) - at.1);
+            let off = |at: (f64, f64)| (f64::from(p.x) - at.0).hypot(f64::from(p.y) - at.1);
             let near = digs.iter().filter(|d| d.1.height.zip(p.height).is_none_or(|(a, b)| (a - b).abs() <= 3.0)).map(|d| (off(d.0), d.1)).min_by(|a, b| a.0.total_cmp(&b.0));
             if let Some((_, q)) = near.filter(|n| n.0 <= 2.0 * floor.region.metre) {
                 keys.insert(std::mem::replace(&mut p.key, q.key.clone()), q.key.clone());

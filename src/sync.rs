@@ -28,6 +28,33 @@ pub fn were(olds: HashMap<String, Vec<String>>) {
     }
 }
 
+/// The ids a mark may go up under: of what is found once, by the map it is on, and how often this changed. What comes back by
+/// itself is no matter for the checklist (the owner's rule, 26 Dec 2026), whatever an older version or an older list of the
+/// site's took it for.
+static ONCE: RwLock<(u64, BTreeMap<String, HashSet<String>>)> = RwLock::new((0, BTreeMap::new()));
+
+pub fn once(map: &str, ids: HashSet<String>) {
+    let mut all = ONCE.write().unwrap_or_else(|e| e.into_inner());
+    if all.1.get(map) != Some(&ids) {
+        all.0 += 1;
+        all.1.insert(map.into(), ids);
+    }
+}
+
+fn once_changed() -> u64 {
+    ONCE.read().unwrap_or_else(|e| e.into_inner()).0
+}
+
+/// The id of now of something found once, by that or one of before.
+fn id_now(id: &str) -> Option<String> {
+    let all = ONCE.read().unwrap_or_else(|e| e.into_inner());
+    let is = |id: &str| all.1.values().any(|ids| ids.contains(id));
+    if is(id) {
+        return Some(id.into());
+    }
+    OLDS.read().unwrap_or_else(|e| e.into_inner()).iter().find(|(now, olds)| olds.iter().any(|o| o == id) && is(now)).map(|(now, _)| now.clone())
+}
+
 fn olds_of<T>(id: &str, with: impl FnOnce(&[String]) -> T) -> T {
     with(OLDS.read().unwrap_or_else(|e| e.into_inner()).get(id).map_or(&[][..], Vec::as_slice))
 }
@@ -123,6 +150,8 @@ pub struct Sync {
     /// The first character synced and the worlds whose marks from before went up to them (`synced.json`): only once.
     first: First,
     number: u64,
+    /// Which of `once` what waits was looked at with.
+    looked: u64,
 }
 
 impl Sync {
@@ -130,7 +159,7 @@ impl Sync {
         let dir = data.join("checklist");
         let _ = std::fs::create_dir_all(&dir);
         let first = std::fs::read_to_string(dir.join("synced.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
-        Sync { dir, seen: None, state: String::new(), character: None, first, number: 0 }
+        Sync { dir, seen: None, state: String::new(), character: None, first, number: 0, looked: 0 }
     }
 
     fn write(&self, name: &str, value: &Value) -> bool {
@@ -186,14 +215,30 @@ impl Sync {
         }
     }
 
-    /// The character is known again: what waited for it goes up.
+    /// The character is known again, or another map was read: what waited for it goes up. A mark of a thing that no map read so
+    /// far has as found once waits on.
     fn catch_up(&mut self, character: &str, site: &mut Site) {
         if self.first.last.as_deref() != Some(character) {
             self.first.last = Some(character.to_string());
             self.write("synced.json", &json!(self.first));
         }
         let mut all = self.later();
-        let Some(mine) = all.remove(character).filter(|m| !m.is_empty()) else { return };
+        self.looked = once_changed();
+        let Some(waits) = all.remove(character) else { return };
+        let (mut mine, mut on_wait) = (BTreeMap::new(), BTreeMap::new());
+        for (id, on) in waits {
+            match id_now(&id) {
+                Some(now) if on => { mine.insert(now, true); }
+                None if on => { on_wait.insert(id, true); }
+                _ => { mine.entry(id).or_insert(false); }
+            }
+        }
+        if mine.is_empty() {
+            return;
+        }
+        if !on_wait.is_empty() {
+            all.insert(character.into(), on_wait);
+        }
         let of = |on: bool| mine.iter().filter(|m| *m.1 == on).map(|m| m.0.clone()).collect::<Vec<_>>();
         // (written for aLogs first: only then not kept here any more)
         if self.send(character, &[(of(true), true), (of(false), false)]) {
@@ -236,6 +281,9 @@ impl Sync {
         if let Some(c) = self.character.clone() {
             for change in std::mem::take(&mut site.out) {
                 self.send(&c, &[change]);
+            }
+            if self.looked != once_changed() {
+                self.catch_up(&c, site);
             }
         }
         self.keep(site);
@@ -317,6 +365,7 @@ mod tests {
     #[test]
     fn a_mark_shows_at_once_and_the_site_has_the_last_word() {
         let (mut sync, mut site, dir) = setup("word");
+        once("word", ["a", "b"].map(String::from).into());
         alogs_says(&mut sync, &dir, json!({ "state": "ok", "character": "c", "completed": [] }));
         sync.step(true, &mut site);
         site.change(&["a".into()], true);
@@ -370,6 +419,7 @@ mod tests {
         alogs_says(&mut sync, &dir, ok(json!(["x"]), "c1"));
         sync.step(true, &mut site);
         sync.raise("w", vec![], &mut site);
+        once("later", ["a", "b", "x"].map(String::from).into());
         // signed out (or aLogs' developer mode): marked, one taken back, one that was marked before
         alogs_says(&mut sync, &dir, json!({ "state": "signed_out", "character": null }));
         sync.step(true, &mut site);
@@ -391,6 +441,28 @@ mod tests {
         assert_eq!(changes(&dir), [json!({ "character": "c1", "set": ["a"], "clear": ["b", "x"] })]);
         let (mut again, mut fresh) = (Sync::new(dir.parent().unwrap()), Site::default());
         again.step(true, &mut fresh);
+        assert!(changes(&dir).is_empty());
+    }
+
+    /// What waits goes up once a map says that it is found once: never what comes back, by whatever version it was put there,
+    /// and by its id of now.
+    #[test]
+    fn what_waits_goes_up_only_if_it_is_found_once() {
+        let (mut sync, mut site, dir) = setup("once");
+        sync.first.last = Some("c".into());
+        std::fs::write(dir.join("later.json"), json!({ "c": { "once-egg": true, "once-daisy": true, "once-page-before": true, "once-off": false }, "d": { "once-egg": true } }).to_string()).unwrap();
+        alogs_says(&mut sync, &dir, json!({ "state": "ok", "character": "c", "completed": [] }));
+        sync.step(true, &mut site);
+        assert_eq!(changes(&dir), [json!({ "character": "c", "set": [], "clear": ["once-off"] })]);
+        // the maps are read
+        were([("once-page".to_string(), vec!["once-page-before".to_string()])].into());
+        once("once", ["once-egg", "once-page"].map(String::from).into());
+        sync.step(true, &mut site);
+        assert_eq!(changes(&dir), [json!({ "character": "c", "set": ["once-egg", "once-page"], "clear": [] })]);
+        assert_eq!([site.marked("once-egg"), site.marked("once-daisy")], [Some(true), Some(false)]);
+        let left: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("later.json")).unwrap()).unwrap();
+        assert_eq!(left, json!({ "c": { "once-daisy": true }, "d": { "once-egg": true } }));
+        sync.step(true, &mut site);
         assert!(changes(&dir).is_empty());
     }
 
