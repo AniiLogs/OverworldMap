@@ -574,7 +574,10 @@ const TINY: usize = 32;
 const LINED_UP: f64 = 0.15;
 /// Lined up as clearly as only the right place is.
 const CLEARLY: f64 = 0.5;
-const WIDEST: f64 = 1.3;
+/// (One step past 1.3 for 21:9 windows, which show up to 1.37 of Breezy Plains' width: 4 of 152 pictures of the game's
+/// map put together to such windows were only found by key points without it, 0.7 s later. At 16:9 it changed nothing
+/// in 317 pictures and took no longer, 25 Dec 2026.)
+const WIDEST: f64 = 1.3 * RUNG;
 const NARROWEST: f64 = 0.2;
 
 /// Views looked for all over the art, the likeliest first (two at most): the picture made very small, less the
@@ -3794,6 +3797,19 @@ mod tests {
         let all = k.within(None).len();
         let some = k.within(Some((0.0, 0.0, 100.0, 100.0)));
         assert!(!some.is_empty() && some.len() < all && some.iter().all(|&i| f64::from(k.pts[i as usize].0) < 2.0 * CELL && f64::from(k.pts[i as usize].1) < 2.0 * CELL));
+    }
+
+    /// The search all over the art goes as far out as the game's maps do, on a 21:9 window too (it shows a third more
+    /// of a map than a 16:9 one): to half a step, as near as a step ever is.
+    #[test]
+    fn the_sweep_goes_as_far_out_as_the_maps_on_a_21_9_window() {
+        // (how wide the arts are, px)
+        for (r, art) in crate::world::REGIONS.iter().zip([4256.0, 5120.0, 5120.0]) {
+            for (w, h) in [(1920.0, 1080.0), (2560.0, 1080.0), (3440.0, 1440.0), (5120.0, 2160.0)] {
+                let across = w * 1080.0 / h / r.wheel_zooms().least / art;
+                assert!(across < WIDEST * RUNG.sqrt(), "{} on {w} x {h}: {across:.3} of the art's width", r.name);
+            }
+        }
     }
 
     #[test]

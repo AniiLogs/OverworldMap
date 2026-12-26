@@ -9,7 +9,7 @@ use alogs_gamelog::{LogWatcher, SystemClock, scene_of};
 use alogs_sanctum::capture::GameWindow;
 use alogs_sanctum::cv::Mat;
 use alogs_sanctum::detectors::{self, Anchor, RegionF};
-use alogs_sanctum::engine::heading::{AngleFilter, HeadingSmoother, corner_rect, in_corner};
+use alogs_sanctum::engine::heading::{AngleFilter, HeadingSmoother};
 use alogs_sanctum::shared_capture;
 use alogs_sanctum::vision::{self, HeadingDetector, P2};
 use std::path::{Path, PathBuf};
@@ -1188,22 +1188,34 @@ fn look_after(sh: &Arc<Shared>, data: PathBuf, r: &'static Region, before: Strin
     });
 }
 
+/// How wide a 16:9 window as high as this one is; up to 16:9, this one's own width. On a wider window the game sizes
+/// its interface by the height and hangs each part at the window's own left edge (its minimap), right edge (its prompts)
+/// or middle: a part is where it is on a 16:9 window put against that edge. (So the game's own layout has it, and so
+/// players' pictures at 3440 x 1440 show it. 32:9 is not known: the layout names 2.6 to 1 as its limit.)
+pub fn as_16_9((w, h): (i32, i32)) -> f64 {
+    f64::from(w).min(f64::from(h) * 16.0 / 9.0)
+}
+
+/// Where the game draws its minimap in a picture of this size (left, top, width, height): at the window's left edge.
+fn minimap_at(size: (i32, i32)) -> (i32, i32, i32, i32) {
+    // (Sanctum Helper's library, as pinned, puts a 16:9 interface in the middle of the window: told of no wider one, it
+    // is at the left edge)
+    let (x, y, w, h) = detectors::to_client(MINIMAP, Anchor::TopLeft, as_16_9(size).round() as usize, size.1 as usize);
+    (x as i32, y as i32, w as i32, h as i32)
+}
+
 /// The minimap as the game draws it now: the picture, the interface's scale, and when it was taken.
 pub fn minimap(game: &GameWindow) -> Option<(Mat, f64, Instant)> {
     let (_, _, w, h) = game.client;
     let (cw, ch) = (usize::try_from(w).ok()?, usize::try_from(h).ok()?);
-    let rc = detectors::to_client(MINIMAP, Anchor::TopLeft, cw, ch);
-    if rc.2 < 40 || !shared_capture::app_present() {
+    let at = minimap_at((w, h));
+    if at.2 < 40 || !shared_capture::app_present() {
         return None;
     }
-    // the minimap alone: nothing else of the corner is needed here
-    let corner = corner_rect(rc, cw, ch);
-    let ic = in_corner(rc, corner);
-    let sub = (corner.0 + ic.0 as i32, corner.1 + ic.1 as i32, ic.2 as i32, ic.3 as i32);
     shared_capture::keep_pace();
     // no new picture: the game draws nothing new while nothing on screen moves, so the last one (up to 1.5 s old) is
     // still what the screen shows; its own time tells track.rs it is the same picture
-    let m = shared_capture::try_grab(game.handle, w, h, sub, false, false).or_else(|| shared_capture::try_grab(game.handle, w, h, sub, false, true))?;
+    let m = shared_capture::try_grab(game.handle, w, h, at, false, false).or_else(|| shared_capture::try_grab(game.handle, w, h, at, false, true))?;
     let age = shared_capture::LAST_AGE_MS.with(std::cell::Cell::get).clamp(0, 1500) as u64;
     Some((m, vision::ui_scale(cw, ch), Instant::now() - Duration::from_millis(age)))
 }
@@ -1678,6 +1690,40 @@ mod tests {
             assert_eq!(Trace::at(&w, Some(at)), format!("{},{}", said.0 as i32, said.1 as i32));
         }
     }
+
+    /// As far from the window's left edge on a 21:9 window as on a 16:9 one as high (players' pictures at 3440 x 1440
+    /// show its middle at 244, 185); up to 16:9 where it was always looked for.
+    #[test]
+    fn the_minimap_is_at_the_left_edge_of_any_window() {
+        for (size, at) in [
+            ((1280, 720), (50, 21, 140, 140)), ((1920, 1080), (75, 32, 210, 210)), ((1920, 1200), (75, 32, 210, 210)), ((2560, 1440), (100, 43, 280, 280)), ((3840, 2160), (150, 64, 420, 420)),
+            ((2560, 1080), (75, 32, 210, 210)), ((3440, 1440), (100, 43, 280, 280)), ((5120, 2160), (150, 64, 420, 420)),
+        ] {
+            assert_eq!(minimap_at(size), at, "{size:?}");
+        }
+    }
+
+    /// A drawn window with the minimap where the game has it, cut out of it as every look does: the player is found.
+    #[test]
+    fn the_player_is_found_on_a_window_of_any_width() {
+        let (art, tone, at) = (crate::place::tests::world(), place::Tone::default(), (412.0, 305.0));
+        let small = place::Small::new(&art);
+        for size in [(1920, 1080), (2560, 1440), (2560, 1080), (3440, 1440)] {
+            let (w, h) = (size.0 as usize, size.1 as usize);
+            let ui = vision::ui_scale(w, h);
+            let drawn = crate::place::tests::minimap(&art, at, ui, &tone, 130.0);
+            let (left, top) = ((75.0 * ui).round() as usize, (32.0 * ui).round() as usize);
+            let mut window = Mat::filled(w, h, 3, 90);
+            for y in 0..drawn.h {
+                let i = ((top + y) * w + left) * 3;
+                window.data[i..i + drawn.w * 3].copy_from_slice(drawn.row(y));
+            }
+            let (x, y, pw, ph) = minimap_at(size);
+            let mm = window.roi(x as usize, y as usize, pw as usize, ph as usize);
+            let found = place::search(&place::Look::whole(&mm, ui, place::DRAWN, place::camera(&mm, None), &tone), &art, &small);
+            assert!(found.is_some_and(|f| f.sure() && (f.at.0 - at.0).hypot(f.at.1 - at.1) < 1.0), "{w} x {h}: {found:?}");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1698,7 +1744,7 @@ mod checks_by_hand {
         files.sort();
         for f in files {
             let p = image::open(&f).unwrap().to_rgb8();
-            let rc = detectors::to_client(MINIMAP, Anchor::TopLeft, p.width() as usize, p.height() as usize);
+            let rc = minimap_at((p.width() as i32, p.height() as i32));
             let (x0, y0, pw, ph) = (rc.0 as u32, rc.1 as u32, rc.2 as u32, rc.3 as u32);
             let mm = Mat { w: pw as usize, h: ph as usize, c: 3, data: (0..ph).flat_map(|y| (0..pw).map(move |x| (x, y))).flat_map(|(x, y)| { let q = p.get_pixel(x0 + x, y0 + y).0; [q[2], q[1], q[0]] }).collect() };
             let cone = place::camera(&mm, None);
@@ -1929,8 +1975,7 @@ mod record_by_hand {
                 let (x, y, pw, ph) = (x as usize, y as usize, (pw as usize).min(w - x as usize), (ph as usize).min(h - y as usize));
                 Mat { w: pw, h: ph, c: 3, data: (0..ph).flat_map(|r| (0..pw).map(move |c| (r, c))).flat_map(|(r, c)| { let q = pic.get_pixel((x + c) as u32, (y + r) as u32).0; [q[2], q[1], q[0]] }).collect() }
             };
-            let rc = detectors::to_client(MINIMAP, Anchor::TopLeft, w, h);
-            let mm = part((rc.0 as i32, rc.1 as i32, rc.2 as i32, rc.3 as i32));
+            let mm = part(minimap_at((w as i32, h as i32)));
             let t = Instant::now();
             let found = arrows.detect(&mm, ui, None);
             cold.push(t.elapsed().as_secs_f64() * 1000.0);
