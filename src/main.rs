@@ -24,7 +24,6 @@ mod mapcoord;
 mod measure;
 mod mouse;
 mod news;
-mod notices;
 mod controls;
 mod pads;
 mod preview;
@@ -115,8 +114,6 @@ fn main() {
         std::thread::spawn(move || draw::run(sh, s, w, d, |s| { let _ = settings::keep_hand(&data, s); }))
     });
     if try_for.is_none() {
-        let (sh, s) = (shared.clone(), settings.clone());
-        std::thread::spawn(move || notices::run(&sh, &s));
         let sh = shared.clone();
         std::thread::spawn(move || party::run(&sh));
     }
@@ -278,7 +275,8 @@ fn main() {
                     proof::line(&format!("marked by {on} ({}): {}", world.region.name, kinds.iter().map(|(k, n)| format!("{n} {k}")).collect::<Vec<_>>().join(", ")));
                 }
             }
-            // the shortcut: what the player is at, else what the route leads to
+            // the shortcuts: only for what the player is at (pressed by accident they did away with things far off; the
+            // page's buttons are for those)
             let open = |route: &route::Route, i: usize| { let p = &world.pins[i]; (file.now.shows(p) || file.now.kinds().contains(&world.kinds[p.kind].id)) && file.now.markable(p) && !route.is_marked(world, i) };
             if away && pressed.done.swap(0, Ordering::Relaxed) + pressed.skip.swap(0, Ordering::Relaxed) > 0 {
                 proof::line("a shortcut pressed with another world's map open: nothing done");
@@ -286,20 +284,25 @@ fn main() {
             if pressed.done.swap(0, Ordering::Relaxed) > 0 {
                 let levels = heights_of(&way, world);
                 let at = found.map_or(vec![], |at| prompt::beside(world, at, route.target(world), &levels, |i| open(&route, i)));
-                let said = at.first().or(route.target(world).as_ref()).map(|&i| world.kinds[world.pins[i].kind].name.clone());
-                if at.is_empty() {
-                    route.collect(world);
-                }
+                let said = at.first().map(|&i| world.kinds[world.pins[i].kind].name.clone());
                 for &i in &at {
                     route.mark(world, i, true);
                 }
                 proof::line(&match said {
-                    Some(name) => format!("marked by the shortcut: {name}{}", if at.is_empty() { ", what the route leads to" } else { "" }),
+                    Some(name) => format!("marked by the shortcut: {name}"),
                     None => "the shortcut pressed: nothing beside the player to mark".into(),
                 });
             }
             if pressed.skip.swap(0, Ordering::Relaxed) > 0 {
-                route.skip(world);
+                let name = |i: usize| &world.kinds[world.pins[i].kind].name;
+                proof::line(&match route.target(world) {
+                    Some(i) if found.is_some_and(|at| prompt::by(world, at, i)) => {
+                        route.skip(world);
+                        format!("skipped by the shortcut: {}", name(i))
+                    }
+                    Some(i) => format!("the shortcut to skip pressed: nothing done, the player isn't by the {} the route leads to", name(i)),
+                    None => "the shortcut to skip pressed: the route leads to nothing".into(),
+                });
             }
             sync.step(file.now.sync, &mut route.done.site);
             if file.now.sync && sync.wants(world.region.id) {
@@ -501,15 +504,15 @@ struct Pressed {
     pad: AtomicBool,
 }
 
-/// Watches the two keys and the controller, only while the map follows the player in the game (so not in a menu, and not
-/// in another program). They are only looked at: the game gets them as ever.
+/// Watches the two keys and the controller, only while the game's minimap is up and the player is followed on it (so not
+/// in a menu, and not in another program). They are only looked at: the game gets them as ever.
 fn keys(sh: &follow::Shared, settings: &Mutex<settings::Settings>, pressed: &Pressed) {
     use alogs_sanctum::input::key_held;
     let (mut done, mut skip, mut on_pad, mut skip_pad) = (pads::Combo::default(), pads::Combo::default(), pads::Combo::default(), pads::Combo::default());
     let (mut pads, mut using) = (pads::Pads::default(), pads::Using::default());
     let mut looked: Option<Instant> = None;
     while !sh.quit.load(Ordering::Relaxed) {
-        let on = { let s = sh.seen.lock().unwrap(); s.client.is_some() && s.place.is_some() };
+        let on = sh.seen.lock().unwrap().playing(Instant::now());
         if !on {
             // a key already down when this starts isn't a press
             for c in [&mut done, &mut skip, &mut on_pad, &mut skip_pad] {

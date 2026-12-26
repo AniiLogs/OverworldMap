@@ -37,6 +37,20 @@ pub struct Seen {
     pub heading: Option<f64>,
     pub camera: Option<f64>,
     pub screen_copy: bool,
+    /// When the game's minimap was last seen on the screen. (The place is kept a little longer: 1.5 s after a menu
+    /// opened over a player standing still.)
+    pub minimap: Option<Instant>,
+}
+
+/// The minimap not seen for one look, or two, is there still.
+const MINIMAP_UP: Duration = Duration::from_millis(250);
+
+impl Seen {
+    /// The shortcuts count: the player is followed, and the game's minimap is up now. In a menu, on the full map or in
+    /// a talk the same buttons are the game's alone.
+    pub fn playing(&self, now: Instant) -> bool {
+        self.client.is_some() && self.place.is_some() && self.minimap.is_some_and(|t| now.saturating_duration_since(t) <= MINIMAP_UP)
+    }
 }
 
 /// The player last followed: where, and the game's minimap there as it was on the screen. Kept while the game is behind
@@ -118,10 +132,6 @@ pub struct Shared {
     pub near: Mutex<crate::fullmap::Near>,
     /// The watch saw the map's picture change, before any look at it: it may be moving (glances begin).
     pub stir: AtomicBool,
-    /// Where the small map is on the screen (left, top, width, height), while it shows; and whether our windows are
-    /// kept out of copies of the screen now (notices.rs).
-    pub small: Mutex<Option<(i32, i32, i32, i32)>>,
-    pub unseen: AtomicBool,
 }
 
 impl Shared {
@@ -1097,6 +1107,8 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
             let mut s = sh.seen.lock().unwrap();
             let first = s.place.is_none() && place.is_some();
             (s.client, s.screen_copy) = (Some(game.client), shared_capture::screen_copy());
+            // (when the arrow itself was last seen: `arrow` holds for 400 ms more)
+            s.minimap = facing.heading.map(|h| h.1);
             s.heading = facing.heading.filter(|h| h.1.elapsed() < Duration::from_secs(3)).map(|h| h.0);
             s.camera = facing.camera.filter(|c| c.1.elapsed() < Duration::from_millis(1500)).map(|c| c.0);
             if place.is_some() {
@@ -1652,6 +1664,21 @@ fn each_map(look: impl Fn(&World, &dyn Fn(f64) -> bool) -> Option<(Found, f64)> 
         return mine.map(|f| (0, f));
     }
     told.iter().min_by(|a: &(usize, (Found, f64)), b| a.1.0.off.total_cmp(&b.1.0.off)).or(mine.map(|f| (0, f)))
+}
+
+#[cfg(test)]
+mod shortcut_tests {
+    use super::*;
+
+    /// A menu over a player standing still: the place is there yet, the shortcuts are not.
+    #[test]
+    fn the_shortcuts_count_only_with_the_minimap_up() {
+        let t = Instant::now();
+        let s = Seen { client: Some((0, 0, 1920, 1080)), place: Some((5.0, 5.0)), minimap: Some(t), ..Seen::default() };
+        assert!(s.playing(t) && s.playing(t + Duration::from_millis(120)));
+        assert!(!s.playing(t + Duration::from_millis(400)), "the minimap went");
+        assert!(!Seen { minimap: None, ..s.clone() }.playing(t) && !Seen { place: None, ..s.clone() }.playing(t) && !Seen { client: None, ..s }.playing(t));
+    }
 }
 
 #[cfg(test)]

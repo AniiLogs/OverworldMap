@@ -4,6 +4,17 @@ Each `## x.y.z` section is that version's patch notes: aLogs shows them (General
 the build puts them on the GitHub release. Write for players: what is different for them, not how it was done. Newest
 first; group under **New**, **Improved** and **Fixed**. The build fails when plugin.json's version has no section.
 
+## 0.5.20
+
+### Improved
+- **Loot messages have moved to a plug-in of their own, Pickup Feed.** The option for them on the Map tab is gone; get Pickup Feed in aLogs to keep seeing them. It works without Idyll Helper too.
+- **Made to work with Pickup Feed on Windows 10:** while Pickup Feed is running, the map is left out of screenshots and recordings, so it can read the messages behind the map. Without Pickup Feed the map shows in them as before.
+- **No more marking or skipping by accident:** both shortcuts now work only when you're next to the thing and the game's minimap is showing, so not in menus or on the full map. The buttons on the Collection tab still work from anywhere.
+- **New default controller shortcuts:** press up on the D-pad twice to mark as collected, and down twice to skip. The game still switches Aniimo or scrolls its list with those presses. They were on the sticks' buttons, tapped and then held. Any you had chosen yourself stay as they are.
+
+### Fixed
+- **The small map's Opacity setting** was forgotten as soon as the map moved. It now holds.
+
 ## 0.5.19
 
 ### New

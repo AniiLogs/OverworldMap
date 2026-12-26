@@ -1037,16 +1037,19 @@ fn example(s: &Settings, side: usize, mask: &[u8], ui: f32, out: &mut [u8]) {
     }
 }
 
-/// The small map in a window that copies of the screen leave out, for reading the game's notices behind it (notices.rs)
-/// where aLogs copies the screen: Windows 10 keeps no window like the map's own (`Layered`) out of them. The map's own
+/// The small map in a window that copies of the screen leave out, for Pickup Feed to read the game's loot messages
+/// behind it (`feed_runs`) where aLogs copies the screen: Windows 10 keeps no window like the map's own (`Layered`) out of them. The map's own
 /// stays where it is for the mouse, so faint that nobody sees it, and the graphics card's (card.rs) shows the map.
 #[derive(Default)]
 struct Face {
     win: Option<crate::card::Window>,
-    /// It could not be had: not tried again.
-    no: bool,
+    /// It could not be had: when that was, and how often in a row.
+    no: Option<(Instant, u32)>,
     /// A frame is with it that it has not shown yet; and where the map's own window was last put, and how large.
     asked: bool,
+    /// The map is seen in it.
+    seen: bool,
+    /// (none: the map's own window is to get the next picture too)
     under: Option<(i32, i32, i32, i32)>,
 }
 
@@ -1076,25 +1079,32 @@ impl Face {
             if self.win.take().is_some() {
                 crate::proof::line("the map is drawn in its own window again");
             }
-            (self.no, self.asked, self.under) = (false, false, None);
+            (self.no, self.asked, self.seen, self.under) = (None, false, false, None);
             return false;
         }
         if self.win.as_ref().is_some_and(crate::card::Window::gone) {
-            (self.win, self.asked, self.under) = (None, false, None);
+            (self.win, self.asked, self.seen, self.under) = (None, false, false, None);
         }
-        if self.win.is_none() && !self.no {
+        if self.win.is_none() && self.no.is_none_or(|(since, times)| since.elapsed() >= Face::pause(times)) {
             self.win = crate::card::Window::new().filter(|w| w.card() && w.hide_from_capture(true));
-            self.no = self.win.is_none();
-            crate::proof::line(if self.no { "the game's notices can't be read behind the map: Windows keeps no window of ours out of copies of the screen here" } else {
-                "the map is drawn in a window that copies of the screen leave out: the game's notices are read behind it" });
+            self.no = if self.win.is_some() { None } else { Some((Instant::now(), self.no.map_or(1, |n| n.1 + 1))) };
+            crate::proof::line(if self.no.is_some() { "Pickup Feed can't read behind the map for now: Windows gave no window that it keeps out of copies of the screen (tried again later)" } else {
+                "the map is drawn in a window that copies of the screen leave out: Pickup Feed reads behind it" });
         }
         self.win.is_some()
+    }
+
+    /// How long until it is tried again after so many refusals in a row: Windows may only have been slow (a loading
+    /// screen), but a PC that never has one isn't asked all the time.
+    fn pause(times: u32) -> Duration {
+        Duration::from_secs(10 << times.saturating_sub(1).min(5))
     }
 
     /// The last frame asked for, seen as soon as it is painted; true while one is still being painted.
     fn turn(&mut self) -> bool {
         if self.asked && let Some(w) = &self.win {
             self.asked = !w.turn((0, 0, 0, 0), crate::card::Lies { by: 1.0, at: (0.0, 0.0) });
+            self.seen |= !self.asked;
         }
         self.asked
     }
@@ -1116,8 +1126,38 @@ impl Face {
         if let Some(w) = &self.win {
             w.park();
         }
-        (self.asked, self.under) = (false, None);
+        (self.asked, self.seen, self.under) = (false, false, None);
     }
+}
+
+/// What the plug-in Pickup Feed (it copies the game's loot messages) holds for as long as it runs. That it exists is all
+/// it says; Windows takes it away when that program ends, however it ends.
+const FEED: &str = "Local\\AniiLogs.PickupFeed.Running";
+
+/// Whether a program holds the event of this name.
+fn feed_runs(name: &str) -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::OpenEventW;
+        const SYNCHRONIZE: u32 = 0x0010_0000;
+        let name: Vec<u16> = name.encode_utf16().chain([0]).collect();
+        unsafe {
+            let event = OpenEventW(SYNCHRONIZE, 0, name.as_ptr());
+            !event.is_null() && CloseHandle(event) != 0
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = name;
+        false
+    }
+}
+
+/// How strongly the map's own window shows, of 255: as the player set it, or, with the map in `Face`, as faint as
+/// Windows has it (still there for the mouse).
+fn strength(face_on: bool, opacity: f64) -> i32 {
+    if face_on { 1 } else { (opacity.clamp(0.0, 1.0) * 255.0) as i32 }
 }
 
 /// The thread that draws: while nothing is shown it waits, and the follower wakes it with the first place (follow.rs).
@@ -1153,6 +1193,8 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
     let mut surface = crate::surface::Surface::new();
     let mut face = Face::default();
     let mut faced = false;
+    // whether Pickup Feed runs, and when that was last looked at
+    let (mut looked, mut feeding) = (None::<Instant>, false);
     // something moved while the graphics card still had the frame before
     let mut late = false;
     let mut shots = (last, None::<std::path::PathBuf>);
@@ -1206,11 +1248,15 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
             over.step(&sh, &s, &way, window, hide, &events);
         }
         let mut moved = glide.step(&seen, now, dt);
-        sh.unseen.store(hide, Ordering::Relaxed);
-        let face_on = face.ready(s.notices && s.show && copied);
+        if looked.is_none_or(|t| t.elapsed() >= Duration::from_millis(500)) {
+            (looked, feeding) = (Some(now), feed_runs(FEED));
+        }
+        let face_on = face.ready(feeding && s.show && copied);
         if face_on != faced {
             (faced, moved, alpha) = (face_on, true, -1);
         }
+        // (its window was lost and made anew: nothing is in it yet)
+        moved |= face_on && face.under.is_none();
         let painting = face.turn();
         if shots.0.elapsed() >= Duration::from_secs(1) {
             shots = (now, shot_asked("shot-small-map"));
@@ -1244,7 +1290,6 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
             if !parked {
                 win.park();
                 face.park();
-                *sh.small.lock().unwrap() = None;
                 parked = true;
                 crate::proof::line(&format!("the map is taken off: {}", if !s.show { "switched off" } else if seen.client.is_none() { "the game is not in front" } else if seen.world.is_none() { "no world's map yet" } else { "no place" }));
             }
@@ -1323,7 +1368,7 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
             let circle = s.shape != "square";
             if (mask.0, mask.1) != (look.side, circle) {
                 mask = (look.side, circle, shape(look.side, circle));
-                moved = true;
+                (moved, face.under) = (true, None);
             }
             // the words' room hangs under the map: the map itself stays where it is, unless it would push them off
             let high = look.side + strip(&way, ui_scale(client.2.max(1) as usize, client.3.max(1) as usize));
@@ -1340,7 +1385,8 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
                     let words = if done { format!("{name}: mark as not {what}") } else { format!("{name}: mark as {what}") };
                     Popup::new(world.region.id, p.key.clone(), !done, words, (cx - spot.0, cy - spot.1), look.side, ui)
                 });
-                moved = true;
+                // (the map's own window takes the clicks, and only where its picture has something: it gets the menu too)
+                (moved, face.under) = (true, None);
                 front(sh.game.load(Ordering::Relaxed));
             }
             if let Some(chosen) = hand.pick.take() {
@@ -1348,12 +1394,12 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
                     sh.marking.lock().unwrap().push((m.map, m.key, m.on));
                 }
                 popup = None;
-                moved = true;
+                (moved, face.under) = (true, None);
                 front(sh.game.load(Ordering::Relaxed));
             }
             if popup.as_ref().is_some_and(|m| m.since.elapsed() > Duration::from_secs(8) || m.map != world.region.id) {
                 popup = None;
-                moved = true;
+                (moved, face.under) = (true, None);
             }
             hand.popup = popup.as_ref().map(|m| (spot.0 + m.rect.0, spot.1 + m.rect.1, m.rect.2, m.rect.3));
             late |= moved;
@@ -1370,14 +1416,15 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
                 }
                 // through one kept bitmap (surface.rs), not a new one a frame
                 let place = (x, y, look.side as i32, high as i32);
-                if !face_on || face.under != Some(place) {
-                    surface.show(win.hwnd, &out, look.side as i32, high as i32, x, y);
-                }
+                // (the window copies leave out first: the map's own turns faint only once the map is seen there)
                 if face_on {
-                    face.under = Some(place);
                     face.show(&out, place, s.opacity);
                 }
-                *sh.small.lock().unwrap() = Some((x, y, look.side as i32, look.side as i32));
+                if !face_on || face.under != Some(place) {
+                    alpha = strength(face_on && face.seen, s.opacity);
+                    surface.show(win.hwnd, &out, (place.2, place.3), (x, y), alpha as u8);
+                    face.under = face_on.then_some(place);
+                }
                 if parked {
                     crate::proof::line(&format!("the map is shown: {} at zoom {:.2}, {} px, at {x},{y} of the screen", world.region.name, s.zoom, look.side));
                 }
@@ -1392,8 +1439,8 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
             } else {
                 did = "drawing: nothing moved";
             }
-            // (as faint as Windows has it: still there for the mouse)
-            let a = if face_on { 1 } else { (s.opacity * 255.0) as i32 };
+            // (changed with no new picture)
+            let a = strength(face_on && face.seen, s.opacity);
             if a != alpha {
                 win.set_alpha(a);
                 alpha = a;
@@ -3032,7 +3079,7 @@ mod cost_by_hand {
                 }
                 let shown = Instant::now();
                 if case == "60kept" {
-                    kept.show(win.hwnd, &out, w as i32, h as i32, gx + 96, gy + gh * 55 / 100);
+                    kept.show(win.hwnd, &out, (w as i32, h as i32), (gx + 96, gy + gh * 55 / 100), 255);
                 } else {
                     win.show_premultiplied(&out, w as i32, h as i32, gx + 96, gy + gh * 55 / 100);
                 }
@@ -3057,6 +3104,36 @@ mod cost_by_hand {
         let mean = if fps.is_empty() { 0.0 } else { fps.iter().sum::<f64>() / fps.len() as f64 };
         println!("{case}: {frames} pictures shown ({:.2} ms each); the game {:.0} frames a second usually (mean {mean:.1}, lowest {:.0}, {} readings)",
             spent.as_secs_f64() * 1000.0 / f64::from(frames.max(1)), fps.get(fps.len() / 2).copied().unwrap_or(0.0), fps.first().copied().unwrap_or(0.0), fps.len());
+    }
+}
+
+#[cfg(all(test, windows))]
+mod feed_tests {
+    /// Pickup Feed is seen for as long as it holds its event, and no longer. (Under a name of this test's own: the real
+    /// one may be running on this PC.)
+    #[test]
+    fn pickup_feed_is_seen_while_it_runs() {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::CreateEventW;
+        let name = format!("{}.test{}", super::FEED, std::process::id());
+        assert!(!super::feed_runs(&name));
+        let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
+        let held = unsafe { CreateEventW(std::ptr::null(), 1, 0, wide.as_ptr()) };
+        assert!(super::feed_runs(&name) && super::feed_runs(&name));
+        unsafe { CloseHandle(held) };
+        assert!(!super::feed_runs(&name));
+    }
+
+    /// A window that Windows did not give is asked for again, later each time.
+    #[test]
+    fn a_window_refused_is_asked_for_again() {
+        assert_eq!([1, 2, 3, 6, 40].map(|n| super::Face::pause(n).as_secs()), [10, 20, 40, 320, 320]);
+    }
+
+    /// Faint under the window that copies leave out, else as the player set it.
+    #[test]
+    fn the_maps_own_window_is_faint_under_the_other() {
+        assert_eq!([(true, 1.0), (true, 0.2), (false, 1.0), (false, 0.2)].map(|(face, o)| super::strength(face, o)), [1, 1, 255, 51]);
     }
 }
 
