@@ -3724,9 +3724,10 @@ mod tests {
                 m.data[y * 1920 + 1500..y * 1920 + 1900].fill(30);
             }
             let pic = Picture::sized(&m, (1920, 1080));
-            // (the best of three: the other tests run beside it)
+            // (the best of a few, spread over some seconds: the other tests run beside it, on every core)
             let mut best = Duration::MAX;
-            for _ in 0..3 {
+            for n in 0..15 {
+            std::thread::sleep(Duration::from_millis(if n == 0 { 0 } else { 300 }));
             let t = Instant::now();
             let got = std::thread::scope(|s| k.each_ref().map(|k| { let pic = &pic; s.spawn(move || by_sweep(pic, k, &AtomicBool::new(false))) }).map(|h| h.join().unwrap()));
             let took = t.elapsed();
@@ -3738,6 +3739,7 @@ mod tests {
                 break;
             }
             }
+            println!("found in {best:.0?}");
             assert!(best < Duration::from_millis(500), "{best:?}");
         }
     }
@@ -3953,7 +3955,8 @@ mod tests {
             let by = v.by * astray;
             let pins = View { by, at: (v.at.0 + (v.by - by) * 960.0, v.at.1 + (v.by - by) * 540.0) };
             *crate::part::PLAYED.lock().unwrap() = Some((with_list(9), Instant::now()));
-            while full.lock().unwrap().as_ref().unwrap().taken == t && t.elapsed() < Duration::from_secs(4) {
+            // (within a second; far longer on a PC with every core busy, where four were not enough)
+            while full.lock().unwrap().as_ref().unwrap().taken == t && t.elapsed() < Duration::from_secs(30) {
                 watch.step(&full, &Mutex::default(), (&Mutex::new(Near::from([(pins, Instant::now())])), &Default::default()), false, Path::new(""), &world, &game, true, true, false);
                 std::thread::sleep(Duration::from_millis(5));
             }
