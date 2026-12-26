@@ -258,6 +258,11 @@ impl Sync {
         }
     }
 
+    /// The character whose checklist marks go to: the one synced, or the last one that was.
+    pub fn who(&self) -> Option<&str> {
+        self.first.last.as_deref().or(self.first.character.as_deref())
+    }
+
     /// Whether the marks kept on this PC are the synced character's own: those of the first one synced here.
     pub fn own(&self) -> bool {
         self.character.is_some() && self.character == self.first.character

@@ -262,6 +262,8 @@ pub struct Route {
     skipped: HashMap<String, Instant>,
     /// The last ones marked, to take back.
     marked: Vec<Mark>,
+    /// The character those were made for.
+    of: Option<String>,
     hidden: std::sync::Arc<HashSet<usize>>,
     version: u64,
     looked: Option<Instant>,
@@ -271,7 +273,7 @@ pub struct Route {
 
 impl Route {
     pub fn new(done: Done) -> Route {
-        Route { done, error: None, world: "", kinds: HashSet::new(), target: None, aim: String::new(), read: (0, 0), stops: vec![], skipped: HashMap::new(), marked: vec![],
+        Route { done, error: None, world: "", kinds: HashSet::new(), target: None, aim: String::new(), read: (0, 0), stops: vec![], skipped: HashMap::new(), marked: vec![], of: None,
             hidden: std::sync::Arc::default(), version: 0, looked: None, changes: 0 }
     }
 
@@ -569,6 +571,16 @@ impl Route {
         ids.len()
     }
 
+    /// The character marks go to now: nothing marked for another is undone on this one's checklist.
+    pub fn played(&mut self, who: Option<&str>) {
+        if self.of.as_deref() != who {
+            if self.of.is_some() {
+                self.marked.clear();
+            }
+            self.of = who.map(str::to_string);
+        }
+    }
+
     pub fn can_undo(&self) -> bool {
         !self.marked.is_empty()
     }
@@ -699,6 +711,21 @@ mod tests {
         assert_eq!(r.done.only_here(&w), [("k10".to_string(), "pin:w:10:collected".to_string())]);
         r.settle(&w, false);
         assert!(r.done.only_here(&w).is_empty());
+        let _ = std::fs::remove_file(file);
+    }
+
+    /// Another character is played: what was marked for the first isn't undone on their checklist.
+    #[test]
+    fn undo_is_for_the_character_it_was_marked_for() {
+        let (w, (mut r, file)) = (world(), route("who"));
+        r.played(None);
+        r.mark(&w, 0, true);
+        r.played(Some("a"));
+        assert!(r.can_undo(), "the first one known");
+        r.played(Some("a"));
+        assert!(r.can_undo());
+        r.played(Some("b"));
+        assert!(!r.can_undo() && r.undo().is_none() && r.is_marked(&w, 0));
         let _ = std::fs::remove_file(file);
     }
 

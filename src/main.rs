@@ -459,6 +459,7 @@ fn main() {
                 });
             }
             let new = sync.step(file.now.sync, &mut route.done.site);
+            route.played(sync.who());
             if !new.is_empty() {
                 // marked on the site just now: the rules of the game's list are told, or a pickup that waits goes to a neighbour
                 let has = |w: &world::World, id: &String| w.pins.iter().any(|p| p.check.as_ref() == Some(id));
