@@ -89,6 +89,9 @@ const X_OFF: f64 = 0.8;
 /// OFF). For each of them the picture must be nearer to the name told: this far on the way to the other at most.
 const ALIKE: f64 = 0.9;
 const WAY: f64 = 0.35;
+
+/// White, in a band's levels.
+const WHITE: f64 = 255.0 * 8.0;
 /// Letters less bright than this over their ground (of 255) are none, or a row about to go.
 const FAINT: f64 = 25.0;
 /// So many names are kept as drawn.
@@ -303,6 +306,8 @@ struct Band {
     lit: Vec<i16>,
     /// Sums over all columns up to each: the levels and their squares; the levels times how far right and down they are.
     sums: Vec<[i64; 4]>,
+    /// The words are white: over white ground they don't show. (Golden ones do: no ground has more of their colour.)
+    white: bool,
 }
 
 impl Names {
@@ -485,7 +490,7 @@ fn alike(font: &Font, names: &mut Vec<Name>, all: &[Name]) -> Vec<Vec<u32>> {
             }
             if other.cut && near[l].iter().any(|own| own.looks_like(&drawn, long)) {
                 names[l].begun = true;
-            } else if (&names[l].text, names[l].cut) != (&other.text, other.cut) && own.looks_like(&drawn, long) {
+            } else if (&names[l].text, names[l].cut) != (&other.text, other.cut) && (own.looks_like(&drawn, long) || a_letter_apart(&names[l], other)) {
                 let n = *known.entry((other.text.clone(), other.cut)).or_insert_with(|| {
                     names.push(other.clone());
                     names.len() as u32 - 1
@@ -495,6 +500,14 @@ fn alike(font: &Font, names: &mut Vec<Name>, all: &[Name]) -> Vec<Vec<u32>> {
         }
     }
     rivals
+}
+
+/// Whether two names are as long and differ in one letter ("... (1)" and "... (3)" in Chinese figures): over ground that turns
+/// bright under that letter alone it hardly shows, and all the rest of the name fits.
+fn a_letter_apart(a: &Name, b: &Name) -> bool {
+    (a.wide - b.wide).abs() < 4.0
+        && a.text.chars().count() == b.text.chars().count()
+        && a.text.chars().zip(b.text.chars()).filter(|(a, b)| a != b).count() == 1
 }
 
 /// A name as the game fits it into its row.
@@ -661,7 +674,7 @@ impl Band {
                 let pixels = m.data[((y0 as usize + y) * m.w + x0 as usize) * m.c..].chunks_exact(m.c);
                 lit[y..].iter_mut().step_by(h).zip(pixels).for_each(|(v, p)| *v = (level(p) * 8.0) as i16);
             }
-            return Some(Band::over(Piece { k, x, y, soft: 1.2 }, middle + LOWER, h, lit));
+            return Some(Band::over(Piece { k, x, y, soft: 1.2 }, middle + LOWER, h, lit, bar.quality != 5));
         }
         let mut all = vec![0f32; (w + 1) * (h + 1)];
         let mut line = vec![0f32; w + 1];
@@ -680,11 +693,11 @@ impl Band {
             column.iter_mut().enumerate().for_each(|(y, v)| *v = (all[y * (w + 1) + x] * 8.0).round() as i16);
         }
         // (an edge of a letter is as wide as the game's shader makes it, 1.4 pixels at most, and softer once averaged)
-        Some(Band::over(Piece { k, x, y, soft: 0.5 + 0.7 * by }, middle + LOWER, h, lit))
+        Some(Band::over(Piece { k, x, y, soft: 0.5 + 0.7 * by }, middle + LOWER, h, lit, bar.quality != 5))
     }
 
     /// The band of these levels, column after column.
-    fn over(at: Piece, middle: f64, h: usize, lit: Vec<i16>) -> Band {
+    fn over(at: Piece, middle: f64, h: usize, lit: Vec<i16>, white: bool) -> Band {
         let mut sum = [0i64; 4];
         let mut sums = vec![sum];
         let down = downward(h);
@@ -694,7 +707,7 @@ impl Band {
             sum.iter_mut().zip(of).for_each(|(a, b)| *a += b);
             sums.push(sum);
         }
-        Band { at, middle, w: lit.len() / h, h, lit, sums }
+        Band { at, middle, w: lit.len() / h, h, lit, sums, white }
     }
 
     /// How many columns a piece of a name is long.
@@ -807,7 +820,7 @@ impl Band {
     fn columns(&self, from: usize, to: usize) -> Band {
         let first = self.sums[from];
         let sums = self.sums[from..=to].iter().map(|s| { let s: [i64; 4] = std::array::from_fn(|n| s[n] - first[n]); [s[0], s[1], s[2] - from as i64 * s[0], s[3]] }).collect();
-        Band { at: Piece { x: self.at.x + from as f64, ..self.at }, middle: self.middle, w: to - from, h: self.h, lit: self.lit[from * self.h..to * self.h].to_vec(), sums }
+        Band { at: Piece { x: self.at.x + from as f64, ..self.at }, middle: self.middle, w: to - from, h: self.h, lit: self.lit[from * self.h..to * self.h].to_vec(), sums, white: self.white }
     }
 
     /// Where the row's number begins (units from the picture's left edge): where an x stands behind a bare piece, and a figure
@@ -880,24 +893,23 @@ impl Band {
     }
 
     /// What is left of the picture column by column once a name is taken from it, over a ground of its own every few
-    /// columns, beside what `like` makes of each pixel: (their product, the square of the second), summed.
-    fn left(&self, d: &Drawn, (ink, shade): (f64, f64), from: usize, like: impl Fn(usize) -> f32) -> (f64, f64) {
-        let (h, long) = (self.h, self.piece() / 2);
+    /// columns, beside what `like` makes of each pixel: each time their product, the square of the second, and how bright it is where
+    /// that is something.
+    fn left(&self, d: &Drawn, (ink, shade): (f64, f64), from: usize, like: impl Fn(usize) -> f32) -> impl Iterator<Item = [f64; 3]> {
+        let (h, long, w) = (self.h, self.piece() / 2, (d.sums.len() - 1).min(self.w));
         let (ink, shade) = (ink as f32, shade as f32);
-        let (mut product, mut square) = (0f64, 0f64);
-        for a in (from..(d.sums.len() - 1).min(self.w)).step_by(long) {
-            let to = (a + long).min((d.sums.len() - 1).min(self.w));
-            let (mut r, mut l, mut rl, mut ll) = (0f32, 0f32, 0f32, 0f32);
+        (from..w).step_by(long).map(move |a| {
+            let to = (a + long).min(w);
+            let (mut r, mut l, mut rl, mut ll, mut bright, mut all) = (0f32, 0f32, 0f32, 0f32, 0f32, 0f32);
             for p in a * h..to * h {
                 let left = f32::from(self.lit[p]) - ink * f32::from(d.words.ink[p]) - shade * f32::from(d.words.shade[p]);
                 let like = like(p);
                 (r, l, rl, ll) = (r + left, l + like, rl + left * like, ll + like * like);
+                (bright, all) = (bright + left * like.abs(), all + like.abs());
             }
             let n = ((to - a) * h) as f32;
-            product += f64::from(rl - r * l / n);
-            square += f64::from(ll - l * l / n);
-        }
-        (product, square)
+            [rl - r * l / n, ll - l * l / n, bright / all.max(1e-3)].map(f64::from)
+        })
     }
 
     /// How many quarters of a pixel further right and down a name stands in the picture than it is drawn; at most three.
@@ -912,20 +924,26 @@ impl Band {
         // (a line that moves on brightens by what it gets steeper)
         let steep = |step: usize| move |p: usize| if p < step || p + step >= all.len() { 0.0 } else { ink as f32 * f32::from(all[p - step] - all[p + step]) / 2.0 };
         let by = |step: usize| {
-            let (product, square) = self.left(d, (ink, shade), 0, steep(step));
+            let (product, square) = self.left(d, (ink, shade), 0, steep(step)).fold((0.0, 0.0), |sum, [p, s, _]| (sum.0 + p, sum.1 + s));
             (4.0 * product / square.max(1.0)).clamp(-3.0, 3.0)
         };
         (by(h), by(1))
     }
 
-    /// How far the picture is on the way from one name (0) to another (1), where the two differ.
+    /// How far the picture is on the way from one name (0) to another (1), where the two differ: of what the other's letters can
+    /// show there. (White ones hardly stand out from bright ground, and were taken for none: an "x61" was told as "x6".)
     fn way(&self, d: &Drawn, other: &Drawn) -> f64 {
         let (_, ink, shade) = self.fit(d);
         let n = d.words.ink.len().min(other.words.ink.len());
         let from = d.words.ink[..n].iter().zip(&other.words.ink).position(|(a, b)| a != b).unwrap_or(0) / self.h;
         let differs = |p: usize| if p < n { ink as f32 * f32::from(other.words.ink[p] - d.words.ink[p]) + shade as f32 * f32::from(other.words.shade[p] - d.words.shade[p]) } else { 0.0 };
-        let (product, square) = self.left(d, (ink, shade), from, differs);
-        if square > 0.0 { product / square } else { 1.0 }
+        let (mut product, mut square, mut whole) = (0.0, 0.0, 0.0);
+        for [p, s, bright] in self.left(d, (ink, shade), from, differs) {
+            let shows = if self.white { ((WHITE - bright) / (ink * 255.0)).clamp(0.05, 1.0) } else { 1.0 };
+            (product, square, whole) = (product + shows * p, square + shows * shows * s, whole + s);
+        }
+        // (or hardly anything of them could show: nobody can say)
+        if square > whole * 0.02 { product / square } else { 1.0 }
     }
 }
 
@@ -970,12 +988,14 @@ pub(crate) mod tests {
         Row { middle: PLACES[place], quality, text: text.into(), strong: 1.0, slid: 0.0, flash: 0.0, number: 12, cut: 0 }
     }
 
-    /// Worlds behind the list: an even one, one of light and dark patches in all colours, a nearly white one.
+    /// Worlds behind the list: an even one, one of light and dark patches in all colours, a nearly white one, and one that is
+    /// dark up to so many units from the picture's left edge and white behind them.
     #[derive(Clone, Copy, Debug, PartialEq)]
     pub(crate) enum World {
         Calm,
         Busy,
         Bright,
+        Turns(f64),
     }
 
     impl World {
@@ -983,6 +1003,7 @@ pub(crate) mod tests {
             let s = seed as f64 * 1.7;
             match self {
                 World::Calm => { let w = ((x * 0.7 + y * 1.3) / 90.0 + s).sin() as f32 * 9.0; [92.0 + w, 118.0 + w, 74.0 + w * 0.5] }
+                World::Turns(edge) => [if x < edge { 60.0 } else { 252.0 }; 3],
                 World::Bright => { let w = ((x + y) / 160.0 + s).sin() as f32 * 4.0; [240.0 + w, 241.0 + w, 236.0 + w] }
                 World::Busy => {
                     // (patches from 8 to 60 units across, each colour with its own)
@@ -1314,6 +1335,43 @@ pub(crate) mod tests {
             }
             assert!(told * 10 >= all * 9, "{told} of {all} told: {size:?}");
         }
+    }
+
+    /// White figures hardly stand out from white ground: a number whose further figures stand there isn't told by its first one, nor
+    /// a name by another whose one other letter stands there.
+    #[test]
+    fn what_stands_over_white_ground_is_not_taken_for_nothing() {
+        let font = crate::words::tests::made();
+        let (mut told, mut all) = (0, 0);
+        for size in SIZES {
+            let part = words_part(size);
+            // (the strip is gone there, behind a name this long)
+            for text in ["coral branch", "a chamomile branch on the red coral stone 12"] {
+                let of = names(&[text], &[], 4);
+                let bar = Bar { place: 1, quality: 4 };
+                let x = of.names[0].x();
+                for number in [1, 4, 6, 7, 9, 10, 11, 14, 17, 41, 61, 71, 77, 91, 141] {
+                    for edge in 0..12 {
+                        let world = World::Turns(x + X + FIGURE * (0.6 + f64::from(edge) / 10.0));
+                        let m = picture(&font, size, part, &[Row { number, ..row(1, 4, text) }], world, 1);
+                        let it = of.number(&m, part, size, bar, 0);
+                        assert!(it.is_none_or(|it| u32::from(it) == number), "x{number} behind {text:?} read as {it:?}: {size:?} {edge}");
+                        (told, all) = (told + usize::from(it.is_some()), all + usize::from(number < 10));
+                    }
+                }
+            }
+            let pair = ["a coral c", "a coral 0"];
+            let mut two = names(&pair, &[], 4);
+            let end = BEGINS + two.names[0].wide;
+            for (i, text) in pair.into_iter().enumerate() {
+                for edge in 0..20 {
+                    let m = picture(&font, size, part, &[row(1, 4, text)], World::Turns(end - 4.0 * f64::from(edge)), 1);
+                    let it = two.tell(&m, part, size, Bar { place: 1, quality: 4 }, &[1 - i as u16]);
+                    assert_eq!(it, None, "{text:?} told for the other: {size:?} {edge}");
+                }
+            }
+        }
+        assert!(told * 5 >= all * 2, "{told} of {all} single figures told");
     }
 
     /// Where a row's number begins is found without knowing its name: at the same place in every picture, or nowhere.
