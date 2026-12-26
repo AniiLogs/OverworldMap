@@ -157,9 +157,10 @@ impl Pin {
         if self.layer == "teleports" || self.layer == "misc" { "completed" } else { "collected" }
     }
 
-    /// A shop or another service, or a Bloom: always there, so never done.
+    /// A shop or another service, or a Bloom: always there, so never done. And a thing of which nobody knows whether it
+    /// comes back (`repeats`).
     pub fn stays(&self) -> bool {
-        (self.layer == "misc" || self.layer == "teleports") && self.check.is_none() && self.respawn.is_none()
+        ["misc", "teleports", "items"].contains(&self.layer.as_str()) && self.check.is_none() && self.respawn.is_none()
     }
 
     /// What the game's own map has a mark for: its map marks ("current-poi-<mark kind>"), its chests and its field
@@ -819,7 +820,7 @@ fn build_of(list: &str) -> Option<&str> {
 fn make_pins(home: &Path, region: &Region, game: Option<&Value>, online: bool, anew: bool, said: &dyn Fn(String)) -> Result<(), String> {
     let url = std::fs::read_to_string(home.join("site-url.txt")).map_err(|e| e.to_string())?;
     let data_links: Value = std::fs::read(home.join("lumin-data.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-    let made = key(&format!("10 {url} {} {}", game.map_or("site".to_string(), |g| g["build"].to_string()), if data_links.is_null() { String::new() } else { data_links.to_string() }));
+    let made = key(&format!("11 {url} {} {}", game.map_or("site".to_string(), |g| g["build"].to_string()), if data_links.is_null() { String::new() } else { data_links.to_string() }));
     let kept: Option<Value> = std::fs::read(home.join("pins.json")).ok().and_then(|b| serde_json::from_slice(&b).ok());
     if let Some(k) = kept.filter(|k| !anew && k["made"] == made.as_str()) {
         // (the folder listed once: looking for each of Breezy Plains' 256 icons by itself took 50 to 90 ms beside the game)
@@ -1003,6 +1004,12 @@ fn rematch(s: &Value) -> u8 {
     }
 }
 
+/// The site says of it that it can't tell whether it is found once (Starine and other loose things, 26 Dec 2026): nothing
+/// for the checklist. With a time it comes back after, it is marked for so long.
+pub(crate) fn repeats(s: &Value) -> bool {
+    s["repeats_each_run"] == true
+}
+
 /// A pin's id on the player's checklist, as the website names it (explorer/app.js, spawnCompletionId): one-time finds
 /// only, not what respawns and not where an Aniimo lives.
 pub(crate) fn check_id(s: &Value, respawn: Option<u32>, sanctums: &HashSet<String>) -> Option<String> {
@@ -1027,7 +1034,7 @@ pub(crate) fn check_id(s: &Value, respawn: Option<u32>, sanctums: &HashSet<Strin
             return Some(format!("amber:{kind}:{map}:{scene}:{key}:collected"));
         }
     }
-    if marker == "aniimo_spawn" || respawn.is_some() || service(item, text("display_name")) {
+    if marker == "aniimo_spawn" || respawn.is_some() || repeats(s) || service(item, text("display_name")) {
         return None;
     }
     // its own id where the site gives one: a floor's copy of a surface pin names the surface pin's, a field boss's
@@ -1075,7 +1082,7 @@ fn old_ids(data: &Value, sanctums: &HashSet<String>) -> HashMap<String, Vec<Stri
 }
 
 /// The site's spawns as pins on art of this size, with the icons and kinds they use (once each).
-fn take_pins(data: &Value, w: f64, h: f64, sanctums: &HashSet<String>) -> (Vec<Pin>, Vec<String>, Vec<Kind>) {
+pub(crate) fn take_pins(data: &Value, w: f64, h: f64, sanctums: &HashSet<String>) -> (Vec<Pin>, Vec<String>, Vec<Kind>) {
     let of_item: HashMap<&str, &Value> = data["items"].as_array().into_iter().flatten().filter_map(|i| Some((i["item_id"].as_str()?, i))).collect();
     let mut icons: Vec<String> = Vec::new();
     let mut at: HashMap<String, usize> = HashMap::new();
@@ -2070,7 +2077,7 @@ fn shop_pictures(world: &mut World, all: &Value, scene: i64, pictures: &Path) {
     for r in all["scenes"][scene.to_string()]["shops"].as_array().into_iter().flatten() {
         let (Some(x), Some(z), Some(name)) = (r[0].as_f64(), r[1].as_f64(), r[2].as_str()) else { continue };
         let (ax, ay) = world.region.to_art((x, z));
-        let Some(i) = world.pins.iter().position(|p| p.stays() && (f64::from(p.x) - ax).hypot(f64::from(p.y) - ay) < world.region.metre) else { continue };
+        let Some(i) = world.pins.iter().position(|p| p.stays() && p.layer != "items" && (f64::from(p.x) - ax).hypot(f64::from(p.y) - ay) < world.region.metre) else { continue };
         let icon = *icon_of.entry(name.to_string()).or_insert_with(|| {
             world.icons.push(Some(crate::pictures::kept(pictures, name)?));
             Some(world.icons.len() - 1)

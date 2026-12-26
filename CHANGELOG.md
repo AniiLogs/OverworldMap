@@ -8,6 +8,7 @@ first; group under **New**, **Improved** and **Fixed**. The build fails when plu
 
 ### New
 - **Resize the map by its corners:** pull any corner of the small map, as you would with a window. The opposite corner stays where it is. It works in the game while you hold Alt, and after Move the map on the Map tab. A green frame shows when you can.
+- **More loose things on the map, with the Items pins on:** Starine, Large Starine, Charstone, Ferric Charstone, Mutant Truffle and Mint on Breezy Plains, and Zephyr Coins, Pennywisp Caps and 59 other pick-ups on Whisperwake Isles. Most can't be marked as collected, as it isn't known whether they come back.
 
 ### Fixed
 - **The small map stays exactly where you put it:** on a 4K screen it could shift by a pixel or two just after you let go of it.
