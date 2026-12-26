@@ -12,6 +12,7 @@ first; group under **New**, **Improved** and **Fixed**. The build fails when plu
 ### Fixed
 - **The small map stays exactly where you put it:** on a 4K screen it could shift by a pixel or two just after you let go of it.
 - **Letting go of the small map always works:** if a loading screen came up while you were dragging it, it could stick to the mouse afterwards. It now stays where you had it, also when you let go of Alt first.
+- **12 Dig Spots on Whisperwake Isles are gone from the map:** there was never anything to dig up at them. The 119 real ones are still there.
 
 ## 0.5.20
 
