@@ -247,7 +247,11 @@ fn main() {
                     }
                     Some("skip") => route.skip(world),
                     Some("undo") => {
-                        if let Some((map, keys)) = route.undo().filter(|u| u.0 == world.region.id) {
+                        // (in a cave it may have been marked on the world's own map)
+                        let top = shared.world.lock().unwrap().clone();
+                        if let Some((map, keys)) = route.undo()
+                            && let Some(world) = std::iter::once(world).chain(&top).find(|w| w.region.id == map)
+                        {
                             let pins: Vec<usize> = world.pins.iter().enumerate().filter(|(_, p)| keys.contains(&p.key)).map(|(i, _)| i).collect();
                             proof::line(&format!("undone on the page: {} on {map}", pins.len()));
                             shared.taken.marked(world, &pins, None);
@@ -357,10 +361,12 @@ fn main() {
             for said in judged {
                 proof::line(&said.line());
                 let Some(top) = top.as_ref().filter(|_| said.why == loot::Why::One) else { continue };
-                let when = shared.taken.moment(said.at);
+                // (what this find settled of earlier ones is among its marks too: only the one it was itself)
+                let Some(own) = said.mark.iter().find(|m| said.near.iter().any(|n| n.thing == m.thing)) else { continue };
+                let when = shared.taken.moment(own.at);
                 // (the map the player is on before the world's own; a thing has one number on both)
                 let maps = [world, top].into_iter().filter(|w| Arc::ptr_eq(&w.things.all, &top.things.all));
-                let found = maps.map(|w| (w, said.mark.iter().flat_map(|m| w.things.pins_of(m.thing)).filter(|&i| {
+                let found = maps.map(|w| (w, w.things.pins_of(own.thing).filter(|&i| {
                     let p = &w.pins[i];
                     p.respawns() && p.check.is_none() && route.done.can(p) && !route.is_marked(w, i)
                 }).collect::<Vec<usize>>())).find(|f| !f.1.is_empty());
@@ -368,7 +374,7 @@ fn main() {
                 let all = shared.glimpses.lock().unwrap().clone();
                 let ago = Duration::from_secs(1);
                 proof::line(&format!("not told of by the prompts so far; their pictures: {}", prompt::pictures(world, &all, shared.taken.moment(said.window.0) - ago, when + ago, Instant::now())));
-                if let Some((on, pins)) = found.filter(|_| file.now.ticks) {
+                if let Some((on, pins)) = found.filter(|_| file.now.listed) {
                     let pin = &on.pins[pins[0]];
                     proof::line(&format!("marked by the game's list of pickups: {} (back in {} min)", on.kinds[pin.kind].name, pin.respawn.unwrap_or(0) / 60));
                     route.mark_all(on, &pins, true);
@@ -427,7 +433,17 @@ fn main() {
                     None => "nothing skipped by the shortcut: the route leads to nothing".into(),
                 });
             }
-            sync.step(file.now.sync, &mut route.done.site);
+            let new = sync.step(file.now.sync, &mut route.done.site);
+            if !new.is_empty() {
+                // marked on the site just now: the rules of the game's list are told, or a pickup that waits goes to a neighbour
+                let has = |w: &world::World, id: &String| w.pins.iter().any(|p| p.check.as_ref() == Some(id));
+                for (n, w) in top.iter().chain([world]).enumerate() {
+                    let pins: Vec<usize> = w.pins.iter().enumerate().filter(|(_, p)| p.check.as_ref().is_some_and(|c| new.contains(c) && (n == 0 || !top.as_ref().is_some_and(|t| has(t, c))))).map(|(i, _)| i).collect();
+                    if !pins.is_empty() {
+                        shared.taken.marked(w, &pins, Some(loot::By::Hand));
+                    }
+                }
+            }
             if file.now.sync && sync.wants(world.region.id) {
                 let here = route.done.checked(world);
                 sync.raise(world.region.id, here, &mut route.done.site);

@@ -219,14 +219,14 @@ impl Sync {
     }
 
     /// One look: what aLogs wrote is taken in and what was marked here is handed over.
-    pub fn step(&mut self, on: bool, site: &mut Site) {
+    pub fn step(&mut self, on: bool, site: &mut Site) -> Vec<String> {
         if !on {
             let out = std::mem::take(&mut site.out);
             site.later.splice(0..0, out);
             (site.on, self.seen, self.character) = (false, None, None);
             site.waiting.clear();
             self.keep(site);
-            return;
+            return vec![];
         }
         // one change a file: the newest word on a pin is the last file's
         if let Some(c) = self.character.clone() {
@@ -238,27 +238,31 @@ impl Sync {
         let file = self.dir.join("state.json");
         let modified = std::fs::metadata(&file).and_then(|m| m.modified()).ok();
         if modified == self.seen && modified.is_some() {
-            return;
+            return vec![];
         }
-        let Some(state) = std::fs::read_to_string(&file).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()) else { return };
+        let Some(state) = std::fs::read_to_string(&file).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()) else { return vec![] };
         self.seen = modified;
         self.state = state["state"].as_str().unwrap_or("").to_string();
         let (Some(character), Some(completed)) = (state["character"].as_str(), state["completed"].as_array()) else {
             // not known whose checklist it is: what is kept here counts, and nothing is handed over
             (site.on, self.character) = (false, None);
-            return;
+            return vec![];
         };
-        site.marked = completed.iter().filter_map(Value::as_str).map(str::to_string).collect();
+        let was = std::mem::replace(&mut site.marked, completed.iter().filter_map(Value::as_str).map(str::to_string).collect());
         if self.character.as_deref() != Some(character) {
             site.waiting = self.unsent(character);
             self.character = Some(character.to_string());
             site.on = true;
             self.catch_up(character, site);
+            vec![]
         } else {
+            // (what was marked here waits for the site: that is no news)
+            let new = site.marked.iter().filter(|id| !was.contains(*id) && site.waiting.get(*id) != Some(&true)).cloned().collect();
             // there now as they were marked here: nothing to wait for any more
             let marked = &site.marked;
             let left = self.unsent(character);
             site.waiting.retain(|id, on| marked.contains(id) != *on && left.contains_key(id));
+            new
         }
     }
 }
@@ -337,6 +341,22 @@ mod tests {
         sync.step(true, &mut site);
         sync.raise("w", vec![], &mut site);
         assert_eq!(site.marked("b"), Some(true));
+    }
+
+    /// What is told as marked on the site is what is new there: not the whole checklist as it is first read, nor what was
+    /// marked here and has come back from it.
+    #[test]
+    fn what_the_site_brings_is_told_once() {
+        let (mut sync, mut site, dir) = setup("brings");
+        let says = |sync: &mut Sync, site: &mut Site, ids: Value| {
+            alogs_says(sync, &dir, json!({"state": "ok", "character": "a", "completed": ids}));
+            sync.step(true, site)
+        };
+        assert!(says(&mut sync, &mut site, json!(["one"])).is_empty());
+        site.change(&["mine".to_string()], true);
+        assert!(sync.step(true, &mut site).is_empty());
+        assert_eq!(says(&mut sync, &mut site, json!(["one", "mine", "theirs"])), ["theirs"]);
+        assert!(says(&mut sync, &mut site, json!(["one", "mine", "theirs"])).is_empty());
     }
 
     #[test]

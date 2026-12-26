@@ -13,7 +13,7 @@ first; group under **New**, **Improved** and **Fixed**. The build fails when plu
 - **Says why nothing was marked:** if you press the shortcut and nothing can be marked, a few words under the small map tell you why, in the game's language. You also see them the first time you pick up something that can't be marked.
 
 ### Improved
-- **Fewer missed pickups:** some plants and ore stayed unmarked although you had picked them up. The map now also goes by the game's own list of what you just picked up, at the lower left.
+- **Fewer missed pickups:** some plants and ore stayed unmarked although you had picked them up. The map now also goes by the game's own list of what you just picked up, at the lower left. You can switch this off on the Collection tab.
 
 ### Fixed
 - **One pickup no longer marks two things:** if you picked something up and also pressed the shortcut to mark it as collected, the next one of its kind nearby could be marked too. Now both count as one, whichever comes first. Pressed right after a pickup, the shortcut takes a second or so to act, because the map first looks whether the pickup marks itself.

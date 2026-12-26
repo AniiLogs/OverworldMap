@@ -3,8 +3,8 @@
 //! says where they are (follow.rs), the watch of the keys when they press the button (main.rs `keys`), and the main loop
 //! what is marked.
 //!
-//! For now nothing is marked by it: a line of the log says what it would have marked, to be compared with what the
-//! prompts, the game's ticks and the player marked in real play.
+//! What comes back by itself is marked by it (main.rs); what is found once is only written to the log, to be compared with
+//! what the prompts, the game's ticks and the player marked in real play.
 
 use crate::follow::Shared;
 use crate::gives::{Item, Thing};
@@ -101,6 +101,11 @@ impl Default for Taken {
 impl Taken {
     fn time(&self, at: Instant) -> f64 {
         at.saturating_duration_since(self.began).as_secs_f64()
+    }
+
+    /// When a time of its own (`Said::at`, `Said::window`) was.
+    pub fn moment(&self, at: f64) -> Instant {
+        self.began + Duration::from_secs_f64(at.max(0.0))
     }
 
     /// Something done with what is kept; nothing any more once it had a fault.

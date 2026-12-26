@@ -84,6 +84,8 @@ pub struct Settings {
     pub menu: bool,
     /// What the game ticks on its minimap as collected is marked (ticks.rs).
     pub ticks: bool,
+    /// What the game's list of pickups names is marked, if it comes back (main.rs, taken.rs).
+    pub listed: bool,
     /// Done ones that are found once stay on the map with a tick, by layer (off: they go; what comes back stays, grey, either
     /// way); Aniimo can't be done.
     pub keep_travel: bool,
@@ -117,7 +119,7 @@ impl Default for Settings {
             show: true, shape: "square".into(), size: 400.0, x: None, y: None, zoom: 0.5, opacity: 0.95, turn: false, cone: true, fps: 60, performance: "auto".into(),
             recordable: true, travel: true, lumin: true, eggs: true, explore: true, items: false, aniimo: false, alphas: true, pin_size: 16.0,
             collecting: false, collect: vec![], lists_open: vec![], way: true, walk: true, sync: true, key_done: 0xDD, key_skip: 0xDB, key_hold: 0, key_skip_hold: 0, pad_hold: 0, pad_press: crate::pads::UP, pad_skip_hold: 0, pad_skip: crate::pads::DOWN,
-            key_how: "press".into(), key_skip_how: "press".into(), pad_how: "double".into(), pad_skip_how: "double".into(), pad_icons: "auto".into(), hint: true, locked: false, menu: true, ticks: true, keep_travel: true, keep_lumin: true, keep_alphas: true, keep_eggs: true, keep_explore: true, keep_items: true,
+            key_how: "press".into(), key_skip_how: "press".into(), pad_how: "double".into(), pad_skip_how: "double".into(), pad_icons: "auto".into(), hint: true, locked: false, menu: true, ticks: true, listed: true, keep_travel: true, keep_lumin: true, keep_alphas: true, keep_eggs: true, keep_explore: true, keep_items: true,
             rematches: "none".into(), full_map: true, full_map_other: false,
         }
     }
