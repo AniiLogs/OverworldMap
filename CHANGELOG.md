@@ -10,7 +10,7 @@ first; group under **New**, **Improved** and **Fixed**. The build fails when plu
 - **Resize the map by its corners:** pull any corner of the small map, as you would with a window. The opposite corner stays where it is. It works in the game while you hold Alt, and after Move the map on the Map tab. A green frame shows when you can.
 
 ### Fixed
-- **One pickup no longer marks two things:** if you picked something up and also pressed the shortcut to mark it as collected, the next one of its kind nearby could be marked too. Now both count as one. For two seconds after a pickup is marked by itself, the shortcut does nothing.
+- **One pickup no longer marks two things:** if you picked something up and also pressed the shortcut to mark it as collected, the next one of its kind nearby could be marked too. Now both count as one, whichever comes first. Pressed right after a pickup, the shortcut takes up to a second to act, because the map first looks whether the pickup marks itself.
 - **The small map stays exactly where you put it:** on a 4K screen it could shift by a pixel or two just after you let go of it.
 - **Letting go of the small map always works:** if a loading screen came up while you were dragging it, it could stick to the mouse afterwards. It now stays where you had it, also when you let go of Alt first.
 
