@@ -393,8 +393,9 @@ struct Stick {
     stood: [f64; 2],
     /// Which way the last view had the map from where the pins had it, if it was further off than pictures are uneven.
     lost: (f64, f64),
-    /// The last view of each kind (looks, glances) while it was pushed.
-    last: [Option<(View, Instant)>; 2],
+    /// The last view of each kind (looks, glances) while it was pushed, and how far past its end the map was in it
+    /// (`Tracker::over`).
+    last: [Option<(View, Instant, (f64, f64))>; 2],
     /// Since when the map was last moved by the stick, not by the mouse.
     since: Option<Instant>,
     /// How far the views had the map go with it, and how far it should have gone (px, of late): should the game's map go
@@ -785,14 +786,14 @@ impl Tracker {
         if had.is_some() && long < 0.018 {
             return says;
         }
-        self.stick.last[k] = Some((v, moment));
-        let Some((had, when)) = had.filter(|_| long < 0.4) else { return says };
+        let past = self.told.filter(|t| t.1 <= moment).map_or(self.over, |(told, at)| self.on_past(told, at, moment).1);
+        self.stick.last[k] = Some((v, moment, past));
+        let Some((had, when, was)) = had.filter(|_| long < 0.4) else { return says };
         let (due, times) = (self.stick.way(when, moment, true), self.stick.times());
         let (a, b) = (had.to_art(middle), v.to_art(middle));
         let went = [(a.0 - b.0) / v.by, (a.1 - b.1) / v.by];
         // (at its end the map stands whatever the stick does, and so while the game's pointer is on its way back)
-        let past = self.told.filter(|t| t.1 <= moment).map_or(self.over, |(told, at)| self.on_past(told, at, moment).1);
-        let past = [(self.over.0, past.0), (self.over.1, past.1)];
+        let (was, past) = ([was.0, was.1], [(self.over.0, past.0), (self.over.1, past.1)]);
         for (way, due) in [due.0, due.1].into_iter().enumerate() {
             if due.abs() < TELLS * ui {
                 continue;
@@ -806,6 +807,11 @@ impl Tracker {
                 if moved && share > 0.5 && past[way].0 * due < 0.0 {
                     says[way] = Some(true);
                 }
+                continue;
+            }
+            // (nor of a pair whose first has that pointer still on its way: the map went for a part of the time only, and
+            // was taken to stand, the pins 300 px behind and back within a tenth of a second)
+            if was[way] != 0.0 {
                 continue;
             }
             if share > 0.6 {
@@ -2145,6 +2151,12 @@ mod tests {
             // (when the pointer is back is only known to a frame of the game's and one of its engine's asks)
             assert!(worst_of(&now, 2900, 3900) < 75.0, "and after: {}", shown(&now, 2800, 3900));
             assert!(worst_of(&now, 4000, 4200) < 3.0, "at rest: {}", shown(&now, 3800, 4200));
+        }
+        // whenever the pointer is back between two views: they never have a map that comes away from its end standing
+        let pushes: [fn(f64) -> (f64, f64); 3] = [|t| (push(t, 1200.0, 2600.0) - push(t, 500.0, 1000.0), 0.0), |t| (push(t, 1060.0, 2600.0) - push(t, 500.0, 1000.0), 0.0), |t| (0.6 * push(t, 1200.0, 2600.0) - push(t, 500.0, 1000.0), 0.0)];
+        for (seed, stick) in (11..=90).flat_map(|seed| pushes.map(|p| (seed, p))) {
+            let now = ByStick { ends: Some((1900.0, -1e5, 1e5, 1e5)), frames: if seed % 2 == 0 { 120.0 } else { 60.0 }, seed, ..ByStick::of(stick) }.run(2700, true);
+            assert!(worst_of(&now, 1100, 2600) < 130.0, "coming away, seed {seed}: {}", shown(&now, 1100, 2600));
         }
     }
 
