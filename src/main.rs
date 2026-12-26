@@ -246,7 +246,7 @@ fn main() {
                 if map != world.region.id {
                     continue;
                 }
-                let told = ledger.hear(world, &p, known(&stood, p.at, p.height), |i| route.is_marked(world, i) || !route.done.can(&world.pins[i]));
+                let told = ledger.hear(world, &p, known(&stood, p.at, p.height), |i| route.is_marked(world, i) || !route.done.can(&world.pins[i]), Instant::now());
                 // (what the prompt said is in the log only when it is a pin's name: it may be a player's else)
                 if !told.why.is_empty() {
                     crate::proof::line(&format!("F or Y on a prompt, gone since ({:.0} m on): {}", p.went, told.why));
@@ -276,6 +276,9 @@ fn main() {
                     && (!on || !route.is_marked(world, i))
                 {
                     route.mark(world, i, on);
+                    if let Some(at) = found.filter(|at| on && prompt::by(world, *at, i)) {
+                        ledger.marked(world, &[i], at, Instant::now());
+                    }
                     crate::proof::line(&format!("marked on the map: {} {}", world.kinds[world.pins[i].kind].name, if on { "done" } else { "not done" }));
                 }
             }
@@ -284,6 +287,12 @@ fn main() {
                 let new: Vec<usize> = pins.into_iter().filter(|&i| route.done.can(&world.pins[i]) && !route.is_marked(&world, i)).collect();
                 if !new.is_empty() {
                     route.mark_all(&world, &new, true);
+                    // (of something that is beside the player its prompt may tell, too)
+                    if let Some(at) = found {
+                        for i in new.iter().filter(|&&i| prompt::by(&world, at, i)) {
+                            ledger.marked(&world, &[*i], at, Instant::now());
+                        }
+                    }
                     let mut kinds = std::collections::BTreeMap::<&str, usize>::new();
                     for &i in &new {
                         *kinds.entry(&world.kinds[world.pins[i].kind].name).or_default() += 1;
@@ -297,12 +306,18 @@ fn main() {
             if away && pressed.done.swap(0, Ordering::Relaxed) + pressed.skip.swap(0, Ordering::Relaxed) > 0 {
                 proof::line("a shortcut pressed with another world's map open: nothing done");
             }
-            if pressed.done.swap(0, Ordering::Relaxed) > 0 {
+            let done = pressed.done.swap(0, Ordering::Relaxed) > 0;
+            if done && ledger.pressed(world.region.id, Instant::now()) {
+                proof::line("the shortcut pressed for what was picked up and marked by itself a moment before: nothing more is marked");
+            } else if done {
                 let levels = heights_of(&way, world);
                 let at = found.map_or(vec![], |at| prompt::beside(world, at, route.target(world), &levels, |i| open(&route, i)));
                 let said = at.first().map(|&i| world.kinds[world.pins[i].kind].name.clone());
                 for &i in &at {
                     route.mark(world, i, true);
+                }
+                if let Some(me) = found {
+                    ledger.marked(world, &at, me, Instant::now());
                 }
                 proof::line(&match said {
                     Some(name) => format!("marked by the shortcut: {name}"),
@@ -385,7 +400,8 @@ fn main() {
             // what the shortcut would mark now, said under the map
             let words = file.now.shortcut(pressed.pad.load(Ordering::Relaxed)).filter(|_| file.now.hint);
             now.room = words.is_some() && !now.stops.is_empty();
-            if let (Some(words), Some(at)) = (words, found) {
+            // (not of the next thing while the shortcut would still be taken for the last one)
+            if let (Some(words), Some(at)) = (words, found.filter(|_| !ledger.just(world.region.id, Instant::now()))) {
                 let target = route.target(world);
                 if let Some(&i) = prompt::beside(world, at, target, &now.marks, |i| open(&route, i)).first() {
                     let (p, name) = (&world.pins[i], &world.kinds[world.pins[i].kind].name);
