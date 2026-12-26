@@ -173,6 +173,10 @@ pub struct Route {
     world: &'static str,
     kinds: HashSet<String>,
     target: Option<usize>,
+    /// The target's key, and which reading of the map the numbers here are of: read anew (an event's pins come or go, the site
+    /// brings new lists) its pins have other numbers.
+    aim: String,
+    read: (usize, usize),
     stops: Vec<usize>,
     skipped: HashMap<String, Instant>,
     /// The last ones marked, to take back.
@@ -186,7 +190,7 @@ pub struct Route {
 
 impl Route {
     pub fn new(done: Done) -> Route {
-        Route { done, error: None, world: "", kinds: HashSet::new(), target: None, stops: vec![], skipped: HashMap::new(), marked: vec![],
+        Route { done, error: None, world: "", kinds: HashSet::new(), target: None, aim: String::new(), read: (0, 0), stops: vec![], skipped: HashMap::new(), marked: vec![],
             hidden: std::sync::Arc::default(), version: 0, looked: None, changes: 0 }
     }
 
@@ -213,6 +217,16 @@ impl Route {
         if self.world != world.region.id || self.kinds.len() != kinds.len() || !kinds.iter().all(|k| self.kinds.contains(k)) {
             (self.world, self.kinds) = (world.region.id, kinds.iter().cloned().collect());
             self.again();
+        }
+        let read = (world.pins.as_ptr() as usize, world.pins.len());
+        if self.read != read || self.target.is_some_and(|t| world.pins.get(t).is_none_or(|p| p.key != self.aim)) {
+            self.read = read;
+            self.looked = None;
+            // (the same thing by its new number, where it is still there; the way on from it is worked out at the next stop)
+            self.stops.clear();
+            self.target = self.target.and_then(|_| world.pins.iter().position(|p| p.key == self.aim));
+            self.stops.extend(self.target);
+            self.version += 1;
         }
         // things come back with time: looked at every two seconds
         if self.looked.is_none_or(|t| t.elapsed() > Duration::from_secs(2)) {
@@ -250,6 +264,7 @@ impl Route {
             }
             self.stops = order(at, &open.iter().map(|&i| (i, place(&world.pins[i]))).collect::<Vec<_>>());
             self.target = self.stops.first().copied();
+            self.aim = self.target.map_or(String::new(), |t| world.pins[t].key.clone());
             self.version += 1;
         }
         Shown {
@@ -273,12 +288,12 @@ impl Route {
 
     /// The target is collected: kept, and on to the next.
     pub fn collect(&mut self, world: &World) {
-        let Some(t) = self.target.filter(|_| self.world == world.region.id) else { return };
+        let Some(t) = self.target(world) else { return };
         self.mark(world, t, true);
     }
 
     pub fn target(&self, world: &World) -> Option<usize> {
-        self.target.filter(|_| self.world == world.region.id)
+        self.target.filter(|t| self.world == world.region.id && world.pins.get(*t).is_some_and(|p| p.key == self.aim))
     }
 
     /// The pins done in any world.
@@ -328,7 +343,7 @@ impl Route {
 
     /// Not this one now: the next, and this one again in ten minutes.
     pub fn skip(&mut self, world: &World) {
-        if let Some(t) = self.target.filter(|_| self.world == world.region.id) {
+        if let Some(t) = self.target(world) {
             self.skipped.insert(world.pins[t].key.clone(), Instant::now());
             self.again();
         }
@@ -666,6 +681,40 @@ mod tests {
         r.skip(&w);
         assert_ne!(r.step(&w, Some((0.0, 0.0)), &kinds, &Default::default()).stops[0], first);
         assert_eq!(r.step(&w, Some((0.0, 0.0)), &[], &Default::default()).stops.len(), 0);
+    }
+
+    /// The map read anew with other pins while the route leads somewhere: it leads to the same thing by its new number, and to
+    /// the next where that is gone; what is asked of it in between is of no other pin.
+    #[test]
+    fn the_route_holds_when_the_map_is_read_anew() {
+        let (w, kinds) = (world(), vec!["egg".to_string(), "daisy".to_string()]);
+        let (mut r, file) = route("anew");
+        let at = Some((21.0, 0.0));
+        r.step(&w, at, &kinds, &Default::default());
+        assert_eq!(r.target(&w), Some(1));
+        // two gone before it
+        let mut less = world();
+        less.pins.remove(0);
+        assert_eq!(r.target(&less), None, "not the pin that has its number now");
+        r.collect(&less);
+        r.skip(&less);
+        assert!(r.done_in(&less).is_empty());
+        let s = r.step(&less, at, &kinds, &Default::default());
+        assert_eq!((r.target(&less), s.stops.clone(), s.name), (Some(0), vec![(20.0, 0.0)], "EGG".to_string()));
+        r.collect(&less);
+        assert!(r.is_marked(&less, 0));
+        // the target was the last pin of all, and is gone
+        let (mut r, last) = (route("anew2").0, Some((5.0, 0.0)));
+        r.step(&w, last, &kinds, &Default::default());
+        assert_eq!(r.target(&w), Some(3));
+        let mut short = world();
+        short.pins.truncate(2);
+        assert_eq!(r.step(&short, last, &kinds, &Default::default()).stops[0], (10.0, 0.0));
+        // marked by another number: hidden by the right one at once
+        r.mark(&short, 1, true);
+        r.step(&short, None, &kinds, &Default::default());
+        assert_eq!(*r.step(&less, None, &kinds, &Default::default()).hidden, [0].into());
+        let _ = std::fs::remove_file(file);
     }
 
     #[test]
