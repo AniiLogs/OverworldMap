@@ -653,6 +653,15 @@ impl Band {
             6 => f32::from(p[0]),
             _ => f32::from(p[0].min(p[1]).min(p[2])),
         };
+        let mut lit = vec![0i16; w * h];
+        if by == 1.0 {
+            // (a picture that is small enough has the band's own pixels)
+            for y in 0..h {
+                let pixels = m.data[((y0 as usize + y) * m.w + x0 as usize) * m.c..].chunks_exact(m.c);
+                lit[y..].iter_mut().step_by(h).zip(pixels).for_each(|(v, p)| *v = (level(p) * 8.0) as i16);
+            }
+            return Some(Band::over(Piece { k, x, y, soft: 1.2 }, middle + LOWER, h, lit));
+        }
         let mut all = vec![0f32; (w + 1) * (h + 1)];
         let mut line = vec![0f32; w + 1];
         for (row, &(y, one, two)) in (y0 as usize..).zip(&down) {
@@ -666,10 +675,15 @@ impl Band {
             all[y * (w + 1)..][..w].iter_mut().zip(&line).for_each(|(a, v)| *a += v * one);
             all[(y + 1) * (w + 1)..][..w].iter_mut().zip(&line).for_each(|(a, v)| *a += v * two);
         }
-        let mut lit = vec![0i16; w * h];
         for (x, column) in lit.chunks_exact_mut(h).enumerate() {
             column.iter_mut().enumerate().for_each(|(y, v)| *v = (all[y * (w + 1) + x] * 8.0).round() as i16);
         }
+        // (an edge of a letter is as wide as the game's shader makes it, 1.4 pixels at most, and softer once averaged)
+        Some(Band::over(Piece { k, x, y, soft: 0.5 + 0.7 * by }, middle + LOWER, h, lit))
+    }
+
+    /// The band of these levels, column after column.
+    fn over(at: Piece, middle: f64, h: usize, lit: Vec<i16>) -> Band {
         let mut sum = [0i64; 4];
         let mut sums = vec![sum];
         let down = downward(h);
@@ -679,8 +693,7 @@ impl Band {
             sum.iter_mut().zip(of).for_each(|(a, b)| *a += b);
             sums.push(sum);
         }
-        // (an edge of a letter is as wide as the game's shader makes it, 1.4 pixels at most, and softer once averaged)
-        Some(Band { at: Piece { k, x, y, soft: 0.5 + 0.7 * by }, middle: middle + LOWER, w, h, lit, sums })
+        Band { at, middle, w: lit.len() / h, h, lit, sums }
     }
 
     /// How many columns a piece of a name is long.
@@ -761,19 +774,26 @@ impl Band {
     /// The figure that fits best behind an x at this place, how far off it is, and how far beside the place both stand; judged
     /// over as many of the band's columns as `long` says for each.
     fn figure(&self, font: &Font, x: f64, long: impl Fn(u8) -> usize) -> (u8, f64, Beside) {
-        let best = |beside: Beside| {
-            let all = (1..=9).map(|n| (n, self.off(&self.numbered(font, n.into(), x, long(n), beside)), beside));
-            all.min_by(|a, b| a.1.total_cmp(&b.1)).unwrap_or((1, 9.0, beside))
+        let tried = |which: &[u8], beside: Beside| {
+            let mut all: Vec<(u8, f64, Beside)> = which.iter().map(|&n| (n, self.off(&self.numbered(font, n.into(), x, long(n), beside)), beside)).collect();
+            all.sort_by(|a, b| a.1.total_cmp(&b.1));
+            all
         };
-        let mut found = best((0, 0));
+        let first = tried(&[1, 2, 3, 4, 5, 6, 7, 8, 9], (0, 0));
+        // (a little beside that it is one of the likeliest three)
+        let likely: Vec<u8> = first.iter().take(3).map(|f| f.0).collect();
+        let mut found = first[0];
         for _ in 0..2 {
             let (_, off, beside) = found;
+            if off > ABOUT {
+                break;
+            }
             let (x, y) = self.beside(&self.numbered(font, found.0.into(), x, long(found.0), beside));
             let to = (beside.0 + x, beside.1 + y);
             if to == beside || to.0.abs() > BESIDE || to.1.abs() > BESIDE {
                 break;
             }
-            let there = best(to);
+            let there = tried(&likely, to)[0];
             if there.1 >= off {
                 break;
             }
@@ -836,15 +856,24 @@ impl Band {
         // (up to where the letters' soft edges of one behind it begin)
         let figures: Vec<usize> = (1..=9).map(|n| ((font.long(&n.to_string()).unwrap_or(0.0) * LARGE - EDGE) * k) as usize).collect();
         // the likeliest of them again, exactly where they stand and with a figure
-        let mut places: Vec<(f64, f64)> = may.into_iter().take(3).map(|a| {
+        let mut places: Vec<(f64, f64)> = vec![];
+        let mut found = None;
+        for a in may.into_iter().take(3) {
+            // (once it is found, nothing whose x alone fits far worse is another)
+            if found.is_some_and(|x| off[a] > x + 2.0 * CLEARLY) {
+                break;
+            }
             let band = self.columns(a, (a + long + (FIGURE * k) as usize).min(self.w));
             let x = (self.at.x + (a + bare) as f64) / k;
             let long = |n: u8| (long + figures[usize::from(n) - 1]).min(band.w);
-            let (n, off, beside) = band.figure(font, x, long);
+            let (n, left, beside) = band.figure(font, x, long);
             // (to less than a quarter of a pixel, which is a unit at 720p)
             let more = band.nearer(&band.numbered(font, n.into(), x, long(n), beside)).0.clamp(-0.5, 0.5);
-            (off, x + (f64::from(beside.0) + more) / 4.0 / k)
-        }).collect();
+            places.push((left, x + (f64::from(beside.0) + more) / 4.0 / k));
+            if left <= NUMBER_OFF && found.is_none() {
+                found = Some(off[a]);
+            }
+        }
         places.sort_by(|a, b| a.0.total_cmp(&b.0));
         places
     }
