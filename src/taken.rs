@@ -285,6 +285,7 @@ fn marked(top: &World, done: &Done, thing: usize, now: f64, unix: u64, would: Op
             m.pin = true;
             // (what is on the checklist is found once)
             let back = match w.pins[i].respawn {
+                Some(crate::world::UNSURE) => None,
                 Some(s) if s < NEVER => Some(f64::from(s)),
                 None if w.pins[i].check.is_none() => None,
                 _ => Some(f64::INFINITY),
@@ -485,9 +486,13 @@ mod tests {
         assert_eq!(of(3, None), Marked { pin: true, since: Some(-899_990.0), back: Some(f64::INFINITY) }, "on the checklist: found once");
         assert_eq!(of(5, None), Marked::default(), "a thing without a pin");
         assert_eq!(of(4, None), Marked { pin: true, since: None, back: Some(900.0) }, "back since");
-        assert_eq!(of(4, Some(4.0)).since, Some(4.0));
         assert_eq!(of(4, Some(-900.0)).since, None, "and back since by the list's own word");
         assert_eq!(of(0, Some(5.0)).since, Some(5.0));
+        assert_eq!(of(4, Some(4.0)).since, Some(4.0));
+        // back some time: not one found once, nor one gone for so many seconds
+        let top = world(0, vec![pin("f", Some(crate::world::UNSURE))], &[(5, 0)]);
+        let d = done(&[(here, "f", unix - 5000)]);
+        assert_eq!(marked(&top, &d, 5, 10.0, unix, None), Marked { pin: true, since: Some(-4990.0), back: None });
     }
 
     /// What the map refused to mark is open again to the rules: broken from near later, it is that one, and not its like.

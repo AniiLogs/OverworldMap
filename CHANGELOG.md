@@ -12,11 +12,13 @@ first; group under **New**, **Improved** and **Fixed**. The build fails when plu
 
 ### Improved
 - **Right times for plants:** nearly 300 plants on Breezy Plains and Whisperwake Isles were listed as back after 60 seconds, which was wrong. Those with a time of their own in the game's files now have it (between 3 and 15 minutes), and the others stay grey until you see them again.
+- **Loose things are known by what they give:** bottles, jars to pick up, curios and pages lying about. The game's list of pickups can now mark the ones you find once, and no longer takes a Starine for something else nearby.
 - **Your height next to cliffs:** at the foot of a cliff the map often took you to be on top of it. It now keeps you at the bottom, and shows an arrow on pins that are high above you.
 
 ### Fixed
 - **Two of the same plant side by side,** picked up while running past: neither was marked. Now one is.
 - **No mark for the wrong thing for a moment:** when you picked up something with another thing's prompt under it, that other one could be marked for a blink.
+- **Fewer wrong marks from the game's list of pickups:** a number such as x61 could be read as x6 over bright ground, a moment's freeze of the game could count one pickup twice, and a mark made by you or by a prompt could lead to a second one on the thing next to it.
 - **Marks that waited for the website** now go up without you having to open the world they're in. Those in caves still wait until you go there.
 
 ## 0.5.21

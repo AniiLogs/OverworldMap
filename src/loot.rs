@@ -93,8 +93,8 @@ const SAME: f64 = 20.0;
 /// A find that could be several things waits so long, and no longer than this share of the time until one of them is back.
 const HOLDS: f64 = 600.0;
 const SHARE: f64 = 0.75;
-/// Nothing in the game is back sooner (the plants on the site's map: 60 s to a day). So long at least is what nobody knows
-/// the time of: what has no pin that can be marked may have been taken twice.
+/// Nothing in the game is back sooner (the plants: three minutes to a day by the game's files). So long at least is what nobody
+/// knows the time of gone, and what has no pin that can be marked.
 const SOONEST: f64 = 60.0;
 /// A plant counts as standing again when this share of its time is left, and at least so many seconds.
 const EARLY: f64 = 0.1;
@@ -361,8 +361,8 @@ impl Here {
     fn open(&self, thing: usize, m: Marked, now: f64) -> bool {
         let Some(at) = m.since else { return true };
         match m.back {
-            // (one nobody knows the time of may be back at any moment)
-            None => true,
+            // (one nobody knows the time of may be back at any moment, but for the first minute)
+            None => now >= at + SOONEST,
             Some(b) if b.is_infinite() => false,
             Some(b) => {
                 let b = b.min(self.short(thing));
@@ -1992,6 +1992,22 @@ mod tests {
         p.marks[0] = Marked { since: Some(-200.0), back: None, ..p.marks[0] };
         p.takes(5.0, 0);
         assert_eq!(whys(&p.run(12.0)), [Why::Waits]);
+    }
+
+    #[test]
+    fn one_that_is_back_nobody_knows_when() {
+        // for a minute it is gone, so its neighbour can only be the neighbour
+        let two = |later: f64, thing: usize| {
+            let mut p = Play::new(&[(LEAF, 10.0, 0.0), (LEAF, 13.0, 0.0)]);
+            (p.marks[0].back, p.marks[1].back, p.marks[0].since) = (None, None, Some(5.0));
+            p.takes(5.0 + later, thing);
+            let said = p.run(12.0 + later);
+            (whys(&said), p.marks[1].since.is_some())
+        };
+        assert_eq!(two(40.0, 1), (vec![Why::One], true));
+        // after that either may have been taken: the one marked an hour ago, too
+        assert_eq!(two(90.0, 1), (vec![Why::Waits], false));
+        assert_eq!(two(3600.0, 0), (vec![Why::Waits], false));
     }
 
     #[test]
