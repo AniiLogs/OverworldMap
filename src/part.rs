@@ -109,9 +109,37 @@ fn shares((w, h): (i32, i32), (x, y, pw, ph): (i32, i32, i32, i32)) -> Option<(f
     (w > 0 && h > 0 && x1 > x0 && y1 > y0).then(|| (f64::from(x0) / f64::from(w), f64::from(y0) / f64::from(h), f64::from(x1) / f64::from(w), f64::from(y1) / f64::from(h)))
 }
 
+/// The part aLogs gives for one asked for. Shares go to it in 65535ths, and what it copies for them is rounded outward (its
+/// capture.rs, `wanted`): mostly a pixel more at the left and the top.
+pub fn given((w, h): (i32, i32), part: (i32, i32, i32, i32)) -> (i32, i32, i32, i32) {
+    let Some((x0, y0, x1, y1)) = shares((w, h), part) else { return part };
+    let of = |share: f64, all: i32| (share * 65535.0) as i64 * i64::from(all);
+    let low = |share: f64, all: i32| (of(share, all) / 65535) as i32;
+    let high = |share: f64, all: i32| ((of(share, all) + 65534) / 65535) as i32;
+    let (left, top) = (low(x0, w), low(y0, h));
+    (left, top, high(x1, w) - left, high(y1, h) - top)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Never less than what was asked for, and never more than a pixel on any side.
+    #[test]
+    fn a_part_given_holds_the_one_asked_for() {
+        // (a part of the picture, as 0.5.21 found out: all that is read by it lies a pixel further right and down in it)
+        assert_eq!(given((1920, 1080), (47, 592, 17, 288)), (46, 591, 18, 289));
+        assert_eq!(given((3840, 2160), (0, 0, 3840, 2160)), (0, 0, 3840, 2160));
+        for (w, h) in [(1280, 720), (1366, 768), (1920, 1080), (2560, 1440), (3440, 1440), (3840, 2160), (5120, 2160)] {
+            for i in 0..400 {
+                let (x, y) = (i * 7919 % (w - 40), i * 104_729 % (h - 40));
+                let (pw, ph) = (1 + i * 31 % (w - x), 1 + i * 17 % (h - y));
+                let g = given((w, h), (x, y, pw, ph));
+                let (left, top, right, foot) = (x - g.0, y - g.1, g.0 + g.2 - x - pw, g.1 + g.3 - y - ph);
+                assert!([left, top, right, foot].iter().all(|n| (0..=1).contains(n)), "{w}x{h}: {:?} given for {:?}", g, (x, y, pw, ph));
+            }
+        }
+    }
 
     /// Asked for once in a quarter of a second, and now at every turn: the app hears of it with this very call.
     #[test]

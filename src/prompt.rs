@@ -128,13 +128,14 @@ struct Prompt {
     last: Instant,
 }
 
-/// Who says that something was picked up: the prompt that went after a press of the button (this file), or the game's
-/// loot message at the lower left (which nobody reads yet).
+/// Who says that something was picked up: the prompt that went after a press of the button (this file), the game's loot
+/// message at the lower left (loot.rs: only what comes back), or a mark that something else put on it: the player (the
+/// shortcut, the map's menu) or the game's green tick.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code)]
 pub enum By {
     Prompt,
     Loot,
+    Marked,
 }
 
 /// How sure that is.
@@ -504,11 +505,49 @@ pub struct Looks<P> {
     /// What was read, not counted yet; and when the minimap was seen last.
     read: VecDeque<(Vec<String>, Instant)>,
     seen: Option<Instant>,
+    /// What the pictures counted since the last turn showed (`seen_since`).
+    glimpses: Vec<Glimpse>,
+}
+
+/// What one picture of the prompts showed, for the log: kept for a while, and looked at when something was picked up that the
+/// prompts didn't tell of.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Glimpse {
+    pub taken: Instant,
+    pub names: Vec<String>,
+    /// Where the player was then isn't known: it wasn't counted.
+    pub nowhere: bool,
+    /// These had gone by then, and it was taken for the player walking on.
+    pub left: Vec<String>,
+}
+
+/// The pictures of the prompts between two times, for the log: which names stood there from when to when (seconds before
+/// `now`). Never a word of when anything was pressed: the player's keys are nobody's business. A name that is none of this
+/// map's pins isn't told either: it may be a player's.
+pub fn pictures(world: &crate::world::World, all: &[Glimpse], from: Instant, until: Instant, now: Instant) -> String {
+    let told = |names: &[String]| {
+        let names: Vec<&str> = names.iter().map(|n| if (0..world.pins.len()).any(|i| says(world, i) == Some(n)) { n.as_str() } else { "something else" }).collect();
+        if names.is_empty() { "nothing".to_string() } else { names.join(" and ") }
+    };
+    // (alike ones after each other are one)
+    let mut runs: Vec<(String, f64, f64)> = vec![];
+    for g in all.iter().filter(|g| (from..=until).contains(&g.taken)) {
+        let ago = after(now, g.taken) / 1e3;
+        let what = format!("{}{}{}", told(&g.names), if g.nowhere { " (place not known)" } else { "" }, if g.left.is_empty() { String::new() } else { format!(" ({} taken for left behind)", told(&g.left)) });
+        match runs.last_mut().filter(|r| r.0 == what) {
+            Some(r) => r.2 = ago,
+            None => runs.push((what, ago, ago)),
+        }
+    }
+    if runs.is_empty() {
+        return "none was read".into();
+    }
+    runs.iter().map(|(what, a, b)| format!("{what} {a:.1} to {b:.1} s ago")).collect::<Vec<_>>().join(", ")
 }
 
 impl<P> Default for Looks<P> {
     fn default() -> Self {
-        Looks { map: "", pickups: Pickups::default(), kept: VecDeque::new(), asked: None, sent: None, waiting: 0, looked: None, read: VecDeque::new(), seen: None }
+        Looks { map: "", pickups: Pickups::default(), kept: VecDeque::new(), asked: None, sent: None, waiting: 0, looked: None, read: VecDeque::new(), seen: None, glimpses: vec![] }
     }
 }
 
@@ -534,9 +573,8 @@ impl<P> Looks<P> {
         let metre = t.world.region.metre;
         let place = |when: Instant| t.trail.at(when).filter(|s| s.map == t.world.region.id);
         for (down, when) in changes {
-            if self.pickups.step(down, place(when).map(|s| s.at), metre, when) {
-                crate::cost::count("presses of the pick-up button");
-            }
+            // (never counted for the log: the player's keys are nobody's business)
+            self.pickups.step(down, place(when).map(|s| s.at), metre, when);
         }
         self.pickups.pass(t.trail.last().filter(|s| s.map == t.world.region.id).map(|s| (s.when, s.at)), metre, t.now);
         for r in read {
@@ -555,6 +593,8 @@ impl<P> Looks<P> {
         let mut picked = vec![];
         while let Some((names, taken)) = self.read.pop_front_if(|r| covered || t.up.is_some_and(|up| after(up, r.1) >= HOLDS)) {
             picked.extend(self.pickups.read(&names, taken, place(taken).map(|s| s.at), metre));
+            let left = self.pickups.lapsed.iter().filter(|l| l.1 == taken).map(|l| l.0.name.clone()).collect();
+            self.glimpses.push(Glimpse { taken, names, nowhere: self.pickups.way.at(taken).is_none(), left });
         }
         for p in &mut picked {
             p.height = place(p.when).and_then(|s| s.height);
@@ -588,6 +628,11 @@ impl<P> Looks<P> {
             }
         }
         picked
+    }
+
+    /// What the pictures counted since this was last asked showed.
+    pub fn glimpses(&mut self) -> Vec<Glimpse> {
+        std::mem::take(&mut self.glimpses)
     }
 
     /// Whether it is time for a picture, and how often one is wanted now: at every turn just after the button was
@@ -651,17 +696,24 @@ pub struct Button {
 /// three times as often as the follower turns, and taken up by the follower at its next turn. (Added up over a turn, up to
 /// 0.5.19, a button pressed ten times a second looked like one held down.)
 static CHANGES: std::sync::Mutex<Vec<(bool, Instant)>> = std::sync::Mutex::new(vec![]);
+/// When it went down last.
+static DOWN: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
 
 impl Button {
-    /// One look of the watch of the keys, the controller's buttons given.
-    pub fn look(&mut self, pad: u32, now: Instant) {
+    /// One look of the watch of the keys, the controller's buttons given. Whether it went down since the last one.
+    pub fn look(&mut self, pad: u32, now: Instant) -> bool {
         let new = self.changes(f_key(), pad & crate::pads::Y != 0, now);
+        let down = new.iter().any(|c| c.0);
         if !new.is_empty() {
+            if new.iter().any(|c| c.0) {
+                *DOWN.lock().unwrap() = Some(now);
+            }
             let mut all = CHANGES.lock().unwrap();
             // (nobody takes them up while the game's ticks are switched off)
             all.retain(|c| now.saturating_duration_since(c.1) < Duration::from_secs(1));
             all.extend(new);
         }
+        down
     }
 
     /// What changed since the last look, by what Windows says of F and whether Y is down.
@@ -685,20 +737,69 @@ pub fn changes(now: Instant) -> Vec<(bool, Instant)> {
     all
 }
 
+/// When the button went down last.
+pub fn down() -> Option<Instant> {
+    *DOWN.lock().unwrap()
+}
+
 /// The pickups told of in these last seconds, and the pins marked for each: one told of twice, or by two witnesses, is one.
 #[derive(Default)]
 pub struct Ledger {
     heard: Vec<Heard>,
+    /// The first one first.
+    asked: Vec<Asked>,
+    /// What was picked up last, if nothing was marked for it.
+    loose: Option<Loose>,
+    /// When the pick-up button went down last, and where the player was.
+    button: Option<Pushed>,
+}
+
+type Pushed = (Instant, &'static crate::world::Region, P2);
+
+/// Something picked up that nothing was marked for: it can't be marked (`Pin::loose`), or the player had gone on, or it isn't
+/// sure which it was. On which map, its pin's key, and when.
+struct Loose {
+    map: &'static str,
+    key: String,
+    when: Instant,
+}
+
+/// The shortcut pressed, and what it comes to not known yet: on which map, with the player where, and until when it waits.
+struct Asked {
+    map: &'static str,
+    at: Option<P2>,
+    when: Instant,
+    until: Instant,
+    /// When the pick-up button had gone down last, and where.
+    down: Option<Pushed>,
+}
+
+/// What a press of the shortcut comes to.
+pub enum Shortcut {
+    /// It was for something picked up that this program has marked by itself.
+    Had,
+    /// It was for this pin, picked up a moment ago: one that can't be marked. Nothing is marked for it, no neighbour either.
+    Loose(usize),
+    /// These pins are to be marked, pressed with the player there (None: that isn't known).
+    Mark(Option<P2>, Vec<usize>),
 }
 
 struct Heard {
     map: &'static str,
+    /// The same map: its places are on it (`Ledger::bring`).
+    on: &'static crate::world::Region,
     /// Who told of it, with the time they gave.
     told: Vec<(By, Instant)>,
+    /// When it was picked up: a press of the shortcut since can be meant for it. (The game's list tells of it later.)
+    from: Instant,
     names: Vec<String>,
     at: P2,
     /// The pins marked for it, by their keys: their numbers are others once the map is read anew.
     marked: Vec<String>,
+    /// When they were, if nobody but this program did.
+    itself: Option<Instant>,
+    /// None is, for it isn't sure yet what it was.
+    open: bool,
 }
 
 /// What is to be done about a pickup told of: pins to mark, pins marked for what was none after all; and for the log why
@@ -707,6 +808,8 @@ struct Heard {
 pub struct Do {
     pub mark: Vec<usize>,
     pub unmark: Vec<usize>,
+    /// What it was, if that can't be marked.
+    pub loose: Option<usize>,
     pub why: &'static str,
 }
 
@@ -715,25 +818,115 @@ pub struct Do {
 const APART: f64 = 3000.0;
 /// The game offers what is this near (metres), the place told being off by some.
 const OFFERED: f64 = 4.0;
+/// Of a pin the player marked themself and another of its name, the other was picked up only if it is nearer by more
+/// than this (metres).
+const NEARER: f64 = 1.0;
+/// The shortcut pressed so soon after something picked up was marked by itself (milliseconds) was meant for that; once,
+/// and again only pressed twice at once.
+const HABIT: f64 = 2000.0;
+/// So long after something picked up that can't be marked (milliseconds) the shortcut pressed beside it is for that: the player
+/// sees its pin still there. (26 Dec 2026: 23 s after the coins of a bottle it marked the challenger next to it.)
+const WONDERS: f64 = 30_000.0;
+const TWICE_AT_ONCE: f64 = 400.0;
+/// The pick-up button down so long after a pickup (milliseconds), nearer to another thing, was for that.
+const AGAIN: f64 = 1000.0;
+/// So long after a pickup (milliseconds) the player may be as far on as they can run; and the shortcut is for it though its
+/// pin isn't shown.
+const RUNS_ON: f64 = 3000.0;
+const UNSEEN: f64 = 5000.0;
+/// But so long after the pick-up button (milliseconds), with the player nearer to a clay pot, it is for that: they went on to
+/// it and broke it.
+const ONWARD: f64 = 1000.0;
+/// What was picked up is told of so long after the button was pressed, nearly always, and of two things side by side which
+/// it was so many milliseconds after: the shortcut pressed in between waits for it.
+const TOLD: Duration = Duration::from_millis(1200);
+const SETTLED: f64 = 2700.0;
+
+impl Heard {
+    /// Whether the shortcut pressed `then` was meant for this: picked up before, and marked by itself just before or since.
+    fn meant(&self, map: &str, then: Instant) -> bool {
+        same_world(self.map, map) && self.from <= then && self.itself.is_some_and(|t| after(then, t) <= HABIT)
+            && self.told.iter().all(|t| t.0 != By::Marked || after(then, t.1).abs() <= TWICE_AT_ONCE)
+    }
+
+    /// Whether the shortcut was pressed for a clay pot or an Amber since: for `pin`, which it would mark, nearer to where the player was by
+    /// then.
+    fn left(&self, world: &crate::world::World, asked: &Asked, pin: usize) -> bool {
+        let far = |i: usize| asked.at.map_or(f64::MAX, |at| far((f64::from(world.pins[i].x), f64::from(world.pins[i].y)), at));
+        by_itself(&world.pins[pin]) && after(asked.when, self.told[0].1) >= ONWARD
+            && self.marked.iter().filter_map(|k| world.pins.iter().position(|q| q.key == *k)).all(|own| far(pin) < far(own))
+    }
+}
+
+/// The game's list marks a clay pot only this near to the player (metres): a team-mate's further off shows its loot here too.
+/// (Made-up walks with a team-mate about, walks.rs: of the pots it was sure of 8 in 548 still stood.)
+pub const POT_NEAR: f64 = 6.0;
+
+/// A clay pot is broken and never picked up: it has no prompt, and nothing but the shortcut and the game's list of pickups
+/// marks it.
+pub fn breaks(pin: &crate::world::Pin) -> bool {
+    pin.key.split_once('@').is_some_and(|(id, _)| ["source:clay_pot", "source:ornate_clay_pot"].contains(&id))
+}
+
+/// What the player doesn't take by the button: a clay pot, or a Lumin Amber, walked through.
+pub fn by_itself(pin: &crate::world::Pin) -> bool {
+    breaks(pin) || pin.layer == "ambers"
+}
+
+/// A cave's map and that of the world it is in: a thing on both has one key and one mark (route.rs).
+fn same_world(a: &str, b: &str) -> bool {
+    a == b || crate::route::world_of(a) == crate::route::world_of(b)
+}
 
 impl Ledger {
-    /// `known`: how high the player was. `marked`: whether a pin is marked, or can't be.
-    pub fn hear(&mut self, world: &crate::world::World, p: &Picked, known: Option<f32>, marked: impl Fn(usize) -> bool) -> Do {
+    /// The player has come to this map: what was heard of on another of the same world is on this one from now on.
+    fn bring(&mut self, world: &crate::world::World) {
+        let map = world.region.id;
+        for h in self.heard.iter_mut().filter(|h| h.map != map && same_world(h.map, map)) {
+            h.at = world.region.to_art(h.on.to_game(h.at));
+            (h.map, h.on) = (map, world.region);
+        }
+        if let Some(l) = self.loose.as_mut().filter(|l| same_world(l.map, map)) {
+            l.map = map;
+        }
+    }
+
+    /// The pick-up button went down `when`, with the player at `at`.
+    pub fn button(&mut self, world: &crate::world::World, at: Option<P2>, when: Instant) {
+        if self.button.is_none_or(|b| b.0 != when) {
+            self.button = at.map(|at| (when, world.region, at));
+        }
+    }
+
+    /// `known`: how high the player was. `marked`: whether a pin is marked, or can't be. `now`: when what is to be marked
+    /// is marked.
+    pub fn hear(&mut self, world: &crate::world::World, p: &Picked, known: Option<f32>, marked: impl Fn(usize) -> bool, now: Instant) -> Do {
+        self.bring(world);
         let nothing = |why| Do { why, ..Do::default() };
+        // (what can't be marked may still be what was picked up: then nothing is marked for it)
+        let marked = |i: usize| !world.pins[i].loose() && marked(i);
         // (all that it can have been is back, and was told of as that)
         if p.names.is_empty() {
             return Do::default();
         }
         self.heard.retain(|h| after(p.when, h.told[0].1) < 10_000.0);
         let (map, me) = (world.region.id, (p.by, p.when));
+        // (its prompt is back: it wasn't picked up)
+        if p.sure == Sure::Not && self.loose.as_ref().is_some_and(|l| l.map == map && l.when == p.when) {
+            self.loose = None;
+        }
         let apart = |h: &Heard| after(p.when, h.told[0].1).abs();
         let i = self.heard.iter().position(|h| h.map == map && h.told.contains(&me)).unwrap_or_else(|| {
-            // the nearest in time that only the other witness told of, or a new one
-            let other = (0..self.heard.len()).filter(|&i| { let h = &self.heard[i]; h.map == map && h.told.iter().all(|t| t.0 != p.by) && apart(h) <= APART && h.names.iter().any(|n| p.names.iter().any(|m| like(n, m))) })
+            // the nearest in time that only the other witness told of, or a new one (what the game's list told of is marked: whether
+            // this is the same one goes by its place, `theirs`. Of two daisies side by side, taken one after the other, the
+            // second was had for the first)
+            let other = (0..self.heard.len()).filter(|&i| { let h = &self.heard[i]; h.map == map && h.told[0].0 != By::Marked && !(h.told[0].0 == By::Loot && !h.marked.is_empty()) && h.told.iter().all(|t| t.0 != p.by) && apart(h) <= APART && h.names.iter().any(|n| p.names.iter().any(|m| like(n, m))) })
                 .min_by(|&a, &b| apart(&self.heard[a]).total_cmp(&apart(&self.heard[b])));
-            if let Some(i) = other { self.heard[i].told.push(me) } else { self.heard.push(Heard { map, told: vec![me], names: vec![], at: p.at, marked: vec![] }) }
+            if let Some(i) = other { self.heard[i].told.push(me) } else { self.heard.push(Heard { map, on: world.region, told: vec![me], from: p.when, names: vec![], at: p.at, marked: vec![], itself: None, open: false }) }
             other.unwrap_or(self.heard.len() - 1)
         });
+        // (what somebody else marked around then is the very thing)
+        let i = if p.sure == Sure::Not || !self.heard[i].marked.is_empty() { i } else { self.theirs(i, world, p, known, &marked) };
         let h = &mut self.heard[i];
         h.names.clone_from(&p.names);
         let had: Vec<usize> = h.marked.iter().filter_map(|k| world.pins.iter().position(|q| q.key == *k)).collect();
@@ -749,8 +942,9 @@ impl Ledger {
             can
         };
         if p.sure == Sure::Not {
+            h.open = false;
             let Some(&one) = had.first() else { return Do::default() };
-            if h.told.len() > 1 {
+            if h.told.iter().any(|t| t.0 != p.by && t.0 != By::Marked) {
                 return nothing("its prompt is back, but the other witness saw it taken");
             }
             // (the player went on, and has come to another of the name: it is that one's prompt)
@@ -761,18 +955,193 @@ impl Ledger {
             if p.went > STILL && !once && !can(p.at, 0.0, &|i| !next(i)).is_empty() {
                 return nothing("another of its name is there");
             }
+            // (somebody else marked it too: it stays so, and the next press may be the one that takes it)
+            if let Some(t) = h.told.iter().position(|t| t.0 == By::Marked) {
+                let theirs = Heard { map, on: world.region, told: vec![h.told.remove(t)], from: h.from, names: h.names.clone(), at: h.at, marked: std::mem::take(&mut h.marked), itself: None, open: false };
+                self.heard.push(theirs);
+                return Do::default();
+            }
             h.marked.clear();
+            h.itself = None;
             return Do { unmark: had, ..Do::default() };
         }
         if had.first().is_some_and(|&i| says(world, i).is_some_and(|s| p.names.iter().any(|n| alike(n, s) > 0.0))) {
             return Do::default();
         }
         let mut can = can(h.at, p.went, &marked);
-        let mark = if p.sure == Sure::Yes || p.sure == Sure::One && can.len() == 1 { can.drain(..).next().unwrap_or_default() } else { vec![] };
+        let mut mark = if p.sure == Sure::Yes || p.sure == Sure::One && can.len() == 1 { can.drain(..).next().unwrap_or_default() } else { vec![] };
+        let first = mark.first().copied();
+        mark.retain(|&i| !world.pins[i].loose());
+        let loose = first.filter(|_| mark.is_empty());
         h.marked = mark.iter().map(|&i| world.pins[i].key.clone()).collect();
-        let unmark = had;
-        let why = if !mark.is_empty() || !unmark.is_empty() { "" } else if p.sure == Sure::Yes || can.is_empty() { "no pin beside the player to mark" } else { "not sure enough to mark one" };
-        Do { mark, unmark, why }
+        (h.itself, h.open) = ((!mark.is_empty()).then_some(now), mark.is_empty() && p.sure != Sure::Yes);
+        // (marked by the player's hand or by the game's own tick too: that stays, whatever the prompt says it was)
+        let theirs = h.told.iter().position(|t| t.0 == By::Marked).filter(|_| !had.is_empty()).map(|t| Heard { map, on: world.region, told: if h.told.len() > 1 { vec![h.told.remove(t)] } else { vec![h.told[t]] },
+            from: h.from, names: h.names.clone(), at: h.at, marked: had.iter().map(|&i| world.pins[i].key.clone()).collect(), itself: None, open: false });
+        let unmark = if theirs.is_some() { vec![] } else { had };
+        // (one that stands there still for the player: they had gone on, or it can have been several. The nearest is as good
+        // as any: a press is for it, and for no neighbour of another name)
+        let left = || p.names.iter().find_map(|n| picked(world, std::slice::from_ref(n), h.at, 0.0, known, &marked).first().copied());
+        if let Some(i) = loose.or_else(|| if mark.is_empty() { left() } else { None }) {
+            self.loose = Some(Loose { map, key: world.pins[i].key.clone(), when: p.when });
+        } else if (!mark.is_empty() || !can.is_empty()) && self.loose.as_ref().is_some_and(|l| after(p.when, l.when) >= 0.0) {
+            // (something else was picked up since: a press is for that)
+            self.loose = None;
+        }
+        self.heard.extend(theirs);
+        let why = if !mark.is_empty() || !unmark.is_empty() { "" } else if loose.is_some() { "the nearest of its name is none that can be marked" } else if p.sure == Sure::Yes || can.is_empty() { "no pin beside the player to mark" } else { "not sure enough to mark one" };
+        Do { mark, unmark, loose, why }
+    }
+
+    /// Whether a prompt told of a pickup in this time that wasn't this pin's: another name, or marked as another pin.
+    pub fn told_of_another(&mut self, world: &crate::world::World, pin: usize, from: Instant, to: Instant) -> bool {
+        self.bring(world);
+        let name = says(world, pin);
+        self.heard.iter().filter(|h| h.map == world.region.id && h.told.iter().any(|t| t.0 == By::Prompt && (from..=to).contains(&t.1)))
+            .any(|h| if h.marked.is_empty() { !h.names.iter().any(|n| name.is_some_and(|s| like(n, s))) } else { !h.marked.contains(&world.pins[pin].key) })
+    }
+
+    /// Something else marked these pins, with the player at `at`: by the shortcut, on the map, or the game's green tick. A
+    /// pickup told of around then is of the very same thing, and marks no second one.
+    pub fn marked(&mut self, world: &crate::world::World, pins: &[usize], at: P2, now: Instant) {
+        self.heard.retain(|h| after(now, h.told[0].1) < 10_000.0);
+        let Some(name) = pins.first().and_then(|&i| says(world, i)) else { return };
+        let marked = pins.iter().map(|&i| world.pins[i].key.clone()).collect();
+        self.heard.push(Heard { map: world.region.id, on: world.region, told: vec![(By::Marked, now)], from: now, names: vec![name.into()], at, marked, itself: None, open: false });
+    }
+
+    /// The game's list of pickups told that something was picked up at `pressed` that it marks nothing for, this pin's: a press
+    /// of the shortcut just after is for that, and for no neighbour, though its prompt was missed.
+    pub fn listed_unmarked(&mut self, world: &crate::world::World, pin: usize, pressed: Instant) {
+        self.bring(world);
+        // (unless something was picked up after it)
+        let since = self.heard.iter().any(|h| !h.marked.is_empty() && after(h.from, pressed) > 0.0) || self.loose.as_ref().is_some_and(|l| after(l.when, pressed) > 0.0);
+        if let Some(p) = world.pins.get(pin).filter(|_| !since) {
+            self.loose = Some(Loose { map: world.region.id, key: p.key.clone(), when: pressed });
+        }
+    }
+
+    /// The game's list of pickups told that these pins of one thing were picked up at `pressed`, seen there first `when`, and
+    /// they are marked for it `now`: the prompt telling of it marks no second one, before or after, and a press of the shortcut just after is
+    /// meant for it.
+    pub fn listed(&mut self, world: &crate::world::World, pins: &[usize], pressed: Instant, when: Instant, now: Instant) {
+        self.bring(world);
+        self.heard.retain(|h| after(now, h.told[0].1) < 10_000.0);
+        let Some((&i, name)) = pins.first().and_then(|i| Some((i, says(world, *i)?))) else { return };
+        let marked: Vec<String> = pins.iter().map(|&i| world.pins[i].key.clone()).collect();
+        let map = world.region.id;
+        // (something else was picked up since: a press is for that)
+        if self.loose.as_ref().is_some_and(|l| after(pressed, l.when) > 0.0 || l.map == map && marked.contains(&l.key)) {
+            self.loose = None;
+        }
+        // The prompt told of it, and nothing was marked for that: of several the one pressed nearest to it, and none pressed
+        // clearly nearer to another of its name.
+        let off = |i: usize, at: P2| far((f64::from(world.pins[i].x), f64::from(world.pins[i].y)), at) / world.region.metre;
+        let first = |at: P2| (0..world.pins.len()).filter(|&j| says(world, j) == Some(name)).map(|j| off(j, at)).fold(f64::MAX, f64::min);
+        let told = self.heard.iter_mut().filter(|h| h.map == map && h.marked.is_empty() && h.told.iter().all(|t| t.0 == By::Prompt) && after(when, h.told[0].1).abs() <= APART
+            && h.names.iter().any(|n| like(n, name)) && off(i, h.at) <= first(h.at) + NEARER);
+        if let Some(h) = told.min_by(|a, b| off(i, a.at).total_cmp(&off(i, b.at)).then(after(when, a.told[0].1).abs().total_cmp(&after(when, b.told[0].1).abs()))) {
+            h.told.push((By::Loot, when));
+            (h.marked, h.itself, h.open) = (marked, Some(now), false);
+            return;
+        }
+        let at = (f64::from(world.pins[i].x), f64::from(world.pins[i].y));
+        self.heard.push(Heard { map, on: world.region, told: vec![(By::Loot, when)], from: pressed, names: vec![name.into()], at, marked, itself: Some(now), open: false });
+    }
+
+    /// A pickup nothing is marked for (`i`): what somebody else, or the game's list, marked around that time, if that was it, is taken as its
+    /// mark. Where another pin of its name lies clearly nearer to where the button was pressed, it was that one. Says
+    /// where the pickup is by then.
+    fn theirs(&mut self, i: usize, world: &crate::world::World, p: &Picked, known: Option<f32>, marked: impl Fn(usize) -> bool) -> usize {
+        let off = |i: usize| far((f64::from(world.pins[i].x), f64::from(world.pins[i].y)), p.at) / world.region.metre;
+        let found = (0..self.heard.len()).filter(|&t| {
+            let h = &self.heard[t];
+            let names: Vec<String> = p.names.iter().filter(|m| h.names.iter().any(|n| like(n, m))).cloned().collect();
+            if h.map != world.region.id || !matches!(h.told[0].0, By::Marked | By::Loot) || after(p.when, h.told[0].1).abs() > APART || names.is_empty() {
+                return false;
+            }
+            let pins: Vec<usize> = h.marked.iter().filter_map(|k| world.pins.iter().position(|q| q.key == *k)).collect();
+            let first = picked(world, &names, p.at, p.went, known, |i| marked(i) && !pins.contains(&i)).first().copied();
+            pins.first().zip(first).is_some_and(|(&own, first)| pins.contains(&first) || off(own) <= off(first) + NEARER)
+        }).min_by(|&a, &b| after(p.when, self.heard[a].told[0].1).abs().total_cmp(&after(p.when, self.heard[b].told[0].1).abs()));
+        let Some(t) = found else { return i };
+        let theirs = self.heard.remove(t);
+        let i = i - usize::from(t < i);
+        self.heard[i].told.extend(theirs.told);
+        (self.heard[i].marked, self.heard[i].itself) = (theirs.marked, theirs.itself);
+        i
+    }
+
+    /// Whether something picked up on this map was marked by itself a moment ago: the shortcut pressed now is meant for that.
+    pub fn just(&self, map: &str, now: Instant) -> bool {
+        self.heard.iter().any(|h| h.meant(map, now))
+    }
+
+    /// What was picked up a moment ago with nothing marked for it, the player at `at` still beside it: the shortcut pressed
+    /// `then` is for that, and for no neighbour. `shown`: whether a pin is on the map (just after the pickup it needn't be);
+    /// `marked`: whether it is marked.
+    pub fn loose(&self, world: &crate::world::World, at: Option<P2>, then: Instant, shown: impl Fn(usize) -> bool, marked: impl Fn(usize) -> bool) -> Option<usize> {
+        let l = self.loose.as_ref().filter(|l| same_world(l.map, world.region.id) && (0.0..=WONDERS).contains(&after(then, l.when)))?;
+        let i = world.pins.iter().position(|p| p.key == l.key)?;
+        let since = after(then, l.when);
+        // (still running on just after)
+        let reach = if since <= RUNS_ON { STAYED } else { REACH };
+        (!marked(i) && (shown(i) || since <= UNSEEN) && far((f64::from(world.pins[i].x), f64::from(world.pins[i].y)), at?) <= reach * world.region.metre).then_some(i)
+    }
+
+    /// The shortcut pressed with the player at `at`. When the pick-up button went `down` just before, it waits for what
+    /// comes of that. (Pressed again while it waits, it is for the same, unless the player has gone on: to the next one.)
+    pub fn press(&mut self, world: &crate::world::World, at: Option<P2>, down: Option<Instant>, now: Instant) {
+        let map = world.region.id;
+        if self.asked.iter().all(|a| a.map != map || a.at.zip(at).is_some_and(|(a, b)| far(a, b) > OFFERED * world.region.metre)) {
+            self.asked.push(Asked { map, at, when: now, until: down.map_or(now, |d| d + TOLD), down: self.button.filter(|b| b.0 <= now) });
+        }
+    }
+
+    /// The map the shortcut was pressed on, while that waits: the player may have gone on into a cave since.
+    pub fn pressed_on(&self) -> Option<&'static str> {
+        self.asked.first().map(|a| a.map)
+    }
+
+    /// What the shortcut's press (the first that waits) comes to, told once. What it was for stays marked then, though its
+    /// prompt may come back. `world`: the one it was pressed on (`pressed_on`; with any other it comes to nothing).
+    /// `beside`: the pins it marks with the player at a place; `target`: the route's; `shown`: whether a pin is on the
+    /// map; `marked`: whether it is marked.
+    pub fn shortcut(&mut self, world: &crate::world::World, now: Instant, target: Option<usize>, shown: impl Fn(usize) -> bool, marked: impl Fn(usize) -> bool, beside: impl Fn(P2) -> Vec<usize>) -> Option<Shortcut> {
+        self.bring(world);
+        let map = world.region.id;
+        // (told of, but not which of two things side by side it was: that is known once one of them is offered again)
+        let open = |a: &Asked| self.heard.iter().any(|h| h.map == map && h.open && h.told[0].1 <= a.when && after(now, h.told[0].1) <= SETTLED);
+        self.asked.first().filter(|a| a.map != map || now >= a.until && !open(a) || self.heard.iter().any(|h| h.meant(map, a.when)))?;
+        let asked = self.asked.remove(0);
+        if asked.map != map {
+            return Some(Shortcut::Mark(None, vec![]));
+        }
+        let pins = asked.at.map_or(vec![], beside);
+        // (not for what was picked up when the route leads to another thing beside them; nor when they are clearly nearer to
+        // one, and it is one the game takes without the button, or that went down again since, nearer to it too)
+        let off = |i: usize| asked.at.map_or(f64::MAX, |at| far((f64::from(world.pins[i].x), f64::from(world.pins[i].y)), at));
+        // (where the button went down for the second time, as this map has it)
+        let again = self.loose.as_ref().zip(asked.down).filter(|(l, d)| after(d.0, l.when) >= AGAIN && same_world(d.1.id, map)).map(|(_, d)| world.region.to_art(d.1.to_game(d.2)));
+        let from = |i: usize, at: P2| far((f64::from(world.pins[i].x), f64::from(world.pins[i].y)), at);
+        let loose = self.loose(world, asked.at, asked.when, &shown, &marked).filter(|&l| pins.first().is_none_or(|&i|
+            target != Some(i) && (off(i) >= off(l) || !by_itself(&world.pins[i])
+                && (again.is_none_or(|at| from(i, at) >= from(l, at)) || off(i) + NEARER * world.region.metre >= off(l)))));
+        let had = self.heard.iter_mut().filter(|h| h.meant(map, asked.when)).max_by_key(|h| h.itself);
+        let Some(h) = had.filter(|h| pins.first().is_none_or(|&i| !h.left(world, &asked, i))) else {
+            return Some(match loose {
+                None => Shortcut::Mark(asked.at, pins),
+                Some(l) if world.pins[l].loose() => Shortcut::Loose(l),
+                Some(l) => {
+                    let near: Vec<usize> = (0..world.pins.len()).filter(|&i| !marked(i) && !world.pins[i].loose()).collect();
+                    Shortcut::Mark(asked.at, with(world, l, &near))
+                }
+            });
+        };
+        if h.told.iter().all(|t| t.0 != By::Marked) {
+            h.told.push((By::Marked, asked.when));
+        }
+        Some(Shortcut::Had)
     }
 }
 
@@ -858,11 +1227,17 @@ pub fn around(world: &crate::world::World, at: P2) -> Vec<String> {
 const ALIKE: f64 = 0.82;
 /// A longer name is meant when it is as alike as the shorter it begins with, but for this much.
 const BESIDE: f64 = 0.06;
-/// The size prompts are written in, and where across this part of the picture their names begin (1080p pixels).
-const WRITTEN: f64 = 20.8;
+/// The size prompts are written in, and where across this part of the picture their names begin (1080p pixels). By four
+/// pictures of play (26 Dec 2026); the game's interface file has it a twentieth smaller.
+const WRITTEN: f64 = 21.84;
 const BEGINS: std::ops::Range<usize> = 85..126;
+/// A name wider than its room is written smaller, down to this, or on two lines where these fit larger. The room: its
+/// width by the same pictures ("Pearl-Strung Blossom" is written 20.2 large, "Message in a Bottle", 198.8 wide, isn't
+/// shrunk), its height by the file, with that twentieth: nobody has seen a prompt of two lines yet.
+const SMALLEST: f64 = 16.8;
+const ROOMS: [(f64, f64); 1] = [(199.5, 50.4)];
 
-/// A name found on a prompt: how alike, how far down, what the game says for it and how wide that is written.
+/// A name found on a prompt: how alike, how far down, what the game says for it and how wide that is in its full size.
 struct Found<'a> {
     alike: f64,
     y: usize,
@@ -880,16 +1255,28 @@ impl Found<'_> {
     }
 }
 
+/// A name as a prompt may show it: in its full size, or as it is fitted to the room there is.
+fn written(font: &crate::words::Font, name: &str) -> Option<Vec<crate::words::Line>> {
+    let mut ways: Vec<(f64, Vec<String>)> = vec![];
+    for room in ROOMS {
+        let way = font.fitted(name, (WRITTEN, SMALLEST), room)?;
+        if !ways.iter().any(|w| w.1 == way.1 && (w.0 - way.0).abs() < 0.1) {
+            ways.push(way);
+        }
+    }
+    ways.iter().map(|(size, lines)| font.lines(&lines.iter().map(String::as_str).collect::<Vec<_>>(), *size, (5, 3))).collect()
+}
+
 /// The names of these the prompts show, each as often as it is there, the uppermost first: looked for as the game says
 /// them in its language, and told in English. None when the font has not the letters of any of them.
 pub fn shown(tongue: &crate::tongue::Tongue, m: &alogs_sanctum::cv::Mat, ui: f64, names: &[String]) -> Option<Vec<String>> {
     let font = tongue.font.as_ref()?;
-    let lines: Vec<_> = names.iter().flat_map(|n| tongue.wordings(n).into_iter().map(move |w| (n, w))).filter_map(|(n, w)| { let l = font.line(&w, WRITTEN, (5, 3))?; Some((n, w, l)) }).collect();
+    let lines: Vec<_> = names.iter().flat_map(|n| tongue.wordings(n).into_iter().map(move |w| (n, w))).filter_map(|(n, w)| { let (l, wide) = (written(font, &w)?, font.wide(&w, WRITTEN)?); Some((n, w, l, wide.ceil() as usize)) }).collect();
     if lines.is_empty() && !names.is_empty() {
         return None;
     }
     let gray = crate::words::Gray::of(m, 1.0 / ui.max(1.0));
-    let mut all: Vec<Found> = lines.iter().flat_map(|(n, w, l)| gray.find(l, BEGINS, ALIKE).into_iter().map(move |f| Found { alike: f.0, y: f.2, name: n, says: w, wide: l.w - 10 })).collect();
+    let mut all: Vec<Found> = lines.iter().flat_map(|(n, w, ways, wide)| ways.iter().flat_map(|l| gray.find(l, BEGINS, ALIKE)).map(move |f| Found { alike: f.0, y: f.2, name: n, says: w, wide: *wide })).collect();
     let meant: Vec<bool> = all.iter().map(|a| !all.iter().any(|b| b.instead_of(a))).collect();
     let mut at = meant.iter();
     all.retain(|_| *at.next().unwrap());
@@ -908,12 +1295,13 @@ pub fn shown(tongue: &crate::tongue::Tongue, m: &alogs_sanctum::cv::Mat, ui: f64
 /// Which pins were picked up, of those not `marked` yet: of the first of these names that any pin within reach has, the
 /// nearest to where F was pressed; and with it a pin of another kind for the very same thing (a Journal's page and the
 /// chest that gives it, a hiding spot and its dig spot). What is found once only for a player who stayed by it (`went`,
-/// metres). `known`: how high they were; what lies on another level is taken only where it is that much nearer.
+/// metres). `known`: how high they were; what lies on another level is taken only where it is that much nearer. (One that
+/// can't be marked, `Pin::loose`, is among them as long as `marked` doesn't say no to it.)
 pub fn picked(world: &crate::world::World, names: &[String], at: P2, went: f64, known: Option<f32>, marked: impl Fn(usize) -> bool) -> Vec<usize> {
     let far = |i: usize| (f64::from(world.pins[i].x) - at.0).hypot(f64::from(world.pins[i].y) - at.1);
     let by = |i: usize| far(i) + if known.zip(world.pins[i].height).is_some_and(|(k, h)| (k - h).abs() > LEVEL * 2.0) { ELSEWHERE * world.region.metre } else { 0.0 };
     let near: Vec<usize> = (0..world.pins.len()).filter(|&i| far(i) <= REACH * world.region.metre && !marked(i)
-        && (went <= STOOD || world.pins[i].respawn.is_some_and(|s| s < crate::world::NEVER))).collect();
+        && (went <= STOOD || world.pins[i].loose() || world.pins[i].respawn.is_some_and(|s| s < crate::world::NEVER))).collect();
     names.iter().find_map(|name| {
         // (its own name before one that only stands in it: "Coral Branch" in "Abnormal Coral Branch")
         let fits = |i: usize| says(world, i).map_or(0.0, |s| if s == name { 2.0 } else { alike(name, s) });
@@ -938,13 +1326,25 @@ pub fn by(world: &crate::world::World, at: P2, i: usize) -> bool {
 
 /// What the player at `at` is at, to mark by the shortcut: the pins `open` to it (on the map, not marked yet) within
 /// reach, the route's `target` before the others, what is on another level (`marks`, height.rs) last, else the nearest.
-/// With it what is the very same thing.
+/// With it what is the very same thing. None where they are at one that can't be marked (`Pin::loose`): it isn't for the
+/// next one then.
 pub fn beside(world: &crate::world::World, at: P2, target: Option<usize>, marks: &[i8], open: impl Fn(usize) -> bool) -> Vec<usize> {
     let far = |i: usize| (f64::from(world.pins[i].x) - at.0).hypot(f64::from(world.pins[i].y) - at.1);
     let near: Vec<usize> = (0..world.pins.len()).filter(|&i| by(world, at, i) && (world.pins[i].check.is_some() || world.pins[i].respawn.is_some()) && open(i)).collect();
     let away = |i: usize| marks.get(i).is_some_and(|m| *m != 0);
     let first = near.iter().copied().min_by(|&a, &b| (away(a), target != Some(a)).cmp(&(away(b), target != Some(b))).then(far(a).total_cmp(&far(b))));
-    first.map_or(vec![], |f| with(world, f, &near))
+    let loose = (0..world.pins.len()).filter(|&i| world.pins[i].loose() && !away(i) && by(world, at, i) && open(i)).map(far).fold(f64::MAX, f64::min);
+    first.filter(|&f| target == Some(f) || far(f) <= loose + NEARER * world.region.metre).map_or(vec![], |f| with(world, f, &near))
+}
+
+/// Why the shortcut found nothing to mark with the player at `at`: by the nearest pin `shown` on the map that they are beside.
+/// `marked`: whether one is marked.
+pub fn why_none(world: &crate::world::World, at: Option<P2>, shown: impl Fn(usize) -> bool, marked: impl Fn(usize) -> bool) -> crate::say::Say {
+    use crate::say::Say;
+    let Some(at) = at else { return Say::Place };
+    let far = |i: usize| far((f64::from(world.pins[i].x), f64::from(world.pins[i].y)), at);
+    (0..world.pins.len()).filter(|&i| by(world, at, i) && shown(i)).filter_map(|i| Some((far(i), if world.pins[i].loose() { Say::Loose } else if marked(i) { Say::Already } else { return None })))
+        .min_by(|a, b| a.0.total_cmp(&b.0)).map_or(Say::Nothing, |s| s.1)
 }
 
 #[cfg(test)]
@@ -1005,7 +1405,7 @@ mod tests {
         use crate::world::{Kind, Pin, REGIONS, World};
         let kind = |n: &str| Kind { id: format!("items|{n}"), name: n.into(), layer: "items".into() };
         let pin = |x: f32, kind: usize| Pin { x, y: 0.0, layer: "items".into(), icon: 0, kind, key: format!("{x}"), respawn: Some(900), check: None, height: None, badge: None, rematch: 0, when: vec![] };
-        let once = |x: f32, kind: usize, key: &str| Pin { respawn: None, key: key.into(), ..pin(x, kind) };
+        let once = |x: f32, kind: usize, key: &str| Pin { respawn: None, check: Some(key.into()), key: key.into(), ..pin(x, kind) };
         let kinds = ["Shell", "Coral Branch", "Greenleaf Algae", "Incredible Egg", "Chest", "Journal: Curio"].map(kind).to_vec();
         let mut w = World::of(&REGIONS[1], vec![pin(0.0, 0), pin(3.0, 1), pin(5.0, 1), pin(400.0, 2), once(6.0, 3, "egg"), once(7.0, 4, "chest"), once(7.0, 5, "journal@1")], kinds);
         w.said = [(4, "Elite Egg"), (5, "Helmut’s Gift of Thanks"), (6, "Helmut’s Gift of Thanks")].map(|(i, n)| (i, n.to_string())).into();
@@ -1044,7 +1444,7 @@ mod tests {
         use crate::world::{Kind, Pin, REGIONS, World};
         let kinds = ["Coral Branch", "Chest", "Journal: Curio", "Aniimo"].map(|n| Kind { id: n.into(), name: n.into(), layer: "items".into() }).to_vec();
         let pin = |x: f32, kind: usize, respawn: Option<u32>| Pin { x, y: 0.0, layer: "items".into(), icon: 0, kind, key: format!("{x}/{kind}"), respawn, check: None, height: None, badge: None, rematch: 0, when: vec![] };
-        let mut w = World::of(&REGIONS[1], vec![pin(0.0, 3, None), pin(2.0, 0, Some(900)), pin(5.0, 1, Some(1)), pin(5.0, 2, Some(1)), pin(90.0, 0, Some(900))], kinds);
+        let mut w = World::of(&REGIONS[1], vec![Pin { layer: "aniimo".into(), ..pin(0.0, 3, None) }, pin(2.0, 0, Some(900)), pin(5.0, 1, Some(1)), pin(5.0, 2, Some(1)), pin(90.0, 0, Some(900))], kinds);
         w.said = [(2, "Gift"), (3, "Gift")].map(|(i, n)| (i, n.to_string())).into();
         let at = (0.0, 0.0);
         assert_eq!(beside(&w, at, None, &[], |_| true), [1], "the nearest that can be marked");
@@ -1055,6 +1455,315 @@ mod tests {
         assert!(beside(&w, (40.0, 0.0), None, &[], |_| true).is_empty());
         // the route's is skipped only by it, as it is marked only there
         assert!(by(&w, at, 2) && !by(&w, at, 4) && !by(&w, (40.0, 0.0), 2) && !by(&w, at, 99));
+        // at one that can't be marked it is not for the next thing, unless that is about as near, the route's, or the
+        // other one isn't on the map
+        w.pins[0].layer = "items".into();
+        assert!(w.pins[0].loose() && beside(&w, at, None, &[], |_| true).is_empty());
+        assert_eq!(beside(&w, (0.8, 0.0), None, &[], |_| true), [1]);
+        assert_eq!(beside(&w, at, Some(1), &[], |_| true), [1]);
+        assert_eq!(beside(&w, at, None, &[], |i| i != 0), [1]);
+        assert_eq!(beside(&w, at, None, &[1], |_| true), [1], "it is above");
+    }
+
+    /// Picked up what can't be marked: nothing is marked for it, not the next one of its name either.
+    #[test]
+    fn what_cannot_be_marked_is_no_mark_for_another() {
+        let mut w = row_of(&[("Starine", 0.0, 900), ("Starine", 4.0, 300), ("Chest", 0.5, 900)]);
+        w.pins[0].respawn = None;
+        let t = Instant::now() + Duration::from_secs(1);
+        let hear = |names: &[&str], sure: Sure, x: f64, went: f64| {
+            let p = Picked { names: said(names), at: (x * w.region.metre, 0.0), went, when: t, height: None, by: By::Prompt, sure };
+            Ledger::default().hear(&w, &p, None, |i| w.pins[i].stays(), t)
+        };
+        assert_eq!(hear(&["Starine"], Sure::Yes, 0.0, 0.0), Do { loose: Some(0), why: "the nearest of its name is none that can be marked", ..Do::default() });
+        assert!(hear(&["Starine"], Sure::Yes, 0.5, 9.0).mark.is_empty(), "nor for one who went on");
+        assert_eq!(hear(&["Starine"], Sure::Yes, 3.5, 0.0).mark, [1]);
+        // one of two it can have been: not the other because it is the only one to mark
+        assert!(hear(&["Starine", "Chest"], Sure::One, 0.0, 0.0).mark.is_empty());
+        assert_eq!(hear(&["Talk", "Chest"], Sure::One, 0.0, 0.0).mark, [2]);
+    }
+
+    /// The owner's bottle, 26 Dec 2026: 23 s after its coins, a press 5 m from it and 2 m from a challenger is for the bottle
+    /// and marks nothing; so is any while they stay by it. Further off, later, or after another pickup it is for what is there.
+    #[test]
+    fn a_press_after_what_cannot_be_marked_is_for_that() {
+        let mut w = row_of(&[("Zephyr Coin", 0.0, 900), ("Pathfinder Challenge", 7.0, 900), ("source:clay_pot", 3.0, 900), ("Coral Branch", 4.5, 900)]);
+        w.pins[0].respawn = None;
+        let (t, m) = (Instant::now() + Duration::from_secs(1), w.region.metre);
+        let s = |n: f64| t + Duration::from_secs_f64(n);
+        let take = |l: &mut Ledger, name: &str, sure: Sure, x: f64, when: f64| {
+            let p = Picked { names: said(&[name]), at: (x * m, 0.0), went: 0.0, when: s(when), height: None, by: By::Prompt, sure };
+            l.hear(&w, &p, None, |i| w.pins[i].stays(), s(when + 0.5))
+        };
+        // what a press at `x` comes to; `open`: the pins that aren't marked yet
+        let press = |l: &mut Ledger, x: f64, when: f64, open: &[usize]| {
+            l.press(&w, Some((x * m, 0.0)), None, s(when));
+            match l.shortcut(&w, s(when + 0.1), None, |_| true, |i| !w.pins[i].loose() && !open.contains(&i), |at| beside(&w, at, None, &[], |i| open.contains(&i))) {
+                Some(super::Shortcut::Loose(i)) => Err(i),
+                Some(super::Shortcut::Mark(_, pins)) => Ok(pins),
+                _ => panic!("had, or nothing"),
+            }
+        };
+        let mut l = Ledger::default();
+        assert_eq!(take(&mut l, "Zephyr Coin", Sure::Yes, 0.0, 0.0).loose, Some(0));
+        assert_eq!(press(&mut l, 5.0, 23.0, &[0, 1]), Err(0));
+        assert_eq!(press(&mut l, 5.0, 25.0, &[0, 1]), Err(0), "pressed again: still no neighbour");
+        assert_eq!(press(&mut l, 6.5, 26.0, &[0, 1]), Ok(vec![1]), "gone on to him");
+        assert_eq!(press(&mut l, 5.0, 31.0, &[0, 1]), Ok(vec![1]), "long after");
+        // a pot broken beside it is marked, one further off than it isn't
+        assert_eq!(press(&mut l, 2.5, 5.0, &[0, 2]), Ok(vec![2]));
+        assert_eq!(press(&mut l, 1.0, 6.0, &[0, 2]), Err(0));
+        // its prompt came back: it wasn't picked up
+        take(&mut l, "Zephyr Coin", Sure::Not, 0.0, 0.0);
+        assert_eq!(press(&mut l, 5.0, 7.0, &[0, 1]), Ok(vec![1]));
+        // another thing was picked up since
+        let mut l = Ledger::default();
+        take(&mut l, "Zephyr Coin", Sure::Yes, 0.0, 0.0);
+        assert_eq!(take(&mut l, "Coral Branch", Sure::Yes, 4.5, 10.0).mark, [3]);
+        assert_eq!(press(&mut l, 5.0, 20.0, &[0, 1]), Ok(vec![1]));
+    }
+
+    /// The game's list told of a flower the prompts were silent about, and it was marked: the prompt told late marks no other
+    /// of its name, nor does the shortcut pressed just after; and what the prompt wasn't sure of is settled by it.
+    #[test]
+    fn what_the_list_told_is_one_pickup() {
+        let w = row_of(&[("Pearl-Strung Blossom", 0.0, 900), ("Pearl-Strung Blossom", 3.0, 900)]);
+        let (t, m) = (Instant::now() + Duration::from_secs(1), w.region.metre);
+        let s = |n: f64| t + Duration::from_secs_f64(n);
+        let told = |sure: Sure| Picked { names: said(&["Pearl-Strung Blossom"]), at: (0.2 * m, 0.0), went: 0.0, when: t, height: None, by: By::Prompt, sure };
+        let mut l = Ledger::default();
+        l.listed(&w, &[0], s(1.0), s(1.0), s(1.4));
+        assert_eq!(l.hear(&w, &told(Sure::Yes), None, |i| i == 0, s(1.5)), Do::default());
+        l.press(&w, Some((0.2 * m, 0.0)), None, s(1.9));
+        assert!(matches!(l.shortcut(&w, s(2.0), None, |_| true, |i| i == 0, |at| beside(&w, at, None, &[], |i| i != 0)), Some(super::Shortcut::Had)));
+        let mut l = Ledger::default();
+        assert!(l.hear(&w, &told(Sure::No), None, |_| false, s(0.8)).mark.is_empty());
+        l.listed(&w, &[0], s(1.0), s(1.0), s(1.4));
+        assert_eq!(l.heard.len(), 1);
+        assert_eq!(l.hear(&w, &told(Sure::Yes), None, |i| i == 0, s(1.6)), Do::default());
+    }
+
+    /// The list's row comes a moment after the pickup: the shortcut pressed in between is for that pickup all the same, though
+    /// it is marked by the time the press is seen to.
+    #[test]
+    fn a_press_before_the_lists_row_is_for_that_pickup() {
+        let w = row_of(&[("Pearl-Strung Blossom", 0.0, 900), ("Hollow Stump", 3.0, crate::world::NEVER)]);
+        let (t, m) = (Instant::now() + Duration::from_secs(1), w.region.metre);
+        let s = |n: f64| t + Duration::from_secs_f64(n);
+        let mut l = Ledger::default();
+        l.press(&w, Some((0.5 * m, 0.0)), Some(s(0.0)), s(0.3));
+        l.listed(&w, &[0], s(0.0), s(0.45), s(1.0));
+        assert!(matches!(l.shortcut(&w, s(1.2), None, |_| true, |i| i == 0, |at| beside(&w, at, None, &[], |i| i != 0)), Some(super::Shortcut::Had)));
+        // pressed before the pickup it is for something else
+        let mut l = Ledger::default();
+        l.press(&w, Some((0.5 * m, 0.0)), None, s(0.0));
+        l.listed(&w, &[0], s(0.1), s(0.45), s(1.0));
+        assert!(matches!(l.shortcut(&w, s(1.2), None, |_| true, |i| i == 0, |at| beside(&w, at, None, &[], |i| i != 0)), Some(super::Shortcut::Mark(_, p)) if p == [1]));
+    }
+
+    /// A bottle taken in passing, found once: nothing is marked for it by itself, and the press after it marks it and not the
+    /// challenger beside it. What the player is at since, or the route leads to, isn't kept from them by it.
+    #[test]
+    fn a_press_after_what_was_taken_in_passing_is_for_that() {
+        let never = crate::world::NEVER;
+        let w = row_of(&[("Zephyr Coin", 0.0, never), ("Pathfinder", 6.0, never), ("Starine", 20.0, 900), ("Incredible Egg", 24.0, never)]);
+        let mut w = w;
+        w.pins[2].respawn = None;
+        let (t, m) = (Instant::now() + Duration::from_secs(1), w.region.metre);
+        let s = |n: f64| t + Duration::from_secs_f64(n);
+        // (`down`: when the pick-up button went down last, and where)
+        let press = |l: &mut Ledger, x: f64, down: (f64, f64), when: f64, target: Option<usize>, shown: &dyn Fn(usize) -> bool, marked: &dyn Fn(usize) -> bool| {
+            l.button(&w, Some((down.1 * m, 0.0)), s(down.0));
+            l.press(&w, Some((x * m, 0.0)), Some(s(down.0)), s(when));
+            match l.shortcut(&w, s(when + 2.0), target, shown, marked, |at| beside(&w, at, target, &[], |i| shown(i) && !marked(i))) {
+                Some(super::Shortcut::Loose(i)) => Err(i),
+                Some(super::Shortcut::Mark(_, pins)) => Ok(pins),
+                _ => panic!("had, or nothing"),
+            }
+        };
+        let (all, none) = (|_: usize| true, |_: usize| false);
+        let take = |l: &mut Ledger, name: &str, x: f64, went: f64, sure: Sure| {
+            let p = Picked { names: said(&[name]), at: (x * m, 0.0), went, when: s(0.0), height: None, by: By::Prompt, sure };
+            l.hear(&w, &p, None, |_| false, s(0.5)).mark
+        };
+        for sure in [Sure::Yes, Sure::No] {
+            let mut l = Ledger::default();
+            assert!(take(&mut l, "Zephyr Coin", 0.5, 4.5, sure).is_empty());
+            assert_eq!(press(&mut l, 9.0, (0.0, 0.5), 1.5, None, &all, &none), Ok(vec![0]), "{sure:?}: running on");
+            assert_eq!(press(&mut l, 5.0, (0.25, 1.0), 3.5, None, &all, &none), Ok(vec![0]), "{sure:?}: the button tapped twice");
+            assert_eq!(press(&mut l, 5.0, (1.5, 2.0), 3.5, None, &all, &none), Ok(vec![0]), "{sure:?}: and once more, still nearer to the bottle");
+            assert_eq!(press(&mut l, 5.0, (0.0, 0.5), 4.0, None, &|i| i != 0, &none), Ok(vec![0]), "{sure:?}: bottles aren't shown");
+            assert_eq!(press(&mut l, 9.0, (0.0, 0.5), 4.0, None, &all, &none), Ok(vec![1]), "{sure:?}: gone on to the next");
+            assert_eq!(press(&mut l, 5.0, (0.0, 0.5), 6.0, None, &all, &|i| i == 0), Ok(vec![1]), "{sure:?}: that is marked, this is for the next");
+        }
+        // a Starine that can't be marked, then an egg whose prompt was missed
+        let mut l = Ledger::default();
+        take(&mut l, "Starine", 20.0, 0.0, Sure::Yes);
+        assert_eq!(press(&mut l, 23.5, (0.0, 20.0), 1.0, None, &|i| i != 2, &none), Err(2), "just taken, though it isn't on the map");
+        assert_eq!(press(&mut l, 23.5, (0.0, 20.0), 3.0, None, &all, &none), Err(2), "not picked up since");
+        assert_eq!(press(&mut l, 23.5, (5.0, 23.8), 6.0, None, &all, &none), Ok(vec![3]), "on the egg, the button pressed again");
+        assert_eq!(press(&mut l, 21.0, (5.0, 23.8), 9.0, None, &all, &none), Err(2), "nearer to the Starine");
+        assert_eq!(press(&mut l, 21.0, (0.0, 20.0), 12.0, Some(3), &all, &none), Ok(vec![3]), "the route leads to the egg");
+        assert_eq!(press(&mut l, 21.0, (0.0, 20.0), 15.0, None, &|i| i != 2, &none), Ok(vec![3]), "the Starine isn't on the map");
+        // the same with its prompt missed: the list told of it. Something marked since is what a press is for
+        let mut l = Ledger::default();
+        l.listed_unmarked(&w, 2, s(0.0));
+        assert_eq!(press(&mut l, 23.5, (0.0, 20.0), 1.0, None, &all, &none), Err(2));
+        l.listed(&w, &[3], s(4.0), s(4.5), s(4.5));
+        l.listed_unmarked(&w, 2, s(3.0));
+        assert!(l.loose(&w, Some((23.5 * m, 0.0)), s(5.0), all, none).is_none());
+        // an Amber is walked through, without the button
+        let mut w2 = row_of(&[("Starine", 0.0, 900), ("Lumin Amber", 4.0, never)]);
+        w2.pins[0].respawn = None;
+        w2.pins[1].layer = "ambers".into();
+        let mut l = Ledger::default();
+        l.hear(&w2, &Picked { names: said(&["Starine"]), at: (0.0, 0.0), went: 0.0, when: s(0.0), height: None, by: By::Prompt, sure: Sure::Yes }, None, |_| false, s(0.5));
+        for (x, is) in [(3.5, true), (1.0, false)] {
+            l.press(&w2, Some((x * m, 0.0)), None, s(6.0));
+            assert_eq!(matches!(l.shortcut(&w2, s(6.1), None, all, none, |at| beside(&w2, at, None, &[], all)), Some(super::Shortcut::Mark(_, p)) if p == [1]), is, "{x}");
+        }
+    }
+
+    /// Picked up at a cave's mouth on the cave's map, the map changed to the world's before the shortcut was pressed; and the
+    /// other way round, and with something nothing was marked for.
+    #[test]
+    fn a_pickup_goes_with_the_player_out_of_a_cave() {
+        use crate::world::{REGIONS, Region};
+        let cave: &'static Region = Box::leak(Box::new(Region { scene: 3_000_001, id: "map-3000-layer-2-level--1-variant-0", name: "Cave", metre: 6.0, lies: (100.0, 6.0, 50.0, 6.0), ..REGIONS[0] }));
+        let mut top = row_of(&[("Lunar Daisy", 0.0, 900), ("Hollow Stump", 3.0, crate::world::NEVER), ("Zephyr Coin", 5.0, crate::world::NEVER)]);
+        top.region = &REGIONS[0];
+        let mut below = crate::world::World::of(cave, top.pins.clone(), top.kinds.clone());
+        for p in &mut below.pins {
+            let (x, y) = cave.to_art(top.region.to_game((f64::from(p.x), f64::from(p.y))));
+            (p.x, p.y) = (x as f32, y as f32);
+        }
+        let t = Instant::now() + Duration::from_secs(1);
+        let s = |n: f64| t + Duration::from_secs_f64(n);
+        let place = |w: &crate::world::World, i: usize| (f64::from(w.pins[i].x) + 0.2 * w.region.metre, f64::from(w.pins[i].y));
+        for (from, to) in [(&below, &top), (&top, &below)] {
+            let told = |i: usize, name: &str, went: f64| Picked { names: said(&[name]), at: place(from, i), went, when: t, height: None, by: By::Prompt, sure: Sure::Yes };
+            let press = |l: &mut Ledger, on: usize, marked: usize| {
+                l.press(to, Some(place(to, on)), None, s(1.5));
+                l.shortcut(to, s(1.6), None, |_| true, |i| i == marked, |at| beside(to, at, None, &[], |i| i != marked))
+            };
+            let mut l = Ledger::default();
+            assert_eq!(l.hear(from, &told(0, "Lunar Daisy", 0.0), None, |_| false, s(0.7)).mark, [0]);
+            assert!(l.just(to.region.id, s(1.2)));
+            assert!(matches!(press(&mut l, 0, 0), Some(super::Shortcut::Had)));
+            // the list tells of it once more, on the other map: one pickup
+            l.listed(to, &[0], s(0.0), s(0.5), s(1.7));
+            assert!(!l.told_of_another(to, 0, s(0.0), s(1.0)) && l.told_of_another(to, 1, s(0.0), s(1.0)));
+            let mut l = Ledger::default();
+            assert!(l.hear(from, &told(2, "Zephyr Coin", 5.0), None, |_| false, s(0.7)).mark.is_empty());
+            assert!(matches!(press(&mut l, 1, 9), Some(super::Shortcut::Mark(_, p)) if p == [2]));
+        }
+    }
+
+    /// What is found once is marked by the game's list only where the prompts told of nothing else then.
+    #[test]
+    fn a_prompt_speaks_against_the_list() {
+        let w = row_of(&[("Broken Shell", 0.0, crate::world::NEVER), ("Broken Shell", 3.0, crate::world::NEVER), ("Lunar Daisy", 1.0, 900)]);
+        let (t, m) = (Instant::now() + Duration::from_secs(1), w.region.metre);
+        let s = |n: f64| t + Duration::from_secs_f64(n);
+        let told = |name: &str, x: f64, sure: Sure| Picked { names: said(&[name]), at: (x * m, 0.0), went: 0.0, when: s(1.0), height: None, by: By::Prompt, sure };
+        let after = |p: Option<Picked>, pin: usize, from: f64| {
+            let mut l = Ledger::default();
+            p.iter().for_each(|p| { l.hear(&w, p, None, |_| false, s(1.3)); });
+            l.told_of_another(&w, pin, s(from), s(3.0))
+        };
+        assert!(!after(None, 0, 0.0));
+        assert!(after(Some(told("Lunar Daisy", 1.0, Sure::Yes)), 0, 0.0) && !after(Some(told("Lunar Daisy", 1.0, Sure::Yes)), 0, 1.5));
+        assert!(after(Some(told("Broken Shell", 3.0, Sure::Yes)), 0, 0.0), "marked as the other one");
+        assert!(!after(Some(told("Broken Shell", 0.0, Sure::No)), 0, 0.0), "it wasn't sure of it");
+    }
+
+    /// Two alike side by side, taken one after the other: each is its own pickup, whoever told of the first.
+    #[test]
+    fn two_alike_taken_fast_are_two() {
+        let w = row_of(&[("Lunar Daisy", 0.0, 900), ("Lunar Daisy", 3.0, 900)]);
+        let (t, m) = (Instant::now() + Duration::from_secs(1), w.region.metre);
+        let s = |n: f64| t + Duration::from_secs_f64(n);
+        let told = |x: f64, when: f64, sure: Sure| Picked { names: said(&["Lunar Daisy"]), at: (x * m, 0.0), went: 0.0, when: s(when), height: None, by: By::Prompt, sure };
+        // the prompt of the first was missed, the list told of it
+        let mut l = Ledger::default();
+        l.listed(&w, &[0], s(1.0), s(1.0), s(1.2));
+        assert_eq!(l.hear(&w, &told(3.0, 1.5, Sure::Yes), None, |i| i == 0, s(1.9)).mark, [1]);
+        // the prompts weren't sure of either: the list's word is for the one that was pressed there
+        let mut l = Ledger::default();
+        assert!(l.hear(&w, &told(3.0, 1.0, Sure::No), None, |_| false, s(1.3)).mark.is_empty());
+        assert!(l.hear(&w, &told(0.0, 0.2, Sure::No), None, |_| false, s(1.3)).mark.is_empty());
+        l.listed(&w, &[0], s(1.2), s(1.2), s(1.5));
+        assert_eq!(l.hear(&w, &told(3.0, 1.0, Sure::Yes), None, |i| i == 0, s(1.9)).mark, [1]);
+        // only the second one's prompt was there: it isn't taken for the first's
+        let mut l = Ledger::default();
+        assert!(l.hear(&w, &told(3.0, 1.0, Sure::No), None, |_| false, s(1.3)).mark.is_empty());
+        l.listed(&w, &[0], s(1.2), s(1.2), s(1.5));
+        assert_eq!(l.hear(&w, &told(3.0, 1.0, Sure::Yes), None, |i| i == 0, s(1.9)).mark, [1]);
+        // taken for the list's by its place, it keeps the shortcut's habit
+        let mut l = Ledger::default();
+        l.listed(&w, &[0], s(1.0), s(1.0), s(1.2));
+        assert_eq!(l.hear(&w, &told(0.0, 0.4, Sure::Yes), None, |i| i == 0, s(1.5)), Do::default());
+        assert!(l.heard.len() == 1 && l.just(w.region.id, s(1.6)));
+    }
+
+    /// The log's words on the pictures: runs of the same, no stranger's name, and nothing of the keys.
+    #[test]
+    fn the_pictures_are_told_for_the_log() {
+        let w = row_of(&[("Pearl-Strung Blossom", 0.0, 900)]);
+        let t = Instant::now() + Duration::from_secs(1);
+        let s = |n: f64| t + Duration::from_secs_f64(n);
+        let of = |at: f64, names: &[&str]| Glimpse { taken: s(at), names: said(names), nowhere: false, left: vec![] };
+        let gone = Glimpse { left: said(&["Pearl-Strung Blossom"]), ..of(2.0, &[]) };
+        let all = [of(0.0, &["too old"]), of(1.0, &["Pearl-Strung Blossom"]), of(1.5, &["Pearl-Strung Blossom"]), gone, Glimpse { nowhere: true, ..of(2.5, &["A Player"]) }];
+        assert_eq!(pictures(&w, &all, s(0.5), s(3.0), s(3.0)), "Pearl-Strung Blossom 2.0 to 1.5 s ago, nothing (Pearl-Strung Blossom taken for left behind) 1.0 to 1.0 s ago, something else (place not known) 0.5 to 0.5 s ago");
+        assert_eq!(pictures(&w, &[], s(0.5), s(3.0), s(3.0)), "none was read");
+    }
+
+    /// Why a press marks nothing, by the nearest that is on the map.
+    #[test]
+    fn a_press_for_nothing_says_why() {
+        use crate::say::Say;
+        let mut w = row_of(&[("Starine", 0.0, 900), ("Chest", 3.0, 900), ("Egg", 40.0, 900)]);
+        w.pins[0].respawn = None;
+        let m = w.region.metre;
+        let why = |x: f64, shown: &[usize], marked: &[usize]| why_none(&w, Some((x * m, 0.0)), |i| shown.contains(&i), |i| marked.contains(&i));
+        assert_eq!(why(0.5, &[0, 1, 2], &[1]), Say::Loose);
+        assert_eq!(why(2.5, &[0, 1, 2], &[1]), Say::Already);
+        assert_eq!(why(0.5, &[1, 2], &[1]), Say::Already, "what isn't on the map isn't spoken of");
+        assert_eq!(why(20.0, &[0, 1, 2], &[1, 2]), Say::Nothing);
+        assert_eq!(why_none(&w, None, |_| true, |_| true), Say::Place);
+    }
+
+    /// No press of the shortcut is lost: not one that still waits as the player goes into a cave, nor the next one from
+    /// further on; twice at the same place is once.
+    #[test]
+    fn every_press_of_the_shortcut_counts() {
+        let w = row_of(&[("source:clay_pot", 0.0, 900), ("source:clay_pot", 20.0, 900)]);
+        let cave = crate::world::World::of(&crate::world::REGIONS[0], vec![], vec![]);
+        let (t, m) = (Instant::now() + Duration::from_secs(1), w.region.metre);
+        let ms = |n: u64| t + Duration::from_millis(n);
+        let play = |presses: &[(u64, f64)]| {
+            let (mut l, mut marks) = (Ledger::default(), vec![]);
+            for n in (100..5000).step_by(100) {
+                for p in presses.iter().filter(|p| p.0 == n) {
+                    l.press(&w, Some((p.1 * m, 0.0)), Some(t), ms(n));
+                }
+                // (on in the cave from then on, as the main loop asks)
+                let on = if n < 500 || l.pressed_on() == Some(w.region.id) { &w } else { &cave };
+                if let Some(super::Shortcut::Mark(_, pins)) = l.shortcut(on, ms(n), None, |_| true, |i| marks.contains(&i), |at| beside(&w, at, None, &[], |i| !marks.contains(&i))) {
+                    marks.extend(pins);
+                }
+            }
+            assert!(l.pressed_on().is_none());
+            marks
+        };
+        assert_eq!(play(&[(300, 0.0)]), [0]);
+        assert_eq!(play(&[(100, 0.0), (1100, 20.0)]), [0, 1]);
+        assert_eq!(play(&[(100, 0.0), (400, 0.5)]), [0]);
+        // of a map that is gone altogether it comes to nothing, and is no longer waited for
+        let mut l = Ledger::default();
+        l.press(&w, Some((0.0, 0.0)), None, ms(0));
+        assert!(matches!(l.shortcut(&cave, ms(1), None, |_| true, |_| false, |_| vec![0]), Some(super::Shortcut::Mark(None, p)) if p.is_empty()) && l.pressed_on().is_none());
     }
 
     const M: f64 = 1.5;
@@ -1340,9 +2049,31 @@ mod tests {
         let mut kinds: Vec<Kind> = vec![];
         let pins = things.iter().map(|&(name, x, respawn)| {
             let kind = kinds.iter().position(|k| k.name == name).unwrap_or_else(|| { kinds.push(Kind { id: format!("items|{name}"), name: name.into(), layer: "items".into() }); kinds.len() - 1 });
-            Pin { x: (x * REGIONS[1].metre) as f32, y: 0.0, layer: "items".into(), icon: 0, kind, key: format!("{name} {x}"), respawn: Some(respawn), check: None, height: None, badge: None, rematch: 0, when: vec![] }
+            Pin { x: (x * REGIONS[1].metre) as f32, y: 0.0, layer: "items".into(), icon: 0, kind, key: format!("{name}@{x}"), respawn: Some(respawn), check: None, height: None, badge: None, rematch: 0, when: vec![] }
         }).collect();
         World::of(&REGIONS[1], pins, kinds)
+    }
+
+    /// A prompt that could be of either; one of the two is ticked by the game, or marked by hand: when it turns out to have been
+    /// of the other one, that is marked and the tick stays. A mark of the prompt's own goes.
+    #[test]
+    fn a_tick_of_the_games_is_never_taken_back() {
+        let w = row_of(&[("Lunar Daisy", 0.0, crate::world::NEVER), ("Hollow Stump", 1.0, crate::world::NEVER)]);
+        let (t, m) = (Instant::now(), w.region.metre);
+        let s = |n: f64| t + Duration::from_secs_f64(n);
+        let told = |names: &[&str], sure: Sure| Picked { names: said(names), at: (0.4 * m, 0.0), went: 0.0, when: s(0.0), height: None, by: By::Prompt, sure };
+        let mut l = Ledger::default();
+        assert!(l.hear(&w, &told(&["Lunar Daisy", "Hollow Stump"], Sure::No), None, |_| false, s(0.2)).mark.is_empty());
+        l.marked(&w, &[0], (0.4 * m, 0.0), s(0.3));
+        let now = l.hear(&w, &told(&["Hollow Stump"], Sure::Yes), None, |i| i == 0, s(0.6));
+        assert_eq!((now.mark, now.unmark), (vec![1], vec![]));
+        // and told so again, nothing changes
+        let again = l.hear(&w, &told(&["Hollow Stump"], Sure::Yes), None, |_| true, s(0.7));
+        assert_eq!((again.mark, again.unmark), (vec![], vec![]));
+        let mut l = Ledger::default();
+        assert_eq!(l.hear(&w, &told(&["Lunar Daisy"], Sure::Yes), None, |_| false, s(0.2)).mark, [0]);
+        let now = l.hear(&w, &told(&["Hollow Stump"], Sure::Yes), None, |i| i == 0, s(0.6));
+        assert_eq!((now.mark, now.unmark), (vec![1], vec![0]));
     }
 
     /// Of a dig spot and a coral beside it, both hidden while one is taken, it is the one that isn't back; the uppermost
@@ -1500,7 +2231,7 @@ mod tests {
             let (mut ledger, mut marks, mut all) = (Ledger::default(), vec![], vec![]);
             for &(by, names, sure, x, went, when) in told {
                 let p = Picked { names: said(names), at: (x * world.region.metre, 0.0), went, when: t0 + Duration::from_millis(when), height: None, by, sure };
-                let told = ledger.hear(&world, &p, None, |i| marks.contains(&i));
+                let told = ledger.hear(&world, &p, None, |i| marks.contains(&i), p.when);
                 marks.retain(|m| !told.unmark.contains(m));
                 marks.extend(told.mark);
                 all.push(marks.clone());
@@ -1531,6 +2262,85 @@ mod tests {
         assert_eq!(play(&[(Prompt, coral, Yes, 0.0, 0.0, 0), (Prompt, &[], No, 0.0, 0.0, 0)]), [[0], [0]]);
     }
 
+    /// What the player marks by the shortcut and picks up with the button is one thing, whichever comes first; the next one
+    /// of its name is another.
+    #[test]
+    fn a_pickup_and_the_shortcut_are_one() {
+        #[derive(Clone, Copy, PartialEq)]
+        enum Told { Prompt(Sure, f64), Loot(f64), Shortcut(f64), Tick(usize) }
+        use Told::{Loot, Prompt, Shortcut, Tick};
+        let world = row_of(&[("Coral Branch", 0.0, 900), ("Coral Branch", 3.0, 900), ("Coral Branch", 5.0, 900), ("source:clay_pot", 5.5, crate::world::NEVER)]);
+        let (t0, metre) = (Instant::now() + Duration::from_secs(1), world.region.metre);
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        // (each: what, and when: for the prompt and the loot when the button was pressed, and when it is told. The main loop
+        // turns every 20 ms)
+        let play = |all: &[(Told, u64, u64)]| {
+            let (mut ledger, mut marks) = (Ledger::default(), vec![]);
+            for now in (0..9000).step_by(20) {
+                for (what, when, _) in all.iter().filter(|a| a.2 == now) {
+                    match what {
+                        Prompt(_, x) | Loot(x) => {
+                            let (by, sure) = if let Prompt(sure, _) = what { (By::Prompt, *sure) } else { (By::Loot, Sure::Yes) };
+                            let p = Picked { names: said(&["Coral Branch"]), at: (x * metre, 0.0), went: 0.0, when: ms(*when), height: None, by, sure };
+                            let told = ledger.hear(&world, &p, None, |i| marks.contains(&i), ms(now));
+                            marks.retain(|m| !told.unmark.contains(m));
+                            marks.extend(told.mark);
+                        }
+                        Shortcut(x) => {
+                            let down = all.iter().filter(|a| matches!(a.0, Prompt(..) | Loot(_)) && a.1 <= now).map(|a| a.1).max();
+                            ledger.press(&world, Some((x * metre, 0.0)), down.map(ms), ms(now));
+                        }
+                        Tick(i) => {
+                            ledger.marked(&world, &[*i], (0.0, 0.0), ms(now));
+                            marks.push(*i);
+                        }
+                    }
+                }
+                if let Some(super::Shortcut::Mark(Some(at), pins)) = ledger.shortcut(&world, ms(now), None, |_| true, |i| marks.contains(&i), |at| beside(&world, at, None, &[], |i| !marks.contains(&i))) {
+                    ledger.marked(&world, &pins, at, ms(now));
+                    marks.extend(pins);
+                }
+            }
+            marks
+        };
+        use Sure::{No, Not, Yes};
+        // picked up, marked by itself, and the shortcut pressed out of habit; the other way round; and before it is told,
+        // the player on the way to the next one by then
+        assert_eq!(play(&[(Prompt(Yes, 0.5), 0, 600), (Shortcut(0.5), 900, 900)]), [0]);
+        assert_eq!(play(&[(Shortcut(0.5), 0, 0), (Prompt(Yes, 0.5), 1500, 2100)]), [0]);
+        assert_eq!(play(&[(Shortcut(2.4), 300, 300), (Prompt(Yes, 0.5), 0, 700)]), [0]);
+        // three in a row, the shortcut after each
+        assert_eq!(play(&[(Prompt(Yes, 0.5), 0, 600), (Shortcut(1.0), 300, 300), (Prompt(Yes, 2.6), 1000, 1700), (Shortcut(4.0), 1600, 1600), (Prompt(Yes, 5.0), 2000, 2700), (Shortcut(5.0), 3000, 3000)]), [0, 1, 2]);
+        // pressed twice at once it is for the same, and later for the next
+        assert_eq!(play(&[(Prompt(Yes, 0.5), 0, 600), (Shortcut(0.5), 900, 900), (Shortcut(0.5), 1100, 1100)]), [0]);
+        assert_eq!(play(&[(Prompt(Yes, 0.5), 0, 600), (Shortcut(0.5), 900, 900), (Shortcut(1.8), 1900, 1900)]), [0, 1]);
+        // on to a pot since, and right beside it: it is for that; but not so soon after the button, nor nearer to what was
+        // picked up
+        assert_eq!(play(&[(Prompt(Yes, 5.0), 0, 600), (Shortcut(5.6), 1900, 1900)]), [2, 3]);
+        assert_eq!(play(&[(Prompt(Yes, 5.0), 0, 600), (Shortcut(5.6), 700, 700)]), [2]);
+        assert_eq!(play(&[(Prompt(Yes, 5.0), 0, 600), (Shortcut(5.1), 1900, 1900)]), [2]);
+        // the button pressed for nothing: the shortcut does its work a moment later, for where it was pressed
+        assert_eq!(play(&[(Prompt(No, 2.6), 0, 600), (Shortcut(2.6), 500, 500)]), [1]);
+        // all three witnesses, in any order
+        assert_eq!(play(&[(Prompt(Yes, 0.5), 0, 600), (Shortcut(0.5), 900, 900), (Loot(0.5), 100, 2500)]), [0]);
+        assert_eq!(play(&[(Shortcut(0.5), 200, 200), (Loot(0.5), 100, 1300), (Prompt(Yes, 0.5), 0, 1900)]), [0]);
+        assert_eq!(play(&[(Shortcut(0.5), 200, 200), (Loot(0.5), 100, 1800), (Prompt(Yes, 0.5), 0, 2000)]), [0]);
+        assert_eq!(play(&[(Tick(0), 500, 500), (Prompt(Yes, 0.5), 0, 900), (Shortcut(0.5), 2600, 2600)]), [0, 1], "the last one is meant for the next");
+        // the next one of the name is another: picked up nearer to it
+        assert_eq!(play(&[(Shortcut(0.5), 0, 0), (Prompt(Yes, 2.6), 1500, 2100)]), [0, 1]);
+        assert_eq!(play(&[(Shortcut(0.5), 0, 0), (Prompt(Yes, 0.5), 600, 1200), (Prompt(Yes, 2.6), 1500, 2100)]), [0, 1]);
+        assert_eq!(play(&[(Prompt(Yes, 0.5), 0, 600), (Shortcut(1.8), 2700, 2700)]), [0, 1]);
+        // told of twice, more sure the second time: what the player marked in between was it
+        assert_eq!(play(&[(Prompt(No, 0.5), 0, 600), (Shortcut(0.5), 900, 900), (Prompt(Yes, 0.5), 0, 1300)]), [0]);
+        assert_eq!(play(&[(Prompt(No, 0.5), 0, 600), (Shortcut(0.5), 900, 900), (Prompt(Yes, 0.5), 0, 1900)]), [0]);
+        // it was not picked up at first (a full bag): what the player marked stays, and the next press takes that very thing
+        assert_eq!(play(&[(Shortcut(0.5), 0, 0), (Prompt(Yes, 0.5), 300, 900), (Prompt(Not, 0.5), 300, 1600), (Prompt(Yes, 0.5), 2000, 2600)]), [0]);
+        assert_eq!(play(&[(Prompt(Yes, 0.5), 0, 600), (Shortcut(0.5), 900, 900), (Prompt(Not, 0.5), 0, 1600), (Prompt(Yes, 0.5), 2000, 2600)]), [0]);
+        assert_eq!(play(&[(Prompt(Yes, 0.5), 0, 600), (Prompt(Not, 0.5), 0, 1600)]), Vec::<usize>::new(), "nobody else marked it");
+        // long after, it is another
+        assert_eq!(play(&[(Shortcut(0.5), 0, 0), (Prompt(Yes, 0.5), 5000, 5600)]), [0, 1]);
+    }
+
     /// A plant that is found once in one place and grows back in others is still a plant: the next one of a row has come up
     /// when its prompt is there again. And a mark is taken back from the pin it was put on, whatever number that has by then.
     #[test]
@@ -1539,11 +2349,37 @@ mod tests {
         let world = row_of(&[("Coral Branch", 0.0, crate::world::NEVER), ("Coral Branch", 2.0, crate::world::NEVER), ("Coral Branch", 90.0, 900)]);
         let of = |sure: Sure, x: f64, went: f64| Picked { names: said(&["Coral Branch"]), at: (x * world.region.metre, 0.0), went, when: t0, height: None, by: By::Prompt, sure };
         let mut ledger = Ledger::default();
-        assert_eq!(ledger.hear(&world, &of(Sure::Yes, 0.0, 0.0), None, |_| false).mark, [0]);
-        assert_eq!(ledger.hear(&world, &of(Sure::Not, 1.8, 1.8), None, |i| i == 0).unmark, Vec::<usize>::new(), "they are at the next");
+        assert_eq!(ledger.hear(&world, &of(Sure::Yes, 0.0, 0.0), None, |_| false, t0).mark, [0]);
+        assert_eq!(ledger.hear(&world, &of(Sure::Not, 1.8, 1.8), None, |i| i == 0, t0).unmark, Vec::<usize>::new(), "they are at the next");
         // the map read anew meanwhile, with one more pin before it
         let anew = row_of(&[("Chest", 5.0, 900), ("Coral Branch", 0.0, crate::world::NEVER), ("Coral Branch", 90.0, 900)]);
-        assert_eq!(ledger.hear(&anew, &of(Sure::Not, 0.1, 0.1), None, |i| i == 1).unmark, [1]);
+        assert_eq!(ledger.hear(&anew, &of(Sure::Not, 0.1, 0.1), None, |i| i == 1, t0).unmark, [1]);
+    }
+
+    /// By hand (`OW_DATA`, a data folder with the worlds; `OW_PROMPTS`, a folder with pictures of `part` at 4K, each called by
+    /// the name on it, "coral-branch-1.png"; never in this repository): each is read, asked for with every name there is.
+    #[test]
+    #[ignore]
+    fn the_prompts_of_play_by_hand() {
+        let data = std::path::PathBuf::from(std::env::var("OW_DATA").unwrap());
+        let pm = alogs_gamedata::gamedata::find_game_data(Some(&crate::follow::player_log())).unwrap();
+        let names = crate::tongue::names(&data);
+        let tongue = crate::tongue::Tongue::new("en", Some(pm), &names);
+        let all: Vec<String> = names.into_iter().collect();
+        let simple = |s: &str| s.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect::<Vec<_>>().join("-");
+        for file in std::fs::read_dir(std::env::var("OW_PROMPTS").unwrap()).unwrap().flatten().map(|e| e.path()) {
+            let whole = image::open(&file).unwrap().to_rgb8();
+            for ui in [2.0, 4.0 / 3.0, 1.0] {
+                let (w, h) = ((f64::from(PART.2 as i32) * ui) as u32, (f64::from(PART.3 as i32) * ui) as u32);
+                let pic = image::imageops::resize(&whole, w, h, image::imageops::FilterType::CatmullRom);
+                let m = alogs_sanctum::cv::Mat { w: w as usize, h: h as usize, c: 3, data: pic.pixels().flat_map(|q| [q.0[2], q.0[1], q.0[0]]).collect() };
+                let t = Instant::now();
+                let got = shown(&tongue, &m, ui, &all).unwrap();
+                let name = file.file_stem().unwrap().to_string_lossy().to_string();
+                println!("{name} at {:.0}: {got:?} of {} names in {:.0} ms", 1080.0 * ui, all.len(), t.elapsed().as_secs_f64() * 1e3);
+                assert!(got.len() == 1 && simple(&got[0]) == name.rsplit_once('-').unwrap().0, "{name}: {got:?}");
+            }
+        }
     }
 
     /// By hand (`OW_DATA`, a data folder with the worlds; `OW_PIC`, a picture of play with a prompt, 16:9): every pin a
@@ -1567,7 +2403,8 @@ mod tests {
         let ground = real(260);
         let prompt = |name: &str, faint: f32| {
             let mut m = alogs_sanctum::cv::Mat { w: ground.w, h: ground.h, c: 3, data: ground.data.clone() };
-            let l = font.line(&tongue.wordings(name)[0], WRITTEN + 0.1, (0, 0))?;
+            // (as the game fits it to a room of its file's width)
+            let l = written(font, &tongue.wordings(name)[0])?.pop()?;
             for y in 0..44 { for x in 18..320 { let i = ((143 + y) * m.w + x) * 3; m.data[i..i + 3].iter_mut().zip([56u8, 40, 40]).for_each(|(o, c)| *o = (f32::from(*o) * 0.2 + f32::from(c) * 0.8) as u8); } }
             for y in 0..l.h { for x in 0..l.w.min(m.w - 110) { let i = ((156 + y) * m.w + 110 + x) * 3; let a = l.lit[y * l.w + x] * faint; m.data[i..i + 3].iter_mut().for_each(|o| *o = (f32::from(*o) * (1.0 - a) + 245.0 * a) as u8); } }
             Some(m)

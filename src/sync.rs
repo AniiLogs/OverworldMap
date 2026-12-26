@@ -10,7 +10,54 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::RwLock;
 use std::time::SystemTime;
+
+/// The ids finds were on the checklist by before, by those they have now (world.rs `old_ids`), of every map read so far.
+static OLDS: RwLock<BTreeMap<String, Vec<String>>> = RwLock::new(BTreeMap::new());
+
+/// A map's: what is marked under an old id is marked, a new mark goes under the id of now, and one taken off is off under
+/// all of them.
+pub fn were(olds: HashMap<String, Vec<String>>) {
+    if !olds.is_empty() {
+        let mut all = OLDS.write().unwrap_or_else(|e| e.into_inner());
+        for (id, olds) in olds {
+            let of = all.entry(id).or_default();
+            of.extend(olds.into_iter().filter(|o| !of.contains(o)).collect::<Vec<_>>());
+        }
+    }
+}
+
+/// The ids a mark may go up under: of what is found once, by the map it is on, and how often this changed. What comes back by
+/// itself is no matter for the checklist (the owner's rule, 26 Dec 2026), whatever an older version or an older list of the
+/// site's took it for.
+static ONCE: RwLock<(u64, BTreeMap<String, HashSet<String>>)> = RwLock::new((0, BTreeMap::new()));
+
+pub fn once(map: &str, ids: HashSet<String>) {
+    let mut all = ONCE.write().unwrap_or_else(|e| e.into_inner());
+    if all.1.get(map) != Some(&ids) {
+        all.0 += 1;
+        all.1.insert(map.into(), ids);
+    }
+}
+
+fn once_changed() -> u64 {
+    ONCE.read().unwrap_or_else(|e| e.into_inner()).0
+}
+
+/// The id of now of something found once, by that or one of before.
+fn id_now(id: &str) -> Option<String> {
+    let all = ONCE.read().unwrap_or_else(|e| e.into_inner());
+    let is = |id: &str| all.1.values().any(|ids| ids.contains(id));
+    if is(id) {
+        return Some(id.into());
+    }
+    OLDS.read().unwrap_or_else(|e| e.into_inner()).iter().find(|(now, olds)| olds.iter().any(|o| o == id) && is(now)).map(|(now, _)| now.clone())
+}
+
+fn olds_of<T>(id: &str, with: impl FnOnce(&[String]) -> T) -> T {
+    with(OLDS.read().unwrap_or_else(|e| e.into_inner()).get(id).map_or(&[][..], Vec::as_slice))
+}
 
 /// What the checklist says, for the route.
 #[derive(Default)]
@@ -42,7 +89,8 @@ impl Site {
 
     /// Whether the checklist has this pin marked; None while it isn't synced (what is kept here counts then).
     pub fn marked(&self, id: &str) -> Option<bool> {
-        self.on.then(|| self.waiting.get(id).copied().unwrap_or_else(|| self.marked.contains(id)))
+        let is = |id: &str| self.waiting.get(id).copied().unwrap_or_else(|| self.marked.contains(id));
+        self.on.then(|| is(id) || !self.waiting.contains_key(id) && olds_of(id, |olds| olds.iter().any(|o| is(o))))
     }
 
     /// Every pin the checklist has marked, what isn't on the site yet counted.
@@ -57,11 +105,16 @@ impl Site {
         if ids.is_empty() {
             return;
         }
+        let mut ids = ids.to_vec();
+        if !on {
+            let olds: Vec<String> = ids.iter().flat_map(|id| olds_of(id, <[String]>::to_vec)).filter(|o| !ids.contains(o)).collect();
+            ids.extend(olds);
+        }
         if self.on {
             self.waiting.extend(ids.iter().map(|id| (id.clone(), on)));
-            self.out.push((ids.to_vec(), on));
+            self.out.push((ids, on));
         } else {
-            self.later.push((ids.to_vec(), on));
+            self.later.push((ids, on));
         }
     }
 
@@ -97,6 +150,8 @@ pub struct Sync {
     /// The first character synced and the worlds whose marks from before went up to them (`synced.json`): only once.
     first: First,
     number: u64,
+    /// Which of `once` what waits was looked at with.
+    looked: u64,
 }
 
 impl Sync {
@@ -104,7 +159,7 @@ impl Sync {
         let dir = data.join("checklist");
         let _ = std::fs::create_dir_all(&dir);
         let first = std::fs::read_to_string(dir.join("synced.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
-        Sync { dir, seen: None, state: String::new(), character: None, first, number: 0 }
+        Sync { dir, seen: None, state: String::new(), character: None, first, number: 0, looked: 0 }
     }
 
     fn write(&self, name: &str, value: &Value) -> bool {
@@ -154,26 +209,58 @@ impl Sync {
         if site.dropped {
             mine.clear();
         }
-        mine.extend(site.later.iter().flat_map(|(ids, on)| ids.iter().map(|id| (id.clone(), *on))));
+        for (ids, on) in &site.later {
+            // a mark that still waits, taken back: as if it had never been. (As a clear it would take off what the player had
+            // ticked on the site.) Its ids of before go with it
+            let back: Vec<&String> = ids.iter().filter(|id| !on && mine.get(*id) == Some(&true)).collect();
+            for id in ids {
+                if back.contains(&id) {
+                    mine.remove(id);
+                } else if !back.iter().any(|b| olds_of(b, |olds| olds.contains(id))) {
+                    mine.insert(id.clone(), *on);
+                }
+            }
+        }
         if self.write("later.json", &json!(all)) {
             (site.dropped, site.later) = (false, vec![]);
         }
     }
 
-    /// The character is known again: what waited for it goes up.
+    /// The character is known again, or another map was read: what waited for it goes up. A mark of a thing that no map read so
+    /// far has as found once waits on.
     fn catch_up(&mut self, character: &str, site: &mut Site) {
         if self.first.last.as_deref() != Some(character) {
             self.first.last = Some(character.to_string());
             self.write("synced.json", &json!(self.first));
         }
         let mut all = self.later();
-        let Some(mine) = all.remove(character).filter(|m| !m.is_empty()) else { return };
+        self.looked = once_changed();
+        let Some(waits) = all.remove(character) else { return };
+        let (mut mine, mut on_wait) = (BTreeMap::new(), BTreeMap::new());
+        for (id, on) in waits {
+            match id_now(&id) {
+                Some(now) if on => { mine.insert(now, true); }
+                None if on => { on_wait.insert(id, true); }
+                _ => { mine.entry(id).or_insert(false); }
+            }
+        }
+        if mine.is_empty() {
+            return;
+        }
+        if !on_wait.is_empty() {
+            all.insert(character.into(), on_wait);
+        }
         let of = |on: bool| mine.iter().filter(|m| *m.1 == on).map(|m| m.0.clone()).collect::<Vec<_>>();
         // (written for aLogs first: only then not kept here any more)
         if self.send(character, &[(of(true), true), (of(false), false)]) {
             self.write("later.json", &json!(all));
             site.waiting.extend(mine);
         }
+    }
+
+    /// The character whose checklist marks go to: the one synced, or the last one that was.
+    pub fn who(&self) -> Option<&str> {
+        self.first.last.as_deref().or(self.first.character.as_deref())
     }
 
     /// Whether the marks kept on this PC are the synced character's own: those of the first one synced here.
@@ -197,46 +284,53 @@ impl Sync {
     }
 
     /// One look: what aLogs wrote is taken in and what was marked here is handed over.
-    pub fn step(&mut self, on: bool, site: &mut Site) {
+    pub fn step(&mut self, on: bool, site: &mut Site) -> Vec<String> {
         if !on {
             let out = std::mem::take(&mut site.out);
             site.later.splice(0..0, out);
             (site.on, self.seen, self.character) = (false, None, None);
             site.waiting.clear();
             self.keep(site);
-            return;
+            return vec![];
         }
         // one change a file: the newest word on a pin is the last file's
         if let Some(c) = self.character.clone() {
             for change in std::mem::take(&mut site.out) {
                 self.send(&c, &[change]);
             }
+            if self.looked != once_changed() {
+                self.catch_up(&c, site);
+            }
         }
         self.keep(site);
         let file = self.dir.join("state.json");
         let modified = std::fs::metadata(&file).and_then(|m| m.modified()).ok();
         if modified == self.seen && modified.is_some() {
-            return;
+            return vec![];
         }
-        let Some(state) = std::fs::read_to_string(&file).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()) else { return };
+        let Some(state) = std::fs::read_to_string(&file).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()) else { return vec![] };
         self.seen = modified;
         self.state = state["state"].as_str().unwrap_or("").to_string();
         let (Some(character), Some(completed)) = (state["character"].as_str(), state["completed"].as_array()) else {
             // not known whose checklist it is: what is kept here counts, and nothing is handed over
             (site.on, self.character) = (false, None);
-            return;
+            return vec![];
         };
-        site.marked = completed.iter().filter_map(Value::as_str).map(str::to_string).collect();
+        let was = std::mem::replace(&mut site.marked, completed.iter().filter_map(Value::as_str).map(str::to_string).collect());
         if self.character.as_deref() != Some(character) {
             site.waiting = self.unsent(character);
             self.character = Some(character.to_string());
             site.on = true;
             self.catch_up(character, site);
+            vec![]
         } else {
+            // (what was marked here waits for the site: that is no news)
+            let new = site.marked.iter().filter(|id| !was.contains(*id) && site.waiting.get(*id) != Some(&true)).cloned().collect();
             // there now as they were marked here: nothing to wait for any more
             let marked = &site.marked;
             let left = self.unsent(character);
             site.waiting.retain(|id, on| marked.contains(id) != *on && left.contains_key(id));
+            new
         }
     }
 }
@@ -287,6 +381,7 @@ mod tests {
     #[test]
     fn a_mark_shows_at_once_and_the_site_has_the_last_word() {
         let (mut sync, mut site, dir) = setup("word");
+        once("word", ["a", "b"].map(String::from).into());
         alogs_says(&mut sync, &dir, json!({ "state": "ok", "character": "c", "completed": [] }));
         sync.step(true, &mut site);
         site.change(&["a".into()], true);
@@ -317,6 +412,22 @@ mod tests {
         assert_eq!(site.marked("b"), Some(true));
     }
 
+    /// What is told as marked on the site is what is new there: not the whole checklist as it is first read, nor what was
+    /// marked here and has come back from it.
+    #[test]
+    fn what_the_site_brings_is_told_once() {
+        let (mut sync, mut site, dir) = setup("brings");
+        let says = |sync: &mut Sync, site: &mut Site, ids: Value| {
+            alogs_says(sync, &dir, json!({"state": "ok", "character": "a", "completed": ids}));
+            sync.step(true, site)
+        };
+        assert!(says(&mut sync, &mut site, json!(["one"])).is_empty());
+        site.change(&["mine".to_string()], true);
+        assert!(sync.step(true, &mut site).is_empty());
+        assert_eq!(says(&mut sync, &mut site, json!(["one", "mine", "theirs"])), ["theirs"]);
+        assert!(says(&mut sync, &mut site, json!(["one", "mine", "theirs"])).is_empty());
+    }
+
     #[test]
     fn what_is_marked_while_nobody_is_known_goes_up_later() {
         let (mut sync, mut site, dir) = setup("later");
@@ -324,6 +435,7 @@ mod tests {
         alogs_says(&mut sync, &dir, ok(json!(["x"]), "c1"));
         sync.step(true, &mut site);
         sync.raise("w", vec![], &mut site);
+        once("later", ["a", "b", "x"].map(String::from).into());
         // signed out (or aLogs' developer mode): marked, one taken back, one that was marked before
         alogs_says(&mut sync, &dir, json!({ "state": "signed_out", "character": null }));
         sync.step(true, &mut site);
@@ -342,10 +454,82 @@ mod tests {
         sync.step(true, &mut site);
         assert_eq!(["a", "b", "x"].map(|id| site.marked(id)), [Some(true), Some(false), Some(false)]);
         assert!(sync.own());
-        assert_eq!(changes(&dir), [json!({ "character": "c1", "set": ["a"], "clear": ["b", "x"] })]);
+        assert_eq!(changes(&dir), [json!({ "character": "c1", "set": ["a"], "clear": ["x"] })]);
         let (mut again, mut fresh) = (Sync::new(dir.parent().unwrap()), Site::default());
         again.step(true, &mut fresh);
         assert!(changes(&dir).is_empty());
+    }
+
+    /// What waits goes up once a map says that it is found once: never what comes back, by whatever version it was put there,
+    /// and by its id of now.
+    #[test]
+    fn what_waits_goes_up_only_if_it_is_found_once() {
+        let (mut sync, mut site, dir) = setup("once");
+        sync.first.last = Some("c".into());
+        std::fs::write(dir.join("later.json"), json!({ "c": { "once-egg": true, "once-daisy": true, "once-page-before": true, "once-off": false }, "d": { "once-egg": true } }).to_string()).unwrap();
+        alogs_says(&mut sync, &dir, json!({ "state": "ok", "character": "c", "completed": [] }));
+        sync.step(true, &mut site);
+        assert_eq!(changes(&dir), [json!({ "character": "c", "set": [], "clear": ["once-off"] })]);
+        // the maps are read
+        were([("once-page".to_string(), vec!["once-page-before".to_string()])].into());
+        once("once", ["once-egg", "once-page"].map(String::from).into());
+        sync.step(true, &mut site);
+        assert_eq!(changes(&dir), [json!({ "character": "c", "set": ["once-egg", "once-page"], "clear": [] })]);
+        assert_eq!([site.marked("once-egg"), site.marked("once-daisy")], [Some(true), Some(false)]);
+        let left: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("later.json")).unwrap()).unwrap();
+        assert_eq!(left, json!({ "c": { "once-daisy": true }, "d": { "once-egg": true } }));
+        sync.step(true, &mut site);
+        assert!(changes(&dir).is_empty());
+    }
+
+    /// Marked while signed out and taken back again, at once or after a restart: what the player has on the site stays, by its
+    /// ids of before too. One they mark as not done is cleared there.
+    #[test]
+    fn a_waiting_mark_taken_back_clears_nothing_on_the_site() {
+        let (mut sync, mut site, dir) = setup("back");
+        once("back", ["back-1", "back-2", "back-3"].map(String::from).into());
+        were([("back-2".to_string(), vec!["back-2-old".to_string()])].into());
+        sync.first.last = Some("c".into());
+        sync.step(true, &mut site);
+        for (id, on) in [("back-1", true), ("back-1", false), ("back-2", true), ("back-3", false)] {
+            site.change(&[id.into()], on);
+        }
+        sync.step(true, &mut site);
+        let (mut sync, mut site) = (Sync::new(dir.parent().unwrap()), Site::default());
+        sync.first.last = Some("c".into());
+        site.change(&["back-2".into()], false);
+        sync.step(true, &mut site);
+        alogs_says(&mut sync, &dir, json!({ "state": "ok", "character": "c", "completed": ["back-1", "back-2-old", "back-3"] }));
+        sync.step(true, &mut site);
+        assert_eq!(changes(&dir), [json!({ "character": "c", "set": [], "clear": ["back-3"] })]);
+        assert_eq!(["back-1", "back-2", "back-3"].map(|id| site.marked(id)), [Some(true), Some(true), Some(false)]);
+    }
+
+    /// Marked before the site gave the find another id: marked still. Taken off, it is off under both; marked anew, it goes
+    /// up under the one of now only.
+    #[test]
+    fn a_find_marked_by_an_old_id_is_marked() {
+        let (mut sync, mut site, dir) = setup("olds");
+        were([("olds-now".to_string(), vec!["olds-before".to_string(), "olds-first".into()])].into());
+        alogs_says(&mut sync, &dir, json!({ "state": "ok", "character": "c", "completed": ["olds-first"] }));
+        sync.step(true, &mut site);
+        assert_eq!([site.marked("olds-now"), site.marked("olds-other")], [Some(true), Some(false)]);
+        site.change(&["olds-now".into()], false);
+        assert_eq!(site.marked("olds-now"), Some(false));
+        sync.step(true, &mut site);
+        assert_eq!(changes(&dir), [json!({ "character": "c", "set": [], "clear": ["olds-now", "olds-before", "olds-first"] })]);
+        site.change(&["olds-now".into()], true);
+        sync.step(true, &mut site);
+        assert_eq!(changes(&dir), [json!({ "character": "c", "set": ["olds-now"], "clear": [] })]);
+        assert_eq!(site.marked("olds-now"), Some(true));
+        // taken off with nobody signed in: off under all of them once they are
+        alogs_says(&mut sync, &dir, json!({ "state": "signed_out" }));
+        sync.step(true, &mut site);
+        site.change(&["olds-now".into()], false);
+        sync.step(true, &mut site);
+        alogs_says(&mut sync, &dir, json!({ "state": "ok", "character": "c", "completed": ["olds-now", "olds-first"] }));
+        sync.step(true, &mut site);
+        assert_eq!(site.marked("olds-now"), Some(false));
     }
 
     #[test]

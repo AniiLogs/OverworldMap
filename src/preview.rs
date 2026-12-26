@@ -76,7 +76,7 @@ fn picture(world: &World, s: &Settings, of: &Of, minimap: &Mat) -> Option<Value>
             icons.insert(i.to_string(), json!([url("png", &png), w, h]));
         }
     }
-    let pins: Vec<Value> = of.pins.iter().map(|p| json!({"x": p.x, "y": p.y, "icon": p.icon, "badge": p.badge, "level": p.level, "done": p.done, "page": p.on_pin})).collect();
+    let pins: Vec<Value> = of.pins.iter().map(|p| json!({"x": p.x, "y": p.y, "icon": p.icon, "badge": p.badge, "level": p.level, "done": p.done, "grey": p.grey, "page": p.on_pin})).collect();
     Some(json!({"w": w, "h": h, "ui": ui, "art": jpeg(&rgb, w, h)?, "game": [jpeg(&game, minimap.w, minimap.h)?, minimap.w, minimap.h], "icons": icons, "pins": pins}))
 }
 

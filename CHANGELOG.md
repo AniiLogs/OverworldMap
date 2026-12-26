@@ -4,6 +4,35 @@ Each `## x.y.z` section is that version's patch notes: aLogs shows them (General
 the build puts them on the GitHub release. Write for players: what is different for them, not how it was done. Newest
 first; group under **New**, **Improved** and **Fixed**. The build fails when plugin.json's version has no section.
 
+## 0.5.21
+
+### New
+- **What you picked up turns grey until it's back:** plants, ore and everything else that comes back used to get a green check mark, or disappear if you had switched off *Keep when collected*. Now it stays on both maps, grey and dim, and gets its colours back when it's there again. The route leaves it out until then. What you pick up in a cave or on an upper floor turns grey on the big map too. *Keep when collected* is now only for things you find once.
+- **Resize the map by its corners:** pull any corner of the small map, as you would with a window. The opposite corner stays where it is. It works in the game while you hold Alt, and after Move the map on the Map tab. A green frame shows when you can.
+- **More loose things on the map, with the Items pins on:** Starine, Large Starine, Charstone, Ferric Charstone, Mutant Truffle and Mint on Breezy Plains, and Zephyr Coins, Pennywisp Caps and dozens of other pick-ups on Whisperwake Isles. The ones your game lets you take only once, such as bottles and Mutant Truffles, can be marked as collected. The others can't.
+- **Says why nothing was marked:** if you press the shortcut and nothing can be marked, a few words under the small map tell you why, in the game's language. You also see them the first time you pick up something that can't be marked.
+
+### Improved
+- **Fewer missed pickups:** some plants and ore stayed unmarked although you had picked them up. The map now also goes by the game's own list of what you just picked up, at the lower left. It marks something only when it can't have been anything else. You can switch this off on the Collection tab.
+- **Clay pots mark themselves:** break one, and the map marks it as soon as the game shows what was in it. Shells, stumps, dig spots and eggs are marked this way too when their prompt was missed. A few words under the small map say what was marked, and *Undo* on the Collection tab takes it back.
+- **Long names count too:** the game shrinks a name that is too long for its prompt, or puts it on two lines, and the map didn't recognize it then. That's why Pearl-Strung Blossom, for one, never marked itself.
+
+### Fixed
+- **One pickup no longer marks two things:** if you picked something up and also pressed the shortcut to mark it as collected, the next one of its kind nearby could be marked too. Now both count as one, whichever comes first. Pressed right after a pickup, the shortcut takes a second or so to act, because the map first looks whether the pickup marks itself.
+- **The small map stays exactly where you put it:** on a 4K screen it could shift by a pixel or two just after you let go of it.
+- **Clicking the small map no longer moves it:** at the very bottom of the screen, where the words under it push it up, a click could leave it a little higher.
+- **Every turn of the mouse wheel counts:** when you zoomed or resized the small map in short steps, one of them was now and then undone a moment later.
+- **No more blink of the small map on Windows 10** when Pickup Feed starts or closes, or when the map comes back after a loading screen.
+- **Letting go of the small map always works:** if a loading screen came up while you were dragging it, it could stick to the mouse afterwards. It now stays where you had it, also when you let go of Alt first.
+- **Your checklist on the website gets only what the map lists as found once:** plants, ore and everything else listed as coming back are marked on the map alone, and events that run on more than one date can't be ticked any more. A few pins, such as Catch Abnormal Aniimo and Starfrost Gifts, still count as found once until the map's data is updated. Marks that were made while you weren't signed in are checked for this too before they go up.
+- **Caves and the checklist:** what you collect in a cave or on an upper floor is now the same find on the website as on the big map. 42 finds in caves had an entry of their own there, so ticking one didn't tick the other. What you've already ticked still counts.
+- **Undoing a mark no longer unticks something else on the website:** that could happen with a mark made while you weren't signed in, after switching characters, or when the game's prompt turned out to be for something else.
+- **Things marked before the website listed them,** such as coin bottles and Mutant Truffles, are added to your checklist once it does.
+- **The route stays on its target when the map changes:** when an event began or ended, or new map data came in, it could lead to something else, and in rare cases the plug-in stopped.
+- **Your marks are safe if another program is using their file:** if it couldn't be read as the plug-in started, the map looked empty, and your next mark could overwrite all the earlier ones.
+- **The words under the small map are there on 1440p screens too:** what marks the thing you're at was never shown on them.
+- **12 Dig Spots on Whisperwake Isles are gone from the map:** there was never anything to dig up at them. The 119 real ones are still there.
+
 ## 0.5.20
 
 ### Improved

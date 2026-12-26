@@ -22,20 +22,23 @@ function draw() {
   to.translate(Math.round((wide - now.w) / 2), 0);
   if (now.art) to.drawImage(now.art, 0, 0);
   const pin = Number(size.value) * now.ui, r = pin / 2;
-  const put = (icon, across, x, y, pale) => {
+  const put = (icon, across, x, y, pale, grey) => {
     const [image, w, h] = now.icons[icon] || [];
     if (!image) return;
     const k = across / Math.max(w, h);
-    to.globalAlpha = pale ? 0.4 : 1;
+    // (picked up and not back yet: src/draw.rs Shade, DIM)
+    to.globalAlpha = grey ? 0.65 : pale ? 0.4 : 1;
+    to.filter = grey ? "grayscale(1) brightness(0.7)" : "none";
     to.drawImage(image, x - w * k / 2, y - h * k / 2, w * k, h * k);
     to.globalAlpha = 1;
+    to.filter = "none";
   };
   for (const p of now.pins) {
     if (p.page) { put(p.icon, r * 1.1, p.x - r * 0.62, p.y - r * 0.62, p.done || p.level !== 0); continue; }
     if (!now.icons[p.icon]?.[0]) continue;
-    put(p.icon, pin, p.x, p.y, p.level !== 0);
+    put(p.icon, pin, p.x, p.y, p.level !== 0, p.grey);
     const b = now.icons[p.badge];
-    if (b) put(p.badge, pin * 0.55, p.x - r * 1.05 + pin * 0.55 * b[1] / Math.max(b[1], b[2]) / 2, p.y + r * 0.45, p.level !== 0);
+    if (b) put(p.badge, pin * 0.55, p.x - r * 1.05 + pin * 0.55 * b[1] / Math.max(b[1], b[2]) / 2, p.y + r * 0.45, p.level !== 0, p.grey);
     if (p.level) updown(to, p.x + r * 0.62, p.y - r * 0.62, r * 0.42, p.level > 0);
     if (p.done) tick(to, p.x + r * 0.62, p.y + r * 0.62, r * 0.42);
   }

@@ -296,6 +296,16 @@ pub fn merge(data: &mut Value, things: &[Value], region: &Region, w: f64, h: f64
         if !LIVE.contains(&t) || s["scene_id"].as_str().is_some_and(|sc| sc != scene) {
             return None;
         }
+        // the site's own reading of what lies about loose (`world::repeats`): rows of chests and of other sorts than the
+        // kind's, which aren't read here; taken for gone, all but 4 of 262 were left out (26 Dec 2026)
+        if crate::world::repeats(s) {
+            return None;
+        }
+        // the same without that mark, since the site knows of 136 that they are taken once (26 Dec 2026): a chest's row,
+        // shown as what is in it
+        if ["collect_item", "physical_reward_source"].contains(&t) && s["chest_type_id"].is_string() {
+            return None;
+        }
         // an event's chests are put there by the server: no thing of the game's data is one
         if s["item_id"].as_str().is_some_and(|i| i.starts_with("event_chest:")) {
             return None;
@@ -588,6 +598,39 @@ mod tests {
         assert_eq!((s[0]["display_name"].as_str(), s[0]["x"].as_f64(), s[0]["normalized"].clone()), (Some("Red Cap"), Some(10.25), norm(10.25, 10.2)));
         assert_eq!((s[1]["display_name"].as_str(), s[1]["x"].as_f64(), s[1]["normalized"].clone()), (Some("Orange Cap"), Some(10.45), norm(10.45, 9.8)));
         assert_eq!(s[2]["display_name"], "Runaway Amber: Mountain Chase");
+    }
+
+    /// What the site says lies about loose is not looked for among the game's rows: it stays where the site has it, though
+    /// no row is its, and takes no other pin's.
+    #[test]
+    fn a_loose_thing_of_the_sites_stays() {
+        let r = &crate::world::REGIONS[0];
+        let (w, h) = (4256.0, 3264.0);
+        let norm = |x: f64| { let (a, b) = r.to_art((x, 0.0)); json!({ "x": a / w, "y": b / h }) };
+        let pin = |item: &str, key: &str, x: f64, loose: bool| json!({ "item_id": item, "marker_type": "collect_item", "layer_id": "items", "scene_id": "3000", "map_id": "country-of-time", "coordinate_key": key, "normalized": norm(x), "icon": "a.png", "repeats_each_run": loose });
+        let mut data = json!({ "spawns": [pin("item:400010", "S", 10.5, true), pin("14004", "R", 10.0, false), pin("14004", "gone", 90.0, false)] });
+        for x in 0..12 { data["spawns"].as_array_mut().unwrap().push(pin("14004", &format!("m{x}"), 200.0 + 10.0 * f64::from(x), false)); }
+        let mut things = vec![json!(["CollectItem", 1, 14004, 10.6, 0.0, 0.0, "Red Cap", 0])];
+        things.extend((0..12).map(|x| json!(["CollectItem", 2 + x, 14004, 200.0 + 10.0 * f64::from(x), 0.0, 0.0, "Red Cap", 0])));
+        merge(&mut data, &things, r, w, h, None, &HashSet::new());
+        let s = data["spawns"].as_array().unwrap();
+        assert_eq!((s.len(), s[0]["normalized"].clone(), s[1]["normalized"].clone()), (14, norm(10.5), norm(10.6)));
+        let (world, _, _) = crate::world::take_pins(&data, w, h, &HashSet::new());
+        let loose = &world[0];
+        assert!(loose.check.is_none() && loose.stays() && world[1].check.is_some() && !world[1].stays(), "nothing to mark at it");
+        data["spawns"][0]["respawn_seconds"] = json!(900);
+        let back = crate::world::take_pins(&data, w, h, &HashSet::new()).0.swap_remove(0);
+        assert!(back.check.is_none() && !back.stays() && back.respawns(), "marked until it is back");
+        // taken once, as the site knows by now: no such mark on it, only the chest it is of
+        let mut once = pin("15011", "T", 10.5, false);
+        once["chest_type_id"] = json!("19017");
+        let mut data = json!({ "spawns": [once, pin("14004", "R", 10.0, false)] });
+        for x in 0..12 { data["spawns"].as_array_mut().unwrap().push(pin("14004", &format!("m{x}"), 200.0 + 10.0 * f64::from(x), false)); }
+        let merged = merge(&mut data, &things, r, w, h, None, &HashSet::new());
+        let s = data["spawns"].as_array().unwrap();
+        assert_eq!((s.len(), s[0]["normalized"].clone(), s[1]["normalized"].clone(), merged.added.len()), (14, norm(10.5), norm(10.6), 0), "its place, and the Red Cap's row for the Red Cap");
+        let (world, _, _) = crate::world::take_pins(&data, w, h, &HashSet::new());
+        assert!(world[0].check.is_some() && !world[0].stays() && !world[0].respawns(), "found once");
     }
 
     /// A Lumin Marking and the Amber in its sandbox are one find; an Amber of another sandbox isn't.

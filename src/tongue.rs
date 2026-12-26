@@ -8,9 +8,12 @@ use crate::words::Font;
 use alogs_gamedata::gamewords::{self, GameText};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 /// One English name has a few wordings at most ("Dig" four in Korean); each costs some 10 ms to look for.
 const WORDINGS: usize = 4;
+/// The letters are tried again after so long when they could not be read.
+const RETRY: Duration = Duration::from_secs(300);
 
 pub struct Tongue {
     /// The game's code of it ("en", "de_DE", "ja_JP"...).
@@ -18,6 +21,8 @@ pub struct Tongue {
     /// The game's data tables: the texts are beside them, the letters in the same game.
     pm: Option<PathBuf>,
     pub font: Option<Font>,
+    /// When it could not be read last: not tried again for each picture.
+    failed: Option<Instant>,
     /// English name -> what the game shows for it. Nothing for one the game has no text of.
     wordings: HashMap<String, Vec<String>>,
 }
@@ -30,7 +35,7 @@ pub fn now() -> String {
 impl Tongue {
     /// The game's language `code`, ready to look for these names.
     pub fn new(code: &str, pm: Option<PathBuf>, names: &BTreeSet<String>) -> Tongue {
-        let mut t = Tongue { code: code.into(), pm, font: None, wordings: HashMap::new() };
+        let mut t = Tongue { code: code.into(), pm, font: None, failed: None, wordings: HashMap::new() };
         t.learn(names);
         t
     }
@@ -42,8 +47,11 @@ impl Tongue {
     /// Learns the names it has not met yet (a world opened since brought them), and the letters to write them.
     pub fn learn(&mut self, names: &BTreeSet<String>) {
         if self.english() {
-            if self.font.is_none() {
-                self.font = self.game().and_then(|g| Font::load(&g, "en", None));
+            if self.font.is_none() && self.failed.is_none_or(|t| t.elapsed() > RETRY) {
+                // (of its 13,000 letters the Latin ones, with their accents, and the marks between them)
+                let latin: HashSet<char> = ('\u{20}'..'\u{250}').chain('\u{2010}'..'\u{2060}').chain(['・']).collect();
+                self.font = self.game().and_then(|g| Font::load(&g, "en", Some(&latin)));
+                self.failed = self.font.is_none().then(Instant::now);
             }
             return;
         }
@@ -51,14 +59,10 @@ impl Tongue {
             return;
         }
         let all: BTreeSet<String> = names.iter().cloned().chain(self.wordings.keys().cloned()).collect();
-        let texts = self.pm.as_deref().and_then(gamewords::xdf_of).and_then(|x| {
-            std::thread::scope(|s| {
-                let en = s.spawn(|| GameText::from_xdf(&x, "en").ok());
-                let own = GameText::from_xdf(&x, &self.code).ok();
-                Some((en.join().ok()??, own?))
-            })
-        });
+        let one = alone();
+        let texts = self.pm.as_deref().and_then(|pm| texts(pm, &self.code));
         self.wordings = texts.map(|(en, own)| wordings(&en, &own, &all)).unwrap_or_default();
+        drop(one);
         for n in all {
             self.wordings.entry(n).or_default();
         }
@@ -86,6 +90,48 @@ impl Tongue {
         let writes = |w: &&Vec<String>| self.font.as_ref().is_some_and(|f| w.iter().any(|t| f.line(t, 20.0, (0, 0)).is_some()));
         (self.wordings.len(), self.wordings.values().filter(|w| !w.is_empty()).count(), self.wordings.values().filter(|w| !w.is_empty()).filter(writes).count())
     }
+}
+
+/// All of the game's texts, in English and in another of its languages.
+fn texts(pm: &Path, code: &str) -> Option<(GameText, GameText)> {
+    let x = gamewords::xdf_of(pm)?;
+    std::thread::scope(|s| {
+        let en = s.spawn(|| GameText::from_xdf(&x, "en").ok());
+        let own = GameText::from_xdf(&x, code).ok();
+        Some((en.join().ok()??, own?))
+    })
+}
+
+/// What the game calls these things in its language `code`, by the ids of its texts: the item names of its loot list
+/// (rows.rs). None where its texts can't be read.
+pub fn by_id(code: &str, pm: &Path, ids: impl Iterator<Item = u32>) -> Option<HashMap<u32, String>> {
+    let _alone = alone();
+    let x = gamewords::xdf_of(pm)?;
+    called(code, ids, |code| GameText::from_xdf(&x, code).ok())
+}
+
+/// One language after the other, each let go of before the next is read: all of a language's texts are about 90 MB. (One the
+/// game has no text of in this language, it shows in English: only for those is the English read, too.)
+fn called(code: &str, ids: impl Iterator<Item = u32>, read: impl Fn(&str) -> Option<GameText>) -> Option<HashMap<u32, String>> {
+    let mut lacking: Vec<u32> = ids.collect();
+    let mut all = HashMap::new();
+    for code in std::iter::once(code).chain((code != "en").then_some("en")) {
+        if lacking.is_empty() {
+            break;
+        }
+        let texts = read(code)?;
+        lacking.retain(|id| texts.get(*id).map(plain).filter(|n| !n.is_empty()).is_none_or(|n| {
+            all.insert(*id, n);
+            false
+        }));
+    }
+    Some(all)
+}
+
+/// Held while the game's texts are read: whoever else needs them waits, so that they are not in memory twice.
+fn alone() -> std::sync::MutexGuard<'static, ()> {
+    static READING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    READING.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// These English names in another language: the texts of the ids whose English they are, each wording once, the one most
@@ -152,11 +198,32 @@ mod tests {
         assert_eq!((&found["Dig"], &found["DIG"]), (&vec!["파기".to_string(), "파내기".into()], &found["Dig"]), "however it is written in English");
         assert_eq!(found["Coral Branch"], ["<산호> 가지"]);
         assert!(!found.contains_key("Chest") && !found.contains_key("Dig Spot"));
-        let t = Tongue { code: "ko_KR".into(), pm: None, font: None, wordings: found };
+        let t = Tongue { code: "ko_KR".into(), pm: None, font: None, failed: None, wordings: found };
         assert_eq!((t.wordings("Dig").len(), t.wordings("Chest")), (2, vec!["Chest".to_string()]), "shown in English where it has none");
         // read by Windows, spaces between the letters: back in English
         let near = ["Chest", "Dig", "Coral Branch"].map(String::from);
         assert_eq!(crate::prompt::in_english(&t, vec!["파 기".into(), "산호 가지".into(), "모름".into()], &near), ["Dig", "Coral Branch", "모름"]);
+    }
+
+    #[test]
+    fn an_item_is_called_by_its_text() {
+        let asked = std::cell::RefCell::new(vec![]);
+        let read = |code: &str| {
+            asked.borrow_mut().push(code.to_string());
+            Some(if code == "en" {
+                text("en-id", serde_json::json!({ "1": "Voxel Coin", "2": "<b>Coral\u{2060} Branch</b>", "3": "", "4": "Egg" }))
+            } else {
+                text("de-id", serde_json::json!({ "1": "Voxelm\u{fc}nze", "2": "", "3": "", "9": "Ei" }))
+            })
+        };
+        let own = called("de_DE", [1, 2, 3, 4, 5].into_iter(), read).unwrap();
+        let found = |id: u32| own.get(&id).map(String::as_str);
+        assert_eq!((found(1), found(2), found(3), found(4), found(5)), (Some("Voxelm\u{fc}nze"), Some("Coral Branch"), None, Some("Egg"), None), "its own, or the English");
+        assert_eq!(asked.take(), ["de_DE", "en"]);
+        assert_eq!(called("en", [1, 5].into_iter(), read).unwrap()[&1], "Voxel Coin");
+        assert_eq!(called("de_DE", [1, 9].into_iter(), read).unwrap()[&9], "Ei");
+        assert_eq!(asked.take(), ["en", "de_DE"], "the English only for what it lacks");
+        assert!(called("de_DE", [1].into_iter(), |_| None).is_none());
     }
 
     #[test]

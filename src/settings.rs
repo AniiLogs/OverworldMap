@@ -84,7 +84,10 @@ pub struct Settings {
     pub menu: bool,
     /// What the game ticks on its minimap as collected is marked (ticks.rs).
     pub ticks: bool,
-    /// Done ones stay on the map with a tick, by layer (off: they go); Aniimo can't be done.
+    /// What the game's list of pickups names is marked, if it comes back (main.rs, taken.rs).
+    pub listed: bool,
+    /// Done ones that are found once stay on the map with a tick, by layer (off: they go; what comes back stays, grey, either
+    /// way); Aniimo can't be done.
     pub keep_travel: bool,
     pub keep_lumin: bool,
     /// An Alpha's or an Omega's reward, done: a switch of its own, apart from Lumin's (they are on Lumin's layer).
@@ -107,13 +110,16 @@ pub struct Settings {
 /// game's messages beside it: those go by the game's interface too, and the two keep their places to one another.
 pub const START: (f64, f64) = (2.7, 68.8);
 
+/// The smallest and the largest `size` there are: on the page, with the wheel and with a corner of the map pulled.
+pub const SIZES: (f64, f64) = (120.0, 640.0);
+
 impl Default for Settings {
     fn default() -> Settings {
         Settings {
             show: true, shape: "square".into(), size: 400.0, x: None, y: None, zoom: 0.5, opacity: 0.95, turn: false, cone: true, fps: 60, performance: "auto".into(),
             recordable: true, travel: true, lumin: true, eggs: true, explore: true, items: false, aniimo: false, alphas: true, pin_size: 16.0,
             collecting: false, collect: vec![], lists_open: vec![], way: true, walk: true, sync: true, key_done: 0xDD, key_skip: 0xDB, key_hold: 0, key_skip_hold: 0, pad_hold: 0, pad_press: crate::pads::UP, pad_skip_hold: 0, pad_skip: crate::pads::DOWN,
-            key_how: "press".into(), key_skip_how: "press".into(), pad_how: "double".into(), pad_skip_how: "double".into(), pad_icons: "auto".into(), hint: true, locked: false, menu: true, ticks: true, keep_travel: true, keep_lumin: true, keep_alphas: true, keep_eggs: true, keep_explore: true, keep_items: true,
+            key_how: "press".into(), key_skip_how: "press".into(), pad_how: "double".into(), pad_skip_how: "double".into(), pad_icons: "auto".into(), hint: true, locked: false, menu: true, ticks: true, listed: true, keep_travel: true, keep_lumin: true, keep_alphas: true, keep_eggs: true, keep_explore: true, keep_items: true,
             rematches: "none".into(), full_map: true, full_map_other: false,
         }
     }
@@ -123,7 +129,7 @@ impl Settings {
     /// Every number inside what the drawing can take, whatever the file says.
     fn checked(mut self) -> Settings {
         let c = |v: f64, lo: f64, hi: f64, d: f64| if v.is_finite() { v.clamp(lo, hi) } else { d };
-        self.size = c(self.size, 120.0, 640.0, 400.0);
+        self.size = c(self.size, SIZES.0, SIZES.1, 400.0);
         // both or neither: beside one alone the other is as the map starts
         if self.x.is_some() || self.y.is_some() {
             let put = |v: Option<f64>, start: f64| Some(c(v.unwrap_or(start), 0.0, 100.0, start));
@@ -221,9 +227,10 @@ impl Settings {
         self.layer(&p.layer) || self.alphas && p.boss()
     }
 
-    /// This pin, done, stays on the map, ticked: by its layer's switch, an Alpha's or an Omega's reward by its own.
+    /// This pin, done, stays on the map. What comes back always does, grey until then (draw.rs `Shade`); what is found once,
+    /// ticked, by its layer's switch, an Alpha's or an Omega's reward by its own.
     pub fn keeps(&self, p: &crate::world::Pin) -> bool {
-        if p.field_boss() { self.keep_alphas } else { self.keep(&p.layer) }
+        if p.respawns() { true } else if p.field_boss() { self.keep_alphas } else { self.keep(&p.layer) }
     }
 
     /// Done ones of this layer stay on the map, ticked.
@@ -253,7 +260,8 @@ impl File {
         f
     }
 
-    /// Reads the file again when it changed; whether it did.
+    /// Reads the file again when it was written; whether it was. (Also when it says the same as it did here before: the hand on
+    /// the map may have changed something since, `keep_hand`, and the page may have put that back before this came to read it.)
     pub fn reload(&mut self) -> bool {
         let modified = std::fs::metadata(&self.path).and_then(|m| m.modified()).ok();
         if modified == self.seen {
@@ -261,9 +269,8 @@ impl File {
         }
         let Some(new) = std::fs::read_to_string(&self.path).ok().and_then(|t| parse(&t)) else { return false };   // half written: next time
         self.seen = modified;
-        let changed = new != self.now;
         self.now = new;
-        changed
+        true
     }
 }
 
@@ -365,17 +372,42 @@ fn migrate(path: &Path) {
     }
 }
 
+/// What the mouse on the map itself sets, as fine as the file keeps it. That is as fine as it takes for the map to be the same
+/// to the pixel when it is read back, which it is a moment later (up to 0.5.19 the place had tenths of a percent: at 4K the
+/// map went up to 2 px aside once it was let go).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Own {
+    /// None: where the map starts.
+    pub place: Option<(f64, f64)>,
+    pub zoom: f64,
+    pub size: f64,
+}
+
+impl Own {
+    pub fn of(s: &Settings) -> Own {
+        let round = |v: f64, by: f64| (v * by).round() / by;
+        Own { place: s.x.zip(s.y).map(|(x, y)| (round(x, 1000.0), round(y, 1000.0))), zoom: round(s.zoom, 100.0), size: round(s.size, 10.0) }
+    }
+}
+
+/// The same before the mouse changed it (as the file has it) and now.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Change {
+    pub was: Own,
+    pub now: Own,
+}
+
 /// What was changed with the mouse on the map itself, put into the file beside everything else there (aLogs does the
-/// same with what the page saves). The place only once it is the player's: a map that was only zoomed is still where it
-/// starts, on another screen too.
-pub fn keep_hand(data: &Path, s: &Settings) -> std::io::Result<()> {
+/// same with what the page saves). Only what was changed: a size chosen on the page a moment ago stays when the map is
+/// zoomed, and a map that was only zoomed is still where it starts, on another screen too.
+pub fn keep_hand(data: &Path, Change { was, now }: &Change) -> std::io::Result<()> {
     let path = data.join("settings.json");
     let mut all = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(t.trim_start_matches('\u{feff}')).ok())
         .and_then(|v| v.as_object().cloned()).unwrap_or_default();
-    let round = |v: f64, by: f64| serde_json::json!((v * by).round() / by);
-    let place = s.x.zip(s.y).map(|(x, y)| [("x", round(x, 10.0)), ("y", round(y, 10.0))]);
-    for (key, value) in place.into_iter().flatten().chain([("zoom", round(s.zoom, 100.0)), ("size", round(s.size, 1.0))]) {
-        all.insert(key.into(), value);
+    let place = now.place.filter(|_| now.place != was.place).map(|(x, y)| [("x", x), ("y", y)]);
+    let others = [("zoom", was.zoom, now.zoom), ("size", was.size, now.size)].into_iter().filter(|(_, was, now)| was != now).map(|(key, _, now)| (key, now));
+    for (key, value) in place.into_iter().flatten().chain(others) {
+        all.insert(key.into(), value.into());
     }
     let tmp = path.with_extension("hand.tmp");
     std::fs::write(&tmp, serde_json::to_string_pretty(&all)?)?;
@@ -411,6 +443,15 @@ mod tests {
         assert!(only_alphas.keeps(&alpha) && !only_alphas.keeps(&amber));
         let no_alphas = Settings { keep_alphas: false, ..Settings::default() };
         assert!(!no_alphas.keeps(&alpha) && no_alphas.keeps(&amber));
+    }
+
+    /// What comes back stays on the map, picked up, whatever the switch says; what is found once goes by it.
+    #[test]
+    fn what_comes_back_is_never_taken_off() {
+        let pin = |respawn: Option<u32>| crate::world::Pin { x: 0.0, y: 0.0, layer: "items".into(), icon: 0, kind: 0, key: "a".into(), respawn, check: None, height: None, badge: None, rematch: 0, when: vec![] };
+        let gone = Settings { keep_items: false, ..Settings::default() };
+        assert!(gone.keeps(&pin(Some(28_800))) && !gone.keeps(&pin(Some(crate::world::NEVER))) && !gone.keeps(&pin(None)));
+        assert!(Settings::default().keeps(&pin(Some(crate::world::NEVER))));
     }
 
     #[test]
@@ -468,15 +509,21 @@ mod tests {
         std::fs::create_dir_all(&data).unwrap();
         let file = data.join("settings.json");
         std::fs::write(&file, r#"{"collect": ["eggs|Alpha Egg"], "x": 1}"#).unwrap();
-        keep_hand(&data, &Settings { x: Some(42.123), y: Some(7.0), size: 500.0, ..Settings::default() }).unwrap();
+        let was = Own::of(&Settings::default());
+        keep_hand(&data, &Change { was, now: Own::of(&Settings { x: Some(42.12345), y: Some(7.0), size: 436.5, ..Settings::default() }) }).unwrap();
         let f = File::open(&data);
-        assert_eq!((f.now.x, f.now.y, f.now.size, f.now.collect.len()), (Some(42.1), Some(7.0), 500.0, 1));
+        assert_eq!((f.now.x, f.now.y, f.now.size, f.now.collect.len()), (Some(42.123), Some(7.0), 436.5, 1));
         // only zoomed: no place of the player's goes into the file, and the map is still where it starts
         std::fs::write(&file, r#"{"settings_version": 4, "lumin": false}"#).unwrap();
-        keep_hand(&data, &Settings { zoom: 1.5, ..Settings::default() }).unwrap();
+        let zoomed = Change { was, now: Own::of(&Settings { zoom: 1.5, ..Settings::default() }) };
+        keep_hand(&data, &zoomed).unwrap();
         let text = std::fs::read_to_string(&file).unwrap();
         assert!(!text.contains("\"x\"") && !text.contains("\"y\""), "{text}");
         assert_eq!(File::open(&data).now, Settings { zoom: 1.5, lumin: false, ..Settings::default() });
+        // and what the page saved a moment before, which the program has not read yet, stays
+        std::fs::write(&file, r#"{"settings_version": 4, "size": 500, "x": 12.5, "y": 40}"#).unwrap();
+        keep_hand(&data, &zoomed).unwrap();
+        assert_eq!(File::open(&data).now, Settings { zoom: 1.5, size: 500.0, x: Some(12.5), y: Some(40.0), ..Settings::default() });
         let _ = std::fs::remove_dir_all(&data);
     }
 
@@ -655,6 +702,8 @@ mod tests {
         assert_eq!(theirs.len(), ours.as_object().unwrap().len());
         assert_eq!(parse(line).unwrap(), Settings::default());
         let main = include_str!("../page/index.html");
+        // the slider goes as far as a corner of the map pulled, and tells its size to the pixel of 1080p
+        assert!(main.contains(&format!(r#"id="size" min="{}" max="{}" step="1""#, SIZES.0, SIZES.1)));
         for key in theirs.keys() {
             // the place is dragged, and the three beside it have a control of their own
             assert!(matches!(key.as_str(), "x" | "y" | "show" | "shape" | "size" | "zoom") || main.contains(&format!("data-key=\"{key}\"")) || main.contains(&format!("keep({{ {key} }})")) || main.contains(&format!("save({{ {key}")), "{key} has no control");

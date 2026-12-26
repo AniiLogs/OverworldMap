@@ -24,7 +24,7 @@
     <h2>The small map</h2>
     <label class="check"><input type="checkbox" id="show"> <strong>Show the map over the game</strong></label>
     <div class="row"><span>Shape</span><span class="pick" id="shape"><button type="button" data-shape="square">Square</button><button type="button" data-shape="circle">Round</button></span></div>
-    <label class="row">Size <input type="range" id="size" min="120" max="640" step="10"><output></output></label>
+    <label class="row">Size <input type="range" id="size" min="120" max="640" step="1"><output></output></label>
     <label class="row">Zoom <input type="range" id="zoom" min="0.3" max="4" step="0.05"><output></output></label>
     <label class="row">Opacity <input type="range" data-key="opacity" min="0.2" max="1" step="0.05" data-percent><output></output></label>
     <hr>
@@ -37,6 +37,7 @@
     <p class="buttons"><button type="button" class="primary" id="move">Move the map</button></p>
     <dl class="how">
       <dt>Drag</dt><dd>Move it</dd>
+      <dt>Pull a corner</dt><dd>Resize it</dd>
       <dt>Scroll</dt><dd>Zoom</dd>
       <dt>Shift + scroll</dt><dd>Resize it</dd>
     </dl>
@@ -92,7 +93,7 @@
           <td><span class="note">–</span></td></tr>
       </tbody>
     </table>
-    <p class="note">Kept pins get a check mark. The others disappear once collected. A pin shows where something can be, not whether it's there right now.</p>
+    <p class="note">Things that come back turn grey when you pick them up, until they're there again. <b>Keep when collected</b> is for things you find only once: kept, they get a check mark, otherwise they disappear. A pin shows where something can be, not whether it's there right now.</p>
   </div>
   <div class="stack">
   <div class="card">
@@ -145,6 +146,7 @@
     <h2 class="next">Marking as collected</h2>
     <p class="note" id="marking"></p>
     <label class="check"><input type="checkbox" data-key="ticks"> Read the game's green check marks <span class="note">(open the full map to mark what you already have)</span></label>
+    <label class="check"><input type="checkbox" data-key="listed"> Mark what the game's pickup list shows <span class="note">(plants, ore, clay pots, shells, stumps, dig spots and eggs)</span></label>
     <label class="check"><input type="checkbox" data-key="menu"> Right-click a pin to mark it <span class="note">(hold Alt for the cursor)</span></label>
     <label class="check"><input type="checkbox" id="sync"> Sync with my checklist on aniilogs.app</label>
     <p class="note" id="synced"></p>
@@ -290,7 +292,7 @@
           l.append(c, said, m); under.append(l);
         }
       }
-      if (![...box.children].some((e) => e.dataset.layer)) { const p = document.createElement("p"); p.className = "note"; p.textContent = "Nothing by that name in this world."; box.append(p); }
+      if (![...box.children].some((e) => e.dataset.layer)) { const p = document.createElement("p"); p.className = "note"; p.textContent = "Nothing by that name to collect in this world."; box.append(p); }
       box.scrollTop = at;
       if (had) [...box.querySelectorAll("[data-id], [data-all], summary")].find((e) => (e.dataset.id || e.dataset.all || e.parentElement.dataset.list) === had)?.focus({ preventScroll: true });
     }
@@ -474,7 +476,8 @@
       if (Date.now() - saving < 2500) return;
       const now = { shape: "square", size: 400, zoom: 0.5, ...(s.settings || {}) };
       for (const b of document.querySelectorAll("[data-shape]")) b.setAttribute("aria-pressed", String(b.dataset.shape === now.shape));
-      for (const id of ["size", "zoom"]) if (document.activeElement !== $(id)) { $(id).value = now[id]; said_of(id); }
+      // (also the slider last used: the map may have been resized by its corners or zoomed since)
+      for (const id of ["size", "zoom"]) { $(id).value = now[id]; said_of(id); }
     }
     function said_of(id) { $(id).parentElement.querySelector("output").textContent = id === "zoom" ? `${Number($(id).value).toFixed(2)}×` : $(id).value; }
     for (const b of document.querySelectorAll("[data-shape]")) b.addEventListener("click", () => {

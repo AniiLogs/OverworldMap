@@ -4,7 +4,7 @@
 
 use crate::world::{Pin, World};
 use alogs_sanctum::vision::P2;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -19,7 +19,24 @@ pub fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
-/// What was collected when (unix seconds), by world and pin.
+/// The world a map belongs to, by the maps' ids: itself, or the one a cave or floor is in ("map-3000-layer-2-...").
+pub fn world_of(map: &str) -> &str {
+    let scene = map.strip_prefix("map-").and_then(|m| m.split('-').next()).and_then(|s| s.parse().ok());
+    scene.and_then(crate::world::region).map_or(map, |r| r.id)
+}
+
+/// The keys some pins were kept by before, and those they have now (world.rs `one_with`), of every map read so far.
+static KEYS: std::sync::RwLock<BTreeMap<String, String>> = std::sync::RwLock::new(BTreeMap::new());
+
+pub fn renamed(keys: HashMap<String, String>) {
+    if !keys.is_empty() {
+        KEYS.write().unwrap_or_else(|e| e.into_inner()).extend(keys);
+    }
+}
+
+/// What was collected when (unix seconds), by map and pin. A cave's map has the world's own pins, by the very same keys
+/// (all 616 of the site's twelve, 26 Dec 2026: a key says what it is and where in the world): one marked on either is
+/// marked on both, whichever it is written under.
 #[derive(Default)]
 pub struct Done {
     file: PathBuf,
@@ -29,38 +46,120 @@ pub struct Done {
     /// Pathfinders with this many rematches or more are never done (Settings::rematches_from). What was marked of them
     /// is kept, on the checklist too, and counts again once this lets it.
     pub rematches_from: u8,
+    /// The file is there and couldn't be read: nothing is written over it until it could (`read_again`).
+    unread: bool,
+    /// Marked while the site had no id for it, by world: goes to the checklist once it has (`Route::has_id_now`). None: not read yet.
+    bare: Option<BTreeMap<String, BTreeSet<String>>>,
 }
 
 impl Done {
     pub fn open(file: PathBuf) -> Done {
-        let worlds = match std::fs::read_to_string(&file) {
-            Ok(t) => serde_json::from_str(&t).unwrap_or_else(|_| {
-                // unreadable: kept aside, never written over
-                let _ = std::fs::rename(&file, file.with_extension("unreadable.json"));
-                BTreeMap::new()
-            }),
-            Err(_) => BTreeMap::new(),
-        };
-        Done { file, worlds, site: crate::sync::Site::default(), rematches_from: u8::MAX }
+        let mut done = Done { file, worlds: BTreeMap::new(), site: crate::sync::Site::default(), rematches_from: u8::MAX, unread: true, bare: None };
+        // (a virus scanner or a backup may have it for a moment)
+        for _ in 0..10 {
+            if done.read_again() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        done
     }
 
-    fn save(&self) -> Result<(), String> {
+    /// Reads the file if that couldn't be done yet; what was marked since is on top of it. Whether it is read. Without a file
+    /// nothing was ever marked; one that can't be read, for whatever reason, is no such thing.
+    pub fn read_again(&mut self) -> bool {
+        if !self.unread {
+            return true;
+        }
+        let was: BTreeMap<String, BTreeMap<String, u64>> = match std::fs::read_to_string(&self.file) {
+            Ok(t) => match serde_json::from_str(&t) {
+                Ok(w) => w,
+                // no such list: kept aside, never written over
+                Err(_) if std::fs::rename(&self.file, self.file.with_extension("unreadable.json")).is_ok() => BTreeMap::new(),
+                Err(_) => return false,
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
+            Err(_) => return false,
+        };
+        for (map, keys) in std::mem::replace(&mut self.worlds, was) {
+            self.worlds.entry(map).or_default().extend(keys);
+        }
+        self.unread = false;
+        true
+    }
+
+    /// See `bare`. The first time: the marks of loose things (the site's "item:" and "source:pick_up" pins), which had no id until 26 Dec
+    /// 2026. (Pots, stumps and shell chests always had one: not on the checklist, they were taken off there.)
+    fn bare(&mut self) -> &mut BTreeMap<String, BTreeSet<String>> {
+        let file = self.file.with_extension("no-id.json");
+        let worlds = &self.worlds;
+        self.bare.get_or_insert_with(|| std::fs::read_to_string(file).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_else(|| {
+            let mut all: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+            for (map, keys) in worlds {
+                let loose = keys.keys().filter(|k| k.starts_with("item:") || k.starts_with("source:pick_up@"));
+                all.entry(world_of(map).into()).or_default().extend(loose.cloned());
+            }
+            all
+        }))
+    }
+
+    fn keep_bare(&mut self) {
+        let text = serde_json::to_string(self.bare()).unwrap_or_default();
+        let (file, tmp) = (self.file.with_extension("no-id.json"), self.file.with_extension("no-id.tmp"));
+        let _ = std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, &file));
+    }
+
+    /// Marks under a key of before go under the one of now. Whether there were any.
+    fn rename(&mut self) -> bool {
+        let keys = KEYS.read().unwrap_or_else(|e| e.into_inner());
+        let mut any = false;
+        for of in self.worlds.values_mut() {
+            for (was, now) in keys.iter() {
+                if let Some(at) = of.remove(was) {
+                    let e = of.entry(now.clone()).or_insert(at);
+                    *e = at.max(*e);
+                    any = true;
+                }
+            }
+        }
+        any
+    }
+
+    /// What was marked on any map of this one's world.
+    fn kin(&self, map: &str) -> Vec<&BTreeMap<String, u64>> {
+        self.worlds.iter().filter(|w| world_of(w.0) == world_of(map)).map(|w| w.1).collect()
+    }
+
+    /// Not marked any more, on whichever map of this one's world it was: which of them, and when it had been.
+    fn unmark(&mut self, map: &str, key: &str) -> Vec<Was> {
+        self.worlds.iter_mut().filter(|w| world_of(w.0) == world_of(map)).filter_map(|(id, w)| Some((id.clone(), key.to_string(), Some(w.remove(key)?)))).collect()
+    }
+
+    fn save(&mut self) -> Result<(), String> {
+        if !self.read_again() {
+            return Err("what you collected can't be read just now, so it isn't saved either: another program may be using done.json".into());
+        }
         let tmp = self.file.with_extension("tmp");
         let text = serde_json::to_string(&self.worlds).map_err(|e| e.to_string())?;
         std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, &self.file)).map_err(|e| format!("what you collected couldn't be saved: {e}"))
     }
 
-    /// What is marked here of the pins that are on the checklist, by their ids there.
-    pub fn checked(&self, world: &World) -> Vec<String> {
-        let of = self.worlds.get(world.region.id);
-        world.pins.iter().filter(|p| of.is_some_and(|w| w.contains_key(&p.key))).filter_map(|p| p.check.clone()).collect()
+    /// What is marked here, on any map of this one's world, of the pins that are on the checklist, by their ids there. None
+    /// while that couldn't be read.
+    pub fn checked(&self, world: &World) -> Option<Vec<String>> {
+        let kin = self.kin(world.region.id);
+        let ids = world.pins.iter().filter(|p| kin.iter().any(|w| w.contains_key(&p.key))).filter_map(|p| p.check.clone()).collect::<Vec<_>>();
+        (!self.unread).then_some(ids)
     }
 
     /// The pins marked on this PC, for good, that the synced checklist doesn't have: their keys here and ids there.
     pub fn only_here(&self, world: &World) -> Vec<(String, String)> {
         // (the checklist first: it is the cheaper to ask, once a second for every pin; none while it isn't synced)
-        let Some(of) = self.worlds.get(world.region.id).filter(|_| self.site.marked("").is_some()) else { return vec![] };
-        world.pins.iter().filter_map(|p| Some((p, p.check.as_ref()?))).filter(|(p, id)| self.site.marked(id) == Some(false) && !p.stays() && !p.respawns() && of.contains_key(&p.key))
+        if self.site.marked("").is_none() {
+            return vec![];
+        }
+        let kin = self.kin(world.region.id);
+        world.pins.iter().filter_map(|p| Some((p, p.check.as_ref()?))).filter(|(p, id)| self.site.marked(id) == Some(false) && !p.stays() && !p.respawns() && kin.iter().any(|w| w.contains_key(&p.key)))
             .map(|(p, id)| (p.key.clone(), id.clone())).collect()
     }
 
@@ -71,14 +170,26 @@ impl Done {
 
     /// The pins of a world that are collected and not back yet, or whose twin is (World::twins).
     pub fn all_in(&self, world: &World, now: u64) -> HashSet<usize> {
-        let mut all: HashSet<usize> = (0..world.pins.len()).filter(|&i| self.is(world.region.id, &world.pins[i], now)).collect();
+        let mut all: HashSet<usize> = {
+            let kin = self.kin(world.region.id);
+            (0..world.pins.len()).filter(|&i| self.is_by(&kin, &world.pins[i], now)).collect()
+        };
         let too: Vec<usize> = world.twins.iter().filter(|(a, _)| all.contains(a)).map(|(_, b)| *b).collect();
         all.extend(too);
         all
     }
 
+    /// How many seconds ago a pin was marked, while it is; as long as can be where only the checklist says so.
+    pub fn since(&self, world: &str, pin: &Pin, now: u64) -> Option<u64> {
+        self.is(world, pin, now).then(|| self.kin(world).iter().filter_map(|w| w.get(&pin.key)).max().map_or(now, |at| now.saturating_sub(*at)))
+    }
+
     /// Whether this pin is collected and not back yet.
     pub fn is(&self, world: &str, pin: &Pin, now: u64) -> bool {
+        self.is_by(&self.kin(world), pin, now)
+    }
+
+    fn is_by(&self, kin: &[&BTreeMap<String, u64>], pin: &Pin, now: u64) -> bool {
         // (one marked before 0.5.10 isn't any more)
         if !self.can(pin) {
             return false;
@@ -86,7 +197,7 @@ impl Done {
         if let Some(marked) = pin.check.as_deref().and_then(|id| self.site.marked(id)) {
             return marked;
         }
-        self.worlds.get(world).and_then(|w| w.get(&pin.key)).is_some_and(|at| pin.respawn.is_none_or(|s| now < at + u64::from(s)))
+        kin.iter().filter_map(|w| w.get(&pin.key)).max().is_some_and(|at| pin.respawn.is_none_or(|s| now < at + u64::from(s)))
     }
 }
 
@@ -130,9 +241,12 @@ pub struct Shown {
 /// A world's id, its done pins, and those of them not to draw.
 pub type Beside = (&'static str, std::sync::Arc<HashSet<usize>>, std::sync::Arc<HashSet<usize>>);
 
-/// What was marked at one go: the world's id, the pins' keys with when they had been marked before, their checklist ids,
-/// and whether as collected or as not.
-type Mark = (&'static str, Vec<(String, Option<u64>)>, Vec<String>, bool);
+/// A pin's mark as it was before: on which map (a cave's, or its world's), the pin's key, and when it had been marked.
+type Was = (String, String, Option<u64>);
+
+/// What was marked at one go: the map's id, what the pins' marks were before, their checklist ids, and whether as
+/// collected or as not.
+type Mark = (&'static str, Vec<Was>, Vec<String>, bool);
 
 pub struct Route {
     pub done: Done,
@@ -140,10 +254,16 @@ pub struct Route {
     world: &'static str,
     kinds: HashSet<String>,
     target: Option<usize>,
+    /// The target's key, and which reading of the map the numbers here are of: read anew (an event's pins come or go, the site
+    /// brings new lists) its pins have other numbers.
+    aim: String,
+    read: (usize, usize),
     stops: Vec<usize>,
     skipped: HashMap<String, Instant>,
     /// The last ones marked, to take back.
     marked: Vec<Mark>,
+    /// The character those were made for.
+    of: Option<String>,
     hidden: std::sync::Arc<HashSet<usize>>,
     version: u64,
     looked: Option<Instant>,
@@ -153,7 +273,7 @@ pub struct Route {
 
 impl Route {
     pub fn new(done: Done) -> Route {
-        Route { done, error: None, world: "", kinds: HashSet::new(), target: None, stops: vec![], skipped: HashMap::new(), marked: vec![],
+        Route { done, error: None, world: "", kinds: HashSet::new(), target: None, aim: String::new(), read: (0, 0), stops: vec![], skipped: HashMap::new(), marked: vec![], of: None,
             hidden: std::sync::Arc::default(), version: 0, looked: None, changes: 0 }
     }
 
@@ -181,9 +301,27 @@ impl Route {
             (self.world, self.kinds) = (world.region.id, kinds.iter().cloned().collect());
             self.again();
         }
+        let read = (world.pins.as_ptr() as usize, world.pins.len());
+        if self.read != read || self.target.is_some_and(|t| world.pins.get(t).is_none_or(|p| p.key != self.aim)) {
+            self.read = read;
+            self.looked = None;
+            // (the same thing by its new number, where it is still there; the way on from it is worked out at the next stop)
+            self.stops.clear();
+            self.target = self.target.and_then(|_| world.pins.iter().position(|p| p.key == self.aim));
+            self.stops.extend(self.target);
+            self.version += 1;
+        }
         // things come back with time: looked at every two seconds
         if self.looked.is_none_or(|t| t.elapsed() > Duration::from_secs(2)) {
             self.looked = Some(Instant::now());
+            if self.done.unread && self.done.read_again() {
+                self.error = self.done.save().err();
+                self.changes += 1;
+            }
+            if self.done.rename() {
+                self.error = self.done.save().err();
+                self.changes += 1;
+            }
             let now = now();
             let hidden = self.done.all_in(world, now);
             if hidden != *self.hidden {
@@ -198,7 +336,7 @@ impl Route {
         // (asked of the kinds, not of each of ten thousand pins: this runs ten times a second)
         let wanted: Vec<bool> = world.kinds.iter().map(|k| self.kinds.contains(&k.id)).collect();
         let any = wanted.contains(&true);
-        let all: Vec<usize> = (0..if any { world.pins.len() } else { 0 }).filter(|i| wanted[world.pins[*i].kind]).filter(|i| self.done.rematches_from > world.pins[*i].rematch).collect();
+        let all: Vec<usize> = (0..if any { world.pins.len() } else { 0 }).filter(|i| wanted[world.pins[*i].kind]).filter(|i| self.done.can(&world.pins[*i])).collect();
         let left: Vec<usize> = all.iter().copied().filter(|i| !self.hidden.contains(i)).collect();
         if self.target.is_none()
             && let Some(at) = at
@@ -217,6 +355,7 @@ impl Route {
             }
             self.stops = order(at, &open.iter().map(|&i| (i, place(&world.pins[i]))).collect::<Vec<_>>());
             self.target = self.stops.first().copied();
+            self.aim = self.target.map_or(String::new(), |t| world.pins[t].key.clone());
             self.version += 1;
         }
         Shown {
@@ -240,12 +379,12 @@ impl Route {
 
     /// The target is collected: kept, and on to the next.
     pub fn collect(&mut self, world: &World) {
-        let Some(t) = self.target.filter(|_| self.world == world.region.id) else { return };
+        let Some(t) = self.target(world) else { return };
         self.mark(world, t, true);
     }
 
     pub fn target(&self, world: &World) -> Option<usize> {
-        self.target.filter(|_| self.world == world.region.id)
+        self.target.filter(|t| self.world == world.region.id && world.pins.get(*t).is_some_and(|p| p.key == self.aim))
     }
 
     /// The pins done in any world.
@@ -277,8 +416,18 @@ impl Route {
         let mut had = HashSet::new();
         ids.retain(|id| had.insert(id.clone()));
         let keys: Vec<String> = world.pins.iter().enumerate().filter(|(i, p)| these.contains(i) || p.check.as_ref().is_some_and(|c| ids.contains(c))).map(|(_, p)| p.key.clone()).collect();
-        let of = self.done.worlds.entry(here.into()).or_default();
-        let before = keys.into_iter().map(|k| { let was = if on { of.insert(k.clone(), now()) } else { of.remove(&k) }; (k, was) }).collect();
+        let before = keys.into_iter().flat_map(|k| {
+            if !on {
+                return self.done.unmark(here, &k);
+            }
+            let was = self.done.worlds.entry(here.into()).or_default().insert(k.clone(), now());
+            vec![(here.to_string(), k, was)]
+        }).collect();
+        let bare: Vec<String> = these.iter().map(|t| &world.pins[*t]).filter(|p| on && p.layer == "items" && p.check.is_none() && !p.respawns()).map(|p| p.key.clone()).collect();
+        if !bare.is_empty() && !self.done.unread {
+            self.done.bare().entry(world_of(here).into()).or_default().extend(bare);
+            self.done.keep_bare();
+        }
         self.done.site.change(&ids, on);
         self.marked.push((here, before, ids, on));
         if self.marked.len() > 50 {
@@ -290,33 +439,44 @@ impl Route {
 
     /// Not this one now: the next, and this one again in ten minutes.
     pub fn skip(&mut self, world: &World) {
-        if let Some(t) = self.target.filter(|_| self.world == world.region.id) {
+        if let Some(t) = self.target(world) {
             self.skipped.insert(world.pins[t].key.clone(), Instant::now());
             self.again();
         }
     }
 
-    /// The last one marked wasn't: it is the target again (the nearest then, where the player stands).
-    pub fn undo(&mut self) {
-        if let Some(last) = self.marked.pop() {
-            self.restore(last);
-        }
+    /// The last one marked wasn't: it is the target again (the nearest then, where the player stands). Which it was: the
+    /// map's id, and the pins' keys.
+    pub fn undo(&mut self) -> Option<(&'static str, Vec<String>)> {
+        let last = self.marked.pop()?;
+        let which = (last.0, last.1.iter().map(|b| b.1.clone()).collect());
+        self.restore(last);
+        Some(which)
     }
 
     /// Pins marked for a pickup that was none, as if they had never been: whatever was marked since stays, and Undo knows
     /// nothing of it. (Marked as not collected, they would be marked again by the player's next Undo.)
     pub fn take_back(&mut self, world: &World, these: &[usize]) {
         for key in these.iter().filter_map(|i| world.pins.get(*i)).map(|p| &p.key) {
-            if let Some(n) = self.marked.iter().rposition(|m| m.0 == world.region.id && m.3 && m.1.iter().any(|b| b.0 == *key)) {
-                let mark = self.marked.remove(n);
-                self.restore(mark);
+            if let Some(n) = self.marked.iter().rposition(|m| world_of(m.0) == world_of(world.region.id) && m.3 && m.1.iter().any(|b| b.1 == *key)) {
+                // only it, with what is one find with it: the rest of what was marked at one go stays, and so does its Undo
+                let (map, before, ids, on) = self.marked.remove(n);
+                let own = world.pins.iter().find(|p| p.key == *key).and_then(|p| p.check.as_ref());
+                let one: Vec<&String> = own.into_iter().chain(own.and_then(|id| world.links.get(id)).into_iter().flatten()).collect();
+                let of = |k: &str| k == key || world.pins.iter().any(|p| p.key == k && p.check.as_ref().is_some_and(|id| one.contains(&id)));
+                let (mine, rest): (Vec<Was>, Vec<Was>) = before.into_iter().partition(|b| of(&b.1));
+                let (my_ids, other_ids): (Vec<String>, Vec<String>) = ids.into_iter().partition(|id| one.contains(&id));
+                if !rest.is_empty() {
+                    self.marked.insert(n, (map, rest, other_ids, on));
+                }
+                self.restore((map, mine, my_ids, on));
             }
         }
     }
 
-    fn restore(&mut self, (world, before, ids, on): Mark) {
-        let of = self.done.worlds.entry(world.into()).or_default();
-        for (key, was) in before {
+    fn restore(&mut self, (_, before, ids, on): Mark) {
+        for (map, key, was) in before {
+            let of = self.done.worlds.entry(map).or_default();
             match was {
                 Some(t) => of.insert(key, t),
                 None => of.remove(&key),
@@ -329,16 +489,16 @@ impl Route {
 
     /// Pins on the route that were picked up and will be there again: what `reset` brings back now.
     pub fn away(&self, world: &World) -> usize {
-        world.pins.iter().filter(|p| p.respawns() && self.kinds.contains(&world.kinds[p.kind].id) && self.done.is(world.region.id, p, now())).count()
+        let (kin, now) = (self.done.kin(world.region.id), now());
+        world.pins.iter().filter(|p| p.respawns() && self.kinds.contains(&world.kinds[p.kind].id) && self.done.is_by(&kin, p, now)).count()
     }
 
     /// Starts over with what respawns of what is on the route in this world: none of it counts as collected any more.
     /// What is found once stays done.
     pub fn reset(&mut self, world: &World) {
-        let of = self.done.worlds.entry(world.region.id.into()).or_default();
         let mut ids = vec![];
         for p in world.pins.iter().filter(|p| p.respawns() && self.kinds.contains(&world.kinds[p.kind].id)) {
-            of.remove(&p.key);
+            self.done.unmark(world.region.id, &p.key);
             ids.extend(p.check.iter().filter(|id| self.done.site.marked(id) == Some(true)).cloned());
         }
         self.done.site.change(&ids, false);
@@ -351,6 +511,10 @@ impl Route {
     /// The whole checklist cleared, in every world, and on the site for the character played while it is synced. What
     /// it was is kept beside it (`.before-reset.json`), should it have been a mistake; without that nothing is cleared.
     pub fn reset_all(&mut self) {
+        if !self.done.read_again() {
+            self.error = Some("the checklist couldn't be reset: done.json can't be read just now".into());
+            return;
+        }
         let ids = self.done.site.all();
         let was = serde_json::json!({ "worlds": self.done.worlds, "site": ids }).to_string();
         if let Err(e) = std::fs::write(self.done.file.with_extension("before-reset.json"), was) {
@@ -358,6 +522,8 @@ impl Route {
             return;
         }
         self.done.worlds.clear();
+        self.done.bare().clear();
+        self.done.keep_bare();
         self.done.site.reset();
         self.marked.clear();
         self.error = self.done.save().err();
@@ -370,12 +536,49 @@ impl Route {
         let (keys, ids): (Vec<String>, Vec<String>) = self.done.only_here(world).into_iter().unzip();
         if add {
             self.done.site.change(&ids, true);
-        } else if let Some(of) = self.done.worlds.get_mut(world.region.id) {
-            of.retain(|k, _| !keys.contains(k));
+        } else {
+            keys.iter().for_each(|k| { self.done.unmark(world.region.id, k); });
             self.error = self.done.save().err();
         }
         self.marked.clear();
         self.again();
+    }
+
+    /// What was marked while the site had no id for it, and has one now: put on the checklist, once. (Only for the character the
+    /// marks here are of, `Sync::own`.) How many.
+    pub fn has_id_now(&mut self, world: &World) -> usize {
+        if self.done.unread || self.done.site.marked("").is_none() {
+            return 0;
+        }
+        let of = world_of(world.region.id);
+        let first = self.done.bare.is_none();
+        let bare = self.done.bare().get(of).cloned().unwrap_or_default();
+        let with: Vec<&Pin> = if bare.is_empty() { vec![] } else { world.pins.iter().filter(|p| p.check.is_some() && bare.contains(&p.key)).collect() };
+        let ids: Vec<String> = {
+            let kin = self.done.kin(world.region.id);
+            with.iter().filter(|p| kin.iter().any(|w| w.contains_key(&p.key))).filter_map(|p| p.check.clone()).filter(|id| self.done.site.marked(id) == Some(false)).collect()
+        };
+        if first || !with.is_empty() {
+            if let Some(left) = self.done.bare().get_mut(of) {
+                with.iter().for_each(|p| { left.remove(&p.key); });
+            }
+            self.done.keep_bare();
+        }
+        if !ids.is_empty() {
+            self.done.site.change(&ids, true);
+            self.again();
+        }
+        ids.len()
+    }
+
+    /// The character marks go to now: nothing marked for another is undone on this one's checklist.
+    pub fn played(&mut self, who: Option<&str>) {
+        if self.of.as_deref() != who {
+            if self.of.is_some() {
+                self.marked.clear();
+            }
+            self.of = who.map(str::to_string);
+        }
     }
 
     pub fn can_undo(&self) -> bool {
@@ -450,6 +653,121 @@ mod tests {
         World::of(&REGIONS[0], vec![pin(10.0, 0, None), pin(20.0, 0, Some(900)), pin(-15.0, 0, None), pin(5.0, 1, None)], vec![kind("egg"), kind("daisy")])
     }
 
+    /// A plant taken in a cave is marked on the world's own map too, and the other way round, with a file as it was kept
+    /// before; back in time, taken back, undone, unmarked and reset on both. What only looks alike isn't.
+    #[test]
+    fn a_cave_and_its_world_are_marked_together() {
+        let cave: &'static crate::world::Region = Box::leak(Box::new(crate::world::Region { scene: 3_000_001, id: "map-3000-layer-2-level--1-variant-0", name: "Cave", ground: "", ..REGIONS[0] }));
+        let kinds = vec!["egg".to_string(), "daisy".to_string()];
+        let (top, mut below) = (world(), world());
+        below.region = cave;
+        below.pins.truncate(3);
+        // (right below the daisy, and another thing: its key says so)
+        below.pins.push(Pin { key: "k20.1".into(), ..top.pins[1].clone() });
+        let (mut r, file) = route("cave");
+        std::fs::write(&file, format!(r#"{{"map-3000-layer-2-level--1-variant-0":{{"k20":{}}},"whisperwake-isles":{{"k10":5,"k-15":5}}}}"#, now() - 100)).unwrap();
+        r.done = Done::open(file.clone());
+        let is = |r: &Route, on: &World| { let mut d: Vec<usize> = r.done_in(on).into_iter().collect(); d.sort_unstable(); d };
+        assert_eq!((is(&r, &top), is(&r, &below)), (vec![1], vec![1]), "as the file was before; another world's marks are its own");
+        assert_eq!((r.done.since(top.region.id, &top.pins[1], now()).map(|s| s / 50), r.is_marked(&top, 1)), (Some(2), true));
+        let s = r.step(&top, Some((0.0, 0.0)), &kinds, &Default::default());
+        assert_eq!((s.all, s.left, s.stops.len()), (4, 3, 3), "counted once, and no stop of the route");
+        // it comes back on both
+        assert!(!r.done.is(top.region.id, &top.pins[1], now() + 900) && !r.done.is(cave.id, &below.pins[1], now() + 900));
+        // unmarked on the world's map, though it was marked in the cave; Undo brings that back as it was
+        r.mark(&top, 1, false);
+        assert_eq!((is(&r, &top), is(&r, &below)), (vec![], vec![]));
+        assert_eq!(r.undo(), Some((top.region.id, vec!["k20".to_string()])));
+        assert_eq!((is(&r, &top), is(&r, &below)), (vec![1], vec![1]));
+        r.mark(&below, 1, false);
+        // marked in the cave, its prompt back when the player is outside: taken back on both
+        r.mark(&below, 1, true);
+        r.take_back(&top, &[1]);
+        assert_eq!((is(&r, &top), is(&r, &below)), (vec![], vec![]));
+        // an egg marked outside, undone
+        r.mark(&top, 0, true);
+        assert_eq!((is(&r, &top), is(&r, &below)), (vec![0], vec![0]));
+        r.undo();
+        assert_eq!((is(&r, &top), is(&r, &below)), (vec![], vec![]));
+        // marked on each at another time, and reset on one
+        r.mark(&top, 1, true);
+        r.done.worlds.entry(cave.id.into()).or_default().insert("k20".into(), now() - 50);
+        r.step(&below, None, &kinds, &Default::default());
+        assert_eq!(r.away(&below), 1);
+        r.reset(&below);
+        assert_eq!((is(&r, &top), is(&r, &below)), (vec![], vec![]));
+        assert_eq!(is(&{ let mut o = route("cave2").0; o.done = Done::open(file); o }, &top), Vec::<usize>::new(), "kept so");
+    }
+
+    /// An egg marked in a cave with nobody signed in goes up with the world's map too, and where it didn't, the page says so.
+    #[test]
+    fn what_a_cave_has_marked_goes_to_the_checklist() {
+        let (w, (mut r, file)) = (world(), route("caveup"));
+        r.done.worlds.entry("map-3000-layer-2-level--1-variant-0".into()).or_default().extend([("k10".to_string(), 5), ("k20".into(), 5)]);
+        r.done.worlds.entry("astra".into()).or_default().insert("k5".into(), 5);
+        assert_eq!(r.done.checked(&w).unwrap(), ["pin:w:10:collected"]);
+        assert!(r.done.only_here(&w).is_empty());
+        r.done.site.test_state("c", &[]);
+        assert_eq!(r.done.only_here(&w), [("k10".to_string(), "pin:w:10:collected".to_string())]);
+        r.settle(&w, false);
+        assert!(r.done.only_here(&w).is_empty());
+        let _ = std::fs::remove_file(file);
+    }
+
+    /// Another character is played: what was marked for the first isn't undone on their checklist.
+    #[test]
+    fn undo_is_for_the_character_it_was_marked_for() {
+        let (w, (mut r, file)) = (world(), route("who"));
+        r.played(None);
+        r.mark(&w, 0, true);
+        r.played(Some("a"));
+        assert!(r.can_undo(), "the first one known");
+        r.played(Some("a"));
+        assert!(r.can_undo());
+        r.played(Some("b"));
+        assert!(!r.can_undo() && r.undo().is_none() && r.is_marked(&w, 0));
+        let _ = std::fs::remove_file(file);
+    }
+
+    /// Marked in a cave under the key its map had: marked under the one of now, on both maps.
+    #[test]
+    fn a_mark_goes_along_with_its_key() {
+        let (w, (mut r, file)) = (world(), route("renamed"));
+        renamed([("old-k10".to_string(), "k10".to_string())].into());
+        r.done.worlds.entry("map-3000-layer-2-level--1-variant-0".into()).or_default().insert("old-k10".into(), now() - 9);
+        assert!(!r.is_marked(&w, 0));
+        r.step(&w, None, &[], &Default::default());
+        assert!(r.is_marked(&w, 0));
+        assert!(Done::open(file.clone()).is(w.region.id, &w.pins[0], now()));
+        let _ = std::fs::remove_file(file);
+    }
+
+    /// A bottle marked before the site had an id for it: on the checklist once it has, and only then; not again after it was
+    /// taken off there. Those marked before this was kept (0.5.21's test versions) the same.
+    #[test]
+    fn a_mark_from_before_its_id_goes_up_once() {
+        let (mut w, (mut r, file)) = (world(), route("bare"));
+        let _ = std::fs::remove_file(file.with_extension("no-id.json"));
+        w.pins[0] = Pin { key: "item:400026@A".into(), respawn: Some(crate::world::NEVER), check: None, ..w.pins[0].clone() };
+        w.pins[3] = Pin { key: "source:shell_chest@C".into(), respawn: Some(crate::world::NEVER), check: Some("shell".into()), ..w.pins[3].clone() };
+        w.pins[2] = Pin { key: "source:pick_up@B".into(), respawn: Some(crate::world::NEVER), check: None, ..w.pins[2].clone() };
+        r.done.worlds.entry(w.region.id.into()).or_default().extend([("source:pick_up@B".to_string(), 5), ("source:shell_chest@C".into(), 5)]);
+        r.mark(&w, 0, true);
+        r.done.site.test_state("c", &[]);
+        assert_eq!((r.has_id_now(&w), r.done.site.test_changes().len()), (0, 0));
+        // started again, and the site's new lists are there
+        let mut r = Route::new(Done::open(file.clone()));
+        assert_eq!(r.has_id_now(&w), 0, "not synced: it waits");
+        r.done.worlds.entry(w.region.id.into()).or_default().extend([("source:pick_up@B".to_string(), 5), ("k5".into(), 5)]);
+        r.done.site.test_state("c", &[]);
+        (w.pins[0].check, w.pins[2].check) = (Some("bottle".into()), Some("page".into()));
+        assert_eq!(r.has_id_now(&w), 2);
+        assert_eq!(r.done.site.test_changes(), [(vec!["bottle".to_string(), "page".into()], true)], "the shell chest is off on the site, and stays off");
+        r.done.site.test_state("c", &[]);
+        assert_eq!(r.has_id_now(&w), 0);
+        let _ = (std::fs::remove_file(file.with_extension("no-id.json")), std::fs::remove_file(file));
+    }
+
     /// Marked on the map (right-click): gone at once, on the checklist, and Undo puts it back; marked as not done, back.
     #[test]
     fn marked_from_the_map() {
@@ -490,6 +808,18 @@ mod tests {
         assert_eq!([0, 1, 2].map(|i| r.is_marked(&w, i)), [false; 3]);
         assert!(!r.can_undo());
         r.take_back(&w, &[0]);
+        // of several ticked at one go only the one, and what is one find with it
+        let mut w = w;
+        w.links.insert("pin:w:10:collected".into(), vec!["pin:w:5:collected".into()]);
+        r.done.site.test_changes();
+        r.mark_all(&w, &[0, 1, 2], true);
+        r.done.site.test_changes();
+        r.take_back(&w, &[0]);
+        assert_eq!([0, 1, 2, 3].map(|i| r.is_marked(&w, i)), [false, true, true, false]);
+        assert_eq!(r.done.site.test_changes(), [(vec!["pin:w:10:collected".to_string(), "pin:w:5:collected".into()], false)]);
+        r.undo();
+        assert_eq!([1, 2].map(|i| r.is_marked(&w, i)), [false; 2]);
+        assert_eq!(r.done.site.test_changes(), [(vec!["pin:w:-15:collected".to_string()], false)]);
         assert!(!r.is_marked(&w, 0) && !Done::open(file.clone()).is(w.region.id, &w.pins[0], now()));
         let _ = std::fs::remove_file(file);
     }
@@ -538,15 +868,30 @@ mod tests {
         let _ = std::fs::remove_file(file);
     }
 
+    /// What can't be marked (a thing nobody knows the time of, `Pin::loose`) is no stop: the way would lead there for good.
+    #[test]
+    fn it_leads_to_nothing_that_cannot_be_marked() {
+        let (mut w, kinds) = (world(), vec!["egg".to_string()]);
+        for p in &mut w.pins {
+            p.layer = "items".into();
+        }
+        (w.pins[0].check, w.pins[0].respawn) = (None, None);
+        assert!(w.pins[0].loose() && !w.pins[1].loose());
+        let (mut r, file) = route("loose");
+        let s = r.step(&w, Some((9.0, 0.0)), &kinds, &Default::default());
+        assert!((s.left, s.all) == (2, 2) && r.target(&w).is_some_and(|t| t != 0) && r.stops.iter().all(|i| *i != 0));
+        let _ = std::fs::remove_file(file);
+    }
+
     #[test]
     fn what_respawns_comes_back_and_the_rest_stays_done() {
         let (w, kinds) = (world(), vec!["egg".to_string()]);
         let (mut r, file) = route("back");
         r.step(&w, Some((20.0, 0.0)), &kinds, &Default::default());
-        r.target = Some(1);
-        r.collect(&w);
-        r.target = Some(0);
-        r.collect(&w);
+        for t in [1, 0] {
+            (r.target, r.aim) = (Some(t), w.pins[t].key.clone());
+            r.collect(&w);
+        }
         let t = now();
         assert!(r.done.is(w.region.id, &w.pins[1], t + 800) && !r.done.is(w.region.id, &w.pins[1], t + 901));
         assert!(r.done.is(w.region.id, &w.pins[0], t + 1_000_000));
@@ -565,6 +910,62 @@ mod tests {
         r.skip(&w);
         assert_ne!(r.step(&w, Some((0.0, 0.0)), &kinds, &Default::default()).stops[0], first);
         assert_eq!(r.step(&w, Some((0.0, 0.0)), &[], &Default::default()).stops.len(), 0);
+    }
+
+    /// The map read anew with other pins while the route leads somewhere: it leads to the same thing by its new number, and to
+    /// the next where that is gone; what is asked of it in between is of no other pin.
+    #[test]
+    fn the_route_holds_when_the_map_is_read_anew() {
+        let (w, kinds) = (world(), vec!["egg".to_string(), "daisy".to_string()]);
+        let (mut r, file) = route("anew");
+        let at = Some((21.0, 0.0));
+        r.step(&w, at, &kinds, &Default::default());
+        assert_eq!(r.target(&w), Some(1));
+        // two gone before it
+        let mut less = world();
+        less.pins.remove(0);
+        assert_eq!(r.target(&less), None, "not the pin that has its number now");
+        r.collect(&less);
+        r.skip(&less);
+        assert!(r.done_in(&less).is_empty());
+        let s = r.step(&less, at, &kinds, &Default::default());
+        assert_eq!((r.target(&less), s.stops.clone(), s.name), (Some(0), vec![(20.0, 0.0)], "EGG".to_string()));
+        r.collect(&less);
+        assert!(r.is_marked(&less, 0));
+        // the target was the last pin of all, and is gone
+        let (mut r, last) = (route("anew2").0, Some((5.0, 0.0)));
+        r.step(&w, last, &kinds, &Default::default());
+        assert_eq!(r.target(&w), Some(3));
+        let mut short = world();
+        short.pins.truncate(2);
+        assert_eq!(r.step(&short, last, &kinds, &Default::default()).stops[0], (10.0, 0.0));
+        // marked by another number: hidden by the right one at once
+        r.mark(&short, 1, true);
+        r.step(&short, None, &kinds, &Default::default());
+        assert_eq!(*r.step(&less, None, &kinds, &Default::default()).hidden, [0].into());
+        let _ = std::fs::remove_file(file);
+    }
+
+    /// Not to be read for a while at the start (here: a folder by its name): it isn't written over, by a mark or a reset, and
+    /// once it can be read its marks are there, and those made meanwhile.
+    #[test]
+    fn a_list_that_cannot_be_read_yet_is_never_written_over() {
+        let (w, kinds) = (world(), vec!["egg".to_string()]);
+        let (_, file) = route("locked");
+        std::fs::create_dir_all(&file).unwrap();
+        let mut r = Route::new(Done::open(file.clone()));
+        r.mark(&w, 0, true);
+        assert!(r.error.is_some() && file.is_dir() && r.is_marked(&w, 0));
+        r.reset_all();
+        assert!(r.is_marked(&w, 0) && file.is_dir() && r.done.checked(&w).is_none());
+        std::fs::remove_dir(&file).unwrap();
+        std::fs::write(&file, r#"{"country-of-time":{"k-15":5},"astra":{"x":1}}"#).unwrap();
+        r.looked = None;
+        assert_eq!(*r.step(&w, None, &kinds, &Default::default()).hidden, [0, 2].into());
+        assert!(r.error.is_none());
+        let kept = Done::open(file.clone());
+        assert_eq!((kept.worlds.len(), kept.worlds["country-of-time"].len()), (2, 2));
+        let _ = std::fs::remove_file(file);
     }
 
     #[test]

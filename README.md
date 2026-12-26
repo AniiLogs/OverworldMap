@@ -9,9 +9,10 @@ Plains, Whisperwake Isles and Astra.
 
 **Install:** aLogs › General Settings › Plug-ins › Approved plug-ins › Idyll Helper › Install. Its switch is in aLogs' sidebar, its
 options on its own page there. The map starts at the lower left of the game, as large as suits your screen. Move the map shows
-it over the game to be dragged; in the game it can be dragged any time the cursor shows (Alt). Scroll on it to zoom, Shift
-and scroll to resize it. Restore default settings (More tab) puts it back where it started, with all other settings as
-they came; what you picked to collect stays.
+it over the game to be dragged; in the game it can be dragged any time the cursor shows (Alt). A frame round it shows that
+it can: pull one of its corners to resize it, as you would a window, and drag it anywhere else to move it. Scroll on it to
+zoom, Shift and scroll to resize it. Restore default settings (More tab) puts it back where it started, with all other
+settings as they came; what you picked to collect stays.
 
 **On the game's full map (M)** the same pins show where you look, dragged and zoomed with it, with the same switches and
 the right-click menu. They show only once the part of the world on screen is found for sure, never under the game's
@@ -23,9 +24,9 @@ and come back as you zoom out). *Show pins on it too* on the plug-in's Map tab t
 
 Choose what to collect on the plug-in's page (chests, ambers, eggs, a plant, an Aniimo: anything with a pin) and it takes you
 from one to the next: a ring or an arrow on the map, the way there around cliffs and water with its length, and the next few after it. Press `]` in the game when
-you have it and `[` to skip it, each when you are next to it (both can be changed). What you marked gets a check mark on the map, or
-comes off it if you'd rather (*Keep when collected*, Pins tab); things whose respawn time is in the game's files come back by
-themselves when it has passed. With **Sync with my checklist on aniilogs.app** on (it is), one-time finds you mark
+you have it and `[` to skip it, each when you are next to it (both can be changed). A one-time find you
+marked gets a check mark on the map, or comes off it if you'd rather (*Keep when collected*, Pins tab). Things whose respawn
+time is in the game's files turn grey instead, and get their colour back when it has passed; the route leaves them out until then. With **Sync with my checklist on aniilogs.app** on (it is), one-time finds you mark
 here are marked on the site for the character you play, and the other way round (aLogs 0.1.42 or newer).
 
 ## What it reads, writes and sends
@@ -57,8 +58,7 @@ checklist id) and keep the kinds the game's rows can't say (seasonal Prismana, f
 
 The Journey Journal's Writings, Landscapes and Curio are pinned where the game gives them (Explore: "Journal: ..."):
 the chest that holds the page's item, or the place of the quest that gives or unlocks it (a Landscape taken at one
-thing of the world: that thing's place). They are marked here only; the
-website's checklist has no such entries. Each has the picture the game's own Journal shows for it (a Curio's and a
+thing of the world: that thing's place). They are on the website's checklist too, like the other pins. Each has the picture the game's own Journal shows for it (a Curio's and a
 Writing's item, a Landscape's picture in a frame), read out of your installed game and kept on your PC. They lie under the pins the game's own map has, and a page given at another
 pin's very place (an Alpha's quest gives one where the Alpha is) is a small mark on that pin's upper left.
 
@@ -82,7 +82,7 @@ pin's very place (an Alpha's quest gives one where the Alpha is) is a small mark
 | `route.rs` | collecting: a short way through the nearest (nearest next, then shortened), what is done | |
 | `ground.rs` | the way over the ground to the target: A* on 2 m cells, easy walking first, climbing and swimming at a price | finding the game's folder |
 | `sync.rs` | the marks and the player's checklist as one | aLogs' checklist service |
-| `draw.rs` | the map over the game, up to 60 frames a second (about 1 ms each at 4K), none while nothing moves; a turn of the wheel shown in the same frame | aLogs' overlay window |
+| `draw.rs` | the map over the game, up to 60 frames a second (about 1 ms each at 4K), none while nothing moves; a turn of the wheel, and each step of a corner pulled (about 7 ms at 4K), shown in the same frame | aLogs' overlay window |
 | `world.rs` | the maps and pins from the website, kept on the PC | the website's map data |
 | `live.rs` | the pins where the installed game puts them: each site pin at its game row's place, gone ones out, new ones in, the checklist ids the site's | the game's data tables, through aLogs' reader |
 | `journal.rs` | the Journey Journal's pages where the open world gives them: a chest, a quest's place | the game's data tables, through aLogs' reader |

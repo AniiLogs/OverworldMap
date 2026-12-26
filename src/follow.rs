@@ -109,6 +109,8 @@ pub struct Shared {
     pub ticked: Mutex<Vec<(Arc<World>, Vec<usize>, &'static str)>>,
     /// Picked up by the game's prompt (prompt.rs): the map's id, and what.
     pub picked: Mutex<Vec<(&'static str, crate::prompt::Picked)>>,
+    /// What the pictures of the prompts showed in the last seconds, for the log (prompt.rs `pictures`).
+    pub glimpses: Mutex<Vec<crate::prompt::Glimpse>>,
     /// What the prompts named, for the main loop, which knows what is marked: it says how high the player is (prompt.rs height).
     pub offered: Mutex<Vec<Offered>>,
     /// What the main loop says for the pickups: something that can be marked is about the player, who is on this map and
@@ -138,6 +140,8 @@ pub struct Shared {
     pub near: Mutex<crate::fullmap::Near>,
     /// The watch saw the map's picture change, before any look at it: it may be moving (glances begin).
     pub stir: AtomicBool,
+    /// The game's list of what was just picked up, and what it came from (taken.rs).
+    pub taken: crate::taken::Taken,
 }
 
 impl Shared {
@@ -1047,6 +1051,7 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
                 }
                 last_shown = Some((p, t1, world.clone()));
                 trail.keep(Step { when: at, map: world.region.id, at: p, height: sh.height.lock().unwrap().filter(|h| h.0 == world.region.id).map(|h| h.1) });
+                sh.taken.there(at, &top, world.region.to_game(p), game.handle, (game.client.2, game.client.3));
                 last_place.keep(&top, &world, p, t1);
             }
         }
@@ -1071,6 +1076,12 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
             };
             let turn = crate::prompt::Turn { now: t1, world: &world, trail: &trail, up: facing.seen_now().then_some(at), near: sh.to_pick_up.load(Ordering::Relaxed) };
             let picked = looks.turn(&turn, pressed, read, take, ask);
+            let new = looks.glimpses();
+            if !new.is_empty() {
+                let mut all = sh.glimpses.lock().unwrap();
+                all.retain(|g| t1.saturating_duration_since(g.taken) < Duration::from_secs(12));
+                all.extend(new);
+            }
             // (which pin it was, the nearest not collected yet, is for the main loop, which knows)
             if !picked.is_empty() {
                 sh.picked.lock().unwrap().extend(picked.into_iter().map(|p| (world.region.id, p)));
@@ -1508,7 +1519,7 @@ mod live {
         std::fs::create_dir_all(&home).unwrap();
         art.save(home.join("art.png")).unwrap();
         let art = world::art_of(&home, 3000, (part.width(), part.height())).unwrap();
-        let world = World { region: &world::REGIONS[0], small: place::Small::new(&art), half: None, art, pins: vec![], icons: vec![], kinds: vec![], links: Default::default(), floors: vec![], outline: vec![], within: None, beside: vec![], said: Default::default(), twins: Default::default(), turns: None };
+        let world = World { region: &world::REGIONS[0], small: place::Small::new(&art), half: None, art, pins: vec![], icons: vec![], kinds: vec![], links: Default::default(), floors: vec![], outline: vec![], within: None, beside: vec![], said: Default::default(), twins: Default::default(), turns: None, things: Default::default() };
         let mut game = GameWindow::default();
         game.refresh("Aniimo");
         for k in 0..6 {

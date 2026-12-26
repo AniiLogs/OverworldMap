@@ -157,9 +157,15 @@ impl Pin {
         if self.layer == "teleports" || self.layer == "misc" { "completed" } else { "collected" }
     }
 
-    /// A shop or another service, or a Bloom: always there, so never done.
+    /// A shop or another service, or a Bloom: always there, so never done. And a thing of which nobody knows whether it
+    /// comes back (`repeats`).
     pub fn stays(&self) -> bool {
-        (self.layer == "misc" || self.layer == "teleports") && self.check.is_none() && self.respawn.is_none()
+        ["misc", "teleports", "items"].contains(&self.layer.as_str()) && self.check.is_none() && self.respawn.is_none()
+    }
+
+    /// One of those things: nobody knows whether it is still there, but the player may well be at it.
+    pub fn loose(&self) -> bool {
+        self.layer == "items" && self.stays()
     }
 
     /// What the game's own map has a mark for: its map marks ("current-poi-<mark kind>"), its chests and its field
@@ -232,6 +238,8 @@ pub struct World {
     pub twins: HashMap<usize, usize>,
     /// When the next event's pins come or go (UTC seconds): what is kept is read anew then (follow.rs).
     pub turns: Option<i64>,
+    /// What gives loot here, and which pins stand for it (gives.rs).
+    pub things: crate::gives::Things,
 }
 
 impl World {
@@ -289,7 +297,7 @@ fn halved(a: &Mat) -> Mat {
 impl World {
     pub fn of(region: &'static Region, pins: Vec<Pin>, kinds: Vec<Kind>) -> World {
         let art = Arc::new(Mat::filled(64, 64, 3, 90));
-        let mut world = World { region, small: crate::place::Small::new(&art), half: half(region, &art), art, pins, icons: vec![], kinds, links: HashMap::new(), floors: vec![], outline: vec![], within: None, beside: vec![], said: HashMap::new(), twins: HashMap::new(), turns: None };
+        let mut world = World { region, small: crate::place::Small::new(&art), half: half(region, &art), art, pins, icons: vec![], kinds, links: HashMap::new(), floors: vec![], outline: vec![], within: None, beside: vec![], said: HashMap::new(), twins: HashMap::new(), turns: None, things: Default::default() };
         pair_pages(&mut world);
         world
     }
@@ -587,7 +595,10 @@ fn assemble(data: &Path, region: &'static Region, game: impl FnOnce() -> Value, 
             boss_icons(&mut world);
             pair_pages(&mut world);
             pair_digs(&mut world);
+            taken_once(&mut world, &game, region.scene);
             name_things(&mut world, &game, region.scene);
+            for_checklist(&mut world);
+            world.things = crate::gives::of_world(&world, &game, region.scene);
             if let Some(h) = picture {
                 (world.art, world.small, world.half) = h.join().map_err(|_| "the kept map can't be read")??;
             }
@@ -605,10 +616,14 @@ fn assemble(data: &Path, region: &'static Region, game: impl FnOnce() -> Value, 
             // the floor's own pins get the game's respawn times; its dig spots come from the world's, with the rest
             spots(&mut w, game, region.scene, &|_, _, _| false);
             take_in(world, &mut w);
+            one_with(world, &mut w);
             game_icons(&mut w, game, pictures, Some(world));
             pair_pages(&mut w);
             pair_digs(&mut w);
+            taken_once(&mut w, game, region.scene);
             name_things(&mut w, game, region.scene);
+            for_checklist(&mut w);
+            w.things = crate::gives::of_floor(&w, &world.things);
             Arc::new(w)
         })).collect();
         runs.into_iter().filter_map(|h| h.join().ok()).collect()
@@ -811,6 +826,9 @@ fn build_of(list: &str) -> Option<&str> {
     Some(&b[..b.find(|c: char| !c.is_ascii_digit()).unwrap_or(b.len())]).filter(|b| !b.is_empty())
 }
 
+/// Raised when what is made of the same list and the same game changes: kept files of another are made again.
+const RULE: u32 = 13;
+
 /// The kept pins (pins.json) from the site's list, with the kinds in live.rs read from the game's data (`game`, from
 /// live_spots) when there is one; remade when the list or the game's data changes. Icons not kept yet are fetched.
 /// One that could not be had (the site not answering for it) leaves its pins undrawn: up to 0.5.6 for as long as the
@@ -819,7 +837,7 @@ fn build_of(list: &str) -> Option<&str> {
 fn make_pins(home: &Path, region: &Region, game: Option<&Value>, online: bool, anew: bool, said: &dyn Fn(String)) -> Result<(), String> {
     let url = std::fs::read_to_string(home.join("site-url.txt")).map_err(|e| e.to_string())?;
     let data_links: Value = std::fs::read(home.join("lumin-data.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-    let made = key(&format!("9 {url} {} {}", game.map_or("site".to_string(), |g| g["build"].to_string()), if data_links.is_null() { String::new() } else { data_links.to_string() }));
+    let made = key(&format!("{RULE} {url} {} {}", game.map_or("site".to_string(), |g| g["build"].to_string()), if data_links.is_null() { String::new() } else { data_links.to_string() }));
     let kept: Option<Value> = std::fs::read(home.join("pins.json")).ok().and_then(|b| serde_json::from_slice(&b).ok());
     if let Some(k) = kept.filter(|k| !anew && k["made"] == made.as_str()) {
         // (the folder listed once: looking for each of Breezy Plains' 256 icons by itself took 50 to 90 ms beside the game)
@@ -837,10 +855,11 @@ fn make_pins(home: &Path, region: &Region, game: Option<&Value>, online: bool, a
     let mut lumin = Lumin { links: serde_json::from_value(lumin_kept["links"].clone()).unwrap_or_default(), sanctums: serde_json::from_value(lumin_kept["sanctums"].clone()).unwrap_or_default() };
     lumin.add_data_links(&data_links);
     if let Some(things) = game.and_then(|g| g["scenes"][region.scene.to_string()]["things"].as_array()).filter(|t| !t.is_empty()) {
-        // the game's rows this list left out when it was first laid over the game: the site's choice, not new
+        // the game's rows this list left out when it was first laid over the game: the site's choice, not new (by the rules of
+        // today: found by others, they are found again; what we added is looked at again either way)
         let kept: Option<Value> = std::fs::read(home.join("left-out.json")).ok().and_then(|b| serde_json::from_slice(&b).ok());
         let set = |k: &Value| serde_json::from_value::<HashSet<String>>(k.clone()).ok();
-        let left_out = kept.as_ref().filter(|k| k["list"] == url.as_str()).and_then(|k| set(&k["rows"]));
+        let left_out = kept.as_ref().filter(|k| k["list"] == url.as_str()).filter(|k| k["rule"] == RULE).and_then(|k| set(&k["rows"]));
         // a list written anew from the same game: what we added to the one before is still new to the site
         let ours = kept.as_ref().filter(|k| k["list"].as_str().is_some_and(|l| build_of(l).is_some() && build_of(l) == build_of(&url))).and_then(|k| set(&k["added"])).unwrap_or_default();
         let merged = crate::live::merge(&mut pins, things, region, f64::from(aw), f64::from(ah), left_out.as_ref(), &ours);
@@ -853,7 +872,7 @@ fn make_pins(home: &Path, region: &Region, game: Option<&Value>, online: bool, a
             said(format!("{}: {added} new in the game, {gone} gone from it", region.name));
         }
         let rows = left_out.unwrap_or(merged.lacks);
-        whole(&home.join("left-out.json"), serde_json::json!({ "list": url, "rows": rows, "added": merged.added }).to_string().as_bytes())?;
+        whole(&home.join("left-out.json"), serde_json::json!({ "list": url, "rule": RULE, "rows": rows, "added": merged.added }).to_string().as_bytes())?;
         for (a, b) in merged.links {
             let to = lumin.links.entry(a).or_default();
             if !to.contains(&b) {
@@ -861,7 +880,8 @@ fn make_pins(home: &Path, region: &Region, game: Option<&Value>, online: bool, a
             }
         }
     }
-    let (pins, icons, kinds) = take_pins(&pins, f64::from(aw), f64::from(ah), &lumin.sanctums);
+    let spawns = pins;
+    let (pins, icons, kinds) = take_pins(&spawns, f64::from(aw), f64::from(ah), &lumin.sanctums);
     let lacking: Vec<(&String, PathBuf)> = icons.iter().map(|i| (i, home.join("icons").join(format!("{}.png", key(i))))).filter(|(_, f)| !f.is_file() || anew && pixmap(f).is_none()).collect();
     // (many are another map's too: a cave's nearly all its world's)
     let others = if lacking.is_empty() { vec![] } else { icon_folders(home) };
@@ -882,6 +902,7 @@ fn make_pins(home: &Path, region: &Region, game: Option<&Value>, online: bool, a
     }, |n| if n % 10 == 0 { said(format!("Getting the pins of {} ({n} of {})", region.name, lacking.len())) }).into_iter().collect::<Result<(), String>>()?;
     let kept = serde_json::json!({ "made": made, "pins": pins.iter().map(|p| serde_json::json!([p.x, p.y, p.layer, p.icon, p.kind, p.key, p.respawn, p.check, p.height, p.badge, p.rematch, p.when])).collect::<Vec<_>>(), "icons": icons.iter().map(|i| key(i)).collect::<Vec<_>>(),
         "links": lumin.links.iter().filter(|(id, _)| pins.iter().any(|p| p.check.as_ref() == Some(id))).collect::<HashMap<_, _>>(),
+        "olds": old_ids(&spawns, &lumin.sanctums).into_iter().filter(|(id, _)| pins.iter().any(|p| p.check.as_ref() == Some(id))).collect::<HashMap<_, _>>(),
         "kinds": kinds.iter().map(|k| serde_json::json!([k.id, k.name, k.layer])).collect::<Vec<_>>() });
     whole(&home.join("pins.json"), kept.to_string().as_bytes())
 }
@@ -1001,11 +1022,21 @@ fn rematch(s: &Value) -> u8 {
     }
 }
 
+/// The site says of it that it can't tell whether it is found once (Starine and other loose things, 26 Dec 2026): nothing
+/// for the checklist. With a time it comes back after, it is marked for so long.
+pub(crate) fn repeats(s: &Value) -> bool {
+    s["repeats_each_run"] == true
+}
+
 /// A pin's id on the player's checklist, as the website names it (explorer/app.js, spawnCompletionId): one-time finds
 /// only, not what respawns and not where an Aniimo lives.
 pub(crate) fn check_id(s: &Value, respawn: Option<u32>, sanctums: &HashSet<String>) -> Option<String> {
     let text = |k: &str| s[k].as_str().map(str::trim).unwrap_or("");
     let (marker, map, scene, key, item) = (text("marker_type"), text("map_id"), text("scene_id"), text("coordinate_key"), text("item_id"));
+    // an event that opens again (Vein Abundance): not found once
+    if s["event_windows"].as_array().is_some_and(|w| w.len() > 1) {
+        return None;
+    }
     let sanctum = marker == "teleport" && text("teleport_type") == "sanctum" && (scene == "3000" || sanctums.contains(&format!("{scene}:{key}")));
     let lumin = match marker {
         "lumin_amber" => Some("overworld"),
@@ -1025,7 +1056,7 @@ pub(crate) fn check_id(s: &Value, respawn: Option<u32>, sanctums: &HashSet<Strin
             return Some(format!("amber:{kind}:{map}:{scene}:{key}:collected"));
         }
     }
-    if marker == "aniimo_spawn" || respawn.is_some() || service(item, text("display_name")) {
+    if marker == "aniimo_spawn" || respawn.is_some() || repeats(s) || service(item, text("display_name")) {
         return None;
     }
     // its own id where the site gives one: a floor's copy of a surface pin names the surface pin's, a field boss's
@@ -1055,8 +1086,25 @@ fn there(pins: &mut Vec<Pin>, now: i64) -> Option<i64> {
     turns
 }
 
+/// The ids a find was on the checklist by before the one it has now (a spawn's `legacy_completion_ids`), by the one of now:
+/// what a player marked under one of them is marked still (sync.rs).
+fn old_ids(data: &Value, sanctums: &HashSet<String>) -> HashMap<String, Vec<String>> {
+    let mut all: HashMap<String, Vec<String>> = HashMap::new();
+    for s in data["spawns"].as_array().into_iter().flatten() {
+        let Some(olds) = s["legacy_completion_ids"].as_array().filter(|o| !o.is_empty()) else { continue };
+        let Some(id) = check_id(s, None, sanctums) else { continue };
+        for old in olds.iter().filter_map(Value::as_str).map(str::trim).filter(|o| !o.is_empty() && *o != id) {
+            let of = all.entry(id.clone()).or_default();
+            if !of.iter().any(|o| o == old) {
+                of.push(old.to_string());
+            }
+        }
+    }
+    all
+}
+
 /// The site's spawns as pins on art of this size, with the icons and kinds they use (once each).
-fn take_pins(data: &Value, w: f64, h: f64, sanctums: &HashSet<String>) -> (Vec<Pin>, Vec<String>, Vec<Kind>) {
+pub(crate) fn take_pins(data: &Value, w: f64, h: f64, sanctums: &HashSet<String>) -> (Vec<Pin>, Vec<String>, Vec<Kind>) {
     let of_item: HashMap<&str, &Value> = data["items"].as_array().into_iter().flatten().filter_map(|i| Some((i["item_id"].as_str()?, i))).collect();
     let mut icons: Vec<String> = Vec::new();
     let mut at: HashMap<String, usize> = HashMap::new();
@@ -1183,6 +1231,7 @@ fn pins_of(home: &Path, region: &'static Region) -> Result<World, String> {
     }).collect();
     let turns = there(&mut pins, chrono::Utc::now().timestamp());
     let links = serde_json::from_value(kept["links"].clone()).unwrap_or_default();
+    crate::sync::were(serde_json::from_value(kept["olds"].clone()).unwrap_or_default());
     // (eight at a time: Breezy Plains has 256)
     let names: Vec<Option<&str>> = kept["icons"].as_array().into_iter().flatten().map(Value::as_str).collect();
     let icons = std::thread::scope(|s| {
@@ -1190,7 +1239,7 @@ fn pins_of(home: &Path, region: &'static Region) -> Result<World, String> {
         runs.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
     });
     let art = Arc::new(Mat { w: 0, h: 0, c: 3, data: vec![] });
-    Ok(World { region, half: None, art, small: crate::place::Small::of(&Mat { w: 4, h: 4, c: 3, data: vec![0; 48] }), pins, icons, kinds, links, floors: vec![], outline: vec![], within: None, beside: vec![], said: HashMap::new(), twins: HashMap::new(), turns })
+    Ok(World { region, half: None, art, small: crate::place::Small::of(&Mat { w: 4, h: 4, c: 3, data: vec![0; 48] }), pins, icons, kinds, links, floors: vec![], outline: vec![], within: None, beside: vec![], said: HashMap::new(), twins: HashMap::new(), turns, things: Default::default() })
 }
 
 /// The `art.png` kept in `home`, `size` big, as place.rs reads art. Decoding the PNG takes seconds (Whisperwake's about
@@ -1720,9 +1769,69 @@ mod tests {
         assert_eq!(at("2026-12-28T07:59:59Z"), ("always unread box".into(), Some(t("2027-01-10T20:00:00Z"))));
         assert_eq!(at("2027-01-15T00:00:00Z"), ("always weeks unread box".into(), Some(t("2027-01-18T07:59:59Z"))));
         assert_eq!(at("2027-01-18T07:59:59Z"), ("always unread".into(), None));
-        // a gift box is there again the next day, so it is nothing for the checklist; a challenger is
+        // a gift box is there again the next day, and a challenger who comes for more than one week too: nothing for the
+        // checklist. One who comes once is
         assert_eq!((all[4].respawn, all[4].check.as_deref()), (Some(86_400), None));
-        assert_eq!(all[2].check.as_deref(), Some("pin:astra:current-poi-10510:weeks:collected"));
+        assert_eq!((all[1].check.as_deref(), all[2].check.as_deref()), (Some("pin:astra:current-poi-10510:until:collected"), None));
+    }
+
+    /// A mound with nothing in it is no dig spot (12 of a puzzle's on Whisperwake Isles were), in the copy here neither.
+    #[test]
+    fn a_mound_with_nothing_in_it_is_no_dig_spot() {
+        use alogs_pyval::Value as V;
+        let row = |name: &str, model: &str, reward: V| V::Dict([("editorName", V::Str(name.into())), ("model", V::Str(model.into())), ("reward", reward)].into_iter().map(|(k, v)| (V::Str(k.into()), v)).collect());
+        let chests = V::Dict([(1, row("挖掘点", "x", V::Int(5))), (2, row("a", "Env_Mound_01", V::Int(6))), (3, row("挖掘点", "Mound", V::Int(0))), (4, row("b", "Mound", V::None)), (5, row("chest", "box", V::Int(7)))]
+            .into_iter().map(|(k, v)| (V::Int(k), v)).collect());
+        assert_eq!(dug_up(&chests), HashSet::from([1, 2]));
+        let bundled: Value = serde_json::from_str(SPOTS).unwrap();
+        assert_eq!(["3000", "3003"].map(|s| bundled["scenes"][s]["dig"].as_array().unwrap().len()), [110, 119]);
+    }
+
+    /// Taken once by the game's own count: the row that says nothing, and the one that says 1.
+    #[test]
+    fn the_game_says_what_is_taken_once() {
+        use alogs_pyval::Value as V;
+        let row = |f: &[(&str, V)]| V::Dict(f.iter().map(|(k, v)| (V::Str((*k).into()), v.clone())).collect());
+        let stands = row(&[("spawnType", V::Int(0))]);
+        for (chest, once) in [(row(&[]), true), (row(&[("interactCount", V::Int(1))]), true), (row(&[("interactCount", V::Int(-1))]), false), (row(&[("interactCount", V::Int(3))]), false),
+            (row(&[("chestType", V::Int(3))]), false), (row(&[("chestType", V::Int(1))]), true)] {
+            assert_eq!(only_once(&chest, &stands), once, "{chest:?}");
+        }
+        for (spawner, once) in [(row(&[("spawnType", V::Int(11))]), true), (row(&[("spawnType", V::Int(3))]), false), (row(&[]), false),
+            (row(&[("spawnType", V::Int(0)), ("overrideDiedRefreshInterval", V::Bool(true)), ("diedRefreshInterval", V::Int(900))]), false)] {
+            assert_eq!(only_once(&row(&[]), &spawner), once, "{spawner:?}");
+        }
+    }
+
+    /// A loose pin on a thing the game lets be taken once is done once marked, without an id for the checklist; one on another
+    /// thing, beside one, or that the site has an id for stays as it is.
+    #[test]
+    fn a_loose_pin_the_game_gives_once_can_be_marked() {
+        let r = &REGIONS[1];
+        let pin = |key: &str, x: f64, h: f32, check: Option<&str>| { let (ax, ay) = r.to_art((x, 0.0)); Pin { x: ax as f32, y: ay as f32, layer: "items".into(), icon: 0, kind: 0, key: key.into(), respawn: None, check: check.map(Into::into), height: Some(h), badge: None, rematch: 0, when: vec![] } };
+        let mut w = World::of(r, vec![pin("bottle", 0.1, 5.0, None), pin("starine", 20.0, 5.0, None), pin("near a bottle", 42.0, 5.0, None), pin("chest", 60.0, 5.0, Some("id")), pin("above it", 0.1, 30.0, None)], vec![]);
+        let chest = |id: i64, x: f64| serde_json::json!(["Chest", id, 19200, x, 0.0, 5.0, "", 0]);
+        let game = serde_json::json!({ "scenes": { (r.scene.to_string()): { "once": [1, 3, 4], "things": [chest(1, 0.0), chest(2, 20.0), chest(3, 40.0), chest(4, 60.0)] } } });
+        taken_once(&mut w, &game, r.scene);
+        assert_eq!(w.pins.iter().map(|p| p.respawn).collect::<Vec<_>>(), [Some(NEVER), None, None, None, None]);
+        assert!(!w.pins[0].loose() && !w.pins[0].respawns() && w.pins[0].check.is_none() && w.pins[1].loose());
+        // game data kept without it: nothing changes
+        w.pins[0].respawn = None;
+        taken_once(&mut w, &serde_json::json!({ "scenes": {} }), r.scene);
+        assert!(w.pins[0].loose());
+    }
+
+    /// The ids a find had before are read by the one it has now, for what the checklist keeps.
+    #[test]
+    fn the_ids_before_go_by_the_one_of_now() {
+        let spawn = |key: &str, more: Value| {
+            let mut s = serde_json::json!({ "map_id": "m", "scene_id": "3000", "coordinate_key": key, "item_id": "chest" });
+            s.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            s
+        };
+        let data = serde_json::json!({ "spawns": [spawn("a", serde_json::json!({ "completion_id": "pin:m:chest:up:collected", "legacy_completion_ids": ["pin:m:chest:a:collected", " ", "pin:m:chest:up:collected"] })),
+            spawn("b", serde_json::json!({ "legacy_completion_ids": [] })), spawn("c", serde_json::json!({ "legacy_completion_ids": ["old"] })), spawn("d", serde_json::json!({}))] });
+        assert_eq!(old_ids(&data, &HashSet::new()), HashMap::from([("pin:m:chest:up:collected".to_string(), vec!["pin:m:chest:a:collected".to_string()]), ("pin:m:chest:c:collected".to_string(), vec!["old".to_string()])]));
     }
 
     #[test]
@@ -1773,6 +1882,210 @@ mod tests {
         keep_data_links(&home, &serde_json::json!({}));
         assert!(!home.join("lumin-data.json").exists());
         let _ = std::fs::remove_dir_all(home);
+    }
+
+    /// By hand (`OW_DATA`: a copy of the data folder with the lists to look at in place of Breezy Plains' `site.json`s and
+    /// without `pins.json`s; `OW_PAIRS`: a JSON list of { map, old, new }): pins of a floor that go by their surface pin's
+    /// id now. A mark under the old id shows on both, and one taken off at either is off under both ids. Asks the site for
+    /// nothing but icons that lack.
+    #[test]
+    #[ignore]
+    fn floor_pins_that_took_their_surface_pins_id() {
+        let data = PathBuf::from(std::env::var("OW_DATA").unwrap());
+        let pairs: Value = serde_json::from_slice(&std::fs::read(std::env::var("OW_PAIRS").unwrap()).unwrap()).unwrap();
+        let (region, home) = (&REGIONS[0], data.join("maps").join(REGIONS[0].id));
+        let game = live_spots(&data).unwrap();
+        make_pins(&home, region, Some(&game), false, false, &|s| println!("{s}")).unwrap();
+        let list: Value = serde_json::from_slice(&std::fs::read(home.join("floors.json")).unwrap()).unwrap();
+        for r in list.as_array().unwrap().iter().enumerate().filter_map(|(n, f)| floor_region(region, n, f)) {
+            make_pins(&home.join("floors").join(r.id), r, None, false, false, &|s| println!("{s}")).unwrap();
+        }
+        let top = kept(&data, region).unwrap();
+        let dir = std::env::temp_dir().join(format!("overworld-pairs-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut wrong = 0;
+        for p in pairs.as_array().unwrap() {
+            let (map, old, new) = (p["map"].as_str().unwrap(), p["old"].as_str().unwrap(), p["new"].as_str().unwrap());
+            let floor = top.floors.iter().find(|f| f.region.id == map).unwrap();
+            let of = |w: &World| (0..w.pins.len()).filter(|i| w.pins[*i].check.as_deref() == Some(new)).collect::<Vec<_>>();
+            let (up, down) = (of(&top), of(floor));
+            let left: usize = std::iter::once(&top).chain(top.floors.iter().map(|f| &**f)).flat_map(|w| &w.pins).filter(|p| p.check.as_deref() == Some(old)).count();
+            let mut faults = vec![];
+            if (up.len(), down.len(), left) != (1, 1, 0) {
+                faults.push(format!("{} pins above, {} below, {left} still under the old id", up.len(), down.len()));
+            }
+            let at: Vec<(&World, usize)> = up.iter().map(|i| (&top, *i)).chain(down.iter().map(|i| (&**floor, *i))).collect();
+            for (n, &(w, i)) in at.iter().enumerate() {
+                let mut route = crate::route::Route::new(crate::route::Done::open(dir.join(format!("{n}.json"))));
+                let all = |r: &crate::route::Route| at.iter().map(|(w, i)| r.is_marked(w, *i)).collect::<Vec<_>>();
+                route.done.site.test_state("c", &[]);
+                if all(&route).contains(&true) {
+                    faults.push("marked with nothing marked".into());
+                }
+                route.done.site.test_state("c", &[old]);
+                if all(&route).contains(&false) {
+                    faults.push(format!("marked under the old id: {:?}", all(&route)));
+                }
+                route.mark(w, i, false);
+                let mut sent = route.done.site.test_changes();
+                sent.iter_mut().for_each(|s| s.0.sort());
+                // (a hiding spot's Dig Spot, and a puzzle's Amber, is the same find)
+                let mut now: Vec<String> = std::iter::once(new.to_string()).chain(w.links.get(new).into_iter().flatten().cloned()).collect();
+                now.sort();
+                let mut both: Vec<String> = now.iter().cloned().chain([old.to_string()]).collect();
+                both.sort();
+                if all(&route).contains(&true) || sent != [(both, false)] {
+                    faults.push(format!("taken off at pin {n}: {:?}, sent {sent:?}", all(&route)));
+                }
+                route.mark(w, i, true);
+                let mut sent = route.done.site.test_changes();
+                sent.iter_mut().for_each(|s| s.0.sort());
+                if all(&route).contains(&false) || sent != [(now, true)] {
+                    faults.push(format!("marked at pin {n}: {:?}, sent {sent:?}", all(&route)));
+                }
+            }
+            wrong += usize::from(!faults.is_empty());
+            for f in faults {
+                println!("{new}: {f}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(dir);
+        println!("{} pairs, {wrong} wrong", pairs.as_array().unwrap().len());
+        assert_eq!(wrong, 0);
+    }
+
+    fn a_pin(key: &str, x: f32, check: Option<&str>) -> Pin {
+        Pin { x, y: 0.0, layer: "items".into(), icon: 0, kind: 0, key: key.into(), respawn: None, check: check.map(str::to_string), height: Some(0.0), badge: None, rematch: 0, when: vec![] }
+    }
+
+    /// The same find on a cave's map by the site's id for it there: by the world's from now on; marked under the other one
+    /// it is marked, and off under both.
+    #[test]
+    fn a_caves_find_has_the_worlds_id() {
+        let kind = || vec![Kind { id: "items|Egg".into(), name: "Egg".into(), layer: "items".into() }];
+        let top = World::of(&REGIONS[0], vec![a_pin("egg@1", 0.0, Some("one-now")), a_pin("egg@2", 50.0, Some("two"))], kind());
+        let mut cave = World::of(&REGIONS[0], vec![a_pin("egg@1", 0.0, Some("one-cave")), a_pin("egg@2", 50.0, Some("two")), a_pin("egg@3", 90.0, Some("three"))], kind());
+        cave.links.insert("one-cave".into(), vec!["other".into()]);
+        one_with(&top, &mut cave);
+        assert_eq!(cave.pins.iter().map(|p| p.check.as_deref().unwrap()).collect::<Vec<_>>(), ["one-now", "two", "three"]);
+        assert_eq!(cave.links["one-now"], ["other"]);
+        let mut site = crate::sync::Site::default();
+        site.test_state("c", &["one-cave"]);
+        assert_eq!([site.marked("one-now"), site.marked("two")], [Some(true), Some(false)]);
+        // a dig spot by its key in the site's list for the cave, half a metre off
+        let m = REGIONS[0].metre as f32;
+        let top = World::of(&REGIONS[0], vec![Pin { respawn: Some(NEVER), ..a_pin("dig@1.0_2.0", 10.0, Some("dig-now")) }], kind());
+        let mut cave = World::of(&REGIONS[0], vec![a_pin("dig_spot@CURRENT_1_2", 10.0 + m / 2.0, Some("dig-cave")), a_pin("dig_spot@CURRENT_9_9", 10.0 + 9.0 * m, Some("dig-other"))], kind());
+        one_with(&top, &mut cave);
+        assert_eq!(cave.pins.iter().map(|p| (p.key.as_str(), p.check.as_deref(), p.respawn)).collect::<Vec<_>>(), [("dig@1.0_2.0", Some("dig-now"), Some(NEVER)), ("dig_spot@CURRENT_9_9", Some("dig-other"), None)]);
+        site.change(&["one-now".into()], false);
+        assert_eq!(site.test_changes(), [(vec!["one-now".to_string(), "one-cave".into()], false)]);
+    }
+
+    /// Every pin of a map marked, kind by kind, by the one way all marks go (`Route::mark_all`): what goes to the checklist.
+    fn gone_up(w: &World, file: &Path) -> HashSet<String> {
+        let mut route = crate::route::Route::new(crate::route::Done::open(file.into()));
+        route.done.site.test_state("c", &[]);
+        for k in 0..w.kinds.len() {
+            let these: Vec<usize> = (0..w.pins.len()).filter(|i| w.pins[*i].kind == k).collect();
+            route.mark_all(w, &these, true);
+        }
+        route.done.site.test_changes().into_iter().flat_map(|c| c.0).collect()
+    }
+
+    /// The checklist gets what is found once, and nothing that comes back: by the site's word, by the game's, or by nobody
+    /// knowing; nor what is one find with it.
+    #[test]
+    fn nothing_that_comes_back_goes_up() {
+        let s = |marker: &str, item: &str, key: &str, more: Value| {
+            let mut v = serde_json::json!({ "marker_type": marker, "item_id": item, "map_id": "country-of-time", "scene_id": "3000", "coordinate_key": key, "layer_id": "items", "icon": "a.png", "display_name": item, "normalized": { "x": 0.5, "y": 0.5 } });
+            v.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            v
+        };
+        let list = serde_json::json!({ "spawns": [
+            s("treasure_chest", "chest:treasure", "chest", serde_json::json!({})),
+            s("collect_item", "14004", "plant", serde_json::json!({ "respawn_seconds": 900 })),
+            s("collect_item", "item:400010", "starine", serde_json::json!({ "repeats_each_run": true, "chest_type_id": "19001" })),
+            s("collect_item", "item:15011", "truffle", serde_json::json!({ "chest_type_id": "19002" })),
+            s("aniimo_spawn", "aniimo:1", "aniimo", serde_json::json!({})),
+            s("treasure_chest", "event_chest:1", "event", serde_json::json!({})),
+            s("lumin_amber", "current-poi-10505", "amber", serde_json::json!({ "layer_id": "ambers" })),
+            s("lumin_event", "current-poi-10500", "again", serde_json::json!({ "layer_id": "ambers", "respawn_seconds": 600 })),
+            s("collect_item", "14005", "ore", serde_json::json!({})),
+            s("teleport", "event:vein", "vein", serde_json::json!({ "layer_id": "teleports", "event_windows": [{ "starts_at": "2026-12-13T20:00:00Z", "ends_at": "2099-12-21T07:59:59Z" }, { "starts_at": "2099-12-22T20:00:00Z", "ends_at": "2099-12-28T07:59:59Z" }] })),
+        ] });
+        let (pins, _, kinds) = take_pins(&list, 4256.0, 3264.0, &HashSet::new());
+        let mut w = World::of(&REGIONS[0], pins, kinds);
+        assert!(w.pins[7].check.is_some(), "the site would have it");
+        // the game says of the ore that it comes back, whatever the site gave it
+        w.pins[8].respawn = Some(1800);
+        w.links = [("amber:overworld:country-of-time:3000:amber:collected".to_string(), vec!["amber:event:country-of-time:3000:again:collected".to_string()])].into();
+        for_checklist(&mut w);
+        let file = std::env::temp_dir().join(format!("overworld-goes-up-{}.json", std::process::id()));
+        let mut up: Vec<String> = gone_up(&w, &file).into_iter().collect();
+        up.sort();
+        assert_eq!(up, ["amber:overworld:country-of-time:3000:amber:collected", "pin:country-of-time:chest:treasure:chest:collected", "pin:country-of-time:item:15011:truffle:collected"]);
+        let _ = (std::fs::remove_file(file.with_extension("no-id.json")), std::fs::remove_file(file));
+    }
+
+    /// By hand (`OW_DATA`: a copy of the data folder with the site's lists of now): the same over every kind of the worlds and
+    /// their caves as the plug-in loads them, held against the site's lists themselves.
+    #[test]
+    #[ignore]
+    fn nothing_that_comes_back_goes_up_on_the_real_lists() {
+        let data = PathBuf::from(std::env::var("OW_DATA").unwrap());
+        for region in &REGIONS {
+            let top = load(&data, region, &|_| {}).unwrap();
+            for w in std::iter::once(&top).chain(top.floors.iter().map(|f| &**f)) {
+                let above: HashMap<&str, &Pin> = top.pins.iter().map(|p| (p.key.as_str(), p)).collect();
+                let other: Vec<&str> = w.pins.iter().filter(|p| above.get(p.key.as_str()).is_none_or(|q| q.check != p.check)).map(|p| p.key.as_str()).collect();
+                println!("KEYS {}: {} with another key or id than the world's own: {other:?}", w.region.id, other.len());
+                let home = if w.region.id == region.id { data.join("maps").join(region.id) } else { data.join("maps").join(region.id).join("floors").join(w.region.id) };
+                let site: Value = serde_json::from_slice(&std::fs::read(home.join("site.json")).unwrap()).unwrap();
+                let up = gone_up(w, &home.join("goes-up.json"));
+                // what each of the site's pins would be on the checklist by, if it were found once
+                let of_key: HashMap<&str, &Pin> = w.pins.iter().map(|p| (p.key.as_str(), p)).collect();
+                let (mut back, mut wrong) = (0, vec![]);
+                for s in site["spawns"].as_array().unwrap() {
+                    let text = |k: &str| s[k].as_str().unwrap_or("");
+                    let item = site["items"].as_array().into_iter().flatten().find(|i| i["item_id"] == s["item_id"]);
+                    let again = s["respawn_seconds"].as_u64().or_else(|| item.and_then(|i| i["respawn_seconds"].as_u64())).is_some_and(|n| n > 0) || repeats(s)
+                        || text("marker_type") == "aniimo_spawn" || s["event_windows"].as_array().is_some_and(|w| w.len() > 1) || text("item_id").starts_with("event_chest:") || of_key.get(format!("{}@{}", text("item_id"), text("coordinate_key")).as_str()).is_some_and(|p| p.respawns());
+                    let ids = [text("completion_id").to_string(), format!("pin:{}:{}:{}:collected", text("map_id"), text("item_id"), text("coordinate_key"))];
+                    back += usize::from(again);
+                    if again && let Some(id) = ids.iter().find(|i| up.contains(*i)) {
+                        wrong.push(id.clone());
+                    }
+                }
+                let once = w.pins.iter().filter(|p| p.check.is_some()).count();
+                println!("UP {}: {} pins, {once} with an id, {} ids gone up; {back} of the site's come back, {} of them gone up", w.region.id, w.pins.len(), up.len(), wrong.len());
+                assert!(wrong.is_empty() && !w.pins.iter().any(|p| p.respawns() && p.check.is_some()), "{wrong:?}");
+            }
+        }
+    }
+
+    /// By hand (`OW_DATA`: a copy of the data folder with the lists to look at as its `site.json`s): the pins made of them,
+    /// kind by kind: how many, how many for the checklist, and how many nothing can be marked at. Asks the site for nothing.
+    #[test]
+    #[ignore]
+    fn kinds_of_the_lists() {
+        let data = PathBuf::from(std::env::var("OW_DATA").unwrap());
+        let game = live_spots(&data).unwrap();
+        for region in &REGIONS {
+            let home = data.join("maps").join(region.id);
+            make_pins(&home, region, Some(&game), false, false, &|s| println!("{s}")).unwrap();
+            let left: Value = serde_json::from_slice(&std::fs::read(home.join("left-out.json")).unwrap()).unwrap();
+            println!("LEFT {} {} {}", region.id, left["rows"].as_array().unwrap().len(), left["added"]);
+            let w = kept(&data, region).unwrap();
+            let mut all: std::collections::BTreeMap<String, (usize, usize, usize)> = Default::default();
+            for p in &w.pins {
+                let e = all.entry(format!("{} {}", w.kinds[p.kind].layer, w.kinds[p.kind].name)).or_default();
+                *e = (e.0 + 1, e.1 + usize::from(p.check.is_some()), e.2 + usize::from(p.stays()));
+            }
+            for (k, n) in all {
+                println!("KIND {}|{k}|{n:?}", region.id);
+            }
+        }
     }
 
     /// By hand: the ids of every pin of the kept maps (`OW_DATA`), to set beside the website's own.
@@ -1850,6 +2163,48 @@ fn take_in(top: &World, floor: &mut World) {
     }
 }
 
+/// The checklist is of what is found once: what comes back by itself has no id for it, whoever says otherwise. The ids left
+/// are those that may go up (sync.rs `once`), with what is one find with them.
+fn for_checklist(world: &mut World) {
+    let back: HashSet<String> = world.pins.iter_mut().filter(|p| p.respawns()).filter_map(|p| p.check.take()).collect();
+    if !back.is_empty() {
+        world.links.retain(|id, _| !back.contains(id));
+        world.links.values_mut().for_each(|l| l.retain(|id| !back.contains(id)));
+    }
+    let ids = world.pins.iter().filter_map(|p| p.check.as_ref()).flat_map(|id| std::iter::once(id).chain(world.links.get(id).into_iter().flatten())).cloned().collect();
+    crate::sync::once(world.region.id, ids);
+}
+
+/// A cave's map has the world's own finds: by the same key, so with the same id on the checklist, which the site's list for
+/// the cave gives 42 of them otherwise (26 Dec 2026). What was marked by that is marked still.
+fn one_with(top: &World, floor: &mut World) {
+    let of: HashMap<&str, &Pin> = top.pins.iter().map(|p| (p.key.as_str(), p)).collect();
+    let mut olds: HashMap<String, Vec<String>> = HashMap::new();
+    // a dig spot in the site's list for the cave has a key of its own there: it is the world's right at its place
+    let digs: Vec<((f64, f64), &Pin)> = top.pins.iter().filter(|q| q.key.starts_with("dig@")).map(|q| (floor.region.to_art(top.region.to_game((f64::from(q.x), f64::from(q.y)))), q)).collect();
+    let mut keys = HashMap::new();
+    for p in &mut floor.pins {
+        if p.key.starts_with("dig_spot@") {
+            let off = |at: (f64, f64)| (f64::from(p.x) - at.0).hypot(f64::from(p.y) - at.1);
+            let near = digs.iter().filter(|d| d.1.height.zip(p.height).is_none_or(|(a, b)| (a - b).abs() <= 3.0)).map(|d| (off(d.0), d.1)).min_by(|a, b| a.0.total_cmp(&b.0));
+            if let Some((_, q)) = near.filter(|n| n.0 <= 2.0 * floor.region.metre) {
+                keys.insert(std::mem::replace(&mut p.key, q.key.clone()), q.key.clone());
+                p.respawn = q.respawn;
+            }
+        }
+        let Some(q) = of.get(p.key.as_str()).filter(|q| q.check != p.check) else { continue };
+        if let Some((now, was)) = q.check.clone().zip(p.check.take()) {
+            if let Some(l) = floor.links.remove(&was) {
+                floor.links.entry(now.clone()).or_default().extend(l);
+            }
+            olds.entry(now).or_default().push(was);
+        }
+        p.check.clone_from(&q.check);
+    }
+    crate::sync::were(olds);
+    crate::route::renamed(keys);
+}
+
 /// The dig spots and every gatherable's respawn time from the game's own data (assets/spots.json, made from a dump of
 /// the game's tables by a tool kept off this repository): a spawner's own time, else its spawn type's default
 /// (spawner_param_data), else none. The site's lists have no dig spots, and their respawn times are an older build's.
@@ -1861,6 +2216,28 @@ pub const DIG: &str = "Dig Spot";
 /// Where each pin is by its id on the site's checklist (the first, where two have the same).
 fn by_check(world: &World) -> HashMap<String, usize> {
     world.pins.iter().enumerate().rev().filter_map(|(i, p)| Some((p.check.clone()?, i))).collect()
+}
+
+/// What the site leaves open whether it comes back (`Pin::loose`), and the game lets a player take once and for all (`once`,
+/// read by `spots_of`): done once it is marked. On this PC only, with no id for the checklist: the site has none for it, and
+/// gives it one when it finds the same. A pin is the chest it lies on, the nearest within a metre and on its level.
+fn taken_once(world: &mut World, all: &Value, scene: i64) {
+    let here = &all["scenes"][scene.to_string()];
+    let once: HashSet<i64> = here["once"].as_array().into_iter().flatten().filter_map(Value::as_i64).collect();
+    let loose: Vec<usize> = (0..world.pins.len()).filter(|&i| world.pins[i].loose()).collect();
+    if once.is_empty() || loose.is_empty() {
+        return;
+    }
+    let chests: Vec<(i64, (f64, f64), f64)> = here["things"].as_array().into_iter().flatten().filter(|t| t[0] == "Chest")
+        .filter_map(|t| Some((t[1].as_i64()?, world.region.to_art((t[3].as_f64()?, t[4].as_f64()?)), t[5].as_f64()?))).collect();
+    for i in loose {
+        let p = &world.pins[i];
+        let off = |at: (f64, f64)| (f64::from(p.x) - at.0).hypot(f64::from(p.y) - at.1);
+        let nearest = chests.iter().filter(|c| p.height.is_none_or(|h| (f64::from(h) - c.2).abs() <= 3.0)).map(|c| (off(c.1), c.0)).min_by(|a, b| a.0.total_cmp(&b.0));
+        if nearest.is_some_and(|(far, id)| far <= world.region.metre && once.contains(&id)) {
+            world.pins[i].respawn = Some(NEVER);
+        }
+    }
 }
 
 /// Puts the game's dig spots and respawn times on a world's (or a floor's) pins: `scene` the game's scene, `inside`
@@ -2025,7 +2402,7 @@ fn shop_pictures(world: &mut World, all: &Value, scene: i64, pictures: &Path) {
     for r in all["scenes"][scene.to_string()]["shops"].as_array().into_iter().flatten() {
         let (Some(x), Some(z), Some(name)) = (r[0].as_f64(), r[1].as_f64(), r[2].as_str()) else { continue };
         let (ax, ay) = world.region.to_art((x, z));
-        let Some(i) = world.pins.iter().position(|p| p.stays() && (f64::from(p.x) - ax).hypot(f64::from(p.y) - ay) < world.region.metre) else { continue };
+        let Some(i) = world.pins.iter().position(|p| p.stays() && p.layer != "items" && (f64::from(p.x) - ax).hypot(f64::from(p.y) - ay) < world.region.metre) else { continue };
         let icon = *icon_of.entry(name.to_string()).or_insert_with(|| {
             world.icons.push(Some(crate::pictures::kept(pictures, name)?));
             Some(world.icons.len() - 1)
@@ -2293,8 +2670,7 @@ fn spots_of(data: &Path, pm: &Path) -> Option<Value> {
     // the game's English text, for what its marks and things are called (without it they keep the site's names)
     let text = alogs_gamedata::gamedata::GameText::open(pm).ok();
     let chests = pm_data.table("chest_data").ok()?;
-    let dig: HashSet<i64> = chests.as_dict()?.iter().filter(|(_, v)| v.get("editorName").as_str().is_some_and(|n| n.contains("挖掘")) || v.get("model").as_str().is_some_and(|m| m.contains("Mound")))
-        .filter_map(|(k, _)| k.as_i64().or_else(|| k.as_str()?.parse().ok())).collect();
+    let dig = dug_up(&chests);
     let params = pm_data.table("spawner_param_data").ok()?;
     let default_of = |kind: i64| params.as_dict().and_then(|d| d.get(&V::Int(kind))).and_then(|p| p.get("diedRefreshInterval").as_i64());
     let num = |v: &V, i: i64| v.as_dict().and_then(|d| d.get(&V::Int(i))).and_then(V::as_f64);
@@ -2302,11 +2678,18 @@ fn spots_of(data: &Path, pm: &Path) -> Option<Value> {
     let mut scenes = serde_json::Map::new();
     for scene in [3000, 3003, 501] {
         let (Ok(ents), Ok(spawners)) = (pm_data.table(&format!("Scene.{scene}.scene_entity_data")), pm_data.table(&format!("Scene.{scene}.scene_spawner_data"))) else { continue };
-        let (mut collect, mut digs) = (vec![], vec![]);
-        for (_, e) in ents.as_dict().into_iter().flat_map(|d| d.iter()) {
+        let (mut collect, mut digs, mut once) = (vec![], vec![], vec![]);
+        for (k, e) in ents.as_dict().into_iter().flat_map(|d| d.iter()) {
             let p = e.get("position");
             let (Some(x), Some(h), Some(z)) = (num(p, 1), num(p, 2), num(p, 3)) else { continue };
             let id = e.get("idInType").as_i64().unwrap_or(0);
+            if e.get("subType").as_str() == Some("Chest")
+                && let (Some(thing), Some(chest)) = (k.as_i64().or_else(|| k.as_str()?.parse().ok()), chests.as_dict().and_then(|c| c.get(&V::Int(id))))
+                && let Some(spawner) = e.get("spawnerId").as_i64().and_then(|s| spawners.as_dict()?.get(&V::Int(s)))
+                && only_once(chest, spawner)
+            {
+                once.push(thing);
+            }
             match e.get("subType").as_str() {
                 Some("CollectItem") => {
                     let s = e.get("spawnerId").as_i64().and_then(|sid| spawners.as_dict()?.get(&V::Int(sid)));
@@ -2318,7 +2701,7 @@ fn spots_of(data: &Path, pm: &Path) -> Option<Value> {
             }
         }
         let things = crate::live::read_scene(&mut pm_data, text.as_ref(), scene);
-        scenes.insert(scene.to_string(), serde_json::json!({ "collect": collect, "dig": digs, "things": things, "shops": crate::live::shops(&mut pm_data, scene) }));
+        scenes.insert(scene.to_string(), serde_json::json!({ "collect": collect, "dig": digs, "once": once, "things": things, "shops": crate::live::shops(&mut pm_data, scene) }));
     }
     // a world read empty where the bundled copy has something (a table this reader can't make sense of any more): the
     // bundled copy's, which is better than none
@@ -2332,10 +2715,14 @@ fn spots_of(data: &Path, pm: &Path) -> Option<Value> {
             s["things"] = things;
         }
     }
+    // what all of it gives (gives.rs)
+    let placed: std::collections::BTreeSet<(bool, i64)> = scenes.values().flat_map(|s| s["things"].as_array().into_iter().flatten())
+        .filter_map(|t| Some((match t[0].as_str()? { "Chest" => true, "CollectItem" => false, _ => return None }, t[2].as_i64()?))).collect();
+    let gives = crate::gives::read(&mut pm_data, &placed);
     // the Journey Journal's pages, where the open world gives them (journal.rs)
     let scene_ids: Vec<i64> = REGIONS.iter().map(|r| r.scene).collect();
     let journal = crate::journal::rows_of(&crate::journal::finds(&mut |t| pm_data.table(t).ok(), &scene_ids));
-    let v = serde_json::json!({ "build": stamp, "scenes": scenes, "journal": journal, "icons": crate::live::icons(&mut pm_data), "worlds": pm_data.table("scene_data").map(|t| crate::news::worlds(&t)).unwrap_or_default() });
+    let v = serde_json::json!({ "build": stamp, "scenes": scenes, "journal": journal, "gives": gives, "icons": crate::live::icons(&mut pm_data), "worlds": pm_data.table("scene_data").map(|t| crate::news::worlds(&t)).unwrap_or_default() });
     // the copies of older game data go, once what the update brought is told (news.rs)
     let (mut last, mut older): (Option<(std::time::SystemTime, PathBuf)>, Vec<PathBuf>) = (None, vec![]);
     for old in std::fs::read_dir(data.join("maps")).into_iter().flatten().flatten() {
@@ -2357,8 +2744,28 @@ fn spots_of(data: &Path, pm: &Path) -> Option<Value> {
     Some(v)
 }
 
+/// The chests that are dig spots (`chest_data`): named for digging or a mound to look at, and with something in them. The
+/// ones without are Whisperwake Isles' places for a treasure hunt (types 19087 and 19088, 12 of them: up to 0.5.20 pins, with
+/// nothing to find there).
+fn dug_up(chests: &alogs_pyval::Value) -> HashSet<i64> {
+    chests.as_dict().into_iter().flat_map(|d| d.iter())
+        .filter(|(_, v)| v.get("editorName").as_str().is_some_and(|n| n.contains("挖掘")) || v.get("model").as_str().is_some_and(|m| m.contains("Mound")))
+        .filter(|(_, v)| v.get("reward").truthy())
+        .filter_map(|(k, _)| k.as_i64().or_else(|| k.as_str()?.parse().ok())).collect()
+}
+
+/// Whether a player can take a thing of this chest_data row, put there by this spawner, once and for all. The game counts what
+/// each player took (its Utils.openChestLimit): as often as `interactCount` says, once where the row names none, without end at
+/// -1. Not what goes to whoever opens it (chestType 3), nor what its spawner brings back or gives a time of its own.
+fn only_once(chest: &alogs_pyval::Value, spawner: &alogs_pyval::Value) -> bool {
+    let count = chest.get("interactCount");
+    let kind = spawner.get("spawnType").as_i64();
+    (if count.is_none() { Some(1) } else { count.as_i64() }) == Some(1) && chest.get("chestType").as_i64() != Some(3) && matches!(kind, Some(0 | 11))
+        && !(spawner.get("overrideDiedRefreshInterval").truthy() && spawner.get("diedRefreshInterval").as_i64().is_some_and(|s| s > 0))
+}
+
 /// What the kept copy of the game's data holds: a new one is read when this changes.
-const GAME_FORMAT: u32 = 8;
+const GAME_FORMAT: u32 = 11;
 
 #[cfg(test)]
 mod live_by_hand {
@@ -2408,6 +2815,35 @@ mod live_by_hand {
             for (k, p) in &was[n].0 {
                 if let Some(q) = now[n].0.get(k).filter(|q| *q != p) {
                     println!("   changed {k} {}: {:.1} m on the map, height {:?} -> {:?}, back after {:?} -> {:?}{}", p.0, f64::from((p.1 - q.1).hypot(p.2 - q.2)) / r.metre, p.3, q.3, p.4, q.4, if p.0 == q.0 { String::new() } else { format!(", now {}", q.0) });
+                }
+            }
+        }
+    }
+
+    /// By hand: every type of chest the installed game names for digging, whether it counts, and how many a world has.
+    #[test]
+    #[ignore]
+    fn what_is_dug_up() {
+        use alogs_pyval::Value as V;
+        let pm = alogs_gamedata::gamedata::find_game_data(Some(&crate::follow::player_log())).unwrap();
+        let mut d = alogs_gamedata::pmdata::PmData::open(&pm).unwrap();
+        let chests = d.table("chest_data").unwrap();
+        let dig = dug_up(&chests);
+        // (gives.rs tells them by the action they are taken by: the two must name the same ones)
+        let act: HashSet<i64> = chests.as_dict().unwrap().iter().filter(|(_, v)| v.get("actionPrototypeId").as_i64() == Some(crate::gives::DIG)).filter_map(|(k, _)| k.as_i64()).collect();
+        println!("only by name: {:?}, only by action: {:?}", dig.difference(&act).collect::<Vec<_>>(), act.difference(&dig).collect::<Vec<_>>());
+        for scene in [3000, 3003, 501] {
+            let ents = d.table(&format!("Scene.{scene}.scene_entity_data")).unwrap();
+            let mut count: BTreeMap<i64, usize> = BTreeMap::new();
+            for (_, e) in ents.as_dict().into_iter().flat_map(|d| d.iter()).filter(|(_, e)| e.get("subType").as_str() == Some("Chest")) {
+                *count.entry(e.get("idInType").as_i64().unwrap_or(0)).or_default() += 1;
+            }
+            println!("scene {scene}: {} dig spots", count.iter().filter(|c| dig.contains(c.0)).map(|c| c.1).sum::<usize>());
+            for (id, n) in count {
+                let Some(row) = chests.as_dict().and_then(|c| c.get(&V::Int(id))) else { continue };
+                let (name, model) = (row.get("editorName").as_str().unwrap_or(""), row.get("model").as_str().unwrap_or(""));
+                if name.contains("挖掘") || model.contains("Mound") || dig.contains(&id) {
+                    println!("  {id} x{n} {} reward {:?} {name} {model}", if dig.contains(&id) { "yes" } else { "NO " }, row.get("reward"));
                 }
             }
         }
