@@ -1382,6 +1382,19 @@ mod tests {
     }
 
     #[test]
+    fn a_find_waits_only_so_long() {
+        // three quarters of the time until one of the two may be back, ten minutes at most: the next find may be the same again
+        for (sort, waits) in [(LEAF, 225.0), (STUMP, 600.0)] {
+            for (later, last) in [(waits - 5.0, Why::All), (waits + 5.0, Why::Waits)] {
+                let mut p = Play::new(&[(sort, 10.0, 0.0), (sort, 13.0, 0.0)]);
+                p.takes(5.0, 0);
+                p.takes(5.0 + later, 1);
+                assert_eq!(whys(&p.run(15.0 + later)), [Why::Waits, last], "{sort} after {later} s");
+            }
+        }
+    }
+
+    #[test]
     fn a_pot_broken_from_8_m_away() {
         let mut p = Play::new(&[(POT, 10.0, 0.0), (JAR, 14.0, 0.0)]);
         p.goes(5.0, 2.0, 0.0);
@@ -1477,6 +1490,26 @@ mod tests {
         for (other, leaf) in [(0, 0), (500, 600), (500, 0), (600, 600)] {
             let said = listed(&[(4.6, 7.1, 3, 0, other), (5.5, 8.4, 3, 301, leaf)], &[0]);
             assert!(whys(&said) == [Why::Waits] && (5.5..5.7).contains(&said[0].at), "{other} {leaf}: {said:?}");
+        }
+    }
+
+    #[test]
+    fn a_row_two_readings_have_in_two_places_is_one() {
+        // other loot, never told, and the leaf that slides into its place: whichever row the leaf's name is first taken for,
+        // one leaf was picked up, and not both of those near
+        for rows in [[(4.62, 6.13, 3, 0, 0), (5.46, 7.93, 3, 301, 0)], [(4.64, 6.3, 3, 0, 0), (5.5, 8.5, 3, 301, 0)], [(4.61, 7.19, 3, 0, 0), (6.41, 8.82, 3, 301, 0)]] {
+            let said = listed(&rows, &[0]);
+            assert!(said.iter().filter(|s| s.why != Why::Strange).count() == 1 && said.iter().all(|s| s.mark.is_empty()), "{rows:?}: {said:?}");
+        }
+    }
+
+    #[test]
+    fn four_alike_are_told_apart_by_how_long_a_row_stands() {
+        // one of them never told: the other three, though each stands where the one before it stood
+        for rows in [[(4.69, 6.78, 3, 301, 500), (6.12, 8.84, 3, 301, 500), (7.64, 10.09, 3, 0, 500), (9.4, 12.25, 3, 301, 500)],
+            [(4.63, 6.95, 3, 301, 500), (5.78, 8.62, 3, 0, 0), (7.51, 9.71, 3, 301, 500), (9.22, 12.25, 3, 301, 500)]] {
+            let said = listed(&rows, &[0]);
+            assert_eq!(said.iter().filter(|s| s.why != Why::Strange).count(), 3, "{rows:?}: {said:?}");
         }
     }
 
