@@ -36,6 +36,8 @@ mod place;
 mod prompt;
 mod proof;
 mod route;
+#[allow(dead_code)]   // (nothing asks for it yet: it is wired in with the marks by loot)
+mod rows;
 mod scenes;
 mod settings;
 #[cfg(all(test, windows))]
