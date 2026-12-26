@@ -1656,9 +1656,12 @@ impl Face {
 }
 
 /// What the plug-in Pickup Feed (it copies the game's loot messages) holds for as long as it runs. That it exists is all
-/// it says; Windows takes it away when that program ends, however it ends. (In tests another: the real one may be running on
-/// this PC.)
-const FEED: &str = if cfg!(test) { "Local\\AniiLogs.PickupFeed.Running.InTests" } else { "Local\\AniiLogs.PickupFeed.Running" };
+/// it says; Windows takes it away when that program ends, however it ends. (In tests one of their own: the real one may be
+/// running on this PC, and so may the tests of another copy.)
+fn feed() -> String {
+    let own = if cfg!(test) { format!(".InTests{}", std::process::id()) } else { String::new() };
+    format!("Local\\AniiLogs.PickupFeed.Running{own}")
+}
 
 /// Whether a program holds the event of this name.
 fn feed_runs(name: &str) -> bool {
@@ -1785,7 +1788,7 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
         }
         let mut moved = glide.step(&seen, now, dt);
         if looked.is_none_or(|t| t.elapsed() >= Duration::from_millis(500)) {
-            (looked, feeding) = (Some(now), feed_runs(FEED));
+            (looked, feeding) = (Some(now), feed_runs(&feed()));
         }
         let face_on = face.ready(feeding && s.show && copied);
         if face_on != faced {
@@ -3773,7 +3776,7 @@ mod feed_tests {
     fn pickup_feed_is_seen_while_it_runs() {
         use windows_sys::Win32::Foundation::CloseHandle;
         use windows_sys::Win32::System::Threading::CreateEventW;
-        let name = format!("{}.test{}", super::FEED, std::process::id());
+        let name = super::feed() + ".seen";
         assert!(!super::feed_runs(&name));
         let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
         let held = unsafe { CreateEventW(std::ptr::null(), 1, 0, wide.as_ptr()) };
@@ -5119,7 +5122,7 @@ mod corner_tests {
                 continue;
             }
             // (Pickup Feed runs, as far as this program can tell)
-            let name: Vec<u16> = FEED.encode_utf16().chain([0]).collect();
+            let name: Vec<u16> = feed().encode_utf16().chain([0]).collect();
             let feed = if face { unsafe { CreateEventW(std::ptr::null(), 1, 0, name.as_ptr()) } } else { std::ptr::null_mut() };
             let seen = if example { Seen::default() } else { Seen { world: Some(world.clone()), client: Some(client), place: Some(at), screen_copy: face, ..Seen::default() } };
             let way = Shown { stops: vec![(at.0 + 160.0, at.1 - 110.0)], name: "Lumin Amber".into(), hint: "] to mark as collected".into(), ..Shown::default() };
@@ -5238,7 +5241,7 @@ mod corner_tests {
             println!("no window of the graphics card to be had here: not tried");
             return;
         }
-        let name: Vec<u16> = FEED.encode_utf16().chain([0]).collect();
+        let name: Vec<u16> = feed().encode_utf16().chain([0]).collect();
         let feed = unsafe { CreateEventW(std::ptr::null(), 1, 0, name.as_ptr()) };
         let world = Arc::new(made_up());
         let there = || Seen { world: Some(world.clone()), client: Some((-20000, -20000, 1920, 1080)), place: Some((842.0, 760.0)), screen_copy: true, ..Seen::default() };
