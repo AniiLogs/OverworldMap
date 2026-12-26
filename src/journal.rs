@@ -28,7 +28,7 @@ pub const PARTS: [&str; 3] = ["Writings", "Landscapes", "Curio"];
 static NONE: V = V::None;
 
 /// An int however a table writes it (an int, a float, a string of either).
-fn int(v: &V) -> Option<i64> {
+pub(crate) fn int(v: &V) -> Option<i64> {
     match v {
         V::Str(s) => s.trim().parse::<i64>().ok().or_else(|| s.trim().parse::<f64>().ok().filter(|f| f.fract() == 0.0).map(|f| f as i64)),
         V::Float(f) if f.fract() != 0.0 => None,
@@ -41,7 +41,7 @@ fn int(v: &V) -> Option<i64> {
 /// aLogs' reader (as of 087a6dd and 683bc16) can read a dict of one numeric key, such as a quest's objectives
 /// `{101: ...}`, as `{"<a stray string>": ..., 1: null}` (its key sets found by a byte scan: _private's
 /// findings/reader-fixes.md, bug 2). Asked for a key it doesn't have, such a dict gives its one value.
-fn at(v: &V, i: i64) -> &V {
+pub(crate) fn at(v: &V, i: i64) -> &V {
     let Some(d) = v.as_dict() else { return &NONE };
     if let Some(x) = d.get(&V::Int(i)).or_else(|| d.get_str(&i.to_string())) {
         return x;
@@ -59,7 +59,7 @@ fn rows(v: &V) -> impl Iterator<Item = (i64, &V)> {
 }
 
 /// What a field holds: a dict's or a list's values in order, a single value, or none.
-fn vals(v: &V) -> Vec<&V> {
+pub(crate) fn vals(v: &V) -> Vec<&V> {
     match v {
         V::Dict(d) => d.values().collect(),
         V::List(l) => l.iter().collect(),
