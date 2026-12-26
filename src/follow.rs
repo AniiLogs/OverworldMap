@@ -42,8 +42,9 @@ pub struct Seen {
     pub minimap: Option<Instant>,
 }
 
-/// The minimap not seen for one look, or two, is there still.
-const MINIMAP_UP: Duration = Duration::from_millis(250);
+/// The minimap not seen for one look, or two, is there still. (At the pace of "Lighter", a turn every 50 ms, the arrow
+/// missed twice is seen again 250 ms after it was last, and that is told once the turn's work is done.)
+const MINIMAP_UP: Duration = Duration::from_millis(300);
 
 impl Seen {
     /// The shortcuts count: the player is followed, and the game's minimap is up now. In a menu, on the full map or in
@@ -1664,6 +1665,9 @@ mod shortcut_tests {
         let t = Instant::now();
         let s = Seen { client: Some((0, 0, 1920, 1080)), place: Some((5.0, 5.0)), minimap: Some(t), ..Seen::default() };
         assert!(s.playing(t) && s.playing(t + Duration::from_millis(120)));
+        // missed twice at the pace of "Lighter" (a turn every 50 ms, the arrow asked for again 60 ms after a miss), and the
+        // work of the turn that sees it again
+        assert!(s.playing(t + Duration::from_millis(5 * 50 + 40)), "two looks are no menu");
         assert!(!s.playing(t + Duration::from_millis(400)), "the minimap went");
         assert!(!Seen { minimap: None, ..s.clone() }.playing(t) && !Seen { place: None, ..s.clone() }.playing(t) && !Seen { client: None, ..s }.playing(t));
     }
