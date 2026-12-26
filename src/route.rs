@@ -96,17 +96,20 @@ impl Done {
         std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, &self.file)).map_err(|e| format!("what you collected couldn't be saved: {e}"))
     }
 
-    /// What is marked here of the pins that are on the checklist, by their ids there.
+    /// What is marked here, on any map of this one's world, of the pins that are on the checklist, by their ids there.
     pub fn checked(&self, world: &World) -> Vec<String> {
-        let of = self.worlds.get(world.region.id);
-        world.pins.iter().filter(|p| of.is_some_and(|w| w.contains_key(&p.key))).filter_map(|p| p.check.clone()).collect()
+        let kin = self.kin(world.region.id);
+        world.pins.iter().filter(|p| kin.iter().any(|w| w.contains_key(&p.key))).filter_map(|p| p.check.clone()).collect()
     }
 
     /// The pins marked on this PC, for good, that the synced checklist doesn't have: their keys here and ids there.
     pub fn only_here(&self, world: &World) -> Vec<(String, String)> {
         // (the checklist first: it is the cheaper to ask, once a second for every pin; none while it isn't synced)
-        let Some(of) = self.worlds.get(world.region.id).filter(|_| self.site.marked("").is_some()) else { return vec![] };
-        world.pins.iter().filter_map(|p| Some((p, p.check.as_ref()?))).filter(|(p, id)| self.site.marked(id) == Some(false) && !p.stays() && !p.respawns() && of.contains_key(&p.key))
+        if self.site.marked("").is_none() {
+            return vec![];
+        }
+        let kin = self.kin(world.region.id);
+        world.pins.iter().filter_map(|p| Some((p, p.check.as_ref()?))).filter(|(p, id)| self.site.marked(id) == Some(false) && !p.stays() && !p.respawns() && kin.iter().any(|w| w.contains_key(&p.key)))
             .map(|(p, id)| (p.key.clone(), id.clone())).collect()
     }
 
@@ -585,6 +588,21 @@ mod tests {
         r.reset(&below);
         assert_eq!((is(&r, &top), is(&r, &below)), (vec![], vec![]));
         assert_eq!(is(&{ let mut o = route("cave2").0; o.done = Done::open(file); o }, &top), Vec::<usize>::new(), "kept so");
+    }
+
+    /// An egg marked in a cave with nobody signed in goes up with the world's map too, and where it didn't, the page says so.
+    #[test]
+    fn what_a_cave_has_marked_goes_to_the_checklist() {
+        let (w, (mut r, file)) = (world(), route("caveup"));
+        r.done.worlds.entry("map-3000-layer-2-level--1-variant-0".into()).or_default().extend([("k10".to_string(), 5), ("k20".into(), 5)]);
+        r.done.worlds.entry("astra".into()).or_default().insert("k5".into(), 5);
+        assert_eq!(r.done.checked(&w), ["pin:w:10:collected"]);
+        assert!(r.done.only_here(&w).is_empty());
+        r.done.site.test_state("c", &[]);
+        assert_eq!(r.done.only_here(&w), [("k10".to_string(), "pin:w:10:collected".to_string())]);
+        r.settle(&w, false);
+        assert!(r.done.only_here(&w).is_empty());
+        let _ = std::fs::remove_file(file);
     }
 
     /// Marked on the map (right-click): gone at once, on the checklist, and Undo puts it back; marked as not done, back.
