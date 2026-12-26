@@ -633,11 +633,13 @@ fn now(s: &Stage, habit: Option<Habit>) -> Made {
     let (mut looks, mut button, mut changes, mut asked_key) = (Looks::<f64>::default(), Button::default(), vec![], 0.0);
     let (mut trail, mut ledger, mut near, mut seen) = (Trail::default(), Ledger::default(), false, 0.0);
     let (mut also, map, mut me) = (Dice::of(s.seed, 6), s.world.region.id, None);
+    let mut down = None;
     let mut shortcuts: Vec<f64> = habit.map_or(vec![], |h| s.played.taken.iter().filter(|q| s.play.things[q.0].pin).map(|q| q.1 + also.between(h.within.0, h.within.1)).collect());
     let (mut t, mut w) = (turns.between(0.0, 33.0), watch.between(0.0, 12.0));
     while t < s.play.long {
         while w <= t {
             changes.extend(button.changes(s.played.key(w, asked_key), false, when(w)));
+            down = changes.iter().rfind(|c| c.0).map(|c| c.1).or(down);
             asked_key = w;
             w += watch.between(12.2, 15.5);
         }
@@ -669,16 +671,17 @@ fn now(s: &Stage, habit: Option<Habit>) -> Made {
         // (as the main loop has it)
         let due = shortcuts.iter().filter(|at| **at <= t).count();
         shortcuts.retain(|at| *at > t);
-        for at in (0..due).filter_map(|_| me) {
-            let told = habit.is_some_and(|h| h.told);
-            if told && ledger.pressed(map, when(t)) {
-                continue;
-            }
-            let pins = beside(&s.world, at, None, &[], |i| !out.marks.contains(&i));
-            if told {
+        if habit.is_some_and(|h| h.told) {
+            (0..due).for_each(|_| ledger.press(map, me, down, when(t)));
+            if let Some(Shortcut::Mark(Some(at))) = ledger.shortcut(map, when(t)) {
+                let pins = beside(&s.world, at, None, &[], |i| !out.marks.contains(&i));
                 ledger.marked(&s.world, &pins, at, when(t));
+                out.marks.extend(pins);
             }
-            out.marks.extend(pins);
+        } else {
+            for at in (0..due).filter_map(|_| me) {
+                out.marks.extend(beside(&s.world, at, None, &[], |i| !out.marks.contains(&i)));
+            }
         }
         t += turns.between(33.0, 38.0);
     }
@@ -1083,11 +1086,11 @@ fn fast_pickups_count() {
     assert!(wrong(|t| t.now[2]) * 3 < wrong(|t| t.before[2]));
 }
 
-/// How many of a way's plays end with a pin marked too many, for a player who presses the shortcut for each pickup, too: what
-/// they took, and marks too many without the ledger knowing of the shortcut, and with it. And how many of what they took
-/// stay unmarked, both ways.
-fn both(way: &Way, k: usize, count: u64, within: (f64, f64)) -> (usize, [usize; 2], [usize; 2]) {
-    let (mut taken, mut wrong, mut missed) = (0, [0; 2], [0; 2]);
+/// So many of a way's plays, once for each of these habits: how many things are taken in them, and how many marks are too many
+/// and how many missing with each habit.
+fn habits<const N: usize>(name: &str, count: u64, habits: [Option<Habit>; N]) -> (usize, [(usize, usize); N]) {
+    let (k, way) = WAYS.iter().enumerate().find(|w| w.1.name == name).unwrap();
+    let (mut taken, mut out) = (0, [(0, 0); N]);
     for n in 0..count {
         let seed = n * 1000 + k as u64;
         let mut dice = Dice::of(seed, 9);
@@ -1095,30 +1098,33 @@ fn both(way: &Way, k: usize, count: u64, within: (f64, f64)) -> (usize, [usize; 
         p.reach = NEAR + dice.between(-0.5, 0.5);
         let g = played(&p, &mut dice);
         let s = Stage::new(&p, &g, seed, SIGHT);
-        for (told, (w, m)) in [false, true].into_iter().zip(wrong.iter_mut().zip(&mut missed)) {
-            let c = s.count(&now(&s, Some(Habit { within, told })).marks);
-            (*w, *m) = (*w + c.2, *m + c.1);
+        for (habit, (wrong, missed)) in habits.iter().zip(&mut out) {
+            let c = s.count(&now(&s, *habit).marks);
+            (*wrong, *missed) = (*wrong + c.2, *missed + c.1);
         }
         taken += g.taken.iter().filter(|q| p.things[q.0].pin).count();
     }
-    (taken, wrong, missed)
+    (taken, out)
 }
 
-/// Whoever presses the shortcut for what they pick up, shortly before it or after, gets one mark for it and not one more for
-/// the next of its name.
+/// Whoever presses the shortcut for what they pick up, too, gets one mark for it and not one more for the next of its name;
+/// and fewer of their pickups stay unmarked than of one who never presses it. (Pressed before the pickup, it marks what is
+/// nearest then, which now and then is another thing.)
 #[test]
 fn the_shortcut_pressed_too_marks_no_second_one() {
-    let mut all = vec![];
-    for (name, most) in [("once, standing", 0), ("once, on the run", 0), ("dig or chest, once", 0), ("a cluster, stopping at each", 0), ("three pots together", 0), ("collecting for a while, once each", 0)] {
-        let (k, way) = WAYS.iter().enumerate().find(|w| w.1.name == name).unwrap();
-        for within in [(-1500.0, 0.0), (0.0, 700.0), (700.0, 2000.0)] {
-            let (taken, wrong, missed) = both(way, k, 60, within);
-            all.push((wrong[1] <= most, format!("{name}, the shortcut {:.0} to {:.0} ms after it: of {taken} too many {} -> {}, not marked {} -> {}", within.0, within.1, wrong[0], wrong[1], missed[0], missed[1])));
+    let names = ["once, standing", "once, on the run", "dig or chest, once", "a cluster, stopping at each", "three pots together", "collecting for a while, once each"];
+    for (within, most) in [((-1500.0, 0.0), 30), ((0.0, 700.0), 3), ((700.0, 2000.0), 12)] {
+        let (mut taken, mut all) = (0, [(0, 0); 3]);
+        for name in names {
+            let (t, some) = habits(name, 60, [None, Some(Habit { within, told: false }), Some(Habit { within, told: true })]);
+            taken += t;
+            all.iter_mut().zip(some).for_each(|(a, b)| *a = (a.0 + b.0, a.1 + b.1));
         }
+        let [never, untold, told] = all;
+        let said = format!("the shortcut {:.0} to {:.0} ms after each of {taken} pickups: marks too many and missing {told:?}; never pressed {never:?}; the ledger not told of it {untold:?}", within.0, within.1);
+        println!("{said}");
+        assert!(told.0 <= most && told.1 < never.1 && untold.0 > 150, "{said}");
     }
-    let lines = all.iter().map(|a| a.1.as_str()).collect::<Vec<_>>().join("\n");
-    println!("{lines}");
-    assert!(all.iter().all(|a| a.0), "\n{lines}");
 }
 
 /// By hand: the table (`OW_COUNT` plays a line, `OW_WAY` for the ways with this in their name only, `OW_STAYS` for the

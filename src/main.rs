@@ -271,7 +271,7 @@ fn main() {
                 let told = ledger.hear(world, &p, known(&stood, p.at, p.height), |i| route.is_marked(world, i) || !route.done.can(&world.pins[i]), Instant::now());
                 // (what the prompt said is in the log only when it is a pin's name: it may be a player's else)
                 if !told.why.is_empty() {
-                    crate::proof::line(&format!("F or Y on a prompt, gone since ({:.0} m on): {}", p.went, told.why));
+                    crate::proof::line(&format!("a prompt gone ({:.0} m on), nothing marked for it: {}", p.went, told.why));
                 }
                 if let Some(i) = told.unmark.first() {
                     route.take_back(world, &told.unmark);
@@ -337,18 +337,21 @@ fn main() {
             if away && pressed.done.swap(0, Ordering::Relaxed) + pressed.skip.swap(0, Ordering::Relaxed) > 0 {
                 proof::line("a shortcut pressed with another world's map open: nothing done");
             }
-            let done = pressed.done.swap(0, Ordering::Relaxed) > 0;
-            if done && ledger.pressed(world.region.id, Instant::now()) {
-                proof::line("the shortcut pressed for what was picked up and marked by itself a moment before: nothing more is marked");
-            } else if done {
+            if pressed.done.swap(0, Ordering::Relaxed) > 0 {
+                ledger.press(world.region.id, found, prompt::down(), Instant::now());
+            }
+            let shortcut = ledger.shortcut(world.region.id, Instant::now());
+            if let Some(prompt::Shortcut::Had) = shortcut {
+                proof::line("the shortcut pressed for what was picked up and marked by itself: nothing more is marked");
+            } else if let Some(prompt::Shortcut::Mark(me)) = shortcut {
                 let levels = heights_of(&way, world);
-                let at = found.map_or(vec![], |at| prompt::beside(world, at, route.target(world), &levels, |i| open(&route, i)));
+                let at = me.map_or(vec![], |at| prompt::beside(world, at, route.target(world), &levels, |i| open(&route, i)));
                 let said = at.first().map(|&i| world.kinds[world.pins[i].kind].name.clone());
                 for &i in &at {
                     route.mark(world, i, true);
                 }
                 shared.taken.marked(world, &at, Some(loot::By::Shortcut));
-                if let Some(me) = found {
+                if let Some(me) = me {
                     ledger.marked(world, &at, me, Instant::now());
                 }
                 proof::line(&match said {
