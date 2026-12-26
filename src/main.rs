@@ -198,6 +198,7 @@ fn main() {
         // the whole checklist, with the word the player typed: whatever world they are in, or none
         if asked.iter().any(|c| c["command"] == "reset-checklist" && c["typed"] == "RESET") {
             route.reset_all();
+            shared.taken.forgotten();
             proof::line("the whole checklist was reset from the page");
         }
         if make_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(3)) {
@@ -249,7 +250,10 @@ fn main() {
                             shared.taken.marked(world, &pins, None);
                         }
                     }
-                    Some("start-over") => route.reset(world),
+                    Some("start-over") => {
+                        route.reset(world);
+                        shared.taken.forgotten();
+                    }
                     Some(c @ ("add-missing" | "drop-missing")) if sync.own() => {
                         proof::line(&format!("{} marked only on this PC: {}", route.done.only_here(world).len(), if c == "add-missing" { "put on the checklist" } else { "let go" }));
                         route.settle(world, c == "add-missing");
@@ -299,7 +303,8 @@ fn main() {
                 }
             }
             // marked or unmarked on the map (its right-click menu)
-            for (map, key, on) in std::mem::take(&mut *shared.marking.lock().unwrap()) {
+            let marking = std::mem::take(&mut *shared.marking.lock().unwrap());
+            for (map, key, on) in marking {
                 // (on the full map it may be a pin of the world beside this one)
                 let other = if map == world.region.id { None } else { shared.full.lock().unwrap().as_ref().and_then(|f| f.also.iter().map(|a| &a.0).chain([&f.world]).find(|w| w.region.id == map).cloned()) };
                 let world = other.as_deref().unwrap_or(world);
@@ -315,7 +320,8 @@ fn main() {
                 }
             }
             // what the game itself shows as had, by the green tick on its icon
-            for (world, pins, on) in std::mem::take(&mut *shared.ticked.lock().unwrap()) {
+            let ticked = std::mem::take(&mut *shared.ticked.lock().unwrap());
+            for (world, pins, on) in ticked {
                 let new: Vec<usize> = pins.into_iter().filter(|&i| route.done.can(&world.pins[i]) && !route.is_marked(&world, i)).collect();
                 if !new.is_empty() {
                     route.mark_all(&world, &new, true);

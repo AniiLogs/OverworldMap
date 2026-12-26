@@ -31,8 +31,19 @@ const AFTER: Duration = Duration::from_millis(1000);
 const AGAIN: Duration = Duration::from_millis(40);
 /// The list is looked at while the player's place was known so lately.
 const OUT: Duration = Duration::from_secs(5);
+/// So many pictures in a row of another size than they should be are said to be no good (a box of the size before is given
+/// for two seconds after the window's has changed).
+const OTHER: u32 = 40;
+/// What things give comes with the world's pins, which are made anew after an update of the game: said to be missing only
+/// after so long.
+const WITHOUT: Duration = Duration::from_secs(60);
+/// The names are tried again after so long when they could not be read.
+const RETRY: Duration = Duration::from_secs(300);
 /// The game's language is looked up again after so long: the player may change it as the game runs.
 const TONGUE: Duration = Duration::from_secs(10);
+
+/// So much told and not asked for yet is seen to by who told it.
+const TOLD: usize = 2000;
 
 /// Where the player is out: the world's own map (never a cave's or a floor's), the game's window and the size of its
 /// picture, and when that was last so.
@@ -56,11 +67,20 @@ struct Kept {
     witness: Option<Witness>,
 }
 
+/// What the follower and the watch of the keys tell. They leave it here and never wait for `Kept`: the list's own thread
+/// may be put aside by Windows for a while just as it holds that.
+enum Told {
+    There { at: Instant, scene: i64, p: P2 },
+    Watched(Instant, bool),
+    Key(Instant),
+}
+
 /// One for the whole run: what the threads tell each other of the list.
 pub struct Taken {
     /// Its times are seconds since this.
     began: Instant,
     kept: Mutex<Kept>,
+    told: Mutex<Vec<Told>>,
     out: Mutex<Option<Out>>,
     /// A fault in it ends this part for the run, and nothing else.
     off: AtomicBool,
@@ -69,7 +89,7 @@ pub struct Taken {
 impl Default for Taken {
     fn default() -> Taken {
         let kept = Kept { loot: Loot::new(), scene: 0, things: None, would: HashMap::new(), witness: None };
-        Taken { began: Instant::now(), kept: Mutex::new(kept), out: Mutex::default(), off: AtomicBool::new(false) }
+        Taken { began: Instant::now(), kept: Mutex::new(kept), told: Mutex::default(), out: Mutex::default(), off: AtomicBool::new(false) }
     }
 }
 
@@ -84,7 +104,34 @@ impl Taken {
             return T::default();
         }
         let mut kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
-        self.sound(|| work(&mut kept))
+        self.sound(|| {
+            let told = std::mem::take(&mut *self.told.lock().unwrap_or_else(|e| e.into_inner()));
+            for t in told {
+                match t {
+                    // (until the list's reader has seen to the scene just entered, the rules still have the last one's things)
+                    Told::There { at, scene, p } if scene == kept.scene => kept.loot.place(self.time(at), Some(p)),
+                    Told::There { .. } => {}
+                    Told::Watched(at, watching) => kept.loot.watched(self.time(at), watching),
+                    Told::Key(at) => kept.loot.key(self.time(at)),
+                }
+            }
+            work(&mut kept)
+        })
+    }
+
+    fn tell(&self, what: Told) {
+        if self.off.load(Ordering::Relaxed) {
+            return;
+        }
+        let many = {
+            let mut told = self.told.lock().unwrap_or_else(|e| e.into_inner());
+            told.push(what);
+            told.len() >= TOLD
+        };
+        // (nobody asks what was taken while the player isn't out: it doesn't pile up)
+        if many {
+            self.with(|_| ());
+        }
     }
 
     fn sound<T: Default>(&self, work: impl FnOnce() -> T) -> T {
@@ -99,22 +146,17 @@ impl Taken {
     /// The follower: in a picture of the minimap of `at` the player was at `p`, in the game's own metres.
     pub fn there(&self, at: Instant, top: &Arc<World>, p: P2, window: usize, size: (i32, i32)) {
         *self.out.lock().unwrap_or_else(|e| e.into_inner()) = Some(Out { top: top.clone(), window, size, when: at });
-        self.with(|k| {
-            // (until the list's reader has seen to the scene just entered, the rules still have the last one's things)
-            if k.scene == top.region.scene {
-                k.loot.place(self.time(at), Some(p));
-            }
-        });
+        self.tell(Told::There { at, scene: top.region.scene, p });
     }
 
     /// Whether the pick-up button is watched, from now on.
     pub fn watched(&self, at: Instant, watching: bool) {
-        self.with(|k| k.loot.watched(self.time(at), watching));
+        self.tell(Told::Watched(at, watching));
     }
 
     /// The pick-up button went down.
     pub fn key(&self, at: Instant) {
-        self.with(|k| k.loot.key(self.time(at)));
+        self.tell(Told::Key(at));
     }
 
     /// Pins of a map were marked by another witness or the player; `by` None: a mark was taken back.
@@ -135,6 +177,11 @@ impl Taken {
                 }
             }
         });
+    }
+
+    /// Marks were taken away by the player, all or many at once: what the list would have marked goes with them.
+    pub fn forgotten(&self) {
+        self.with(|k| k.would.clear());
     }
 
     /// What has been found out since the last turn, for the log. `top`: the world's own map.
@@ -204,7 +251,12 @@ fn marked(top: &World, done: &Done, thing: usize, now: f64, unix: u64, would: Op
         let since = |i: usize| w.pins.get(i).and_then(|p| done.since(w.region.id, p, unix));
         for i in w.things.pins_of(thing).filter(|i| done.can(&w.pins[*i])) {
             m.pin = true;
-            let back = w.pins[i].respawn.map(|s| if s < NEVER { f64::from(s) } else { f64::INFINITY });
+            // (what is on the checklist is found once)
+            let back = match w.pins[i].respawn {
+                Some(s) if s < NEVER => Some(f64::from(s)),
+                None if w.pins[i].check.is_none() => None,
+                _ => Some(f64::INFINITY),
+            };
             m.back = m.back.into_iter().chain(back).reduce(f64::min);
             // (a pin whose twin is marked is shown as marked too)
             if let Some(ago) = since(i).into_iter().chain(w.twins.get(&i).and_then(|t| since(*t))).min() {
@@ -238,8 +290,11 @@ struct Reader {
     /// When a bar was last seen, and which picture was looked at last.
     stood: Option<Instant>,
     last: f64,
-    /// Said once: what things give isn't known.
-    without: bool,
+    /// Pictures in a row that weren't of the size they should be.
+    other: u32,
+    /// Since when what things give isn't known, and whether that was said.
+    without: Option<Instant>,
+    said: bool,
 }
 
 /// The names of the game's items in the language it is played in.
@@ -247,6 +302,7 @@ struct Tongue {
     code: String,
     items: HashMap<u32, Item>,
     names: Option<Names>,
+    made: Instant,
     asked: Instant,
 }
 
@@ -270,6 +326,16 @@ impl Reader {
         if std::mem::replace(&mut self.last, stamp) == stamp {
             return AGAIN;
         }
+        // (one of another size: the window's has just changed; or for good, and then the list is never read)
+        let part = crate::part::given(out.size, part);
+        if (m.w as i32, m.h as i32) != (part.2, part.3) {
+            self.other += 1;
+            if self.other == OTHER {
+                crate::proof::line(&format!("loot: aLogs' picture of the list is {} x {} and not {} x {}: its list can't be read", m.w, m.h, part.2, part.3));
+            }
+            return every;
+        }
+        self.other = 0;
         crate::cost::count(if standing { "loot list's pictures" } else { "loot list's strips" });
         let bars = crate::cost::spent("loot list", || self.look(taken, &m, part, out.size, at, standing));
         // (a bar in the strip: its words are asked for at once)
@@ -297,15 +363,16 @@ impl Reader {
     /// can't be read here.
     fn ready(&mut self, taken: &Taken, top: &World) -> bool {
         let Some(gives) = &top.things.gives else {
-            if !std::mem::replace(&mut self.without, true) {
+            if self.without.get_or_insert_with(Instant::now).elapsed() > WITHOUT && !std::mem::replace(&mut self.said, true) {
                 crate::proof::line("loot: what the things on the map give could not be read from the game's files: its list isn't looked at");
             }
             return false;
         };
+        (self.without, self.said) = (None, false);
         let due = self.names.as_ref().is_none_or(|t| t.asked.elapsed() > TONGUE);
         if due {
             let code = crate::tongue::now();
-            if let Some(t) = self.names.as_mut().filter(|t| t.code == code && t.items == gives.items) {
+            if let Some(t) = self.names.as_mut().filter(|t| t.code == code && t.items == gives.items && (t.names.is_some() || t.made.elapsed() < RETRY)) {
                 t.asked = Instant::now();
             } else {
                 let began = Instant::now();
@@ -318,7 +385,7 @@ impl Reader {
                     }
                     None => format!("loot: the names in the game's list could not be read from its files ({code})"),
                 });
-                self.names = Some(Tongue { code, items: gives.items.clone(), names, asked: Instant::now() });
+                self.names = Some(Tongue { code, items: gives.items.clone(), names, made: Instant::now(), asked: Instant::now() });
                 taken.with(|k| k.things = None);
             }
         }
@@ -345,7 +412,7 @@ mod tests {
     fn world(region: usize, pins: Vec<Pin>, of: &[(u32, u32)]) -> World {
         let mut w = World::of(&REGIONS[region], pins, vec![]);
         let thing = |id: i64| Thing { id, x: 0.0, z: 0.0, height: 0.0, sort: 0 };
-        (w.things.all, w.things.pins) = (Arc::new((0..5).map(thing).collect()), of.to_vec());
+        (w.things.all, w.things.pins) = (Arc::new((0..6).map(thing).collect()), of.to_vec());
         w
     }
 
@@ -367,18 +434,19 @@ mod tests {
     /// list would have marked counts like one marked.
     #[test]
     fn what_the_maps_say_of_a_thing() {
-        let mut top = world(0, vec![pin("a", Some(900)), pin("b", Some(NEVER)), pin("c", None), pin("d", Some(900))], &[(0, 0), (1, 1), (2, 2), (4, 3)]);
+        let mut top = world(0, vec![pin("a", Some(900)), pin("b", Some(NEVER)), pin("c", None), pin("d", Some(900)), Pin { check: Some("e".into()), ..pin("e", None) }], &[(0, 0), (1, 1), (2, 2), (4, 3), (3, 4)]);
         let mut floor = world(1, vec![pin("a2", Some(900))], &[(0, 0)]);
         floor.things.all = top.things.all.clone();
         top.floors = vec![Arc::new(floor)];
         let (here, below) = (REGIONS[0].id, REGIONS[1].id);
         let unix = 1_000_000;
-        let d = done(&[(here, "a", unix - 700), (below, "a2", unix - 100), (here, "b", unix - 5000), (here, "c", unix - 40), (here, "d", unix - 2000)]);
+        let d = done(&[(here, "a", unix - 700), (below, "a2", unix - 100), (here, "b", unix - 5000), (here, "c", unix - 40), (here, "d", unix - 2000), (here, "e", unix - 900_000)]);
         let of = |thing: usize, would: Option<f64>| marked(&top, &d, thing, 10.0, unix, would);
         assert_eq!(of(0, None), Marked { pin: true, since: Some(-90.0), back: Some(900.0) });
         assert_eq!(of(1, None), Marked { pin: true, since: Some(-4990.0), back: Some(f64::INFINITY) });
         assert_eq!(of(2, None), Marked { pin: true, since: Some(-30.0), back: None });
-        assert_eq!(of(3, None), Marked::default(), "a thing without a pin");
+        assert_eq!(of(3, None), Marked { pin: true, since: Some(-899_990.0), back: Some(f64::INFINITY) }, "on the checklist: found once");
+        assert_eq!(of(5, None), Marked::default(), "a thing without a pin");
         assert_eq!(of(4, None), Marked { pin: true, since: None, back: Some(900.0) }, "back since");
         assert_eq!(of(4, Some(4.0)).since, Some(4.0));
         assert_eq!(of(4, Some(-900.0)).since, None, "and back since by the list's own word");
@@ -407,7 +475,7 @@ mod tests {
         let texts: HashMap<u32, (String, u8)> = gives.items.iter().filter_map(|(i, item)| Some((*i, (names.labels()[usize::from(names.of(*i)?)].text.clone(), item.quality)))).collect();
         let taken = Taken::default();
         taken.scene(top, Some(&names));
-        let mut reader = Reader { names: Some(Tongue { code: "en".into(), items: gives.items.clone(), names: Some(names), asked: Instant::now() }), ..Reader::default() };
+        let mut reader = Reader { names: Some(Tongue { code: "en".into(), items: gives.items.clone(), names: Some(names), made: Instant::now(), asked: Instant::now() }), ..Reader::default() };
         let (began, done) = (taken.began, done(&[]));
         let time = |t: f64| began + Duration::from_secs_f64(t);
         taken.watched(time(0.0), true);
@@ -433,7 +501,7 @@ mod tests {
                     walked += 0.05;
                 }
                 let words = reader.stood.is_some();
-                let part = if words { rows::words_part(size) } else { rows::bars_part(size) };
+                let part = crate::part::given(size, if words { rows::words_part(size) } else { rows::bars_part(size) });
                 let stand: Vec<Row> = rows.iter().filter(|r| look >= r.0 && look < r.1).map(|r| Row { strong: ((look - r.0) / 0.2).min(1.0) as f32, ..r.2.clone() }).collect();
                 let bars = reader.look(&taken, &picture(font, size, part, &stand, ground, n as u64), part, size, time(look), words);
                 if words && !bars && stand.is_empty() {
