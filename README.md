@@ -32,12 +32,14 @@ here are marked on the site for the character you play, and the other way round 
 
 - **Reads:** the minimap, and the game's full map when it is open (its coordinates put the map right; its picture says
   where to draw the pins on it), in the picture of the game aLogs already takes (its shared capture), and the game's own text log,
-  to know when you change worlds. Never the game's memory or network traffic, and it never presses anything. While you are
-  collecting, it watches its two keys (only with the map following you in the game).
+  to know when you change worlds. Never the game's memory or network traffic, and it never presses anything.
+- **Looks at, while it runs:** your keys, mouse and controller: for its shortcuts, for what you pick up, and to move the pins
+  with the game's full map. What you press is never kept or sent; its own log only notes what came of it (something marked
+  or skipped, the map moved).
 - **Reads, when you enter a space:** the bundle of scenes the game's log names for it, in the game's installed files, to know
   which world it is before the loading screen ends. It is only read.
-- **Reads, while you collect:** the ground in the game's installed files (`AssetsExtra\Voxel`), to lead you around cliffs and
-  water. They are only read.
+- **Reads, while it follows you:** the ground in the game's installed files (`AssetsExtra\Voxel`), to lead you around cliffs
+  and water and to tell what lies above or below you. They are only read.
 - **Writes:** its own data folder (`%LOCALAPPDATA%\aLogs\plugin-data\overworld-map`): settings, status, what you
   marked collected (`done.json`), and the maps it got (with their pixels and key points, `art.bgr` and `keys.bin`, made
   ready once).
