@@ -704,6 +704,15 @@ pub struct Ledger {
     heard: Vec<Heard>,
     /// The first one first.
     asked: Vec<Asked>,
+    /// What was picked up last, if it can't be marked.
+    loose: Option<Loose>,
+}
+
+/// Something picked up that can't be marked (`Pin::loose`): on which map, its pin's key, and when.
+struct Loose {
+    map: &'static str,
+    key: String,
+    when: Instant,
 }
 
 /// The shortcut pressed, and what it comes to not known yet: on which map, with the player where, and until when it waits.
@@ -718,6 +727,8 @@ struct Asked {
 pub enum Shortcut {
     /// It was for something picked up that this program has marked by itself.
     Had,
+    /// It was for this pin, picked up a moment ago: one that can't be marked. Nothing is marked for it, no neighbour either.
+    Loose(usize),
     /// These pins are to be marked, pressed with the player there (None: that isn't known).
     Mark(Option<P2>, Vec<usize>),
 }
@@ -742,6 +753,8 @@ struct Heard {
 pub struct Do {
     pub mark: Vec<usize>,
     pub unmark: Vec<usize>,
+    /// What it was, if that can't be marked.
+    pub loose: Option<usize>,
     pub why: &'static str,
 }
 
@@ -756,6 +769,9 @@ const NEARER: f64 = 1.0;
 /// The shortcut pressed so soon after something picked up was marked by itself (milliseconds) was meant for that; once,
 /// and again only pressed twice at once.
 const HABIT: f64 = 2000.0;
+/// So long after something picked up that can't be marked (milliseconds) the shortcut pressed beside it is for that: the player
+/// sees its pin still there. (26 Dec 2026: 23 s after the coins of a bottle it marked the challenger next to it.)
+const WONDERS: f64 = 30_000.0;
 const TWICE_AT_ONCE: f64 = 400.0;
 /// But so long after the pick-up button (milliseconds), with the player nearer to a clay pot, it is for that: they went on to
 /// it and broke it.
@@ -799,6 +815,10 @@ impl Ledger {
         }
         self.heard.retain(|h| after(p.when, h.told[0].1) < 10_000.0);
         let (map, me) = (world.region.id, (p.by, p.when));
+        // (its prompt is back: it wasn't picked up)
+        if p.sure == Sure::Not && self.loose.as_ref().is_some_and(|l| l.map == map && l.when == p.when) {
+            self.loose = None;
+        }
         let apart = |h: &Heard| after(p.when, h.told[0].1).abs();
         let i = self.heard.iter().position(|h| h.map == map && h.told.contains(&me)).unwrap_or_else(|| {
             // the nearest in time that only the other witness told of, or a new one
@@ -852,14 +872,20 @@ impl Ledger {
         }
         let mut can = can(h.at, p.went, &marked);
         let mut mark = if p.sure == Sure::Yes || p.sure == Sure::One && can.len() == 1 { can.drain(..).next().unwrap_or_default() } else { vec![] };
-        let loose = !mark.is_empty();
+        let first = mark.first().copied();
         mark.retain(|&i| !world.pins[i].loose());
-        let loose = loose && mark.is_empty();
+        let loose = first.filter(|_| mark.is_empty());
         h.marked = mark.iter().map(|&i| world.pins[i].key.clone()).collect();
         (h.itself, h.open) = ((!mark.is_empty()).then_some(now), mark.is_empty() && p.sure != Sure::Yes);
         let unmark = had;
-        let why = if !mark.is_empty() || !unmark.is_empty() { "" } else if loose { "the nearest of its name is none that can be marked" } else if p.sure == Sure::Yes || can.is_empty() { "no pin beside the player to mark" } else { "not sure enough to mark one" };
-        Do { mark, unmark, why }
+        if let Some(i) = loose {
+            self.loose = Some(Loose { map, key: world.pins[i].key.clone(), when: p.when });
+        } else if (!mark.is_empty() || !can.is_empty()) && self.loose.as_ref().is_some_and(|l| after(p.when, l.when) > 0.0) {
+            // (something else was picked up since: a press is for that)
+            self.loose = None;
+        }
+        let why = if !mark.is_empty() || !unmark.is_empty() { "" } else if loose.is_some() { "the nearest of its name is none that can be marked" } else if p.sure == Sure::Yes || can.is_empty() { "no pin beside the player to mark" } else { "not sure enough to mark one" };
+        Do { mark, unmark, loose, why }
     }
 
     /// Something else marked these pins, with the player at `at`: by the shortcut, on the map, or the game's green tick. A
@@ -899,6 +925,14 @@ impl Ledger {
         self.heard.iter().any(|h| h.meant(map, now))
     }
 
+    /// What was picked up a moment ago and can't be marked, with the player at `at` still beside it: the shortcut pressed `then`
+    /// is for that, and for no neighbour.
+    pub fn loose(&self, world: &crate::world::World, at: Option<P2>, then: Instant) -> Option<usize> {
+        let l = self.loose.as_ref().filter(|l| l.map == world.region.id && (0.0..=WONDERS).contains(&after(then, l.when)))?;
+        let i = world.pins.iter().position(|p| p.key == l.key)?;
+        (world.pins[i].loose() && by(world, at?, i)).then_some(i)
+    }
+
     /// The shortcut pressed with the player at `at`. When the pick-up button went `down` just before, it waits for what
     /// comes of that. (Pressed again while it waits, it is for the same, unless the player has gone on: to the next one.)
     pub fn press(&mut self, world: &crate::world::World, at: Option<P2>, down: Option<Instant>, now: Instant) {
@@ -926,8 +960,13 @@ impl Ledger {
             return Some(Shortcut::Mark(None, vec![]));
         }
         let pins = asked.at.map_or(vec![], beside);
+        // (a clay pot nearer to them than that they broke since: nothing but the shortcut marks one)
+        let off = |i: usize| asked.at.map_or(f64::MAX, |at| far((f64::from(world.pins[i].x), f64::from(world.pins[i].y)), at));
+        let loose = self.loose(world, asked.at, asked.when).filter(|&l| pins.first().is_none_or(|&i| !breaks(&world.pins[i]) || off(i) >= off(l)));
         let had = self.heard.iter_mut().filter(|h| h.meant(map, asked.when)).max_by_key(|h| h.itself);
-        let Some(h) = had.filter(|h| pins.first().is_none_or(|&i| !h.left(world, &asked, i))) else { return Some(Shortcut::Mark(asked.at, pins)) };
+        let Some(h) = had.filter(|h| pins.first().is_none_or(|&i| !h.left(world, &asked, i))) else {
+            return Some(loose.map_or(Shortcut::Mark(asked.at, pins), Shortcut::Loose));
+        };
         if h.told.iter().all(|t| t.0 != By::Marked) {
             h.told.push((By::Marked, asked.when));
         }
@@ -1109,6 +1148,16 @@ pub fn beside(world: &crate::world::World, at: P2, target: Option<usize>, marks:
     first.filter(|&f| target == Some(f) || far(f) <= loose + NEARER * world.region.metre).map_or(vec![], |f| with(world, f, &near))
 }
 
+/// Why the shortcut found nothing to mark with the player at `at`: by the nearest pin `shown` on the map that they are beside.
+/// `marked`: whether one is marked.
+pub fn why_none(world: &crate::world::World, at: Option<P2>, shown: impl Fn(usize) -> bool, marked: impl Fn(usize) -> bool) -> crate::say::Say {
+    use crate::say::Say;
+    let Some(at) = at else { return Say::Place };
+    let far = |i: usize| far((f64::from(world.pins[i].x), f64::from(world.pins[i].y)), at);
+    (0..world.pins.len()).filter(|&i| by(world, at, i) && shown(i)).filter_map(|i| Some((far(i), if world.pins[i].loose() { Say::Loose } else if marked(i) { Say::Already } else { return None })))
+        .min_by(|a, b| a.0.total_cmp(&b.0)).map_or(Say::Nothing, |s| s.1)
+}
+
 #[cfg(test)]
 mod plays;
 
@@ -1237,12 +1286,67 @@ mod tests {
             let p = Picked { names: said(names), at: (x * w.region.metre, 0.0), went, when: t, height: None, by: By::Prompt, sure };
             Ledger::default().hear(&w, &p, None, |i| w.pins[i].stays(), t)
         };
-        assert_eq!(hear(&["Starine"], Sure::Yes, 0.0, 0.0), Do { why: "the nearest of its name is none that can be marked", ..Do::default() });
+        assert_eq!(hear(&["Starine"], Sure::Yes, 0.0, 0.0), Do { loose: Some(0), why: "the nearest of its name is none that can be marked", ..Do::default() });
         assert!(hear(&["Starine"], Sure::Yes, 0.5, 9.0).mark.is_empty(), "nor for one who went on");
         assert_eq!(hear(&["Starine"], Sure::Yes, 3.5, 0.0).mark, [1]);
         // one of two it can have been: not the other because it is the only one to mark
         assert!(hear(&["Starine", "Chest"], Sure::One, 0.0, 0.0).mark.is_empty());
         assert_eq!(hear(&["Talk", "Chest"], Sure::One, 0.0, 0.0).mark, [2]);
+    }
+
+    /// The owner's bottle, 26 Dec 2026: 23 s after its coins, a press 5 m from it and 2 m from a challenger is for the bottle
+    /// and marks nothing; so is any while they stay by it. Further off, later, or after another pickup it is for what is there.
+    #[test]
+    fn a_press_after_what_cannot_be_marked_is_for_that() {
+        let mut w = row_of(&[("Zephyr Coin", 0.0, 900), ("Pathfinder Challenge", 7.0, 900), ("source:clay_pot", 3.0, 900), ("Coral Branch", 4.5, 900)]);
+        w.pins[0].respawn = None;
+        let (t, m) = (Instant::now() + Duration::from_secs(1), w.region.metre);
+        let s = |n: f64| t + Duration::from_secs_f64(n);
+        let take = |l: &mut Ledger, name: &str, sure: Sure, x: f64, when: f64| {
+            let p = Picked { names: said(&[name]), at: (x * m, 0.0), went: 0.0, when: s(when), height: None, by: By::Prompt, sure };
+            l.hear(&w, &p, None, |i| w.pins[i].stays(), s(when + 0.5))
+        };
+        // what a press at `x` comes to; `open`: the pins that aren't marked yet
+        let press = |l: &mut Ledger, x: f64, when: f64, open: &[usize]| {
+            l.press(&w, Some((x * m, 0.0)), None, s(when));
+            match l.shortcut(&w, s(when + 0.1), |at| beside(&w, at, None, &[], |i| open.contains(&i))) {
+                Some(super::Shortcut::Loose(i)) => Err(i),
+                Some(super::Shortcut::Mark(_, pins)) => Ok(pins),
+                _ => panic!("had, or nothing"),
+            }
+        };
+        let mut l = Ledger::default();
+        assert_eq!(take(&mut l, "Zephyr Coin", Sure::Yes, 0.0, 0.0).loose, Some(0));
+        assert_eq!(press(&mut l, 5.0, 23.0, &[0, 1]), Err(0));
+        assert_eq!(press(&mut l, 5.0, 25.0, &[0, 1]), Err(0), "pressed again: still no neighbour");
+        assert_eq!(press(&mut l, 6.5, 26.0, &[0, 1]), Ok(vec![1]), "gone on to him");
+        assert_eq!(press(&mut l, 5.0, 31.0, &[0, 1]), Ok(vec![1]), "long after");
+        // a pot broken beside it is marked, one further off than it isn't
+        assert_eq!(press(&mut l, 2.5, 5.0, &[0, 2]), Ok(vec![2]));
+        assert_eq!(press(&mut l, 1.0, 6.0, &[0, 2]), Err(0));
+        // its prompt came back: it wasn't picked up
+        take(&mut l, "Zephyr Coin", Sure::Not, 0.0, 0.0);
+        assert_eq!(press(&mut l, 5.0, 7.0, &[0, 1]), Ok(vec![1]));
+        // another thing was picked up since
+        let mut l = Ledger::default();
+        take(&mut l, "Zephyr Coin", Sure::Yes, 0.0, 0.0);
+        assert_eq!(take(&mut l, "Coral Branch", Sure::Yes, 4.5, 10.0).mark, [3]);
+        assert_eq!(press(&mut l, 5.0, 20.0, &[0, 1]), Ok(vec![1]));
+    }
+
+    /// Why a press marks nothing, by the nearest that is on the map.
+    #[test]
+    fn a_press_for_nothing_says_why() {
+        use crate::say::Say;
+        let mut w = row_of(&[("Starine", 0.0, 900), ("Chest", 3.0, 900), ("Egg", 40.0, 900)]);
+        w.pins[0].respawn = None;
+        let m = w.region.metre;
+        let why = |x: f64, shown: &[usize], marked: &[usize]| why_none(&w, Some((x * m, 0.0)), |i| shown.contains(&i), |i| marked.contains(&i));
+        assert_eq!(why(0.5, &[0, 1, 2], &[1]), Say::Loose);
+        assert_eq!(why(2.5, &[0, 1, 2], &[1]), Say::Already);
+        assert_eq!(why(0.5, &[1, 2], &[1]), Say::Already, "what isn't on the map isn't spoken of");
+        assert_eq!(why(20.0, &[0, 1, 2], &[1, 2]), Say::Nothing);
+        assert_eq!(why_none(&w, None, |_| true, |_| true), Say::Place);
     }
 
     /// No press of the shortcut is lost: not one that still waits as the player goes into a cave, nor the next one from

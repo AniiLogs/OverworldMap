@@ -40,6 +40,7 @@ mod proof;
 mod route;
 #[allow(dead_code)]
 mod rows;
+mod say;
 mod scenes;
 mod settings;
 #[cfg(all(test, windows))]
@@ -140,6 +141,8 @@ fn main() {
     let mut heights = height::Heights::new();
     // the pickups told of these last seconds, and what was marked for them (prompt.rs)
     let mut ledger = prompt::Ledger::default();
+    // why nothing was marked, said under the map (say.rs); and what was picked up that can't be: said once of each kind
+    let (mut note, mut unmarked) = (say::Note::default(), std::collections::HashSet::<String>::new());
     // how high the player was by a prompt or a pickup (prompt.rs)
     let mut stood: Option<height::Stood> = None;
     let mut level_said: Option<f32> = None;
@@ -284,6 +287,13 @@ fn main() {
                 if !told.why.is_empty() {
                     crate::proof::line(&format!("a prompt gone ({:.0} m on), nothing marked for it: {}", p.went, told.why));
                 }
+                if let Some(i) = told.loose {
+                    let (pin, kind) = (&world.pins[i], &world.kinds[world.pins[i].kind]);
+                    // (its pin is on the map and stays there: the player wonders)
+                    if (file.now.shows(pin) || file.now.kinds().contains(&kind.id)) && unmarked.insert(kind.id.clone()) {
+                        note.say(say::Say::Loose, Instant::now());
+                    }
+                }
                 if let Some(i) = told.unmark.first() {
                     route.take_back(world, &told.unmark);
                     shared.taken.marked(world, &told.unmark, None);
@@ -346,7 +356,8 @@ fn main() {
             }
             // the shortcuts: only for what the player is at (pressed by accident they did away with things far off; the
             // page's buttons are for those)
-            let open = |world: &world::World, route: &route::Route, i: usize| { let p = &world.pins[i]; (file.now.shows(p) || file.now.kinds().contains(&world.kinds[p.kind].id)) && (file.now.markable(p) || p.loose()) && !route.is_marked(world, i) };
+            let on_map = |world: &world::World, i: usize| { let p = &world.pins[i]; file.now.shows(p) || file.now.kinds().contains(&world.kinds[p.kind].id) };
+            let open = |world: &world::World, route: &route::Route, i: usize| { let p = &world.pins[i]; on_map(world, i) && (file.now.markable(p) || p.loose()) && !route.is_marked(world, i) };
             if away && pressed.done.swap(0, Ordering::Relaxed) + pressed.skip.swap(0, Ordering::Relaxed) > 0 {
                 proof::line("nothing done by the shortcuts: another world's map is open");
             }
@@ -358,7 +369,11 @@ fn main() {
             let on = there.unwrap_or(world);
             let shortcut = ledger.shortcut(on, Instant::now(), |at| prompt::beside(on, at, route.target(on), &heights_of(&way, on), |i| open(on, &route, i)));
             if let Some(prompt::Shortcut::Had) = shortcut {
+                note.say(say::Say::Already, Instant::now());
                 proof::line("nothing more marked by the shortcut: what was picked up is marked already");
+            } else if let Some(prompt::Shortcut::Loose(i)) = shortcut {
+                note.say(say::Say::Loose, Instant::now());
+                proof::line(&format!("nothing marked by the shortcut: it is for the {} just picked up, which can't be marked", on.kinds[on.pins[i].kind].name));
             } else if let Some(prompt::Shortcut::Mark(me, at)) = shortcut {
                 let said = at.first().map(|&i| on.kinds[on.pins[i].kind].name.clone());
                 for &i in &at {
@@ -369,8 +384,15 @@ fn main() {
                     ledger.marked(on, &at, me, Instant::now());
                 }
                 proof::line(&match said {
-                    Some(name) => format!("marked by the shortcut: {name}"),
-                    None => "nothing marked by the shortcut: nothing to mark beside the player".into(),
+                    Some(name) => {
+                        note.hush();
+                        format!("marked by the shortcut: {name}")
+                    }
+                    None => {
+                        let why = prompt::why_none(on, me, |i| on_map(on, i), |i| route.is_marked(on, i));
+                        note.say(why, Instant::now());
+                        format!("nothing marked by the shortcut: {}", why.why())
+                    }
                 });
             }
             if pressed.skip.swap(0, Ordering::Relaxed) > 0 {
@@ -450,7 +472,7 @@ fn main() {
             let words = file.now.shortcut(pressed.pad.load(Ordering::Relaxed)).filter(|_| file.now.hint);
             now.room = words.is_some() && !now.stops.is_empty();
             // (not of the next thing while the shortcut would still be taken for the last one)
-            if let (Some(words), Some(at)) = (words, found.filter(|_| !ledger.just(world.region.id, Instant::now()))) {
+            if let (Some(words), Some(at)) = (words, found.filter(|at| !ledger.just(world.region.id, Instant::now()) && ledger.loose(world, Some(*at), Instant::now()).is_none())) {
                 let target = route.target(world);
                 if let Some(&i) = prompt::beside(world, at, target, &now.marks, |i| open(world, &route, i)).first() {
                     let (p, name) = (&world.pins[i], &world.kinds[world.pins[i].kind].name);
@@ -458,6 +480,10 @@ fn main() {
                     // (the name is above it, unless the route leads to something else)
                     now.hint = if target.is_none() || target == Some(i) { format!("{words} to mark as {}", p.done_word()) } else { format!("{words} to mark {name} as {}", p.done_word()) };
                 }
+            }
+            // why nothing was marked, for a moment, in the same place (with the hints switched off too: it answers a press)
+            if let Some(said) = note.now(Instant::now()) {
+                now.hint = said.into();
             }
             let mut shown = way.lock().unwrap();
             if *shown != now {

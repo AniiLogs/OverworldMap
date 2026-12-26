@@ -8,7 +8,8 @@ first; group under **New**, **Improved** and **Fixed**. The build fails when plu
 
 ### New
 - **Resize the map by its corners:** pull any corner of the small map, as you would with a window. The opposite corner stays where it is. It works in the game while you hold Alt, and after Move the map on the Map tab. A green frame shows when you can.
-- **More loose things on the map, with the Items pins on:** Starine, Large Starine, Charstone, Ferric Charstone, Mutant Truffle and Mint on Breezy Plains, and Zephyr Coins, Pennywisp Caps and dozens of other pick-ups on Whisperwake Isles. Most can't be marked as collected, as it isn't known whether they come back.
+- **More loose things on the map, with the Items pins on:** Starine, Large Starine, Charstone, Ferric Charstone, Mutant Truffle and Mint on Breezy Plains, and Zephyr Coins, Pennywisp Caps and dozens of other pick-ups on Whisperwake Isles. The ones your game lets you take only once, such as bottles and Mutant Truffles, can be marked as collected. The others can't.
+- **Says why nothing was marked:** if you press the shortcut and nothing can be marked, a few words under the small map tell you why, in the game's language. You also see them the first time you pick up something that can't be marked.
 
 ### Fixed
 - **One pickup no longer marks two things:** if you picked something up and also pressed the shortcut to mark it as collected, the next one of its kind nearby could be marked too. Now both count as one, whichever comes first. Pressed right after a pickup, the shortcut takes a second or so to act, because the map first looks whether the pickup marks itself.

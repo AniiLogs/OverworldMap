@@ -595,6 +595,7 @@ fn assemble(data: &Path, region: &'static Region, game: impl FnOnce() -> Value, 
             boss_icons(&mut world);
             pair_pages(&mut world);
             pair_digs(&mut world);
+            taken_once(&mut world, &game, region.scene);
             name_things(&mut world, &game, region.scene);
             world.things = crate::gives::of_world(&world, &game, region.scene);
             if let Some(h) = picture {
@@ -617,6 +618,7 @@ fn assemble(data: &Path, region: &'static Region, game: impl FnOnce() -> Value, 
             game_icons(&mut w, game, pictures, Some(world));
             pair_pages(&mut w);
             pair_digs(&mut w);
+            taken_once(&mut w, game, region.scene);
             name_things(&mut w, game, region.scene);
             w.things = crate::gives::of_floor(&w, &world.things);
             Arc::new(w)
@@ -1773,6 +1775,40 @@ mod tests {
         assert_eq!(["3000", "3003"].map(|s| bundled["scenes"][s]["dig"].as_array().unwrap().len()), [110, 119]);
     }
 
+    /// Taken once by the game's own count: the row that says nothing, and the one that says 1.
+    #[test]
+    fn the_game_says_what_is_taken_once() {
+        use alogs_pyval::Value as V;
+        let row = |f: &[(&str, V)]| V::Dict(f.iter().map(|(k, v)| (V::Str((*k).into()), v.clone())).collect());
+        let stands = row(&[("spawnType", V::Int(0))]);
+        for (chest, once) in [(row(&[]), true), (row(&[("interactCount", V::Int(1))]), true), (row(&[("interactCount", V::Int(-1))]), false), (row(&[("interactCount", V::Int(3))]), false),
+            (row(&[("chestType", V::Int(3))]), false), (row(&[("chestType", V::Int(1))]), true)] {
+            assert_eq!(only_once(&chest, &stands), once, "{chest:?}");
+        }
+        for (spawner, once) in [(row(&[("spawnType", V::Int(11))]), true), (row(&[("spawnType", V::Int(3))]), false), (row(&[]), false),
+            (row(&[("spawnType", V::Int(0)), ("overrideDiedRefreshInterval", V::Bool(true)), ("diedRefreshInterval", V::Int(900))]), false)] {
+            assert_eq!(only_once(&row(&[]), &spawner), once, "{spawner:?}");
+        }
+    }
+
+    /// A loose pin on a thing the game lets be taken once is done once marked, without an id for the checklist; one on another
+    /// thing, beside one, or that the site has an id for stays as it is.
+    #[test]
+    fn a_loose_pin_the_game_gives_once_can_be_marked() {
+        let r = &REGIONS[1];
+        let pin = |key: &str, x: f64, h: f32, check: Option<&str>| { let (ax, ay) = r.to_art((x, 0.0)); Pin { x: ax as f32, y: ay as f32, layer: "items".into(), icon: 0, kind: 0, key: key.into(), respawn: None, check: check.map(Into::into), height: Some(h), badge: None, rematch: 0, when: vec![] } };
+        let mut w = World::of(r, vec![pin("bottle", 0.1, 5.0, None), pin("starine", 20.0, 5.0, None), pin("near a bottle", 42.0, 5.0, None), pin("chest", 60.0, 5.0, Some("id")), pin("above it", 0.1, 30.0, None)], vec![]);
+        let chest = |id: i64, x: f64| serde_json::json!(["Chest", id, 19200, x, 0.0, 5.0, "", 0]);
+        let game = serde_json::json!({ "scenes": { (r.scene.to_string()): { "once": [1, 3, 4], "things": [chest(1, 0.0), chest(2, 20.0), chest(3, 40.0), chest(4, 60.0)] } } });
+        taken_once(&mut w, &game, r.scene);
+        assert_eq!(w.pins.iter().map(|p| p.respawn).collect::<Vec<_>>(), [Some(NEVER), None, None, None, None]);
+        assert!(!w.pins[0].loose() && !w.pins[0].respawns() && w.pins[0].check.is_none() && w.pins[1].loose());
+        // game data kept without it: nothing changes
+        w.pins[0].respawn = None;
+        taken_once(&mut w, &serde_json::json!({ "scenes": {} }), r.scene);
+        assert!(w.pins[0].loose());
+    }
+
     /// The ids a find had before are read by the one it has now, for what the checklist keeps.
     #[test]
     fn the_ids_before_go_by_the_one_of_now() {
@@ -1992,6 +2028,28 @@ pub const DIG: &str = "Dig Spot";
 /// Where each pin is by its id on the site's checklist (the first, where two have the same).
 fn by_check(world: &World) -> HashMap<String, usize> {
     world.pins.iter().enumerate().rev().filter_map(|(i, p)| Some((p.check.clone()?, i))).collect()
+}
+
+/// What the site leaves open whether it comes back (`Pin::loose`), and the game lets a player take once and for all (`once`,
+/// read by `spots_of`): done once it is marked. On this PC only, with no id for the checklist: the site has none for it, and
+/// gives it one when it finds the same. A pin is the chest it lies on, the nearest within a metre and on its level.
+fn taken_once(world: &mut World, all: &Value, scene: i64) {
+    let here = &all["scenes"][scene.to_string()];
+    let once: HashSet<i64> = here["once"].as_array().into_iter().flatten().filter_map(Value::as_i64).collect();
+    let loose: Vec<usize> = (0..world.pins.len()).filter(|&i| world.pins[i].loose()).collect();
+    if once.is_empty() || loose.is_empty() {
+        return;
+    }
+    let chests: Vec<(i64, (f64, f64), f64)> = here["things"].as_array().into_iter().flatten().filter(|t| t[0] == "Chest")
+        .filter_map(|t| Some((t[1].as_i64()?, world.region.to_art((t[3].as_f64()?, t[4].as_f64()?)), t[5].as_f64()?))).collect();
+    for i in loose {
+        let p = &world.pins[i];
+        let off = |at: (f64, f64)| (f64::from(p.x) - at.0).hypot(f64::from(p.y) - at.1);
+        let nearest = chests.iter().filter(|c| p.height.is_none_or(|h| (f64::from(h) - c.2).abs() <= 3.0)).map(|c| (off(c.1), c.0)).min_by(|a, b| a.0.total_cmp(&b.0));
+        if nearest.is_some_and(|(far, id)| far <= world.region.metre && once.contains(&id)) {
+            world.pins[i].respawn = Some(NEVER);
+        }
+    }
 }
 
 /// Puts the game's dig spots and respawn times on a world's (or a floor's) pins: `scene` the game's scene, `inside`
@@ -2432,11 +2490,18 @@ fn spots_of(data: &Path, pm: &Path) -> Option<Value> {
     let mut scenes = serde_json::Map::new();
     for scene in [3000, 3003, 501] {
         let (Ok(ents), Ok(spawners)) = (pm_data.table(&format!("Scene.{scene}.scene_entity_data")), pm_data.table(&format!("Scene.{scene}.scene_spawner_data"))) else { continue };
-        let (mut collect, mut digs) = (vec![], vec![]);
-        for (_, e) in ents.as_dict().into_iter().flat_map(|d| d.iter()) {
+        let (mut collect, mut digs, mut once) = (vec![], vec![], vec![]);
+        for (k, e) in ents.as_dict().into_iter().flat_map(|d| d.iter()) {
             let p = e.get("position");
             let (Some(x), Some(h), Some(z)) = (num(p, 1), num(p, 2), num(p, 3)) else { continue };
             let id = e.get("idInType").as_i64().unwrap_or(0);
+            if e.get("subType").as_str() == Some("Chest")
+                && let (Some(thing), Some(chest)) = (k.as_i64().or_else(|| k.as_str()?.parse().ok()), chests.as_dict().and_then(|c| c.get(&V::Int(id))))
+                && let Some(spawner) = e.get("spawnerId").as_i64().and_then(|s| spawners.as_dict()?.get(&V::Int(s)))
+                && only_once(chest, spawner)
+            {
+                once.push(thing);
+            }
             match e.get("subType").as_str() {
                 Some("CollectItem") => {
                     let s = e.get("spawnerId").as_i64().and_then(|sid| spawners.as_dict()?.get(&V::Int(sid)));
@@ -2448,7 +2513,7 @@ fn spots_of(data: &Path, pm: &Path) -> Option<Value> {
             }
         }
         let things = crate::live::read_scene(&mut pm_data, text.as_ref(), scene);
-        scenes.insert(scene.to_string(), serde_json::json!({ "collect": collect, "dig": digs, "things": things, "shops": crate::live::shops(&mut pm_data, scene) }));
+        scenes.insert(scene.to_string(), serde_json::json!({ "collect": collect, "dig": digs, "once": once, "things": things, "shops": crate::live::shops(&mut pm_data, scene) }));
     }
     // a world read empty where the bundled copy has something (a table this reader can't make sense of any more): the
     // bundled copy's, which is better than none
@@ -2501,8 +2566,18 @@ fn dug_up(chests: &alogs_pyval::Value) -> HashSet<i64> {
         .filter_map(|(k, _)| k.as_i64().or_else(|| k.as_str()?.parse().ok())).collect()
 }
 
+/// Whether a player can take a thing of this chest_data row, put there by this spawner, once and for all. The game counts what
+/// each player took (its Utils.openChestLimit): as often as `interactCount` says, once where the row names none, without end at
+/// -1. Not what goes to whoever opens it (chestType 3), nor what its spawner brings back or gives a time of its own.
+fn only_once(chest: &alogs_pyval::Value, spawner: &alogs_pyval::Value) -> bool {
+    let count = chest.get("interactCount");
+    let kind = spawner.get("spawnType").as_i64();
+    (if count.is_none() { Some(1) } else { count.as_i64() }) == Some(1) && chest.get("chestType").as_i64() != Some(3) && matches!(kind, Some(0 | 11))
+        && !(spawner.get("overrideDiedRefreshInterval").truthy() && spawner.get("diedRefreshInterval").as_i64().is_some_and(|s| s > 0))
+}
+
 /// What the kept copy of the game's data holds: a new one is read when this changes.
-const GAME_FORMAT: u32 = 10;
+const GAME_FORMAT: u32 = 11;
 
 #[cfg(test)]
 mod live_by_hand {
