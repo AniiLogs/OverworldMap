@@ -88,15 +88,15 @@ impl Done {
         true
     }
 
-    /// See `bare`. The first time: the marks of loose things (the site's "item:" and "source:" pins), which had no id until 26 Dec
-    /// 2026.
+    /// See `bare`. The first time: the marks of loose things (the site's "item:" and "source:pick_up" pins), which had no id until 26 Dec
+    /// 2026. (Pots, stumps and shell chests always had one: not on the checklist, they were taken off there.)
     fn bare(&mut self) -> &mut BTreeMap<String, BTreeSet<String>> {
         let file = self.file.with_extension("no-id.json");
         let worlds = &self.worlds;
         self.bare.get_or_insert_with(|| std::fs::read_to_string(file).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_else(|| {
             let mut all: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
             for (map, keys) in worlds {
-                let loose = keys.keys().filter(|k| k.starts_with("item:") || k.starts_with("source:") && !k.starts_with("source:wild_hiding_spot"));
+                let loose = keys.keys().filter(|k| k.starts_with("item:") || k.starts_with("source:pick_up@"));
                 all.entry(world_of(map).into()).or_default().extend(loose.cloned());
             }
             all
@@ -749,19 +749,20 @@ mod tests {
         let (mut w, (mut r, file)) = (world(), route("bare"));
         let _ = std::fs::remove_file(file.with_extension("no-id.json"));
         w.pins[0] = Pin { key: "item:400026@A".into(), respawn: Some(crate::world::NEVER), check: None, ..w.pins[0].clone() };
-        w.pins[2] = Pin { key: "source:1@B".into(), respawn: Some(crate::world::NEVER), check: None, ..w.pins[2].clone() };
-        r.done.worlds.entry(w.region.id.into()).or_default().extend([("source:1@B".to_string(), 5), ("k5".into(), 5)]);
+        w.pins[3] = Pin { key: "source:shell_chest@C".into(), respawn: Some(crate::world::NEVER), check: Some("shell".into()), ..w.pins[3].clone() };
+        w.pins[2] = Pin { key: "source:pick_up@B".into(), respawn: Some(crate::world::NEVER), check: None, ..w.pins[2].clone() };
+        r.done.worlds.entry(w.region.id.into()).or_default().extend([("source:pick_up@B".to_string(), 5), ("source:shell_chest@C".into(), 5)]);
         r.mark(&w, 0, true);
         r.done.site.test_state("c", &[]);
         assert_eq!((r.has_id_now(&w), r.done.site.test_changes().len()), (0, 0));
         // started again, and the site's new lists are there
         let mut r = Route::new(Done::open(file.clone()));
         assert_eq!(r.has_id_now(&w), 0, "not synced: it waits");
-        r.done.worlds.entry(w.region.id.into()).or_default().extend([("source:1@B".to_string(), 5), ("k5".into(), 5)]);
+        r.done.worlds.entry(w.region.id.into()).or_default().extend([("source:pick_up@B".to_string(), 5), ("k5".into(), 5)]);
         r.done.site.test_state("c", &[]);
         (w.pins[0].check, w.pins[2].check) = (Some("bottle".into()), Some("page".into()));
         assert_eq!(r.has_id_now(&w), 2);
-        assert_eq!(r.done.site.test_changes(), [(vec!["bottle".to_string(), "page".into()], true)]);
+        assert_eq!(r.done.site.test_changes(), [(vec!["bottle".to_string(), "page".into()], true)]), "the shell chest is off on the site, and stays off");
         r.done.site.test_state("c", &[]);
         assert_eq!(r.has_id_now(&w), 0);
         let _ = (std::fs::remove_file(file.with_extension("no-id.json")), std::fs::remove_file(file));
