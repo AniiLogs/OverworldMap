@@ -46,6 +46,7 @@ mod ticks;
 mod tongue;
 mod track;
 mod tracker;
+mod trail;
 mod words;
 mod world;
 
@@ -125,6 +126,8 @@ fn main() {
     }
     let mut walker = ground::Walker::new();
     let mut heights = height::Heights::new();
+    // the pickups told of these last seconds, and what was marked for them (prompt.rs)
+    let mut ledger = prompt::Ledger::default();
     // how high the player was by a prompt or a pickup (prompt.rs)
     let mut stood: Option<height::Stood> = None;
     let mut level_said: Option<f32> = None;
@@ -228,19 +231,31 @@ fn main() {
             // what the game offers says how high the player is (before a pickup of it is marked: marked things count as
             // less likely)
             let sure = heights.now.me.filter(|_| heights.now.sure && heights.now.map == world.region.id);
-            let known = |stood: &Option<height::Stood>, at: (f64, f64)| stood.filter(|s| s.0 == world.region.id && s.3.elapsed() < Duration::from_secs(8) && (s.1.0 - at.0).hypot(s.1.1 - at.1) <= 8.0 * world.region.metre).map(|s| s.2).or(sure);
-            for (map, names, at, taken) in std::mem::take(&mut *shared.offered.lock().unwrap()) {
-                if map == world.region.id && let Some(h) = prompt::height(world, &names, at, known(&stood, at), |i| route.is_marked(world, i)) {
+            // (`then`: as it was known at the time, for what is told late)
+            let known = |stood: &Option<height::Stood>, at: (f64, f64), then: Option<f32>| stood.filter(|s| s.0 == world.region.id && s.3.elapsed() < Duration::from_secs(8) && (s.1.0 - at.0).hypot(s.1.1 - at.1) <= 8.0 * world.region.metre).map(|s| s.2).or(then).or(sure);
+            // (taken out first: held through all that follows, the lock would keep the follower waiting)
+            let offered = std::mem::take(&mut *shared.offered.lock().unwrap());
+            for (map, names, at, taken) in offered {
+                if map == world.region.id && let Some(h) = prompt::height(world, &names, at, known(&stood, at, None), |i| route.is_marked(world, i)) {
                     stood = Some((map, at, h, taken));
                 }
             }
             // picked up in the game (prompt.rs)
-            for (map, p) in std::mem::take(&mut *shared.picked.lock().unwrap()) {
-                let taken = if map == world.region.id { prompt::picked(world, &p.names, p.at, p.went, known(&stood, p.at), |i| route.is_marked(world, i) || !route.done.can(&world.pins[i])) } else { vec![] };
-                // (what the prompt said is in the log only when it is a pin's name: it may be a player's else)
-                if taken.is_empty() {
-                    crate::proof::line(&format!("F or Y on a prompt, gone since ({:.0} m on): no pin beside the player to mark", p.went));
+            let picked = std::mem::take(&mut *shared.picked.lock().unwrap());
+            for (map, p) in picked {
+                if map != world.region.id {
+                    continue;
                 }
+                let told = ledger.hear(world, &p, known(&stood, p.at, p.height), |i| route.is_marked(world, i) || !route.done.can(&world.pins[i]));
+                // (what the prompt said is in the log only when it is a pin's name: it may be a player's else)
+                if !told.why.is_empty() {
+                    crate::proof::line(&format!("F or Y on a prompt, gone since ({:.0} m on): {}", p.went, told.why));
+                }
+                if let Some(i) = told.unmark.first() {
+                    route.take_back(world, &told.unmark);
+                    crate::proof::line(&format!("not picked up after all: {}, its prompt came back; its mark is taken back", world.kinds[world.pins[*i].kind].name));
+                }
+                let taken = told.mark;
                 // (they stood by it: as high as it, though its prompt was never read before)
                 if let Some(h) = taken.first().and_then(|i| world.pins[*i].height) {
                     stood = Some((map, p.at, h, Instant::now()));
@@ -322,6 +337,11 @@ fn main() {
             // what the player can walk to, worked out for this very map (a newer one is on its way otherwise)
             let lv = heights.step(world, found, hint, stood).clone();
             let (me, mut marks, mut version) = if lv.map == world.region.id { (lv.me, lv.marks, lv.version) } else { (None, Arc::default(), 0) };
+            // for the pickups (follow.rs): how high the player is, and whether something that can be marked is near them
+            if let Some(at) = found {
+                *shared.height.lock().unwrap() = me.filter(|_| lv.sure).map(|h| (world.region.id, h));
+                shared.to_pick_up.store(prompt::near(world, at, |i| route.is_marked(world, i) || !route.done.can(&world.pins[i])), Ordering::Relaxed);
+            }
             // what the game's own minimap shows as on another level is (ticks.rs): up or down by its height
             let other = shared.other.lock().unwrap().clone();
             let said = on_another_level(world, &other, &marks, me);
@@ -506,31 +526,32 @@ struct Pressed {
 }
 
 /// Watches the two keys and the controller, only while the game's minimap is up and the player is followed on it (so not
-/// in a menu, and not in another program). They are only looked at: the game gets them as ever.
+/// in a menu, and not in another program); and the game's own pick-up button all the while the game is in front, for the
+/// place is not known at every moment one is pressed. They are only looked at: the game gets them as ever.
 fn keys(sh: &follow::Shared, settings: &Mutex<settings::Settings>, pressed: &Pressed) {
     use alogs_sanctum::input::key_held;
     let (mut done, mut skip, mut on_pad, mut skip_pad) = (pads::Combo::default(), pads::Combo::default(), pads::Combo::default(), pads::Combo::default());
-    let (mut pads, mut using) = (pads::Pads::default(), pads::Using::default());
-    let mut looked: Option<Instant> = None;
+    let (mut pads, mut using, mut pick_up) = (pads::Pads::default(), pads::Using::default(), prompt::Button::default());
     while !sh.quit.load(Ordering::Relaxed) {
-        let on = sh.seen.lock().unwrap().playing(Instant::now());
+        let now = Instant::now();
+        let (front, on) = { let s = sh.seen.lock().unwrap(); (s.client.is_some(), s.playing(now)) };
+        let pad = if front { pads.look(now) } else { pads::Held::default() };
+        if front {
+            pick_up.look(pad.buttons, now);
+        }
         if !on {
             // a key already down when this starts isn't a press
             for c in [&mut done, &mut skip, &mut on_pad, &mut skip_pad] {
                 c.forget();
             }
-            looked = None;
-            std::thread::sleep(Duration::from_millis(150));
+            std::thread::sleep(Duration::from_millis(if front { 12 } else { 150 }));
             continue;
         }
         let (key, key_skip, mark, not_now, how) = { let s = settings.lock().unwrap(); ((s.key_hold, s.key_done), (s.key_skip_hold, s.key_skip), (s.pad_hold, s.pad_press), (s.pad_skip_hold, s.pad_skip), [&s.key_how, &s.key_skip_how, &s.pad_how, &s.pad_skip_how].map(|h| pads::How::of(h))) };
-        let now = Instant::now();
         // (the two on one button, told apart by how it is pressed)
         let (keys_apart, pad_apart) = (key != key_skip, mark != not_now);
         let down = |key: i32| key != 0 && key_held(key);
-        let pad = pads.look(now);
         let held = |button: u32| pad.buttons & button != 0;
-        prompt::watch(pad.buttons, looked.replace(now).map(|l| now.saturating_duration_since(l)));
         if done.step(pads::ready(key, key_skip, down), down(key.1), how[0], keys_apart, now) | on_pad.step(pads::pad_ready(mark, not_now, pad.buttons), held(mark.1), how[2], pad_apart, now) {
             pressed.done.fetch_add(1, Ordering::Relaxed);
         }

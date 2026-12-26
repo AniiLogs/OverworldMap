@@ -130,6 +130,10 @@ pub struct Shown {
 /// A world's id, its done pins, and those of them not to draw.
 pub type Beside = (&'static str, std::sync::Arc<HashSet<usize>>, std::sync::Arc<HashSet<usize>>);
 
+/// What was marked at one go: the world's id, the pins' keys with when they had been marked before, their checklist ids,
+/// and whether as collected or as not.
+type Mark = (&'static str, Vec<(String, Option<u64>)>, Vec<String>, bool);
+
 pub struct Route {
     pub done: Done,
     pub error: Option<String>,
@@ -139,7 +143,7 @@ pub struct Route {
     stops: Vec<usize>,
     skipped: HashMap<String, Instant>,
     /// The last ones marked, to take back.
-    marked: Vec<(&'static str, Vec<(String, Option<u64>)>, Vec<String>, bool)>,
+    marked: Vec<Mark>,
     hidden: std::sync::Arc<HashSet<usize>>,
     version: u64,
     looked: Option<Instant>,
@@ -294,7 +298,23 @@ impl Route {
 
     /// The last one marked wasn't: it is the target again (the nearest then, where the player stands).
     pub fn undo(&mut self) {
-        let Some((world, before, ids, on)) = self.marked.pop() else { return };
+        if let Some(last) = self.marked.pop() {
+            self.restore(last);
+        }
+    }
+
+    /// Pins marked for a pickup that was none, as if they had never been: whatever was marked since stays, and Undo knows
+    /// nothing of it. (Marked as not collected, they would be marked again by the player's next Undo.)
+    pub fn take_back(&mut self, world: &World, these: &[usize]) {
+        for key in these.iter().filter_map(|i| world.pins.get(*i)).map(|p| &p.key) {
+            if let Some(n) = self.marked.iter().rposition(|m| m.0 == world.region.id && m.3 && m.1.iter().any(|b| b.0 == *key)) {
+                let mark = self.marked.remove(n);
+                self.restore(mark);
+            }
+        }
+    }
+
+    fn restore(&mut self, (world, before, ids, on): Mark) {
         let of = self.done.worlds.entry(world.into()).or_default();
         for (key, was) in before {
             match was {
@@ -447,6 +467,30 @@ mod tests {
         r.undo();
         assert!(r.step(&w, Some((0.0, 0.0)), &kinds, &Default::default()).hidden.contains(&0), "undoing the unmark marks it again");
         assert_eq!(r.done.site.test_changes(), [(vec!["pin:w:10:collected".to_string()], true)]);
+        let _ = std::fs::remove_file(file);
+    }
+
+    /// Marked for a pickup that was none: as it was before, on the checklist too, while what was marked since stays; and
+    /// Undo is for the player's own marks as if it had never been.
+    #[test]
+    fn a_mark_taken_back_leaves_undo_alone() {
+        let w = world();
+        let (mut r, file) = route("taken-back");
+        r.done.site.test_state("c", &[]);
+        r.mark(&w, 0, true);
+        r.mark(&w, 1, true);
+        r.mark(&w, 2, true);
+        r.done.site.test_changes();
+        r.take_back(&w, &[1, 2]);
+        assert_eq!([0, 1, 2].map(|i| r.is_marked(&w, i)), [true, false, false]);
+        assert_eq!(r.done.site.test_changes(), [(vec!["pin:w:-15:collected".to_string()], false)]);
+        // (told once more, or undone by the player before: nothing left to take back)
+        r.take_back(&w, &[1, 2]);
+        r.undo();
+        assert_eq!([0, 1, 2].map(|i| r.is_marked(&w, i)), [false; 3]);
+        assert!(!r.can_undo());
+        r.take_back(&w, &[0]);
+        assert!(!r.is_marked(&w, 0) && !Done::open(file.clone()).is(w.region.id, &w.pins[0], now()));
         let _ = std::fs::remove_file(file);
     }
 
