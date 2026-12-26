@@ -37,19 +37,44 @@ pub struct Done {
     /// Pathfinders with this many rematches or more are never done (Settings::rematches_from). What was marked of them
     /// is kept, on the checklist too, and counts again once this lets it.
     pub rematches_from: u8,
+    /// The file is there and couldn't be read: nothing is written over it until it could (`read_again`).
+    unread: bool,
 }
 
 impl Done {
     pub fn open(file: PathBuf) -> Done {
-        let worlds = match std::fs::read_to_string(&file) {
-            Ok(t) => serde_json::from_str(&t).unwrap_or_else(|_| {
-                // unreadable: kept aside, never written over
-                let _ = std::fs::rename(&file, file.with_extension("unreadable.json"));
-                BTreeMap::new()
-            }),
-            Err(_) => BTreeMap::new(),
+        let mut done = Done { file, worlds: BTreeMap::new(), site: crate::sync::Site::default(), rematches_from: u8::MAX, unread: true };
+        // (a virus scanner or a backup may have it for a moment)
+        for _ in 0..10 {
+            if done.read_again() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        done
+    }
+
+    /// Reads the file if that couldn't be done yet; what was marked since is on top of it. Whether it is read. Without a file
+    /// nothing was ever marked; one that can't be read, for whatever reason, is no such thing.
+    pub fn read_again(&mut self) -> bool {
+        if !self.unread {
+            return true;
+        }
+        let was: BTreeMap<String, BTreeMap<String, u64>> = match std::fs::read_to_string(&self.file) {
+            Ok(t) => match serde_json::from_str(&t) {
+                Ok(w) => w,
+                // no such list: kept aside, never written over
+                Err(_) if std::fs::rename(&self.file, self.file.with_extension("unreadable.json")).is_ok() => BTreeMap::new(),
+                Err(_) => return false,
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
+            Err(_) => return false,
         };
-        Done { file, worlds, site: crate::sync::Site::default(), rematches_from: u8::MAX }
+        for (map, keys) in std::mem::replace(&mut self.worlds, was) {
+            self.worlds.entry(map).or_default().extend(keys);
+        }
+        self.unread = false;
+        true
     }
 
     /// What was marked on any map of this one's world.
@@ -62,7 +87,10 @@ impl Done {
         self.worlds.iter_mut().filter(|w| world_of(w.0) == world_of(map)).filter_map(|(id, w)| Some((id.clone(), key.to_string(), Some(w.remove(key)?)))).collect()
     }
 
-    fn save(&self) -> Result<(), String> {
+    fn save(&mut self) -> Result<(), String> {
+        if !self.read_again() {
+            return Err("what you collected can't be read just now, so it isn't saved either: another program may be using done.json".into());
+        }
         let tmp = self.file.with_extension("tmp");
         let text = serde_json::to_string(&self.worlds).map_err(|e| e.to_string())?;
         std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, &self.file)).map_err(|e| format!("what you collected couldn't be saved: {e}"))
@@ -231,6 +259,10 @@ impl Route {
         // things come back with time: looked at every two seconds
         if self.looked.is_none_or(|t| t.elapsed() > Duration::from_secs(2)) {
             self.looked = Some(Instant::now());
+            if self.done.unread && self.done.read_again() {
+                self.error = self.done.save().err();
+                self.changes += 1;
+            }
             let now = now();
             let hidden = self.done.all_in(world, now);
             if hidden != *self.hidden {
@@ -406,6 +438,10 @@ impl Route {
     /// The whole checklist cleared, in every world, and on the site for the character played while it is synced. What
     /// it was is kept beside it (`.before-reset.json`), should it have been a mistake; without that nothing is cleared.
     pub fn reset_all(&mut self) {
+        if !self.done.read_again() {
+            self.error = Some("the checklist couldn't be reset: done.json can't be read just now".into());
+            return;
+        }
         let ids = self.done.site.all();
         let was = serde_json::json!({ "worlds": self.done.worlds, "site": ids }).to_string();
         if let Err(e) = std::fs::write(self.done.file.with_extension("before-reset.json"), was) {
@@ -714,6 +750,28 @@ mod tests {
         r.mark(&short, 1, true);
         r.step(&short, None, &kinds, &Default::default());
         assert_eq!(*r.step(&less, None, &kinds, &Default::default()).hidden, [0].into());
+        let _ = std::fs::remove_file(file);
+    }
+
+    /// Not to be read for a while at the start (here: a folder by its name): it isn't written over, by a mark or a reset, and
+    /// once it can be read its marks are there, and those made meanwhile.
+    #[test]
+    fn a_list_that_cannot_be_read_yet_is_never_written_over() {
+        let (w, kinds) = (world(), vec!["egg".to_string()]);
+        let (_, file) = route("locked");
+        std::fs::create_dir_all(&file).unwrap();
+        let mut r = Route::new(Done::open(file.clone()));
+        r.mark(&w, 0, true);
+        assert!(r.error.is_some() && file.is_dir() && r.is_marked(&w, 0));
+        r.reset_all();
+        assert!(r.is_marked(&w, 0) && file.is_dir());
+        std::fs::remove_dir(&file).unwrap();
+        std::fs::write(&file, r#"{"country-of-time":{"k-15":5},"astra":{"x":1}}"#).unwrap();
+        r.looked = None;
+        assert_eq!(*r.step(&w, None, &kinds, &Default::default()).hidden, [0, 2].into());
+        assert!(r.error.is_none());
+        let kept = Done::open(file.clone());
+        assert_eq!((kept.worlds.len(), kept.worlds["country-of-time"].len()), (2, 2));
         let _ = std::fs::remove_file(file);
     }
 
