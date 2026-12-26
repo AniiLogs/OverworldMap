@@ -152,13 +152,22 @@ impl Pin {
         self.respawn.is_some_and(|s| s < NEVER)
     }
 
+    /// When it is there again, for the log.
+    pub fn back(&self) -> String {
+        match self.respawn {
+            Some(UNSURE) => "back some time".into(),
+            Some(s) if s < NEVER => format!("back in {} min", s / 60),
+            _ => "found once".into(),
+        }
+    }
+
     /// How it is said to be done: a Sanctum (the game's own dungeons) or an event is completed, the rest collected.
     pub fn done_word(&self) -> &'static str {
         if self.layer == "teleports" || self.layer == "misc" { "completed" } else { "collected" }
     }
 
     /// A shop or another service, or a Bloom: always there, so never done. And a thing of which nobody knows whether it
-    /// comes back (`repeats`).
+    /// comes back (`repeats`), until its map is ready: from then on it is one that comes back (`UNSURE`).
     pub fn stays(&self) -> bool {
         ["misc", "teleports", "items"].contains(&self.layer.as_str()) && self.check.is_none() && self.respawn.is_none()
     }
@@ -827,7 +836,7 @@ fn build_of(list: &str) -> Option<&str> {
 }
 
 /// Raised when what is made of the same list and the same game changes: kept files of another are made again.
-const RULE: u32 = 13;
+const RULE: u32 = 14;
 
 /// The kept pins (pins.json) from the site's list, with the kinds in live.rs read from the game's data (`game`, from
 /// live_spots) when there is one; remade when the list or the game's data changes. Icons not kept yet are fetched.
@@ -1028,6 +1037,15 @@ pub(crate) fn repeats(s: &Value) -> bool {
     s["repeats_each_run"] == true
 }
 
+/// Comes back, and nothing says when: an event that opens again or that the site can't tell of, and a plant whose time the
+/// site took from the game's default of 60 s for its kind of spawner. (A Lunar Daisy of those wasn't back 84 minutes after it
+/// was picked, 26 Dec 2026.) Never a shop, which is always there. What lies about loose is seen to later (`taken_once`).
+fn comes_again(s: &Value, layer: &str) -> bool {
+    let item = s["item_id"].as_str().unwrap_or("");
+    s["respawn_config_kind"] == "spawn_type_default"
+        || ["misc", "teleports"].contains(&layer) && (repeats(s) || s["event_windows"].as_array().is_some_and(|w| w.len() > 1)) && item != "shop" && !service(item, s["display_name"].as_str().unwrap_or(""))
+}
+
 /// A pin's id on the player's checklist, as the website names it (explorer/app.js, spawnCompletionId): one-time finds
 /// only, not what respawns and not where an Aniimo lives.
 pub(crate) fn check_id(s: &Value, respawn: Option<u32>, sanctums: &HashSet<String>) -> Option<String> {
@@ -1147,8 +1165,10 @@ pub(crate) fn take_pins(data: &Value, w: f64, h: f64, sanctums: &HashSet<String>
         let respawn = s["respawn_seconds"].as_u64().or_else(|| item["respawn_seconds"].as_u64()).filter(|n| *n > 0).and_then(|n| u32::try_from(n).ok())
             // an event's chests: new ones each day (the game's event_chest_refresh_data), in some of their places
             .or_else(|| s["item_id"].as_str().is_some_and(|i| i.starts_with("event_chest:")).then_some(24 * 60 * 60));
+        let check = check_id(s, respawn, sanctums);
+        let respawn = if comes_again(s, layer) && check.is_none() { Some(UNSURE) } else { respawn };
         let key = format!("{}@{}", s["item_id"].as_str().unwrap_or(""), s["coordinate_key"].as_str().map_or_else(|| format!("{x:.5},{y:.5}"), str::to_string));
-        pins.push(Pin { x: (x * w) as f32, y: (y * h) as f32, layer: layer.to_string(), icon: n, kind, key, respawn, check: check_id(s, respawn, sanctums), height: s["height_y"].as_f64().map(|h| h as f32), badge, rematch: rematch(s), when: when(s) });
+        pins.push(Pin { x: (x * w) as f32, y: (y * h) as f32, layer: layer.to_string(), icon: n, kind, key, respawn, check, height: s["height_y"].as_f64().map(|h| h as f32), badge, rematch: rematch(s), when: when(s) });
     }
     (pins, icons, kinds)
 }
@@ -1803,6 +1823,47 @@ mod tests {
         }
     }
 
+    /// A plant's time is its spawner's own, never the default.
+    #[test]
+    fn a_plants_time_is_its_own() {
+        use alogs_pyval::Value as V;
+        let row = |kind: i64, own: Option<i64>, goes: bool| {
+            let f = [("spawnType", V::Int(kind)), ("overrideDiedRefreshInterval", V::Bool(goes))].into_iter().chain(own.map(|s| ("diedRefreshInterval", V::Int(s))));
+            V::Dict(f.map(|(k, v)| (V::Str(k.into()), v)).collect())
+        };
+        for (spawner, seconds) in [(row(1, Some(900), true), Some(900)), (row(4, Some(200), false), Some(200)), (row(0, None, false), None), (row(2, None, false), None), (row(0, Some(900), false), None),
+            (row(3, None, true), None), (row(1, Some(0), true), None)] {
+            assert_eq!(own_time(&spawner), seconds, "{spawner:?}");
+        }
+    }
+
+    /// What comes back at a time nobody knows can be marked, is grey until it is seen again, and is no matter for the checklist;
+    /// a shop is always there.
+    #[test]
+    fn what_comes_back_some_time_can_be_marked() {
+        let s = |item: &str, layer: &str, more: Value| {
+            let mut v = serde_json::json!({ "marker_type": "misc", "item_id": item, "map_id": "m", "scene_id": "3000", "coordinate_key": item, "layer_id": layer, "icon": "a.png", "display_name": item, "normalized": { "x": 0.5, "y": 0.5 } });
+            v.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            v
+        };
+        let weeks = serde_json::json!([{ "starts_at": "2026-12-13T20:00:00Z", "ends_at": "2026-12-21T07:59:59Z" }, { "starts_at": "2099-12-22T20:00:00Z", "ends_at": "2099-12-28T07:59:59Z" }]);
+        let again = serde_json::json!({ "repeats_each_run": true });
+        let list = serde_json::json!({ "spawns": [s("current-poi-10203", "misc", again.clone()), s("shop", "misc", again.clone()), s("current-poi-16", "misc", again.clone()), s("current-poi-121", "teleports", serde_json::json!({ "event_windows": weeks })),
+            s("current-poi-10511", "misc", serde_json::json!({ "event_windows": weeks })), s("14004", "items", serde_json::json!({ "respawn_seconds": 60, "respawn_config_kind": "spawn_type_default" })), s("item:400010", "items", again)] });
+        let (pins, _, kinds) = take_pins(&list, 4256.0, 3264.0, &HashSet::new());
+        let mut w = World::of(&REGIONS[0], pins, kinds);
+        assert!(w.pins[6].loose());
+        for_checklist(&mut w);
+        assert_eq!(w.pins.iter().map(|p| (p.respawn, p.check.is_some())).collect::<Vec<_>>(),
+            [(Some(UNSURE), false), (None, false), (None, false), (Some(UNSURE), false), (Some(UNSURE), false), (Some(UNSURE), false), (Some(UNSURE), false)]);
+        assert!(w.pins[0].respawns() && !w.pins[0].stays() && w.pins[1].stays() && w.pins[0].back() == "back some time");
+        // and a plant the game gives no time, whatever the site has
+        let (ax, ay) = REGIONS[0].to_art((10.0, 20.0));
+        let mut w = World::of(&REGIONS[0], vec![Pin { x: ax as f32, y: ay as f32, key: "14004@A".into(), respawn: None, check: Some("id".into()), ..w.pins[5].clone() }], w.kinds.clone());
+        spots(&mut w, &serde_json::json!({ "scenes": { "3000": { "collect": [[10.0, 20.0, 0.0, 14004, null]] } } }), 3000, &|_, _, _| true);
+        assert_eq!((w.pins[0].respawn, w.pins[0].check.is_none()), (Some(UNSURE), true));
+    }
+
     /// A loose pin on a thing the game lets be taken once is done once marked, without an id for the checklist; one on another
     /// thing, beside one, or that the site has an id for stays as it is.
     #[test]
@@ -2166,6 +2227,10 @@ fn take_in(top: &World, floor: &mut World) {
 /// The checklist is of what is found once: what comes back by itself has no id for it, whoever says otherwise. The ids left
 /// are those that may go up (sync.rs `once`), with what is one find with them.
 fn for_checklist(world: &mut World) {
+    // (what is loose, and the game doesn't say is had once: it may come back)
+    for p in world.pins.iter_mut().filter(|p| p.loose()) {
+        p.respawn = Some(UNSURE);
+    }
     let back: HashSet<String> = world.pins.iter_mut().filter(|p| p.respawns()).filter_map(|p| p.check.take()).collect();
     if !back.is_empty() {
         world.links.retain(|id, _| !back.contains(id));
@@ -2206,11 +2271,12 @@ fn one_with(top: &World, floor: &mut World) {
 }
 
 /// The dig spots and every gatherable's respawn time from the game's own data (assets/spots.json, made from a dump of
-/// the game's tables by a tool kept off this repository): a spawner's own time, else its spawn type's default
-/// (spawner_param_data), else none. The site's lists have no dig spots, and their respawn times are an older build's.
+/// the game's tables by a tool kept off this repository): a spawner's own time, else none (`own_time`). The site's lists have no dig spots, and their respawn times are an older build's.
 const SPOTS: &str = include_str!("../assets/spots.json");
 /// A dig spot is dug once: marked, it doesn't come back (on the site's checklist as `dig_spot`).
 pub const NEVER: u32 = u32::MAX / 2;
+/// It comes back, and nobody knows when: marked, it is grey until its prompt is seen again.
+pub const UNSURE: u32 = u32::MAX / 4;
 pub const DIG: &str = "Dig Spot";
 
 /// Where each pin is by its id on the site's checklist (the first, where two have the same).
@@ -2260,12 +2326,9 @@ fn spots(world: &mut World, all: &Value, scene: i64, inside: &dyn Fn(&World, (f6
         if let Some(i) = of_item.get(&id).into_iter().flatten().copied().min_by(|a, b| off(*a).total_cmp(&off(*b)))
             && off(i) <= 1.5 * metre
         {
+            // it comes back: not a one-time find, so not on the checklist
             let p = &mut world.pins[i];
-            if seconds.is_some() {
-                // it comes back: not a one-time find, so not on the checklist
-                p.check = None;
-            }
-            p.respawn = seconds;
+            (p.check, p.respawn) = (None, seconds.or(Some(UNSURE)));
         }
     }
     let digs: Vec<(f64, f64, f64)> = here["dig"].as_array().into_iter().flatten().filter_map(|d| Some((d[0].as_f64()?, d[1].as_f64()?, d[2].as_f64()?))).collect();
@@ -2671,8 +2734,6 @@ fn spots_of(data: &Path, pm: &Path) -> Option<Value> {
     let text = alogs_gamedata::gamedata::GameText::open(pm).ok();
     let chests = pm_data.table("chest_data").ok()?;
     let dig = dug_up(&chests);
-    let params = pm_data.table("spawner_param_data").ok()?;
-    let default_of = |kind: i64| params.as_dict().and_then(|d| d.get(&V::Int(kind))).and_then(|p| p.get("diedRefreshInterval").as_i64());
     let num = |v: &V, i: i64| v.as_dict().and_then(|d| d.get(&V::Int(i))).and_then(V::as_f64);
     let round = |v: f64| (v * 100.0).round() / 100.0;
     let mut scenes = serde_json::Map::new();
@@ -2693,8 +2754,7 @@ fn spots_of(data: &Path, pm: &Path) -> Option<Value> {
             match e.get("subType").as_str() {
                 Some("CollectItem") => {
                     let s = e.get("spawnerId").as_i64().and_then(|sid| spawners.as_dict()?.get(&V::Int(sid)));
-                    let seconds = s.and_then(|s| if s.get("overrideDiedRefreshInterval").truthy() { s.get("diedRefreshInterval").as_i64() } else { default_of(s.get("spawnType").as_i64().unwrap_or(-1)) });
-                    collect.push(serde_json::json!([round(x), round(z), round(h), id, seconds]));
+                    collect.push(serde_json::json!([round(x), round(z), round(h), id, s.and_then(own_time)]));
                 }
                 Some("Chest") if dig.contains(&id) => digs.push(serde_json::json!([round(x), round(z), round(h), id])),
                 _ => {}
@@ -2754,6 +2814,14 @@ fn dug_up(chests: &alogs_pyval::Value) -> HashSet<i64> {
         .filter_map(|(k, _)| k.as_i64().or_else(|| k.as_str()?.parse().ok())).collect()
 }
 
+/// The seconds after which this spawner brings back what was taken, where it says so itself. Every spawner of a plant that
+/// brings it back has a time of its own (sorts 1, 3 and 4), 75 of them without the mark that it goes before the default. Those
+/// that only put it there (0 as the place is loaded, 2 by a script) have none, and the default of 60 s isn't theirs.
+fn own_time(spawner: &alogs_pyval::Value) -> Option<i64> {
+    let its = spawner.get("overrideDiedRefreshInterval").truthy() || matches!(spawner.get("spawnType").as_i64(), Some(1 | 3 | 4));
+    spawner.get("diedRefreshInterval").as_i64().filter(|s| its && *s > 0)
+}
+
 /// Whether a player can take a thing of this chest_data row, put there by this spawner, once and for all. The game counts what
 /// each player took (its Utils.openChestLimit): as often as `interactCount` says, once where the row names none, without end at
 /// -1. Not what goes to whoever opens it (chestType 3), nor what its spawner brings back or gives a time of its own.
@@ -2765,7 +2833,7 @@ fn only_once(chest: &alogs_pyval::Value, spawner: &alogs_pyval::Value) -> bool {
 }
 
 /// What the kept copy of the game's data holds: a new one is read when this changes.
-const GAME_FORMAT: u32 = 11;
+const GAME_FORMAT: u32 = 12;
 
 #[cfg(test)]
 mod live_by_hand {

@@ -2,7 +2,7 @@
 //! `done.json` in the plug-in's data folder, by world; a thing whose respawn time the game's files tell comes back on the
 //! route by itself when that has passed.
 
-use crate::world::{Pin, World};
+use crate::world::{Pin, UNSURE, World};
 use alogs_sanctum::vision::P2;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
@@ -14,6 +14,8 @@ const AHEAD: usize = 60;
 pub const SHOWN: usize = 6;
 /// A skipped one isn't offered again for this long.
 const SKIPPED: Duration = Duration::from_secs(600);
+/// So long after its mark (seconds) the prompt of a thing says that it is back: just after, it may be going still.
+const SETTLED: u64 = 60;
 
 pub fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
@@ -197,7 +199,9 @@ impl Done {
         if let Some(marked) = pin.check.as_deref().and_then(|id| self.site.marked(id)) {
             return marked;
         }
-        kin.iter().filter_map(|w| w.get(&pin.key)).max().is_some_and(|at| pin.respawn.is_none_or(|s| now < at + u64::from(s)))
+        // (an event that opens again: there anew with each of its times)
+        let since = |at: u64| pin.respawn != Some(UNSURE) || !pin.when.iter().any(|w| u64::try_from(w.0).is_ok_and(|from| at < from && from <= now));
+        kin.iter().filter_map(|w| w.get(&pin.key)).max().is_some_and(|at| pin.respawn.is_none_or(|s| now < at + u64::from(s)) && since(*at))
     }
 }
 
@@ -485,6 +489,23 @@ impl Route {
         self.done.site.change(&ids, !on);
         self.error = self.done.save().err();
         self.again();
+    }
+
+    /// Whether a pin was marked, a while ago, that comes back nobody knows when.
+    pub fn is_away(&self, world: &World, i: usize) -> bool {
+        let p = &world.pins[i];
+        p.respawn == Some(UNSURE) && self.done.since(world.region.id, p, now()).is_some_and(|s| s >= SETTLED)
+    }
+
+    /// These are there again: seen by the player. (Nothing of it for Undo.)
+    pub fn back(&mut self, world: &World, these: &[usize]) {
+        for i in these {
+            self.done.unmark(world.region.id, &world.pins[*i].key);
+        }
+        if !these.is_empty() {
+            self.error = self.done.save().err();
+            self.again();
+        }
     }
 
     /// Pins on the route that were picked up and will be there again: what `reset` brings back now.
@@ -895,6 +916,28 @@ mod tests {
         let t = now();
         assert!(r.done.is(w.region.id, &w.pins[1], t + 800) && !r.done.is(w.region.id, &w.pins[1], t + 901));
         assert!(r.done.is(w.region.id, &w.pins[0], t + 1_000_000));
+        let _ = std::fs::remove_file(file);
+    }
+
+    /// Nobody knows when it is back: grey, off the route, until it is seen again; an event is with its next time.
+    #[test]
+    fn what_comes_back_some_time_is_grey_until_it_is_seen() {
+        let (mut w, kinds) = (world(), vec!["egg".to_string()]);
+        for p in &mut w.pins[..2] {
+            (p.check, p.respawn) = (None, Some(UNSURE));
+        }
+        let (mut r, file) = route("unsure");
+        r.mark_all(&w, &[0, 1], true);
+        let s = r.step(&w, Some((9.0, 0.0)), &kinds, &Default::default());
+        assert!(s.done.contains(&0) && s.done.contains(&1) && r.stops.iter().all(|i| *i > 1) && r.away(&w) == 2);
+        let t = now();
+        assert!(r.done.is(w.region.id, &w.pins[0], t + 1_000_000) && !r.is_away(&w, 0), "just marked");
+        r.done.worlds.get_mut(w.region.id).unwrap().insert(w.pins[0].key.clone(), t - 2 * SETTLED);
+        assert!(r.is_away(&w, 0));
+        r.back(&w, &[0]);
+        assert!(!r.is_marked(&w, 0) && r.is_marked(&w, 1));
+        w.pins[1].when = vec![(t as i64 - 500, t as i64 + 100), (t as i64 + 600, t as i64 + 900)];
+        assert!(r.done.is(w.region.id, &w.pins[1], t + 50) && !r.done.is(w.region.id, &w.pins[1], t + 700));
         let _ = std::fs::remove_file(file);
     }
 

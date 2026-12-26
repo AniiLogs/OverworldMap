@@ -42,6 +42,7 @@
       <dt>Shift + scroll</dt><dd>Resize it</dd>
     </dl>
     <p class="note" id="moving">In the game, hold Alt to show the cursor and do the same.</p>
+    <p class="note" id="covers" hidden><b>The map covers the game's list of pickups.</b> Idyll Helper reads that list to mark what you pick up. Move the map off it, or turn on the Pickup Feed plug-in.</p>
     <h2 class="next">The game's full map</h2>
     <label class="check"><input type="checkbox" data-key="full_map"> Show pins on it too <span class="note">(M)</span></label>
     <label class="check"><input type="checkbox" data-key="full_map_other"> Turn them on and off with the game's "Other" filter</label>
@@ -400,6 +401,7 @@
       try { await alogs.command("reset-checklist", { typed: "RESET" }); $("wiped").textContent = "Your checklist was reset."; } catch (e) { $("wiped").textContent = String(e.message || e); }
     });
     function route(s) {
+      $("covers").hidden = !s.status?.covers;
       synced = s.status?.sync === "ok" || s.status?.sync === "offline";
       $("wipe").disabled = !s.status;
       $("wipes").textContent = (synced ? "It's also cleared on aniilogs.app, for the character you're playing." : "Your checklist on aniilogs.app isn't changed, because it isn't syncing right now.")
