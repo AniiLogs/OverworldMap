@@ -201,6 +201,8 @@ pub struct Play {
     pub unread: f64,
     /// How long names are: the share of rows of which it is never known, and of looks in which it isn't found.
     pub blind: (f64, f64),
+    /// The share of looks that have a number begin somewhere else than it does.
+    pub wild: f64,
     /// Items whose names are never told, and from when on none is.
     pub never: Vec<u16>,
     pub until: Option<f64>,
@@ -228,7 +230,7 @@ impl Play {
         let mut loot = Loot::new();
         loot.scene(3000, &things, &|i| Some(i as u16));
         loot.watched(0.0, true);
-        Play { loot, things, marks, way: vec![(0.0, (0.0, 0.0))], off: vec![(0.0, Some((0.0, 0.0)))], keys: vec![], drops: vec![], cards: vec![], hidden: vec![], away: vec![], looks: (0.25, 0.17), missed: 0.0, unread: 0.0, blind: (0.05, 0.1), never: vec![], until: None, acts: vec![], dice: Dice(1), trace: None, list: vec![] }
+        Play { loot, things, marks, way: vec![(0.0, (0.0, 0.0))], off: vec![(0.0, Some((0.0, 0.0)))], keys: vec![], drops: vec![], cards: vec![], hidden: vec![], away: vec![], looks: (0.25, 0.17), missed: 0.0, unread: 0.0, blind: (0.05, 0.1), wild: 0.0, never: vec![], until: None, acts: vec![], dice: Dice(1), trace: None, list: vec![] }
     }
 
     fn sort(&self, thing: usize) -> Sort {
@@ -334,7 +336,7 @@ impl Play {
                     let there = t >= r.born + 0.4 + if gold(r.item) { 0.5 } else { 0.0 };
                     let clear = there && !never[row];
                     let name = Some(r.item).filter(|n| clear && wanted.contains(n));
-                    let wide = Some(long(r.item)).filter(|_| words && there && !blind[row] && luck.roll() >= self.blind.1).map(|w| (w + luck.from(-3.0, 3.0)).round() as u16);
+                    let wide = Some(long(r.item)).filter(|_| words && there && !blind[row] && luck.roll() >= self.blind.1).map(|w| if self.wild > 0.0 && luck.roll() < self.wild { luck.from(400.0, 1100.0) } else { w + luck.from(-3.0, 3.0) }.round() as u16);
                     Seen { bar: *bar, name, number: name.filter(|n| self.loot.counted(*n)).map(|_| r.number), wide }
                 }).collect();
                 if self.trace.is_some_and(|s| s.0 <= t && t <= s.1) {
@@ -387,12 +389,15 @@ struct Flaws {
     away: f64,
     spam: f64,
     mistaken: f64,
-    /// (Play::blind)
+    /// (Play::blind, Play::wild)
     blind: (f64, f64),
+    wild: f64,
+    /// Some of the other loot is just what a plant gives: taken right beside such a plant, nobody can tell the two apart.
+    alike: bool,
 }
 
-const GOOD: Flaws = Flaws { off: 0.0, far_off: 0.0, lost: 0.0, unread: 0.0035, missed: 0.0, panel: 0.0, away: 0.0, spam: 0.3, mistaken: 0.0, blind: (0.05, 0.1) };
-const FLAWED: Flaws = Flaws { off: 0.08, far_off: 0.02, lost: 0.03, unread: 0.01, missed: 0.01, panel: 0.03, away: 0.01, spam: 0.5, mistaken: 0.005, blind: (0.1, 0.2) };
+const GOOD: Flaws = Flaws { off: 0.0, far_off: 0.0, lost: 0.0, unread: 0.0035, missed: 0.0, panel: 0.0, away: 0.0, spam: 0.3, mistaken: 0.0, blind: (0.05, 0.1), wild: 0.0, alike: true };
+const FLAWED: Flaws = Flaws { off: 0.08, far_off: 0.02, lost: 0.03, unread: 0.01, missed: 0.01, panel: 0.03, away: 0.01, spam: 0.5, mistaken: 0.005, blind: (0.1, 0.2), wild: 0.0, alike: true };
 
 /// What came of a walk: finds, those counted twice, wrong marks, and what was taken and marked of what is found once and of
 /// plants.
@@ -453,7 +458,7 @@ fn walk(seed: u64, share: f64, mates: bool, looks: (f64, f64), flaws: Flaws) -> 
     let mut dice = Dice(seed * 7919);
     let things = scene(&mut dice);
     let mut p = Play::new(&things);
-    (p.looks, p.missed, p.unread, p.blind) = (looks, flaws.missed, flaws.unread, flaws.blind);
+    (p.looks, p.missed, p.unread, p.blind, p.wild) = (looks, flaws.missed, flaws.unread, flaws.blind, flaws.wild);
     for i in 0..things.len() {
         let plant = !p.sort(i).chest;
         p.marks[i].pin = dice.roll() > if plant { 0.12 } else { 0.05 };
@@ -515,7 +520,7 @@ fn walk(seed: u64, share: f64, mates: bool, looks: (f64, f64), flaws: Flaws) -> 
         p.goes(t, at.0, at.1);
         if dice.roll() < 0.33 {
             let other: [&[u16]; 8] = [&[130], &[130], &[430], &[430, 230], &[330, 231], &[430, 407, 230], &[309], &[330, 301]];
-            let items = other[dice.of(8)];
+            let items = other[if flaws.alike { dice.of(8) } else { dice.of(4) }];
             p.loot(t + dice.from(0.0, 3.0), items);
         }
         if mates && dice.roll() < 0.2 {
@@ -635,6 +640,10 @@ fn what_the_walks_say_by_hand() {
         ("4 looks a second", 0.5, false, (0.25, 0.25), GOOD), ("3 looks a second", 0.5, false, (0.33, 0.33), GOOD), ("2 looks a second", 0.5, false, (0.48, 0.48), GOOD), ("1.8 looks a second", 0.5, false, (0.55, 0.55), GOOD),
         ("1.5 looks a second", 0.5, false, (0.65, 0.65), GOOD), ("1 % of bars missed", 0.5, false, LOOKS, Flaws { missed: 0.01, ..GOOD }), ("5 % of bars missed", 0.5, false, LOOKS, Flaws { missed: 0.05, ..GOOD }),
         ("panels after 10 %", 0.5, false, LOOKS, Flaws { panel: 0.1, ..GOOD }), ("another window after 10 %", 0.5, false, LOOKS, Flaws { away: 0.1, ..GOOD }), ("one name in ten never told", 0.5, false, LOOKS, Flaws { unread: 0.1, ..GOOD }),
+        ("2 looks a second, flaws", 0.5, false, (0.48, 0.48), FLAWED), ("1.5 looks a second, flaws", 0.5, false, (0.65, 0.65), FLAWED), ("1.25 looks a second, good", 0.5, false, (0.8, 0.8), GOOD),
+        ("half, no loot alike, good", 0.5, false, LOOKS, Flaws { alike: false, ..GOOD }), ("all, no loot alike, good", 1.0, false, LOOKS, Flaws { alike: false, ..GOOD }),
+        ("half, no loot alike, flaws", 0.5, false, LOOKS, Flaws { alike: false, ..FLAWED }), ("all, no loot alike, flaws", 1.0, false, LOOKS, Flaws { alike: false, ..FLAWED }),
+        ("one length in fifty wrong, good", 1.0, false, LOOKS, Flaws { wild: 0.02, ..GOOD }), ("no name's length, flaws", 0.5, false, LOOKS, Flaws { blind: (1.0, 0.0), ..FLAWED }),
         ("no name's length", 1.0, false, LOOKS, Flaws { blind: (1.0, 0.0), ..GOOD }),
     ] {
         if what.contains(&std::env::var("OW_WHICH").unwrap_or_default()) {
@@ -695,7 +704,19 @@ fn the_models_walks_by_hand() {
             let (mut n, mut k) = (0i64, 0);
             let mut said: Vec<(f64, Said)> = vec![];
             let mut watch = std::time::Duration::ZERO;
-            let looks = list("looks");
+            // (looks at nothing are left out over there, a whole number of them: a panel's time isn't)
+            let mut looks: Vec<serde_json::Value> = vec![];
+            for l in list("looks") {
+                let alone = |l: &serde_json::Value| l.as_array().unwrap().len() == 1;
+                if let Some(before) = looks.last().filter(|b| alone(b) && alone(l)).map(|b| f(&b[0])) {
+                    let n = (f(&l[0]) - before) / 0.25;
+                    if n > 1.5 && (n - n.round()).abs() < 0.002 {
+                        looks.extend((1..n.round() as usize).map(|k| serde_json::json!([before + 0.25 * k as f64])));
+                    }
+                }
+                looks.push(l.clone());
+            }
+            let mut luck = Dice(7);
             for (i, l) in looks.iter().enumerate() {
                 let at = f(&l[0]);
                 while n as f64 * step <= at {
@@ -713,7 +734,7 @@ fn the_models_walks_by_hand() {
                 let (wanted, to_read) = if wired { (loot.wanted(at), loot.to_read(&only)) } else { (vec![], true) };
                 let rows = bars.iter().map(|(bar, r)| {
                     let name = r[1].as_u64().filter(|n| if wired { to_read && *n < own && wanted.contains(&(*n as u16)) } else { true }).map(|n| n as u16);
-                    Seen { bar: *bar, name, number: name.and_then(|_| r[2].as_u64()).map(|n| n as u8), wide: None }
+                    Seen { bar: *bar, name, number: name.and_then(|_| r[2].as_u64()).map(|n| n as u8), wide: r[1].as_u64().filter(|_| wired && luck.roll() < 0.9).map(|n| (long(n as u16) + luck.from(-3.0, 3.0)).round() as u16) }
                 }).collect();
                 let began = std::time::Instant::now();
                 loot.look(&Look { at, rows });

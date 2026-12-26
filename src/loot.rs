@@ -32,7 +32,7 @@ const GONE: f64 = 1.3;
 const READABLE: f64 = 0.4;
 const WIDE: u16 = 6;
 /// What speaks against a reading of the looks: a row more; a bar where its number began elsewhere; one missing below another
-/// that is there; a row gone too soon; a look in which XX.
+/// that is there; a row gone too soon; a look at nothing while it stood. And a name told only after so many looks: another's.
 const NEW: u32 = 20;
 const OTHER: u32 = 24;
 const MISSED: u32 = 12;
@@ -47,7 +47,7 @@ const BACK: u32 = 40;
 const LONG: f64 = 5.0;
 const NEARLY: u32 = 12;
 /// No look for so long while rows stood: the rows new in the next one are not judged. For so long: none of before is left.
-const PAUSE: f64 = 0.5;
+const PAUSE: f64 = 0.7;
 const EMPTY: f64 = 3.0;
 /// After a look that had the list full a find may have waited in line for so long. The looks of so long are kept.
 const CROWDED: f64 = 1.0;
@@ -446,7 +446,8 @@ struct Row {
     /// So many looks into its words didn't tell its name, and whether one ever did.
     tries: u8,
     told: bool,
-    /// The last look that had its bar, and at which place from the top.
+    /// The first look that had its bar and the last one, and at which place from the top.
+    born: (u32, usize),
     at: (u32, usize),
     /// It was new after a pause between the looks.
     pause: bool,
@@ -458,7 +459,7 @@ struct Row {
 
 impl Row {
     fn new(first: f64, before: f64, since: f64, pause: bool) -> Row {
-        Row { first, before, since, quality: None, seen: f64::MIN, read: None, name: None, counted: None, number: None, wide: None, tries: 0, told: false, at: (0, 0), pause, done: false, strange: false, found: false }
+        Row { first, before, since, quality: None, seen: f64::MIN, read: None, name: None, counted: None, number: None, wide: None, tries: 0, told: false, born: (0, 0), at: (0, 0), pause, done: false, strange: false, found: false }
     }
 
     /// Whether this can be its bar.
@@ -469,6 +470,9 @@ impl Row {
     /// Its bar in one more look. `words`: its name was tried there. What speaks against its being this row.
     fn see(&mut self, at: f64, look: (u32, usize), s: &Seen, words: bool) -> u32 {
         let mut odd = 0;
+        if self.quality.is_none() {
+            self.born = look;
+        }
         (self.quality, self.seen, self.at) = (Some(s.bar.quality), at, look);
         if s.name.is_some() {
             self.name = self.name.or(s.name.filter(|_| s.name == self.read));
@@ -548,6 +552,11 @@ impl Reading {
     fn row(&self, (look, place): (u32, usize)) -> Option<usize> {
         let top = self.tops.iter().rev().find(|t| t.0 == look)?.1;
         usize::try_from(top + place as isize).ok().filter(|r| *r < self.rows.len())
+    }
+
+    /// The rows it has where another reading had this one first and last.
+    fn same(&self, r: &Row) -> impl Iterator<Item = usize> {
+        [self.row(r.born), self.row(r.at)].into_iter().flatten()
     }
 
     /// Whether another reading has the same rows, but for when they came: then one of the two is enough.
@@ -895,7 +904,7 @@ impl Loot {
                 }
             }
             // another reading, as good, has these rows as found before
-            let twice = |r: &Row| self.readings[1..].iter().any(|w| w.odd <= NEARLY && r.quality.is_some() && w.row(r.at).is_some_and(|o| w.rows[o].found));
+            let twice = |r: &Row| self.readings[1..].iter().any(|w| w.odd <= NEARLY && r.quality.is_some() && w.same(r).any(|o| w.rows[o].found));
             if set.is_some() && rows[i..i + of].iter().any(twice) {
                 if !(i..i + of).all(|r| self.over(r, upto)) {
                     return None;
@@ -916,9 +925,9 @@ impl Loot {
             rows[i..i + of].iter_mut().for_each(|r| (r.done, r.found) = (true, set.is_some()));
             if find.is_some() {
                 // they are found, however the looks are read
-                let seen: Vec<(u32, usize)> = rows[i..i + of].iter().filter(|r| r.quality.is_some()).map(|r| r.at).collect();
+                let seen: Vec<Row> = rows[i..i + of].iter().filter(|r| r.quality.is_some()).cloned().collect();
                 for w in &mut self.readings[1..] {
-                    for r in seen.iter().filter_map(|s| w.row(*s)).collect::<Vec<_>>() {
+                    for r in seen.iter().flat_map(|r| w.same(r)).collect::<Vec<_>>() {
                         (w.rows[r].done, w.rows[r].found) = (true, true);
                     }
                 }
@@ -939,7 +948,7 @@ impl Loot {
         // one after the other: in the same look or the next, or it waited in line
         let run = 1 + rows.windows(2).take_while(|w| w[1].before <= w[0].first + NEXT || w[1].since < w[1].before).count();
         // more of them may come: no look since the last, or it waits in line
-        let more = run == rows.len() && self.last.is_none_or(|l| l <= rows[run - 1].first || self.full(l));
+        let more = run == rows.len() && self.last.is_none_or(|l| l <= rows[run - 1].first + NEXT || self.full(l));
         let longest = self.here.sets.iter().map(|s| s.rows.len()).max().unwrap_or(0);
         for of in (1..=longest).rev().filter(|n| *n <= run || more) {
             let (mut fits, mut open) = (vec![], false);
@@ -1316,10 +1325,7 @@ mod tests {
         assert_eq!(p.marked(), [0]);
     }
 
-    // (Not yet: the first look after the panel comes before the rows have faded in. Their window then begins only there, and
-    // the key-down lies before it. A missed mark, never a wrong one.)
     #[test]
-    #[ignore = "not reached yet: a look between the panel's end and the rows"]
     fn rows_held_back_by_a_panel() {
         // a panel opens right after the pickup and stays longer than any row
         let mut p = Play::new(&[(STUMP, 10.0, 0.0), (LEAF, 11.0, 0.0)]);
@@ -1334,6 +1340,25 @@ mod tests {
         p.hidden = vec![(6.0, 7.0)];
         let said = p.run(14.0);
         assert!(!said.iter().any(|s| s.why == Why::One && p.marks[s.near[0].thing].since.is_none()), "{said:?}");
+    }
+
+    #[test]
+    fn stumps_after_panels_are_no_mates() {
+        // rows held back by a panel: nobody knows when they came, so they say nothing about a team-mate, and a pot 10 m off
+        // still counts
+        let mut p = Play::new(&[(STUMP, 60.0, 0.0), (STUMP, 90.0, 0.0), (POT, 10.0, 0.0)]);
+        p.gives(5.0, 0);
+        p.gives(25.0, 1);
+        p.hidden = vec![(4.0, 12.0), (24.0, 33.0)];
+        p.gives(60.0, 2);
+        let said = p.run(70.0);
+        assert_eq!(whys(&said), [Why::NoKey, Why::NoKey, Why::One], "{said:?}");
+        // another window for a while, and the row stands when the player is back: what was taken meanwhile isn't known
+        let mut p = Play::new(&[(LEAF, 0.0, 0.0), (LEAF, 3.0, 0.0)]);
+        p.takes(5.0, 0);
+        p.away = vec![(4.0, 6.5)];
+        let said = p.run(12.0);
+        assert!(p.marked().is_empty(), "{said:?}");
     }
 
     #[test]
