@@ -51,13 +51,7 @@ impl Tongue {
             return;
         }
         let all: BTreeSet<String> = names.iter().cloned().chain(self.wordings.keys().cloned()).collect();
-        let texts = self.pm.as_deref().and_then(gamewords::xdf_of).and_then(|x| {
-            std::thread::scope(|s| {
-                let en = s.spawn(|| GameText::from_xdf(&x, "en").ok());
-                let own = GameText::from_xdf(&x, &self.code).ok();
-                Some((en.join().ok()??, own?))
-            })
-        });
+        let texts = self.pm.as_deref().and_then(|pm| texts(pm, &self.code));
         self.wordings = texts.map(|(en, own)| wordings(&en, &own, &all)).unwrap_or_default();
         for n in all {
             self.wordings.entry(n).or_default();
@@ -86,6 +80,33 @@ impl Tongue {
         let writes = |w: &&Vec<String>| self.font.as_ref().is_some_and(|f| w.iter().any(|t| f.line(t, 20.0, (0, 0)).is_some()));
         (self.wordings.len(), self.wordings.values().filter(|w| !w.is_empty()).count(), self.wordings.values().filter(|w| !w.is_empty()).filter(writes).count())
     }
+}
+
+/// All of the game's texts, in English and in another of its languages.
+fn texts(pm: &Path, code: &str) -> Option<(GameText, GameText)> {
+    let x = gamewords::xdf_of(pm)?;
+    std::thread::scope(|s| {
+        let en = s.spawn(|| GameText::from_xdf(&x, "en").ok());
+        let own = GameText::from_xdf(&x, code).ok();
+        Some((en.join().ok()??, own?))
+    })
+}
+
+/// What the game calls these things in its language `code`, by the ids of its texts: the item names of its loot list
+/// (rows.rs). None where its texts can't be read.
+pub fn by_id(code: &str, pm: &Path, ids: impl Iterator<Item = u32>) -> Option<HashMap<u32, String>> {
+    if code == "en" {
+        let en = GameText::from_xdf(&gamewords::xdf_of(pm)?, "en").ok()?;
+        return Some(called(&en, None, ids));
+    }
+    let (en, own) = texts(pm, code)?;
+    Some(called(&en, Some(&own), ids))
+}
+
+fn called(en: &GameText, own: Option<&GameText>, ids: impl Iterator<Item = u32>) -> HashMap<u32, String> {
+    // (one it has no text of in this language, it shows in English)
+    let of = |t: &GameText, id: u32| t.get(id).map(plain).filter(|n| !n.is_empty());
+    ids.filter_map(|id| Some((id, own.and_then(|t| of(t, id)).or_else(|| of(en, id))?))).collect()
 }
 
 /// These English names in another language: the texts of the ids whose English they are, each wording once, the one most
@@ -157,6 +178,16 @@ mod tests {
         // read by Windows, spaces between the letters: back in English
         let near = ["Chest", "Dig", "Coral Branch"].map(String::from);
         assert_eq!(crate::prompt::in_english(&t, vec!["파 기".into(), "산호 가지".into(), "모름".into()], &near), ["Dig", "Coral Branch", "모름"]);
+    }
+
+    #[test]
+    fn an_item_is_called_by_its_text() {
+        let en = text("en-id", serde_json::json!({ "1": "Voxel Coin", "2": "<b>Coral\u{2060} Branch</b>", "3": "", "4": "Egg" }));
+        let de = text("de-id", serde_json::json!({ "1": "Voxelm\u{fc}nze", "2": "", "3": "", "9": "Ei" }));
+        let own = called(&en, Some(&de), [1, 2, 3, 4, 5].into_iter());
+        let found = |id: u32| own.get(&id).map(String::as_str);
+        assert_eq!((found(1), found(2), found(3), found(4), found(5)), (Some("Voxelm\u{fc}nze"), Some("Coral Branch"), None, Some("Egg"), None), "its own, or the English");
+        assert_eq!(called(&en, None, [1].into_iter())[&1], "Voxel Coin");
     }
 
     #[test]

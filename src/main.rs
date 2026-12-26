@@ -17,7 +17,7 @@ mod ground;
 mod journal;
 mod keyed;
 mod live;
-#[allow(dead_code)] // (until it is wired in)
+#[allow(dead_code)] // (some of it only the marks themselves will ask for)
 mod loot;
 mod height;
 mod icons;

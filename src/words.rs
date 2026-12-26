@@ -7,6 +7,9 @@
 //! The font is read out of the player's installed game with aLogs' bundle reader (nothing of it is in this repository):
 //! TextMeshPro's, a picture of every letter that holds how far each point is from the letter's edge, and a table of
 //! where each letter is in it and how far apart letters stand.
+//!
+//! The names in the game's loot list are told by the same means (rows.rs). They stand at places known to a part of a
+//! pixel, so those are drawn exactly as the game's shader does it (`Font::rows`, `Font::write`).
 
 use alogs_sanctum::cv::Mat;
 use alogs_unity::{CLASS_MONOBEHAVIOUR, CLASS_TEXTURE2D, Env};
@@ -35,7 +38,18 @@ fn fonts(code: &str) -> &'static [&'static str] {
         _ => &[LATIN],
     }
 }
+/// The fonts it writes its loot list with, by the row's own interface file: one for Japanese, one for all the others. The
+/// second of each has the letters the first hasn't, all the Latin ones among them.
+fn row_fonts(code: &str) -> &'static [&'static str] {
+    match code {
+        "ja_JP" => &["UI_Font_Japan", "UI_Font_Japan_Other"],
+        _ => &["UI_Font_Chinese", "UI_Font_Chinese_Other"],
+    }
+}
 const BUNDLES: &str = r"StreamingAssets\cvs\res\uab\win\DefaultPackage";
+/// A row's shadow: the same letters again, so far right and down (pixels of the font's picture; the text's material: 0.2
+/// and 0.6 of what its shader makes of 3).
+const SHADOW: (f64, f64) = (0.4, 1.2);
 
 struct Glyph {
     /// How far from an edge each point of its picture lies: 128 on it, 0 and 255 `pad` pixels out and in. The first row
@@ -53,6 +67,11 @@ struct Glyph {
     top: f64,
     size: (f64, f64),
     on: f64,
+    /// Its place in the font's picture in whole pixels, a little more than its size: the game draws this over that.
+    whole: (f64, f64),
+    /// How high the font's capitals are, and how much nearer than `on` the next letter stands (a share of the size).
+    cap: f64,
+    closer: f64,
 }
 
 pub struct Font {
@@ -66,30 +85,63 @@ pub struct Line {
     pub lit: Vec<f32>,
 }
 
+/// A font's picture: its size and how far from an edge each point is, one byte a pixel. (Read as it is stored: 17 MB.
+/// Made a picture in colour, it would be 67.)
+fn distances(env: &Env, picture: &alogs_unity::value::V) -> Option<(usize, usize, Vec<u8>)> {
+    let (w, h) = (picture.get("m_Width").as_i64()? as usize, picture.get("m_Height").as_i64()? as usize);
+    let stored = picture.get("m_StreamData");
+    if picture.get("m_TextureFormat").as_i64() == Some(alogs_unity::texture::ALPHA8)
+        && let (Some(path), Some(at)) = (stored.get("path").as_str().filter(|p| !p.is_empty()), stored.get("offset").as_i64())
+    {
+        return Some((w, h, env.resource(path, at as u64, w * h).ok()?));
+    }
+    let img = env.texture_raw(picture).ok()?;
+    (img.data.len() == img.width * img.height * 4).then(|| (img.width, img.height, img.data.chunks_exact(4).map(|p| p[3]).collect()))
+}
+
+/// Words written over a piece of a picture: how much of each pixel their letters cover, and their shadow what the letters
+/// leave of it (0 to 255), column after column.
+#[derive(Clone, Debug, Default)]
+pub struct Written {
+    pub h: usize,
+    pub ink: Vec<i16>,
+    pub shade: Vec<i16>,
+}
+
+/// Where such a piece is: pixels to one of the game's interface units, its left and upper edge in pixels, and how many
+/// pixels a letter takes from bare to covered at its edge.
+#[derive(Clone, Copy, Debug)]
+pub struct Piece {
+    pub k: f64,
+    pub x: f64,
+    pub y: f64,
+    pub soft: f64,
+}
+
 /// The letters of one of the game's fonts, each with its own piece of the font's picture.
 fn face(env: &Env, o: alogs_unity::Obj, f: &alogs_unity::value::V, only: Option<&HashSet<char>>) -> Option<HashMap<char, Glyph>> {
     let n = |v: &alogs_unity::value::V, k: &str| v.get(k).as_f64();
     let picture = env.deref(o, f.get("m_AtlasTextures").as_list().first()?, CLASS_TEXTURE2D)?;
-    let img = env.texture_raw(&env.read(picture).ok()?).ok()?;
-    if img.data.len() != img.width * img.height * 4 {
-        return None;
-    }
+    let (wide, high, near) = distances(env, &env.read(picture).ok()?)?;
     let (pad, point) = (n(f, "m_AtlasPadding")?, n(f.get("m_FaceInfo"), "m_PointSize").filter(|p| *p > 0.0)?);
+    let (cap, closer) = (n(f.get("m_FaceInfo"), "m_CapLine")?, -n(f, "normalSpacingOffset").unwrap_or(0.0) / 100.0);
     let shapes: HashMap<i64, &alogs_unity::value::V> = f.get("m_GlyphTable").as_list().iter().filter_map(|g| Some((g.get("m_Index").as_i64()?, g))).collect();
     Some(f.get("m_CharacterTable").as_list().iter().filter_map(|c| {
         let letter = char::from_u32(c.get("m_Unicode").as_i64()? as u32).filter(|c| only.is_none_or(|o| o.contains(c) || " '・".contains(*c)))?;
         let g = shapes.get(&c.get("m_GlyphIndex").as_i64()?)?;
         let (m, r) = (g.get("m_Metrics"), g.get("m_GlyphRect"));
         let (at, size) = ((n(r, "m_X")?, n(r, "m_Y")?), (n(m, "m_Width")?, n(m, "m_Height")?));
+        let whole = (n(r, "m_Width")?, n(r, "m_Height")?);
         // its piece, with all around it that a line's soft edges reach
         let room = pad + 2.0;
         let (x0, y0) = ((at.0 - room).max(0.0) as usize, (at.1 - room).max(0.0) as usize);
-        let (x1, y1) = (((at.0 + size.0 + room).ceil() as usize).min(img.width), ((at.1 + size.1 + room).ceil() as usize).min(img.height));
+        let (x1, y1) = (((at.0 + size.0.max(whole.0) + room).ceil() as usize).min(wide), ((at.1 + size.1.max(whole.1) + room).ceil() as usize).min(high));
         if x1 < x0 + 2 || y1 < y0 + 2 {
             return None;
         }
-        let near = (y0..y1).flat_map(|y| (x0..x1).map(move |x| (y * img.width + x) * 4 + 3)).map(|i| img.data[i]).collect();
-        Some((letter, Glyph { near, w: x1 - x0, h: y1 - y0, at: (at.0 - x0 as f64, at.1 - y0 as f64), pad, point, left: n(m, "m_HorizontalBearingX")?, top: n(m, "m_HorizontalBearingY")?, size, on: n(m, "m_HorizontalAdvance")? }))
+        let near = (y0..y1).flat_map(|y| &near[y * wide + x0..y * wide + x1]).copied().collect();
+        let (left, top, on) = (n(m, "m_HorizontalBearingX")?, n(m, "m_HorizontalBearingY")?, n(m, "m_HorizontalAdvance")?);
+        Some((letter, Glyph { near, w: x1 - x0, h: y1 - y0, at: (at.0 - x0 as f64, at.1 - y0 as f64), pad, point, left, top, size, on, whole, cap, closer }))
     }).collect())
 }
 
@@ -109,7 +161,16 @@ impl Font {
     /// The letters the game writes a language with (its code), from the installed game (its `Aniimo_Data`): all of them,
     /// or those of `only` (Chinese has 13,000). None where they can't be read.
     pub fn load(game_data: &Path, code: &str, only: Option<&HashSet<char>>) -> Option<Font> {
-        let chain = fonts(code);
+        Font::of(game_data, fonts(code), only)
+    }
+
+    /// The letters it writes its loot list with.
+    pub fn rows(game_data: &Path, code: &str, only: &HashSet<char>) -> Option<Font> {
+        Font::of(game_data, row_fonts(code), Some(only))
+    }
+
+    /// These fonts' letters, a letter from the first that has it.
+    fn of(game_data: &Path, chain: &[&str], only: Option<&HashSet<char>>) -> Option<Font> {
         let dir = std::fs::read_dir(game_data.join(BUNDLES)).ok()?;
         // (the pictures of all but the Latin letters are in bundles of their own, 60 MB of them unpacked)
         let of_fonts = |n: &str| n.ends_with(".uab") && n.contains("xgui") && !n.contains("exmat") && (n.contains("font") || chain.len() > 1 && n.contains("atlase"));
@@ -120,6 +181,9 @@ impl Font {
             let Ok(f) = env.read(o) else { continue };
             let Some(i) = f.get("m_Name").as_str().and_then(|n| chain.iter().position(|c| *c == n)).filter(|&i| faces[i].is_none()) else { continue };
             faces[i] = face(&env, o, &f, only);
+            if faces.iter().all(Option::is_some) {
+                break;
+            }
         }
         // (without the language's own letters there is nothing to write its names with)
         faces[0].as_ref()?;
@@ -163,6 +227,75 @@ impl Font {
             pen += g.on * k;
         }
         Some(Line { w, h, lit })
+    }
+
+    /// Forgets all letters but these.
+    pub fn keep(&mut self, letters: &HashSet<char>) {
+        self.glyphs.retain(|c, _| letters.contains(c));
+        self.glyphs.shrink_to_fit();
+    }
+
+    /// How long a line of the loot list is, in parts of its letters' size. None when the font has not all of its letters.
+    pub fn long(&self, text: &str) -> Option<f64> {
+        let of: Vec<&Glyph> = text.chars().map(|c| self.glyphs.get(&c)).collect::<Option<_>>()?;
+        let last = of.last()?.closer;
+        Some(of.iter().map(|g| g.on / g.point - g.closer).sum::<f64>() + last)
+    }
+
+    /// Writes a line of the loot list as the game does, its letters `size` units large, from `pen` on (units from the
+    /// picture's left), the middle of its capitals at the height `mid`: each letter's piece of the font's picture laid over
+    /// the letter's own box, and beside it again for the shadow. (Measured on the recorded rows, 25 Dec 2026: with the
+    /// letters where their boxes are and not their pieces, a row fits its own name three times as well.)
+    pub fn write(&self, to: &mut Written, at: &Piece, text: &str, size: f64, mut pen: f64, mid: f64) {
+        let of: Vec<&Glyph> = text.chars().filter_map(|c| self.glyphs.get(&c)).collect();
+        let line = mid + of.iter().map(|g| g.cap / g.point).fold(0.0, f64::max) / 2.0 * size;
+        let (h, w) = (to.h, to.ink.len() / to.h.max(1));
+        for g in of {
+            let e = size / g.point * at.k;
+            let on = (g.on / g.point - g.closer) * size;
+            if g.whole.0 <= 0.0 {
+                pen += on;
+                continue;
+            }
+            // the letter's box in pixels, with the margin the font's picture has around each letter; and how far on in that
+            // picture a pixel is
+            let (left, top) = (pen * at.k + (g.left - g.pad) * e - at.x, line * at.k - (g.top + g.pad) * e - at.y);
+            let (wide, high) = ((g.size.0 + 2.0 * g.pad) * e, (g.size.1 + 2.0 * g.pad) * e);
+            let step = ((g.whole.0 + 2.0 * g.pad) / wide, (g.whole.1 + 2.0 * g.pad) / high);
+            let within = |from: f64, long: f64, most: usize| (from - 0.5).ceil().max(0.0) as usize..((from + long - 0.5).ceil().max(0.0) as usize).min(most);
+            // (between which two pixels of the letter's piece a point is, and how far from the first)
+            let tap = |p: f64, most: usize| {
+                let p = (p - 0.5).clamp(0.0, most as f64 - 1.001);
+                (p as usize, p.fract() as f32)
+            };
+            let down: Vec<[(usize, f32); 2]> = within(top, high, h).map(|y| g.at.1 + g.whole.1 + g.pad - (y as f64 + 0.5 - top) * step.1).map(|v| [tap(v, g.h), tap(v + SHADOW.1, g.h)]).collect();
+            let first = within(top, high, h).start;
+            let gain = (2.0 * (g.pad + 1.0) * e / at.soft) as f32;
+            for x in within(left, wide, w) {
+                let u = g.at.0 - g.pad + (x as f64 + 0.5 - left) * step.0;
+                for (n, (i, f), out) in [(0, tap(u, g.w), &mut to.ink), (1, tap(u - SHADOW.0, g.w), &mut to.shade)] {
+                    for (o, v) in out[x * h + first..(x + 1) * h].iter_mut().zip(&down) {
+                        let (j, t) = v[n];
+                        let (low, high) = (&g.near[j * g.w + i..][..2], &g.near[(j + 1) * g.w + i..][..2]);
+                        let across = |p: &[u8]| f32::from(p[0]) * (1.0 - f) + f32::from(p[1]) * f;
+                        let near = across(low) * (1.0 - t) + across(high) * t;
+                        *o = (*o).max((127.5 + (near - 127.5) * gain).clamp(0.0, 255.0) as i16);
+                    }
+                }
+            }
+            pen += on;
+        }
+    }
+}
+
+impl Written {
+    pub fn new(w: usize, h: usize) -> Written {
+        Written { h, ink: vec![0; w * h], shade: vec![0; w * h] }
+    }
+
+    /// Once all is written: the letters lie over the shadow.
+    pub fn done(&mut self) {
+        self.shade.iter_mut().zip(&self.ink).for_each(|(s, i)| *s = (i32::from(*s) * (255 - i32::from(*i)) / 255) as i16);
     }
 }
 
@@ -272,8 +405,66 @@ impl Gray {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
+
+    /// A font made up for the tests (nothing of the game's): letters of straight strokes, kept as the game keeps its own,
+    /// for the lines of the loot list.
+    pub fn made() -> Font {
+        const STROKES: &str = "a 3,2 20,2 20,27 3,27/20,15 3,15 3,2;b 3,0 3,41/3,27 20,27 20,2 3,2;c 20,27 3,27 3,2 20,2;d 20,0 20,41/20,27 3,27 3,2 20,2;\
+            e 20,2 3,2 3,27 20,27 20,15 3,15;h 3,0 3,41/3,27 20,27 20,0;i 3,0 3,27/3,37 3,39;l 3,0 3,41;m 3,0 3,27 33,27 33,0/18,27 18,0;n 3,0 3,27 20,27 20,0;\
+            o 3,2 3,27 20,27 20,2 3,2;r 3,0 3,27 15,27;s 20,27 3,27 3,15 20,15 20,2 3,2;t 8,0 8,38/1,27 16,27;u 3,27 3,2 20,2/20,27 20,0;v 2,27 11,2 20,27;\
+            x 2,1 23,28/2,28 23,1;C 27,38 3,38 3,3 27,3;V 2,40 16,2 30,40;R 3,0 3,38 25,38 25,20 3,20/12,20 26,1;0 3,2 3,38 22,38 22,2 3,2;1 3,33 11,39 11,0;\
+            2 3,38 22,38 22,20 3,20 3,2 22,2;3 3,38 22,38 22,2 3,2/6,20 22,20;4 18,0 18,39 2,12 25,12";
+        let (pad, point, room) = (2.0, 59.0, 4.0);
+        let mut glyphs: HashMap<char, Glyph> = STROKES.split(';').map(|l| {
+            let (letter, strokes) = l.trim().split_once(' ').unwrap();
+            let lines: Vec<Vec<(f64, f64)>> = strokes.split('/').map(|s| s.split(' ').map(|p| p.split_once(',').map(|(x, y)| (x.parse().unwrap(), y.parse().unwrap())).unwrap()).collect()).collect();
+            let most = |of: fn(&(f64, f64)) -> f64| lines.iter().flatten().map(of).fold(0.0, f64::max) + 3.0;
+            // (a letter begins 3 before its strokes' middle line, and its box is a part of a pixel less than its whole ones)
+            let (size, whole) = ((most(|p| p.0) + 0.6, most(|p| p.1) + 2.6), (most(|p| p.0) + 1.0, most(|p| p.1) + 3.0));
+            let (w, h) = ((whole.0 + 2.0 * room) as usize, (whole.1 + 2.0 * room) as usize);
+            let far = |x: f64, y: f64, a: (f64, f64), b: (f64, f64)| {
+                let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+                let t = (((x - a.0) * dx + (y - a.1) * dy) / (dx * dx + dy * dy)).clamp(0.0, 1.0);
+                (x - a.0 - t * dx).hypot(y - a.1 - t * dy)
+            };
+            let near = (0..h).flat_map(|y| (0..w).map(move |x| (x as f64 + 0.5 - room, y as f64 + 0.5 - room - 3.0))).map(|(x, y)| {
+                let d = lines.iter().flat_map(|l| l.windows(2)).map(|s| far(x, y, s[0], s[1])).fold(f64::MAX, f64::min);
+                (127.5 + (3.0 - d) / (pad + 1.0) * 127.5).clamp(0.0, 255.0) as u8
+            }).collect();
+            let on = most(|p| p.0) + 3.0;
+            (letter.chars().next().unwrap(), Glyph { near, w, h, at: (room, room), pad, point, left: 1.0, top: size.1 - 3.0, size, on, whole, cap: 41.0, closer: 0.024 })
+        }).collect();
+        glyphs.insert(' ', Glyph { near: vec![0; 4], w: 2, h: 2, at: (0.0, 0.0), pad, point: 43.0, left: 0.0, top: 0.0, size: (0.0, 0.0), on: 19.0, whole: (0.0, 0.0), cap: 30.0, closer: 0.024 });
+        Font { glyphs }
+    }
+
+    #[test]
+    fn a_line_of_the_loot_list_is_written_where_the_game_has_it() {
+        let font = made();
+        assert!(font.long("Qxx").is_none(), "a letter the font hasn't");
+        // the gap after a line's last letter is not counted
+        let (one, two) = (font.long("x").unwrap(), font.long("xx").unwrap());
+        assert!((two - 2.0 * one + 0.024).abs() < 1e-9 && (one - 29.0 / 59.0).abs() < 1e-9, "{one} {two}");
+        // an l 60 units large, one pixel a unit: 5 to 6 wide, as high as its capitals and in their middle; its shadow under it
+        let (w, h) = (40, 80);
+        let mut to = Written::new(w, h);
+        font.write(&mut to, &Piece { k: 1.0, x: 100.0, y: 200.0, soft: 1.0 }, "l", 60.0, 110.0, 240.0);
+        let sum = |of: &[i16]| {
+            let (mut all, mut x, mut y) = (0.0, 0.0, 0.0);
+            for (i, v) in of.iter().enumerate() {
+                let v = f64::from(*v) / 255.0;
+                (all, x, y) = (all + v, x + v * ((i / h) as f64 + 0.5), y + v * ((i % h) as f64 + 0.5));
+            }
+            (all, x / all, y / all)
+        };
+        let (ink, shade) = (sum(&to.ink), sum(&to.shade));
+        assert!((ink.0 - 6.1 * 45.0).abs() < 25.0 && (ink.1 - 13.9).abs() < 0.2 && (ink.2 - 40.1).abs() < 0.4, "{ink:?}");
+        assert!((shade.1 - ink.1 - 0.4).abs() < 0.1 && (shade.2 - ink.2 - 1.2).abs() < 0.1, "{shade:?}");
+        to.done();
+        assert!(to.ink.iter().zip(&to.shade).all(|(i, s)| i32::from(*i) + i32::from(*s) <= 256) && to.shade.iter().any(|s| *s > 60));
+    }
 
     /// By hand: a picture of play (`OW_PIC`, 16:9) with a prompt naming `OW_NAME`: how alike it is to the game's font at
     /// each size, and to every other name the game's chests and gatherables have (`OW_NAMES`, one a line).
