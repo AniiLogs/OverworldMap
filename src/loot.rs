@@ -317,6 +317,8 @@ struct Here {
     /// Marks by others that a find may come for yet: when, which, by whom. And those made here.
     others: Vec<(f64, usize, By)>,
     mine: Vec<(f64, usize)>,
+    /// Those of others that their find has come for: when, and which.
+    explained: Vec<(f64, usize)>,
 }
 
 impl Here {
@@ -1136,7 +1138,9 @@ impl Loot {
         let open: Vec<Near> = said.near.iter().copied().filter(|n| n.open).collect();
         let waits = |t: usize| !open.is_empty() && self.here.held.iter().any(|h| h.things.contains(&t));
         if let Some(i) = said.near.iter().filter(|n| !waits(n.thing)).find_map(|n| self.here.others.iter().position(|o| o.1 == n.thing)) {
-            let (at, _, by) = self.here.others.remove(i);
+            let (at, thing, by) = self.here.others.remove(i);
+            self.here.explained.retain(|e| e.1 != thing && now - e.0 <= OTHERS);
+            self.here.explained.push((now, thing));
             said.why = Why::Before(by, now - at);
             return said;
         }
@@ -1151,9 +1155,11 @@ impl Loot {
             }
             return said;
         }
-        // what is marked, but only just, and not by the list: it can be this one still (whether anybody said so or not)
+        // what is marked, but only just, and not by the list: it can be this one still (whether anybody said so or not), unless
+        // another find was that already
         let mine = |t: usize| taken.contains(&t) || self.here.mine.iter().any(|m| m.1 == t && now - m.0 <= OTHERS);
-        let late = |t: usize| self.here.others.iter().any(|o| o.1 == t) || state(t).since.is_some_and(|s| f.first - s <= SAME);
+        let explained = |t: usize| self.here.explained.iter().any(|e| e.1 == t && now - e.0 <= OTHERS);
+        let late = |t: usize| self.here.others.iter().any(|o| o.1 == t) || !explained(t) && state(t).since.is_some_and(|s| f.first - s <= SAME);
         doubt.extend(said.near.iter().filter(|n| !n.open && !mine(n.thing) && late(n.thing)).map(|n| n.thing));
         let mut held = std::mem::take(&mut self.here.held);
         let here = &self.here;
@@ -1223,6 +1229,7 @@ impl Loot {
     pub fn undone(&mut self, _at: f64, thing: usize) {
         self.here.mine.retain(|m| m.1 != thing);
         self.here.others.retain(|o| o.1 != thing);
+        self.here.explained.retain(|e| e.1 != thing);
     }
 
     /// The shortcut was pressed with the player at this place. True: out of habit, for a mark just made here; it is to mark
@@ -1747,6 +1754,48 @@ mod tests {
         p.gives(45.1, 1);
         let said = p.run(55.0);
         assert_eq!(p.marked(), [1], "{said:?}");
+    }
+
+    #[test]
+    fn the_second_of_two_alike_whose_prompt_was_missed() {
+        // the first one's mark by another belongs to its own row: the next row can only be the second one's, however soon it comes
+        for sort in [LEAF, STUMP, POT] {
+            for by in [By::Prompt, By::Shortcut] {
+                for later in [3.0, 5.0, 10.0, 18.0, 25.0] {
+                    let mut p = Play::new(&[(sort, 10.0, 0.0), (sort, 13.0, 0.0)]);
+                    p.takes(5.0, 0);
+                    p.then(5.5, move |loot, marks| {
+                        marks[0].since = Some(5.5);
+                        loot.marked_by_another(5.5, 0, by);
+                    });
+                    p.takes(5.0 + later, 1);
+                    let said = p.run(20.0 + later);
+                    assert!(matches!(whys(&said)[..], [Why::Before(b, _), Why::One] if b == by), "{sort} {later}: {said:?}");
+                    assert_eq!(p.marked(), [0, 1]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_mark_taken_back_after_its_row() {
+        // marked by another, its row came, and then the player takes the mark back: of the two that stand either can be next
+        let mut p = Play::new(&[(LEAF, 10.0, 0.0), (LEAF, 13.0, 0.0)]);
+        p.takes(5.0, 0);
+        p.then(5.5, |loot, marks| {
+            marks[0].since = Some(5.5);
+            loot.marked_by_another(5.5, 0, By::Prompt);
+        });
+        p.then(8.0, |loot, marks| {
+            marks[0].since = None;
+            loot.undone(8.0, 0);
+        });
+        // (and marks it on the site again, of which the rules hear nothing)
+        p.then(9.0, |_, marks| marks[0].since = Some(9.0));
+        p.takes(12.0, 1);
+        let said = p.run(25.0);
+        assert!(matches!(whys(&said)[..], [Why::Before(..), Why::Waits]), "{said:?}");
+        assert_eq!(p.marked(), [0]);
     }
 
     #[test]
