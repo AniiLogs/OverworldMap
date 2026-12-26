@@ -837,10 +837,10 @@ mod tests {
         let (w, kinds) = (world(), vec!["egg".to_string()]);
         let (mut r, file) = route("back");
         r.step(&w, Some((20.0, 0.0)), &kinds, &Default::default());
-        r.target = Some(1);
-        r.collect(&w);
-        r.target = Some(0);
-        r.collect(&w);
+        for t in [1, 0] {
+            (r.target, r.aim) = (Some(t), w.pins[t].key.clone());
+            r.collect(&w);
+        }
         let t = now();
         assert!(r.done.is(w.region.id, &w.pins[1], t + 800) && !r.done.is(w.region.id, &w.pins[1], t + 901));
         assert!(r.done.is(w.region.id, &w.pins[0], t + 1_000_000));

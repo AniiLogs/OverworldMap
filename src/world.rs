@@ -2031,6 +2031,9 @@ mod tests {
         for region in &REGIONS {
             let top = load(&data, region, &|_| {}).unwrap();
             for w in std::iter::once(&top).chain(top.floors.iter().map(|f| &**f)) {
+                let above: HashMap<&str, &Pin> = top.pins.iter().map(|p| (p.key.as_str(), p)).collect();
+                let other: Vec<&str> = w.pins.iter().filter(|p| above.get(p.key.as_str()).is_none_or(|q| q.check != p.check)).map(|p| p.key.as_str()).collect();
+                println!("KEYS {}: {} with another key or id than the world's own: {other:?}", w.region.id, other.len());
                 let home = if w.region.id == region.id { data.join("maps").join(region.id) } else { data.join("maps").join(region.id).join("floors").join(w.region.id) };
                 let site: Value = serde_json::from_slice(&std::fs::read(home.join("site.json")).unwrap()).unwrap();
                 let up = gone_up(w, &home.join("goes-up.json"));
