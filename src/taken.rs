@@ -464,6 +464,8 @@ mod tests {
             all.entry(*w).or_insert_with(|| serde_json::json!({}))[*key] = (*at).into();
         }
         std::fs::write(dir.join("done.json"), serde_json::Value::Object(all).to_string()).unwrap();
+        // (marks of any age count)
+        std::fs::write(dir.join("done.unsure-from.txt"), "0").unwrap();
         let d = Done::open(dir.join("done.json"));
         std::fs::remove_dir_all(&dir).unwrap();
         d

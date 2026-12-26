@@ -143,8 +143,6 @@ struct Told {
 #[derive(Default)]
 struct Followed {
     last: Option<((f64, f64), f32)>,
-    /// Out of doors: that height came from a place with one level only, or from a prompt, and was kept since.
-    firm: bool,
     /// Out of doors: the heights they may have been at last, and where.
     maybe: Option<((f64, f64), Vec<f32>)>,
 }
@@ -161,7 +159,6 @@ impl Followed {
         if let Some(h) = me {
             self.last = Some((at, h));
         }
-        self.firm = outdoors && (told.is_some() || levels.len() == 1 || self.firm && before.is_some_and(|b| me.is_none_or(|m| (m - b).abs() <= CLIMB)));
         let me = me.or(before);
         if !outdoors {
             return Stand { me, low: me, high: me, sure: me.is_some() };
@@ -177,8 +174,10 @@ impl Followed {
             self.maybe = Some((at, mays.clone()));
         }
         let low = mays.iter().copied().reduce(f32::min).or(me);
-        // on the water, not on its bed
-        let high = if self.firm { me } else { most.or(me) }.into_iter().chain(odd).chain(water.filter(|_| told.is_none())).reduce(f32::max);
+        // On the water, not on its bed. (By the height followed alone, right under a cliff where its top is in the player's own
+        // cell, a third fewer arrows would be missing there, and up to four times as many wrong for one who is up on it: 26 Dec 2026,
+        // walkers over the game's own ground.)
+        let high = most.or(me).into_iter().chain(odd).chain(water.filter(|_| told.is_none())).reduce(f32::max);
         let top = told.or(levels.first().copied()).or(me);
         Stand { me, low, high, sure: top.zip(low).is_some_and(|(t, l)| t - l <= ON) }
     }
@@ -402,18 +401,6 @@ mod tests {
         for s in [bed, deep] {
             assert!(!overhead(s.high.unwrap(), 100.0, 2.0) && s.low == Some(88.0) && s.me == Some(88.0), "{s:?}");
         }
-    }
-
-    /// Along the foot of a cliff, whose top is in the player's own cell here and there: the arrow stays.
-    #[test]
-    fn the_arrow_stays_along_the_foot_of_a_cliff() {
-        let mut f = Followed::default();
-        for (i, levels) in [&[32.0][..], &[50.8, 32.1], &[32.0], &[50.8, 31.5]].into_iter().enumerate() {
-            let s = f.step((i as f64 * 2.0, 0.0), levels, None, None, None, None);
-            assert!(overhead(s.high.unwrap(), 50.8, 4.0), "{i}: {s:?}");
-        }
-        // come to by a teleport, nothing known: they may be on top
-        assert!(!overhead(Followed::default().step((0.0, 0.0), &[50.8, 32.1], None, None, None, None).high.unwrap(), 50.8, 4.0));
     }
 
     /// Out of doors under a rock (the owner's coral, 22 Dec 2026: "the plug-in thinks I'm 15 m above").

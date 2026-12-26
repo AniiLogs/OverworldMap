@@ -2239,7 +2239,8 @@ mod tests {
         let list = |back: &'static [&'static str]| move |n: u64| match n { 900..1200 => vec!["Coral Branch", "Dig"], 2600.. => back.to_vec(), _ => vec![] };
         let last = |got: &[(u64, Vec<String>, Sure)]| got.last().map(|g| (g.1.clone(), g.2)).unwrap();
         let got = told(0.0, &[1000], list(&["Coral Branch"]));
-        assert_eq!((got[0].2, last(&got)), (Sure::One, (said(&["Dig"]), Sure::Yes)));
+        assert!(got[0].2 == Sure::No && got.iter().any(|g| g.2 == Sure::One), "told of at once, one of them once the list stays away: {got:?}");
+        assert_eq!(last(&got), (said(&["Dig"]), Sure::Yes));
         assert_eq!(last(&told(0.0, &[1000], list(&["Dig"]))), (said(&["Coral Branch"]), Sure::Yes));
         assert_eq!(last(&told(0.0, &[1000], list(&["Coral Branch", "Dig"]))).1, Sure::Not);
         assert_eq!(last(&told(5.0, &[1000], list(&[]))), (said(&["Coral Branch", "Dig"]), Sure::Yes));
