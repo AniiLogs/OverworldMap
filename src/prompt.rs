@@ -841,8 +841,13 @@ impl Heard {
     }
 }
 
-/// A clay pot is broken and never picked up: it has no prompt, and nothing but the shortcut marks it.
-fn breaks(pin: &crate::world::Pin) -> bool {
+/// The game's list marks a clay pot only this near to the player (metres): a team-mate's further off shows its loot here too.
+/// (Made-up walks with a team-mate about, walks.rs: of the pots it was sure of 8 in 548 still stood.)
+pub const POT_NEAR: f64 = 6.0;
+
+/// A clay pot is broken and never picked up: it has no prompt, and nothing but the shortcut and the game's list of pickups
+/// marks it.
+pub fn breaks(pin: &crate::world::Pin) -> bool {
     pin.key.split_once('@').is_some_and(|(id, _)| ["source:clay_pot", "source:ornate_clay_pot"].contains(&id))
 }
 
@@ -932,6 +937,13 @@ impl Ledger {
         }
         let why = if !mark.is_empty() || !unmark.is_empty() { "" } else if loose.is_some() { "the nearest of its name is none that can be marked" } else if p.sure == Sure::Yes || can.is_empty() { "no pin beside the player to mark" } else { "not sure enough to mark one" };
         Do { mark, unmark, loose, why }
+    }
+
+    /// Whether a prompt told of a pickup in this time that wasn't this pin's: another name, or marked as another pin.
+    pub fn told_of_another(&self, world: &crate::world::World, pin: usize, from: Instant, to: Instant) -> bool {
+        let name = says(world, pin);
+        self.heard.iter().filter(|h| h.map == world.region.id && h.told.iter().any(|t| t.0 == By::Prompt && (from..=to).contains(&t.1)))
+            .any(|h| if h.marked.is_empty() { !h.names.iter().any(|n| name.is_some_and(|s| like(n, s))) } else { !h.marked.contains(&world.pins[pin].key) })
     }
 
     /// Something else marked these pins, with the player at `at`: by the shortcut, on the map, or the game's green tick. A
@@ -1134,10 +1146,10 @@ const BESIDE: f64 = 0.06;
 const WRITTEN: f64 = 21.84;
 const BEGINS: std::ops::Range<usize> = 85..126;
 /// A name wider than its room is written smaller, down to this, or on two lines where these fit larger. The room: its
-/// width by the same pictures ("Pearl-Strung Blossom" is written 20.2 large), its height by the file, as it is there and
-/// with that twentieth: nobody has seen a prompt of two lines yet.
+/// width by the same pictures ("Pearl-Strung Blossom" is written 20.2 large, "Message in a Bottle", 198.8 wide, isn't
+/// shrunk), its height by the file, with that twentieth: nobody has seen a prompt of two lines yet.
 const SMALLEST: f64 = 16.8;
-const ROOMS: [(f64, f64); 2] = [(198.4, 48.0), (198.4, 50.4)];
+const ROOMS: [(f64, f64); 1] = [(199.5, 50.4)];
 
 /// A name found on a prompt: how alike, how far down, what the game says for it and how wide that is in its full size.
 struct Found<'a> {
@@ -1443,6 +1455,24 @@ mod tests {
         l.listed(&w, &[0], s(1.0), s(1.4));
         assert_eq!(l.heard.len(), 1);
         assert_eq!(l.hear(&w, &told(Sure::Yes), None, |i| i == 0, s(1.6)), Do::default());
+    }
+
+    /// What is found once is marked by the game's list only where the prompts told of nothing else then.
+    #[test]
+    fn a_prompt_speaks_against_the_list() {
+        let w = row_of(&[("Broken Shell", 0.0, crate::world::NEVER), ("Broken Shell", 3.0, crate::world::NEVER), ("Lunar Daisy", 1.0, 900)]);
+        let (t, m) = (Instant::now() + Duration::from_secs(1), w.region.metre);
+        let s = |n: f64| t + Duration::from_secs_f64(n);
+        let told = |name: &str, x: f64, sure: Sure| Picked { names: said(&[name]), at: (x * m, 0.0), went: 0.0, when: s(1.0), height: None, by: By::Prompt, sure };
+        let after = |p: Option<Picked>, pin: usize, from: f64| {
+            let mut l = Ledger::default();
+            p.iter().for_each(|p| { l.hear(&w, p, None, |_| false, s(1.3)); });
+            l.told_of_another(&w, pin, s(from), s(3.0))
+        };
+        assert!(!after(None, 0, 0.0));
+        assert!(after(Some(told("Lunar Daisy", 1.0, Sure::Yes)), 0, 0.0) && !after(Some(told("Lunar Daisy", 1.0, Sure::Yes)), 0, 1.5));
+        assert!(after(Some(told("Broken Shell", 3.0, Sure::Yes)), 0, 0.0), "marked as the other one");
+        assert!(!after(Some(told("Broken Shell", 0.0, Sure::No)), 0, 0.0), "it wasn't sure of it");
     }
 
     /// Two alike side by side, taken one after the other: each is its own pickup, whoever told of the first.
@@ -2100,6 +2130,32 @@ mod tests {
         // the map read anew meanwhile, with one more pin before it
         let anew = row_of(&[("Chest", 5.0, 900), ("Coral Branch", 0.0, crate::world::NEVER), ("Coral Branch", 90.0, 900)]);
         assert_eq!(ledger.hear(&anew, &of(Sure::Not, 0.1, 0.1), None, |i| i == 1, t0).unmark, [1]);
+    }
+
+    /// By hand (`OW_DATA`, a data folder with the worlds; `OW_PROMPTS`, a folder with pictures of `part` at 4K, each called by
+    /// the name on it, "coral-branch-1.png"; never in this repository): each is read, asked for with every name there is.
+    #[test]
+    #[ignore]
+    fn the_prompts_of_play_by_hand() {
+        let data = std::path::PathBuf::from(std::env::var("OW_DATA").unwrap());
+        let pm = alogs_gamedata::gamedata::find_game_data(Some(&crate::follow::player_log())).unwrap();
+        let names = crate::tongue::names(&data);
+        let tongue = crate::tongue::Tongue::new("en", Some(pm), &names);
+        let all: Vec<String> = names.into_iter().collect();
+        let simple = |s: &str| s.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect::<Vec<_>>().join("-");
+        for file in std::fs::read_dir(std::env::var("OW_PROMPTS").unwrap()).unwrap().flatten().map(|e| e.path()) {
+            let whole = image::open(&file).unwrap().to_rgb8();
+            for ui in [2.0, 4.0 / 3.0, 1.0] {
+                let (w, h) = ((f64::from(PART.2 as i32) * ui) as u32, (f64::from(PART.3 as i32) * ui) as u32);
+                let pic = image::imageops::resize(&whole, w, h, image::imageops::FilterType::CatmullRom);
+                let m = alogs_sanctum::cv::Mat { w: w as usize, h: h as usize, c: 3, data: pic.pixels().flat_map(|q| [q.0[2], q.0[1], q.0[0]]).collect() };
+                let t = Instant::now();
+                let got = shown(&tongue, &m, ui, &all).unwrap();
+                let name = file.file_stem().unwrap().to_string_lossy().to_string();
+                println!("{name} at {:.0}: {got:?} of {} names in {:.0} ms", 1080.0 * ui, all.len(), t.elapsed().as_secs_f64() * 1e3);
+                assert!(got.len() == 1 && simple(&got[0]) == name.rsplit_once('-').unwrap().0, "{name}: {got:?}");
+            }
+        }
     }
 
     /// By hand (`OW_DATA`, a data folder with the worlds; `OW_PIC`, a picture of play with a prompt, 16:9): every pin a

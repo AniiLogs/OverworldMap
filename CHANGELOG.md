@@ -13,7 +13,8 @@ first; group under **New**, **Improved** and **Fixed**. The build fails when plu
 - **Says why nothing was marked:** if you press the shortcut and nothing can be marked, a few words under the small map tell you why, in the game's language. You also see them the first time you pick up something that can't be marked.
 
 ### Improved
-- **Fewer missed pickups:** some plants and ore stayed unmarked although you had picked them up. The map now also goes by the game's own list of what you just picked up, at the lower left. You can switch this off on the Collection tab.
+- **Fewer missed pickups:** some plants and ore stayed unmarked although you had picked them up. The map now also goes by the game's own list of what you just picked up, at the lower left. It marks something only when it can't have been anything else. You can switch this off on the Collection tab.
+- **Clay pots mark themselves:** break one, and the map marks it as soon as the game shows what was in it. Shells, stumps, dig spots and eggs are marked this way too when their prompt was missed. A few words under the small map say what was marked, and *Undo* on the Collection tab takes it back.
 - **Long names count too:** the game shrinks a name that is too long for its prompt, or puts it on two lines, and the map didn't recognize it then. That's why Pearl-Strung Blossom, for one, never marked itself.
 
 ### Fixed

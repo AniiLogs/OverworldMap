@@ -353,9 +353,9 @@ fn main() {
                     proof::line(&format!("marked by {on} ({}): {}", world.region.name, kinds.iter().map(|(k, n)| format!("{n} {k}")).collect::<Vec<_>>().join(", ")));
                 }
             }
-            // What the game's list of pickups says was taken (taken.rs). Marked by it is what comes back, where it can only be the
-            // one thing: a wrong mark of that is seen, grey, and goes by itself. What is found once, a clay pot too, is in the log
-            // alone: it would go to the player's checklist on the site and stay.
+            // What the game's list of pickups says was taken (taken.rs): marked where it can only be the one thing. What is found
+            // once goes to the player's checklist on the site and stays, so that is said, and marked only where no prompt told of
+            // something else in that time. (A clay pot has no prompt: one that tells of something else says nothing against it.)
             let top = shared.world.lock().unwrap().clone();
             let judged = top.as_ref().map_or(vec![], |top| shared.taken.judge(top, &route.done));
             for said in judged {
@@ -368,7 +368,7 @@ fn main() {
                 let maps = [world, top].into_iter().filter(|w| Arc::ptr_eq(&w.things.all, &top.things.all));
                 let found = maps.map(|w| (w, w.things.pins_of(own.thing).filter(|&i| {
                     let p = &w.pins[i];
-                    p.respawns() && p.check.is_none() && route.done.can(p) && !route.is_marked(w, i)
+                    route.done.can(p) && !route.is_marked(w, i)
                 }).collect::<Vec<usize>>())).find(|f| !f.1.is_empty());
                 // the prompts had not told of it: what their pictures showed
                 let all = shared.glimpses.lock().unwrap().clone();
@@ -376,7 +376,20 @@ fn main() {
                 proof::line(&format!("not told of by the prompts so far; their pictures: {}", prompt::pictures(world, &all, shared.taken.moment(said.window.0) - ago, when + ago, Instant::now())));
                 if let Some((on, pins)) = found.filter(|_| file.now.listed) {
                     let pin = &on.pins[pins[0]];
-                    proof::line(&format!("marked by the game's list of pickups: {} (back in {} min)", on.kinds[pin.kind].name, pin.respawn.unwrap_or(0) / 60));
+                    let name = &on.kinds[pin.kind].name;
+                    if !pin.respawns() {
+                        let far = said.near.iter().find(|n| n.thing == own.thing).map_or(f64::MAX, |n| n.far);
+                        if prompt::breaks(pin) && far > prompt::POT_NEAR {
+                            proof::line(&format!("not marked by the game's list of pickups: {name}, {far:.1} m off, it may be a team-mate's"));
+                            continue;
+                        }
+                        if !prompt::breaks(pin) && ledger.told_of_another(on, pins[0], shared.taken.moment(said.window.0), when) {
+                            proof::line(&format!("not marked by the game's list of pickups: {name}, for a prompt told of something else then"));
+                            continue;
+                        }
+                        note.marked(name, Instant::now());
+                    }
+                    proof::line(&format!("marked by the game's list of pickups: {name} ({})", pin.respawn.filter(|s| *s < world::NEVER).map_or("found once".into(), |s| format!("back in {} min", s / 60))));
                     route.mark_all(on, &pins, true);
                     ledger.listed(on, &pins, when, Instant::now());
                 }

@@ -1,4 +1,5 @@
-//! The few words shown under the small map when the shortcut marks nothing, or when something picked up can't be marked: why,
+//! The few words shown under the small map when the shortcut marks nothing, or when something picked up can't be marked: why;
+//! and what was marked by the game's list of pickups, where a wrong mark would stay. All of it
 //! in the game's own language (the one its prompts are looked for in, tongue.rs). Up to 0.5.20 only the log said so, and the
 //! player was left to wonder whether the press had come through (the owner, 26 Dec 2026).
 
@@ -56,19 +57,46 @@ impl Say {
     }
 }
 
+/// Before the name of what was marked, in the game's language `code`.
+fn marked(code: &str) -> &'static str {
+    match code {
+        "zh_CN" => "已标记：",
+        "zh_TW" => "已標記：",
+        "ko_KR" => "표시됨: ",
+        "ja_JP" => "マーク済み：",
+        "vi_VN" => "Đã đánh dấu: ",
+        "ru_RU" => "Отмечено: ",
+        "de_DE" => "Abgehakt: ",
+        "fr_FR" => "Coché : ",
+        "es_ES" | "pt_PT" => "Marcado: ",
+        "id_ID" => "Ditandai: ",
+        "th_TH" => "ทำเครื่องหมายแล้ว: ",
+        _ => "Marked: ",
+    }
+}
+
 /// What is said now, and since when.
 #[derive(Default)]
-pub struct Note(Option<(&'static str, Instant)>);
+pub struct Note(Option<(String, Instant)>);
 
 impl Note {
     /// Said from `now` on, instead of what was said before.
     pub fn say(&mut self, what: Say, now: Instant) {
+        self.put(|code| what.words(code).into(), now);
+    }
+
+    /// This was marked by itself. (The name as the map has it.)
+    pub fn marked(&mut self, name: &str, now: Instant) {
+        self.put(|code| format!("{}{name}", marked(code)), now);
+    }
+
+    fn put(&mut self, words: impl FnOnce(&str) -> String, now: Instant) {
         let code = crate::tongue::now();
         // (the drawing takes the letters Segoe UI lacks from Windows' font for this language)
         if alogs_sanctum::lang::code() != code {
             alogs_sanctum::lang::apply(&code, &code);
         }
-        self.0 = Some((what.words(&code), now));
+        self.0 = Some((words(&code), now));
     }
 
     /// Something was marked after all: that is seen on the map.
@@ -76,8 +104,8 @@ impl Note {
         self.0 = None;
     }
 
-    pub fn now(&self, now: Instant) -> Option<&'static str> {
-        self.0.filter(|n| now.saturating_duration_since(n.1) < STAYS).map(|n| n.0)
+    pub fn now(&self, now: Instant) -> Option<&str> {
+        self.0.as_ref().filter(|n| now.saturating_duration_since(n.1) < STAYS).map(|n| n.0.as_str())
     }
 }
 
@@ -109,5 +137,10 @@ mod tests {
         assert!(n.now(t + Duration::from_millis(3900)).is_some() && n.now(t + Duration::from_millis(4100)).is_none());
         n.hush();
         assert_eq!(n.now(t), None);
+        n.marked("Simple Clay Pot", t);
+        assert!(n.now(t).is_some_and(|s| s.ends_with("Simple Clay Pot") && s.len() > 17));
+        for (code, name) in alogs_sanctum::lang::LANGUAGES {
+            assert_eq!(marked(code) == marked("en"), code == "en", "{name}");
+        }
     }
 }
