@@ -1323,8 +1323,10 @@ mod tests {
             p.takes(13.0, 1);
             let said = p.run(22.0);
             assert_eq!(whys(&said), [Why::Waits, Why::All]);
-            // (both with the time of the first find)
-            assert!(said[1].mark.len() == 2 && said[1].mark.iter().all(|m| m.at == said[0].at));
+            // (each with the time of its own find, and how far off it was then)
+            let own: Vec<_> = said[1].mark.iter().map(|m| (m.thing, m.at)).collect();
+            assert!(own.len() == 2 && own.contains(&(0, said[0].at)) && own.contains(&(1, said[1].at)), "{own:?}");
+            assert!(said[1].mark.iter().all(|m| m.far < 3.0));
             assert_eq!(p.marked(), [0, 1]);
         }
     }
