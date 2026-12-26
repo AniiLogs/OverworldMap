@@ -196,6 +196,8 @@ pub struct Play {
     /// What else is done, and when.
     pub acts: Vec<(f64, Act)>,
     pub dice: Dice,
+    /// The rows there were.
+    list: Vec<Shown>,
 }
 
 /// The value from the last time on that has come.
@@ -214,7 +216,7 @@ impl Play {
         let mut loot = Loot::new();
         loot.scene(3000, &things, &|i| Some(i as u16));
         loot.watched(0.0, true);
-        Play { loot, things, marks, way: vec![(0.0, (0.0, 0.0))], off: vec![(0.0, Some((0.0, 0.0)))], keys: vec![], drops: vec![], cards: vec![], hidden: vec![], looks: (0.25, 0.17), missed: 0.0, unread: 0.0, never: vec![], until: None, acts: vec![], dice: Dice(1) }
+        Play { loot, things, marks, way: vec![(0.0, (0.0, 0.0))], off: vec![(0.0, Some((0.0, 0.0)))], keys: vec![], drops: vec![], cards: vec![], hidden: vec![], looks: (0.25, 0.17), missed: 0.0, unread: 0.0, never: vec![], until: None, acts: vec![], dice: Dice(1), list: vec![] }
     }
 
     fn sort(&self, thing: usize) -> Sort {
@@ -320,12 +322,247 @@ impl Play {
             }
             t += self.dice.from(0.95, 1.1) * if stands { self.looks.1 } else { self.looks.0 };
         }
+        self.list = rows;
         said
     }
 
     /// The things marked by now.
     pub fn marked(&self) -> Vec<usize> {
         (0..self.marks.len()).filter(|i| self.marks[*i].since.is_some()).collect()
+    }
+}
+
+/// How things go wrong in a walk, as shares: a place 4 m off and one up to 15, no place for some seconds; a name never told, a
+/// bar missed in a look; a panel opened right after; the button pressed many times over; things marked by mistake before.
+#[derive(Clone, Copy, Default)]
+struct Flaws {
+    off: f64,
+    far_off: f64,
+    lost: f64,
+    unread: f64,
+    missed: f64,
+    panel: f64,
+    spam: f64,
+    mistaken: f64,
+}
+
+const GOOD: Flaws = Flaws { off: 0.0, far_off: 0.0, lost: 0.0, unread: 0.0035, missed: 0.0, panel: 0.0, spam: 0.3, mistaken: 0.0 };
+const FLAWED: Flaws = Flaws { off: 0.08, far_off: 0.02, lost: 0.03, unread: 0.01, missed: 0.01, panel: 0.03, spam: 0.5, mistaken: 0.005 };
+
+/// What came of a walk: finds, those counted twice, wrong marks, and what was taken and marked of what is found once and of
+/// plants.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Came {
+    finds: usize,
+    twice: usize,
+    wrong: usize,
+    once: (usize, usize),
+    plants: (usize, usize),
+}
+
+impl std::ops::AddAssign for Came {
+    fn add_assign(&mut self, o: Came) {
+        self.finds += o.finds;
+        self.twice += o.twice;
+        self.wrong += o.wrong;
+        (self.once.0, self.once.1) = (self.once.0 + o.once.0, self.once.1 + o.once.1);
+        (self.plants.0, self.plants.1) = (self.plants.0 + o.plants.0, self.plants.1 + o.plants.1);
+    }
+}
+
+impl Came {
+    fn once(&self) -> f64 {
+        self.once.1 as f64 / self.once.0 as f64
+    }
+}
+
+/// A scene of a few hundred things of all sorts, many of them beside one like it.
+fn scene(dice: &mut Dice) -> Vec<(u16, f64, f64)> {
+    let mut all = vec![];
+    let mut some = |dice: &mut Dice, sort: u16, groups: usize, most: usize, apart: f64| {
+        for _ in 0..groups {
+            let mut p = (dice.from(0.0, 900.0), dice.from(0.0, 900.0));
+            for _ in 0..1 + dice.of(most) {
+                all.push((sort, p.0, p.1));
+                p = dice.around(p, 0.8, apart);
+            }
+        }
+    };
+    for sort in [LEAF, BERRY].into_iter().chain(PLANTS) {
+        some(dice, sort, 5, 4, 6.0);
+    }
+    for sort in [STUMP, SHELL, DIG, CHEST, LIKE_CHEST].into_iter().chain(BOXES) {
+        some(dice, sort, 6, 1, 1.0);
+        some(dice, sort, 1, 2, 12.0);
+    }
+    some(dice, EGG, 14, 1, 1.0);
+    some(dice, POT, 9, 3, 25.0);
+    some(dice, JAR, 9, 2, 25.0);
+    some(dice, AMBER, 14, 3, 10.0);
+    all
+}
+
+/// A walk through such a scene, from each thing to the next one near: this share of it is taken, the rest left standing, now and
+/// then with a team-mate about. Other loot comes in between. What was taken is known here, so what is marked wrongly is, too.
+fn walk(seed: u64, share: f64, mates: bool, looks: (f64, f64), flaws: Flaws) -> (Came, Vec<String>) {
+    let mut dice = Dice(seed * 7919);
+    let things = scene(&mut dice);
+    let mut p = Play::new(&things);
+    (p.looks, p.missed, p.unread) = (looks, flaws.missed, flaws.unread);
+    for i in 0..things.len() {
+        let plant = !p.sort(i).chest;
+        p.marks[i].pin = dice.roll() > if plant { 0.12 } else { 0.05 };
+        if plant {
+            p.marks[i].back = [Some(300.0), Some(900.0), None][dice.of(3)];
+        }
+        if dice.roll() < flaws.mistaken {
+            p.marks[i].since = Some(0.0);
+        }
+    }
+    let mistaken: Vec<bool> = p.marks.iter().map(|m| m.since.is_some()).collect();
+    let mut when: Vec<Option<f64>> = vec![None; things.len()];
+    let (mut left, mut mine) = ((0..things.len()).collect::<Vec<_>>(), vec![false; things.len()]);
+    let (mut t, mut at) = (3.0, (0.0, 0.0));
+    p.off.clear();
+    let metres = |a: P2, i: usize| (a.0 - things[i].1).hypot(a.1 - things[i].2);
+    while let Some(n) = (0..left.len()).min_by(|a, b| metres(at, left[*a]).total_cmp(&metres(at, left[*b]))) {
+        let i = left.swap_remove(n);
+        if when[i].is_some() || dice.roll() >= share {
+            continue;
+        }
+        let s = p.sort(i);
+        let to = (things[i].1, things[i].2);
+        let to = if s.pot() { if dice.roll() < 0.3 { dice.around(to, 4.0, 15.0) } else { dice.around(to, 0.8, 4.0) } } else { dice.around(to, 0.3 * s.reach, s.reach) };
+        t += (at.0 - to.0).hypot(at.1 - to.1) / 4.7 + 0.05;
+        at = to;
+        p.goes(t, at.0, at.1);
+        // (of several in reach the button takes any one)
+        let near: Vec<usize> = (0..things.len()).filter(|j| when[*j].is_none() && !p.sort(*j).itself && metres(at, *j) <= p.sort(*j).reach).collect();
+        let i = if s.itself { i } else { near[dice.of(near.len())] };
+        let s = p.sort(i);
+        (when[i], mine[i]) = (Some(t), true);
+        let x = dice.roll();
+        let far = if x < flaws.far_off { dice.from(1.5, 15.0) } else if x < flaws.far_off + flaws.off { 4.0 } else { 1.5 * dice.roll().sqrt() };
+        p.off.push((t - 0.3, Some(dice.around((0.0, 0.0), far, far))));
+        if dice.roll() < flaws.lost {
+            let from = t - dice.from(0.4, 1.5);
+            p.off.extend([(from, None), (from + dice.from(2.1, 4.0), Some((0.0, 0.0)))]);
+        }
+        if !s.itself {
+            p.keys.push(t);
+            if dice.roll() < flaws.spam {
+                let from = t - dice.from(0.1, 0.6);
+                p.keys.extend((0..5 + dice.of(8)).map(|n| from + n as f64 / 8.0));
+            }
+        }
+        if dice.roll() < flaws.panel {
+            let from = t + dice.from(0.4, 2.5);
+            p.hidden.push((from, from + dice.from(1.0, 8.0)));
+        }
+        let trip = dice.from(0.04, 0.2) + if s.pot() { dice.from(0.3, 1.3) } else { 0.0 };
+        p.gives(t + s.takes + trip, i);
+        t += s.takes + 0.25;
+        p.goes(t, at.0, at.1);
+        if dice.roll() < 0.33 {
+            let other: [&[u16]; 8] = [&[130], &[130], &[430], &[430, 230], &[330, 231], &[430, 407, 230], &[309], &[330, 301]];
+            let items = other[dice.of(8)];
+            p.loot(t + dice.from(0.0, 3.0), items);
+        }
+        if mates && dice.roll() < 0.2 {
+            let near: Vec<usize> = (0..things.len()).filter(|j| when[*j].is_none() && left.contains(j) && p.sort(*j).holder() && (8.0..60.0).contains(&metres(at, *j))).collect();
+            if !near.is_empty() {
+                let j = near[dice.of(near.len())];
+                when[j] = Some(t);
+                p.gives(t + dice.from(1.5, 3.0), j);
+            }
+        }
+    }
+    p.goes(t + 30.0, at.0 + 140.0, at.1);
+    p.off.sort_by(|a, b| a.0.total_cmp(&b.0));
+    // (panels one after the other)
+    let mut end = 0.0;
+    p.hidden.retain(|h| h.0 > end + 1.0 && { end = h.1; true });
+    let said = p.run(t + 20.0);
+    let mut came = Came { finds: said.len(), ..Came::default() };
+    let mut wrong = vec![];
+    for s in &said {
+        for m in s.mark.iter().filter(|m| when[m.thing].is_none_or(|w| w > s.at)) {
+            came.wrong += 1;
+            wrong.push(format!("seed {seed}, {:.2}: {} marked wrongly by {}", s.at, m.thing, s.line()));
+        }
+    }
+    // (each find has a first row of its own; two added up are one row)
+    let sorts = sorts();
+    let mut used = vec![false; p.list.len()];
+    for (_, s) in said.iter().enumerate().filter(|(n, s)| s.number == 1 || *n == 0 || said[n - 1].at != s.at || said[n - 1].what != s.what) {
+        let first = sorts[s.what.rsplit(' ').next().unwrap().parse::<usize>().unwrap()].rows[0] as u16;
+        match (0..used.len()).find(|r| !used[*r] && p.list[*r].item == first && p.list[*r].born <= s.at && s.at <= p.list[*r].till + 0.05) {
+            Some(r) => used[r] = true,
+            None => came.twice += 1,
+        }
+    }
+    for i in (0..things.len()).filter(|i| mine[*i] && p.marks[*i].pin && !mistaken[*i] && !p.sort(*i).a_chest()) {
+        let c = if p.sort(i).chest { &mut came.once } else { &mut came.plants };
+        (c.0, c.1) = (c.0 + 1, c.1 + usize::from(p.marks[i].since.is_some()));
+    }
+    (came, wrong)
+}
+
+fn walks(seeds: std::ops::Range<u64>, share: f64, mates: bool, looks: (f64, f64), flaws: Flaws) -> Came {
+    let mut sum = Came::default();
+    for seed in seeds {
+        let (came, wrong) = walk(seed, share, mates, looks, flaws);
+        sum += came;
+        wrong.iter().for_each(|w| println!("{w}"));
+    }
+    println!("{sum:?}: once {:.1} %, plants {:.1} %", 100.0 * sum.once(), 100.0 * sum.plants.1 as f64 / sum.plants.0 as f64);
+    sum
+}
+
+const LOOKS: (f64, f64) = (0.25, 0.17);
+
+// What the rules are to reach here, and don't yet (25 Dec 2026, 40 walks each, by hand below): 13 wrong marks in 7,269 finds
+// with half of all taken, 23 in 14,818 with everything taken; and with half taken 82 % of what is found once were marked (94 %
+// in the other program's walks over the game's real places). Ten of the 13 are rows counted twice, which makes two finds of one
+// thing "as many finds as things". Two of these were followed look by look. A row whose name is never told, of loot that is
+// nothing on the map, was given the name of the next one of its colour that slid into its place. And all that stood below a row
+// that turned too old was counted once more. The other three are other loot with a plant's own item, taken right beside such a
+// plant: three of the eight sorts of other loot here hold one, and none in those other walks.
+
+#[test]
+#[ignore = "not reached yet: rows counted twice"]
+fn half_of_all_taken_with_good_places() {
+    let came = walks(1..9, 0.5, false, LOOKS, GOOD);
+    assert!(came.wrong == 0 && came.once() > 0.9, "{came:?}");
+}
+
+#[test]
+#[ignore = "not reached yet: rows counted twice"]
+fn everything_taken_with_good_places() {
+    let came = walks(11..15, 1.0, false, LOOKS, GOOD);
+    assert!(came.wrong == 0 && came.once() > 0.9, "{came:?}");
+}
+
+#[test]
+#[ignore = "not reached yet: rows counted twice"]
+fn half_of_all_taken_with_all_that_goes_wrong() {
+    let came = walks(21..29, 0.5, false, LOOKS, FLAWED);
+    assert!(came.wrong * 1000 <= came.finds && came.once() > 0.8, "{came:?}");
+}
+
+/// By hand: how the rules bear fewer looks, bars missed, and a team-mate; a number of walks each.
+#[test]
+#[ignore]
+fn what_the_walks_say_by_hand() {
+    for (what, share, mates, looks, flaws) in [
+        ("half, good", 0.5, false, LOOKS, GOOD), ("all, good", 1.0, false, LOOKS, GOOD), ("half, flaws", 0.5, false, LOOKS, FLAWED), ("all, flaws", 1.0, false, LOOKS, FLAWED),
+        ("half, a mate, good", 0.5, true, LOOKS, GOOD), ("half, a mate, flaws", 0.5, true, LOOKS, FLAWED),
+        ("4 looks a second", 0.5, false, (0.25, 0.25), GOOD), ("3 looks a second", 0.5, false, (0.33, 0.33), GOOD), ("2 looks a second", 0.5, false, (0.48, 0.48), GOOD), ("1.8 looks a second", 0.5, false, (0.55, 0.55), GOOD),
+        ("1.5 looks a second", 0.5, false, (0.65, 0.65), GOOD), ("1 % of bars missed", 0.5, false, LOOKS, Flaws { missed: 0.01, ..GOOD }), ("5 % of bars missed", 0.5, false, LOOKS, Flaws { missed: 0.05, ..GOOD }),
+        ("panels after 10 %", 0.5, false, LOOKS, Flaws { panel: 0.1, ..GOOD }), ("one name in ten never told", 0.5, false, LOOKS, Flaws { unread: 0.1, ..GOOD }),
+    ] {
+        println!("== {what}");
+        walks(100..140, share, mates, looks, flaws);
     }
 }
 
