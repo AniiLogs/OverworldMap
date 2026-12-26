@@ -27,7 +27,25 @@ const APART: f64 = 136.0;
 // longer, whether a look shows it or not. And so soon it can be gone (it stands 1.5 at least, 0.4 before it is seen).
 const STANDS: f64 = 3.1;
 const MIND: f64 = 3.4;
-const GONE: f64 = 1.1;
+const GONE: f64 = 1.3;
+/// A name can be read when its row was first seen so long ago. Two looks at one row have its number begin within so many units.
+const READABLE: f64 = 0.4;
+const WIDE: u16 = 6;
+/// What speaks against a reading of the looks: a row more; a bar where its number began elsewhere; one missing below another
+/// that is there; a row gone too soon; a look in which XX.
+const NEW: u32 = 20;
+const OTHER: u32 = 24;
+const MISSED: u32 = 12;
+const SOON: u32 = 10;
+const NEXT: f64 = 0.1;
+const SLIDE: u32 = 8;
+const TRIES: u8 = 3;
+/// So many readings are followed at a time, and over so many looks. What is found counts if none has it as found before that is
+/// so nearly as good.
+const READINGS: usize = 12;
+const BACK: u32 = 40;
+const LONG: f64 = 5.0;
+const NEARLY: u32 = 12;
 /// No look for so long while rows stood: the rows new in the next one are not judged. For so long: none of before is left.
 const PAUSE: f64 = 0.5;
 const EMPTY: f64 = 3.0;
@@ -82,12 +100,14 @@ const UNTOLD: u8 = 8;
 const THERE: f64 = 1.0;
 const SILENT: usize = 3;
 
-/// A row in one look: its bar, its name once told, its count once read (None: not told, not read, or not sure).
+/// A row in one look: its bar, its name once told, its count once read (None: not told, not read, or not sure). `wide`:
+/// where its number begins (units from the picture's left edge), so how long its name is, told or not.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Seen {
     pub bar: Bar,
     pub name: Option<u16>,
     pub number: Option<u8>,
+    pub wide: Option<u16>,
 }
 
 /// One look at the list: when its picture was made, and its rows top to bottom (none: nothing stands there).
@@ -330,6 +350,8 @@ struct Past {
     keys: VecDeque<f64>,
     /// When the watch of the keys began or ended.
     watch: VecDeque<(f64, bool)>,
+    /// The finds taken by the button: from when to when each can have been.
+    pressed: Vec<(f64, f64)>,
 }
 
 impl Past {
@@ -366,6 +388,22 @@ impl Past {
         self.keys.range(self.keys.partition_point(|k| *k < from)..).copied().take_while(move |k| *k <= to)
     }
 
+    /// Whether so many more finds from that time can each have a key-down of their own beside the finds before. If they can,
+    /// they are kept with those.
+    fn each_pressed(&mut self, from: f64, to: f64, finds: u8) -> bool {
+        self.pressed.retain(|p| p.1 >= from - KEPT / 2.0);
+        let mut all = self.pressed.clone();
+        all.resize(all.len() + usize::from(finds), (from, to));
+        // (the one whose time ends first takes its first key-down)
+        all.sort_by(|a, b| a.1.total_cmp(&b.1));
+        let mut keys: Vec<f64> = self.keys.iter().copied().collect();
+        let fit = all.iter().all(|p| keys.iter().position(|k| (p.0..=p.1).contains(k)).map(|k| keys.remove(k)).is_some());
+        if fit {
+            self.pressed = all;
+        }
+        fit
+    }
+
     /// Whether the keys were watched all that time.
     fn watched(&self, from: f64, to: f64) -> bool {
         let i = self.watch.partition_point(|w| w.0 <= from);
@@ -388,6 +426,7 @@ fn off(way: &[P2], p: P2) -> f64 {
 }
 
 /// A row of the list, followed from look to look.
+#[derive(Clone)]
 struct Row {
     /// The look that had it first; the one before that; and the last one before of which it is sure that nothing waited in
     /// line: it can have been there since.
@@ -402,15 +441,35 @@ struct Row {
     name: Option<u16>,
     counted: Option<u8>,
     number: Option<u8>,
+    /// The least and the most its number's beginning was seen at (Seen::wide).
+    wide: Option<(u16, u16)>,
+    /// So many looks into its words didn't tell its name, and whether one ever did.
+    tries: u8,
+    told: bool,
+    /// The last look that had its bar, and at which place from the top.
+    at: (u32, usize),
     /// It was new after a pause between the looks.
     pause: bool,
-    /// It was looked into and is of no set.
+    /// It was looked into; and then: it is of no set, or of a find.
+    done: bool,
     strange: bool,
+    found: bool,
 }
 
 impl Row {
-    fn see(&mut self, at: f64, s: &Seen) {
-        (self.quality, self.seen) = (Some(s.bar.quality), at);
+    fn new(first: f64, before: f64, since: f64, pause: bool) -> Row {
+        Row { first, before, since, quality: None, seen: f64::MIN, read: None, name: None, counted: None, number: None, wide: None, tries: 0, told: false, at: (0, 0), pause, done: false, strange: false, found: false }
+    }
+
+    /// Whether this can be its bar.
+    fn fits(&self, at: f64, s: &Seen) -> bool {
+        at < self.first + STANDS && self.quality.is_none_or(|q| q == s.bar.quality) && (s.name.is_none() || self.read.is_none() || s.name == self.read)
+    }
+
+    /// Its bar in one more look. `words`: its name was tried there. What speaks against its being this row.
+    fn see(&mut self, at: f64, look: (u32, usize), s: &Seen, words: bool) -> u32 {
+        let mut odd = 0;
+        (self.quality, self.seen, self.at) = (Some(s.bar.quality), at, look);
         if s.name.is_some() {
             self.name = self.name.or(s.name.filter(|_| s.name == self.read));
             self.read = s.name;
@@ -419,11 +478,98 @@ impl Row {
             self.number = self.number.or(s.number.filter(|_| s.number == self.counted));
             self.counted = s.number;
         }
+        // (its name told only after all these looks into it: rather another's)
+        if words && at >= self.first + READABLE + if s.bar.quality == GOLD { FLASHES - FADES } else { 0.0 } {
+            if s.name.is_none() {
+                self.tries = self.tries.saturating_add(1);
+            } else if std::mem::replace(&mut self.tries, 0) >= TRIES && !self.told {
+                odd += OTHER;
+            }
+        }
+        self.told |= s.name.is_some();
+        if let Some(w) = s.wide {
+            match self.wide {
+                Some((a, b)) if w > a + WIDE || w + WIDE < b => odd += OTHER,
+                Some((a, b)) => self.wide = Some((a.min(w), b.max(w))),
+                None => self.wide = Some((w, w)),
+            }
+        }
+        odd
+    }
+}
+
+/// One way to read the looks: which rows there were. The list loses rows only at the top and gets them only at the foot, so
+/// all that isn't known is how many were gone in each look.
+#[derive(Clone, Default)]
+struct Reading {
+    /// The oldest first: those from `mind` on may still stand.
+    rows: Vec<Row>,
+    mind: usize,
+    /// How much speaks against it.
+    odd: u32,
+    /// Which row was the uppermost, look by look.
+    tops: Vec<(u32, isize)>,
+}
+
+impl Reading {
+    /// The same with one look more, these bars from this row on. None: that can't be.
+    fn with(&self, top: usize, look: u32, at: f64, list: &[Option<Seen>], words: bool, new: &Row) -> Option<Reading> {
+        if self.rows[top..].iter().zip(list).any(|(r, s)| s.as_ref().is_some_and(|s| !r.fits(at, s))) {
+            return None;
+        }
+        let mut w = self.clone();
+        // rows gone sooner than they go; and rows below the lowest bar, which can't be gone before it
+        w.odd += self.rows[self.mind..top].iter().filter(|r| r.quality.is_some() && at < r.before + GONE).count() as u32 * SOON;
+        w.odd += self.rows[(top + list.len()).min(self.rows.len())..].iter().filter(|r| r.quality.is_some()).count() as u32 * MISSED;
+        w.odd += (top + list.len()).saturating_sub(self.rows.len()) as u32 * NEW;
+        w.rows.resize_with(w.rows.len().max(top + list.len()), || new.clone());
+        w.mind = top;
+        for (n, (r, s)) in w.rows[top..].iter_mut().zip(list).enumerate() {
+            if let Some(s) = s {
+                w.odd += r.see(at, (look, n), s, words);
+            }
+        }
+        w.tops.push((look, top as isize));
+        Some(w)
     }
 
-    /// Whether this can be its bar.
-    fn fits(&self, at: f64, s: &Seen) -> bool {
-        at < self.first + STANDS && self.quality.is_none_or(|q| q == s.bar.quality) && (s.name.is_none() || self.read.is_none() || s.name == self.read)
+    /// The same after a look with no bar at all: the rows are gone, or on their way up for a moment.
+    fn empty(mut self, gone: bool, at: f64) -> Reading {
+        if gone {
+            self.odd += self.rows[self.mind..].iter().filter(|r| r.quality.is_some() && at < r.before + GONE).count() as u32 * SOON;
+            self.mind = self.rows.len();
+        } else {
+            self.odd += SLIDE;
+        }
+        self
+    }
+
+    /// The row that stood at a place in a look.
+    fn row(&self, (look, place): (u32, usize)) -> Option<usize> {
+        let top = self.tops.iter().rev().find(|t| t.0 == look)?.1;
+        usize::try_from(top + place as isize).ok().filter(|r| *r < self.rows.len())
+    }
+
+    /// Whether another reading has the same rows, but for when they came: then one of the two is enough.
+    fn like(&self, other: &Reading) -> bool {
+        self.mind == other.mind && self.rows.len() == other.rows.len()
+            && self.rows.iter().zip(&other.rows).all(|(a, b)| (a.quality, a.read, a.name, a.done, a.found) == (b.quality, b.read, b.name, b.done, b.found))
+    }
+
+    /// The other one's times are as good as its own.
+    fn join(&mut self, other: &Reading) {
+        for (a, b) in self.rows.iter_mut().zip(&other.rows) {
+            (a.first, a.before, a.since, a.pause) = (a.first.max(b.first), a.before.min(b.before), a.since.min(b.since), a.pause || b.pause);
+        }
+    }
+
+    /// Forgets the rows long gone: what else there may have been then has been looked into, or doesn't matter any more.
+    fn forget(&mut self, look: u32, at: f64) {
+        let old = self.rows[..self.mind].iter().take_while(|r| at > r.first + LONG).count();
+        self.rows.drain(..old);
+        self.mind -= old;
+        self.tops.retain(|t| t.0 + BACK > look);
+        self.tops.iter_mut().for_each(|t| t.1 -= old as isize);
     }
 }
 
@@ -434,6 +580,8 @@ struct Find {
     /// From when on its first row can have come.
     since: f64,
     number: u8,
+    /// Nothing waited in line before it, and no look was missing: it came just then.
+    just: bool,
     /// Why it can't be judged.
     not: Option<Why>,
 }
@@ -492,10 +640,9 @@ pub struct Loot {
     /// What belongs to the other scenes.
     away: HashMap<i64, Here>,
     past: Past,
-    /// The rows followed, the oldest first: those from `mind` on may still stand, those before `next` were looked into.
-    rows: Vec<Row>,
-    mind: usize,
-    next: usize,
+    /// The rows, by all readings of the looks still possible: the best first, never none. And how many looks had any.
+    readings: Vec<Reading>,
+    number: u32,
     /// The last looks: when, and whether the list was full and had any row. The last one that counted, and the last picture.
     looks: VecDeque<(f64, bool, bool)>,
     last: Option<f64>,
@@ -523,7 +670,7 @@ pub struct Loot {
 
 impl Loot {
     pub fn new() -> Loot {
-        Loot { scene: 0, here: Here::default(), away: HashMap::new(), past: Past::default(), rows: vec![], mind: 0, next: 0, looks: VecDeque::new(), last: None, picture: f64::MIN,
+        Loot { scene: 0, here: Here::default(), away: HashMap::new(), past: Past::default(), readings: vec![Reading::default()], number: 0, looks: VecDeque::new(), last: None, picture: f64::MIN,
             cards: 0, bars: vec![], all_told: false, counts: false, odd: vec![], team: f64::MIN, keyless: 0, button: false, witness: Witness::Prompt("nothing found by the list yet"),
             untold: 0, tries: vec![], asked: f64::MIN, silent: vec![] }
     }
@@ -544,11 +691,11 @@ impl Loot {
         if !self.known(&new) {
             self.here = new;
         }
-        self.rows.clear();
+        self.readings = vec![Reading::default()];
         self.looks.clear();
         self.tries.clear();
         self.silent.clear();
-        (self.mind, self.next, self.last, self.cards, self.untold, self.asked) = (0, 0, None, 0, 0, f64::MIN);
+        (self.last, self.cards, self.untold, self.asked) = (None, 0, 0, f64::MIN);
         self.bars.clear();
     }
 
@@ -628,42 +775,51 @@ impl Loot {
             return;
         }
         let before = self.last.replace(at);
-        let pause = before.is_none_or(|b| at - b > PAUSE && at - b <= EMPTY && self.mind < self.rows.len());
-        let mut before = before.unwrap_or(at);
-        if at - before > EMPTY {
-            self.mind = self.rows.len();
-        }
-        let mut since = self.calm().unwrap_or(before);
-        // a row too old whose bar was there a look ago: that may have been a newer one like it for a while
-        if let Some(gone) = self.rows[self.mind..].iter().filter(|r| at >= r.first + STANDS && r.seen >= before).map(|r| r.first + GONE).reduce(f64::min) {
-            before = before.min(gone);
-        }
-        since = since.min(before);
-        while self.rows.get(self.mind).is_some_and(|r| at >= r.first + MIND) {
-            self.mind += 1;
+        let pause = before.is_none_or(|b| at - b > PAUSE && at - b <= EMPTY && self.readings.iter().any(|w| w.mind < w.rows.len()));
+        let before = before.unwrap_or(at);
+        // (no look for long, or none that says anything: where the player was isn't known either while a panel is open)
+        let long = at - before > CROWDED || self.past.places.back().is_none_or(|p| at - p.0 > STRAIGHT);
+        let since = self.calm().unwrap_or(before).min(before);
+        for w in &mut self.readings {
+            while w.rows.get(w.mind).is_some_and(|r| at >= r.first + MIND) {
+                w.mind += 1;
+            }
         }
         if !list.is_empty() {
-            // rows go only at the top: as few of them as leave every bar a row that it can be
-            while self.rows[self.mind..].iter().zip(&list).any(|(r, s)| s.as_ref().is_some_and(|s| !r.fits(at, s))) {
-                self.mind += 1;
-            }
-            let had = self.rows.len() - self.mind;
-            // what stands below the last of them is new (an empty place above a bar, too: a gold one flashes before its bar shows)
-            self.rows.extend(list.iter().skip(had).map(|_| Row { first: at, before, since, quality: None, seen: f64::MIN, read: None, name: None, counted: None, number: None, pause, strange: false }));
-            for (r, s) in self.rows[self.mind..].iter_mut().zip(&list) {
-                if let Some(s) = s {
-                    self.counts |= s.number.is_some();
-                    r.see(at, s);
-                }
-            }
+            self.number += 1;
+            self.counts |= look.rows.iter().any(|s| s.number.is_some());
+            let bars: Vec<Bar> = look.rows.iter().map(|r| r.bar).collect();
+            let words = self.to_read(&bars) && look.rows.iter().any(|r| r.name.is_some() || r.wide.is_some());
+            let new = Row::new(at, before, since, pause);
+            let all = self.readings.iter().flat_map(|w| (w.mind..=w.rows.len()).filter_map(|top| w.with(top, self.number, at, &list, words, &new))).collect();
+            self.keep(all, at);
+        } else if self.readings.iter().any(|w| w.mind < w.rows.len()) {
+            let all = std::mem::take(&mut self.readings).into_iter().flat_map(|w| if w.mind < w.rows.len() { vec![w.clone().empty(true, at), w.empty(false, at)] } else { vec![w] }).collect();
+            self.keep(all, at);
         }
         // the list is full from its third place on; from the second with a card over it, and with two at once
-        self.looks.push_back((at, list.len() > 2 - cards, !list.is_empty()));
+        self.looks.push_back((at, long || list.len() > 2 - cards, !list.is_empty()));
         while self.looks.front().is_some_and(|l| l.0 < at - LOOKS) {
             self.looks.pop_front();
         }
         self.bars = look.rows.iter().map(|r| r.bar).collect();
-        self.all_told = self.rows[self.mind..].iter().zip(&list).all(|(r, s)| s.is_none() || r.name.is_some_and(|n| r.number.is_some() || !self.counts || !self.counted(n)));
+        let best = &self.readings[0];
+        self.all_told = best.rows[best.mind..].iter().zip(&list).all(|(r, s)| s.is_none() || r.name.is_some_and(|n| r.number.is_some() || !self.counts || !self.counted(n)));
+    }
+
+    /// The best of these readings, one of each kind.
+    fn keep(&mut self, mut all: Vec<Reading>, at: f64) {
+        all.sort_by_key(|w| w.odd);
+        self.readings.clear();
+        for w in all {
+            match self.readings.iter().position(|o| o.like(&w)) {
+                Some(o) if self.readings[o].odd == w.odd => self.readings[o].join(&w),
+                None if self.readings.len() < READINGS => self.readings.push(w),
+                _ => {}
+            }
+        }
+        let least = self.readings[0].odd;
+        self.readings.iter_mut().for_each(|w| { w.odd -= least; w.forget(self.number, at) });
     }
 
     /// The last look of which it is sure that nothing waited in line: the list wasn't full in the second before it.
@@ -683,8 +839,8 @@ impl Loot {
         let (mut said, mut taken) = (vec![], vec![]);
         while let Some(f) = self.find(now, state) {
             // x2: two finds in one
-            for _ in 0..f.number {
-                let s = self.weigh(&f, now, state, &mut taken);
+            for nth in 0..f.number {
+                let s = self.weigh(&f, nth, now, state, &mut taken);
                 let once = f.not.is_some() || s.why == Why::Count;
                 said.push(s);
                 if once {
@@ -701,31 +857,27 @@ impl Loot {
     /// The next find: from the first row not looked into yet on, the longest set that fits. None: no more for now.
     fn find(&mut self, now: f64, state: &dyn Fn(usize) -> Marked) -> Option<Find> {
         let upto = self.last.map_or(now, |l| l.max(now - LATE));
-        // a place that stayed empty was no row
-        let mut i = self.next;
-        while i < self.rows.len() {
-            if self.rows[i].quality.is_none() && self.over(i, upto) {
-                self.rows.remove(i);
-                self.mind -= usize::from(i < self.mind);
-            } else {
-                i += 1;
+        loop {
+            let i = self.readings[0].rows.iter().position(|r| !r.done)?;
+            // a place that stayed empty was no row
+            if self.readings[0].rows[i].quality.is_none() && self.over(i, upto) {
+                self.readings[0].rows[i].done = true;
+                continue;
             }
-        }
-        while self.next < self.rows.len() {
-            let i = self.next;
             let set = match self.is(i, upto) {
                 Is::Open => return None,
                 Is::Nothing => None,
                 Is::Set(s) => Some(s),
             };
             let of = set.map_or(1, |s| self.here.sets[s].rows.len());
+            let rows = &self.readings[0].rows;
             let (mut number, mut not) = (1, None);
             if let Some(s) = set.map(|s| &self.here.sets[s]).filter(|_| of == 1) {
                 // a row alone may be of something longer: those beside it that came with it must be told too. (What the
                 // game takes by itself has no key-down to go by: those of the look before and after as well.)
-                let with = |a: &Row, b: &Row| if s.itself { b.before <= a.first } else { b.first == a.first };
-                let mut strange = i > 0 && self.rows[i - 1].strange && with(&self.rows[i - 1], &self.rows[i]);
-                if self.rows.get(i + 1).is_some_and(|r| with(&self.rows[i], r)) {
+                let with = |a: &Row, b: &Row| if s.itself { b.before <= a.first + NEXT } else { b.first <= a.first + NEXT };
+                let mut strange = i > 0 && rows[i - 1].strange && with(&rows[i - 1], &rows[i]);
+                if rows.get(i + 1).is_some_and(|r| !r.done && with(&rows[i], r)) {
                     match self.is(i + 1, upto) {
                         Is::Open => return None,
                         Is::Nothing => strange = true,
@@ -735,45 +887,57 @@ impl Loot {
                 if strange {
                     not = Some(Why::Strange);
                 } else if s.keyed && self.counts {
-                    match self.rows[i].number {
+                    match rows[i].number {
                         Some(n) => number = n.max(1),
                         None if !self.over(i, upto) => return None,
                         None => not = Some(Why::Count),
                     }
                 }
             }
+            // another reading, as good, has these rows as found before
+            let twice = |r: &Row| self.readings[1..].iter().any(|w| w.odd <= NEARLY && r.quality.is_some() && w.row(r.at).is_some_and(|o| w.rows[o].found));
+            if set.is_some() && rows[i..i + of].iter().any(twice) {
+                if !(i..i + of).all(|r| self.over(r, upto)) {
+                    return None;
+                }
+                not = not.or(Some(Why::Strange));
+            }
             for r in i..i + of {
                 self.told(r, state);
             }
-            if self.rows[i..i + of].iter().any(|r| r.pause) {
+            let rows = &mut self.readings[0].rows;
+            if rows[i..i + of].iter().any(|r| r.pause) {
                 not = Some(Why::Pause);
             }
-            let r = &mut self.rows[i];
+            let r = &mut rows[i];
             r.strange = set.is_none();
             let since = r.since - if r.quality == Some(GOLD) { FLASHES } else { FADES };
-            let find = set.map(|set| Find { set, first: r.first, since, number, not });
-            self.next += of;
-            // (the last one looked into stays: the next may have come with it)
-            let old = self.next.min(self.mind).saturating_sub(1);
-            self.rows.drain(..old);
-            (self.next, self.mind) = (self.next - old, self.mind - old);
+            let find = set.map(|set| Find { set, first: r.first, since, number, just: r.since >= r.before, not });
+            rows[i..i + of].iter_mut().for_each(|r| (r.done, r.found) = (true, set.is_some()));
             if find.is_some() {
+                // they are found, however the looks are read
+                let seen: Vec<(u32, usize)> = rows[i..i + of].iter().filter(|r| r.quality.is_some()).map(|r| r.at).collect();
+                for w in &mut self.readings[1..] {
+                    for r in seen.iter().filter_map(|s| w.row(*s)).collect::<Vec<_>>() {
+                        (w.rows[r].done, w.rows[r].found) = (true, true);
+                    }
+                }
                 return find;
             }
         }
-        None
     }
 
     /// Whether a row can't be told any more: it is gone.
     fn over(&self, i: usize, upto: f64) -> bool {
-        i < self.mind || upto >= self.rows[i].first + MIND
+        i < self.readings[0].mind || upto >= self.readings[0].rows[i].first + MIND
     }
 
     /// The longest set the rows from this one on are.
     fn is(&self, i: usize, upto: f64) -> Is {
-        let rows = &self.rows[i..];
+        let rows = &self.readings[0].rows[i..];
+        let rows = &rows[..rows.iter().take_while(|r| !r.done).count()];
         // one after the other: in the same look or the next, or it waited in line
-        let run = 1 + rows.windows(2).take_while(|w| w[1].before <= w[0].first || w[1].since < w[1].before).count();
+        let run = 1 + rows.windows(2).take_while(|w| w[1].before <= w[0].first + NEXT || w[1].since < w[1].before).count();
         // more of them may come: no look since the last, or it waits in line
         let more = run == rows.len() && self.last.is_none_or(|l| l <= rows[run - 1].first || self.full(l));
         let longest = self.here.sets.iter().map(|s| s.rows.len()).max().unwrap_or(0);
@@ -808,7 +972,7 @@ impl Loot {
     }
 
     /// A find judged. `taken`: what was found in this turn before it, which the map can't say yet.
-    fn weigh(&mut self, f: &Find, now: f64, state: &dyn Fn(usize) -> Marked, taken: &mut Vec<usize>) -> Said {
+    fn weigh(&mut self, f: &Find, nth: u8, now: f64, state: &dyn Fn(usize) -> Marked, taken: &mut Vec<usize>) -> Said {
         let gives: std::sync::Arc<Gives> = self.here.things.gives.clone().unwrap_or_else(|| unreachable!("a set without a table"));
         let set = &self.here.sets[f.set];
         let sorts: Vec<(&Sort, &Vec<u32>)> = set.of.iter().map(|o| (&gives.sorts[usize::from(o.0)], &o.1)).collect();
@@ -828,11 +992,13 @@ impl Loot {
         let stands = |t: usize, taken: &[usize]| !taken.contains(&t) && here.open(t, state(t), now);
         // what lies near enough to where it can have been taken, and the pots a mate may have broken
         let (mut doubt, mut unknown, mut pressed, mut along) = (vec![], false, false, false);
+        let (mut span, mut alone) = ((f64::MAX, f64::MIN), false);
         for (s, things) in sorts {
             let (from, to) = window(s, f.since, f.first);
             let keys: Vec<f64> = self.past.keys(from, to).collect();
             if !s.itself {
                 pressed |= !keys.is_empty();
+                span = (span.0.min(from), span.1.max(to));
                 said.keys = said.keys.max(keys.len());
             }
             let spots: Option<Vec<P2>> = keys.iter().map(|k| self.past.at(*k)).collect::<Option<Vec<_>>>().map(|s| s.concat());
@@ -846,6 +1012,7 @@ impl Loot {
                 let p = here.place(t);
                 let far = if by_way { way.as_ref().map(|w| off(w, p)) } else { spots.as_ref().and_then(|s| s.iter().map(|q| far(*q, p)).reduce(f64::min)) };
                 if let Some(far) = far.filter(|d| *d <= reach) {
+                    alone |= by_way;
                     said.near.push(Near { thing: t, id: here.things.all[t].id, far, open: stands(t, taken) });
                 } else if team && s.pot() && far.is_some_and(|d| d <= POT_ABOUT) && stands(t, taken) {
                     doubt.push(t);
@@ -868,13 +1035,18 @@ impl Loot {
         said.near.sort_by(|a, b| a.far.total_cmp(&b.far));
         if said.near.is_empty() {
             said.why = if set.keyed && !pressed { Why::NoKey } else { Why::Nothing };
-            if set.of.iter().any(|o| gives.sorts[usize::from(o.0)].holder()) {
+            if f.just && set.of.iter().any(|o| gives.sorts[usize::from(o.0)].holder()) {
                 self.odd.retain(|o| now - o <= ODD);
                 self.odd.push(now);
                 if self.odd.len() > 1 {
                     self.team = now + TEAM;
                 }
             }
+            return said;
+        }
+        // each needs the button pressed once for itself: else one of them was somebody else's, or a row was counted twice
+        if !alone && nth == 0 && !self.past.each_pressed(span.0, span.1, f.number) {
+            said.why = Why::Count;
             return said;
         }
         // told by name, and something near: the list is read well
@@ -978,7 +1150,7 @@ impl Loot {
 
     /// Whether the list is still read, by a row looked into: one that wasn't told though it should have been counts against it.
     fn told(&mut self, i: usize, state: &dyn Fn(usize) -> Marked) {
-        let r = &self.rows[i];
+        let r = &self.readings[0].rows[i];
         if r.name.is_some() {
             self.untold = 0;
         } else if self.witness == Witness::List && r.seen - r.first >= THERE && self.expected(r, state) {
@@ -1576,7 +1748,7 @@ mod tests {
     // Rows counted from looks.
 
     fn seen(place: f64, quality: u8, name: Option<u16>) -> Seen {
-        Seen { bar: Bar { place: PLACES.iter().position(|p| *p == place).unwrap() as u8, quality }, name, number: None }
+        Seen { bar: Bar { place: PLACES.iter().position(|p| *p == place).unwrap() as u8, quality }, name, number: None, wide: None }
     }
 
     #[test]
@@ -1587,7 +1759,7 @@ mod tests {
         for (at, rows) in [(110.0, vec![]), (110.356, vec![a, b]), (110.498, vec![b]), (110.639, vec![]), (110.779, vec![a])] {
             loot.look(&Look { at, rows });
         }
-        assert_eq!(loot.rows.len(), 2);
+        assert_eq!(loot.readings[0].rows.len(), 2);
     }
 
     #[test]
@@ -1598,11 +1770,11 @@ mod tests {
         // (all others are between their places, too)
         loot.look(&Look { at: 1.4, rows: vec![seen(1864.0, 2, None)] });
         loot.look(&Look { at: 1.6, rows: vec![seen(1544.0, 3, None), seen(1680.0, 2, None)] });
-        assert_eq!(loot.rows.len(), 3);
+        assert_eq!(loot.readings[0].rows.len(), 3);
         // twice in a row it is a list pushed down
         loot.look(&Look { at: 5.8, rows: vec![seen(1864.0, 2, None)] });
         loot.look(&Look { at: 6.0, rows: vec![seen(1864.0, 2, None)] });
-        assert_eq!(loot.rows.len(), 4);
+        assert_eq!(loot.readings[0].rows.len(), 4);
     }
 
     #[test]

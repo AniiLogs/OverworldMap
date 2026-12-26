@@ -72,6 +72,13 @@ impl Dice {
     }
 }
 
+/// Where a row's number begins: behind a name of any length, many of them much alike.
+fn long(item: u16) -> f64 {
+    let mut d = Dice(u64::from(item) * 104_729);
+    let name = if d.roll() < 0.75 { d.from(200.0, 400.0) } else { d.from(90.0, 700.0) };
+    281.0 + name + 32.0
+}
+
 /// What the game's server answers: when, how long the thing takes to open, who gives it, and the items.
 pub struct Drop {
     pub at: f64,
@@ -186,16 +193,21 @@ pub struct Play {
     /// From when on how many cards for things to use at once stand over the list; and when something hides it.
     pub cards: Vec<(f64, usize)>,
     pub hidden: Vec<(f64, f64)>,
+    /// When it is not looked at, though the list goes on: the player is in another window.
+    pub away: Vec<(f64, f64)>,
     /// Seconds from look to look, with nothing there and with rows; and the shares of bars missed and of rows never told.
     pub looks: (f64, f64),
     pub missed: f64,
     pub unread: f64,
+    /// How long names are: the share of rows of which it is never known, and of looks in which it isn't found.
+    pub blind: (f64, f64),
     /// Items whose names are never told, and from when on none is.
     pub never: Vec<u16>,
     pub until: Option<f64>,
     /// What else is done, and when.
     pub acts: Vec<(f64, Act)>,
     pub dice: Dice,
+    pub trace: Option<(f64, f64)>,
     /// The rows there were.
     list: Vec<Shown>,
 }
@@ -216,7 +228,7 @@ impl Play {
         let mut loot = Loot::new();
         loot.scene(3000, &things, &|i| Some(i as u16));
         loot.watched(0.0, true);
-        Play { loot, things, marks, way: vec![(0.0, (0.0, 0.0))], off: vec![(0.0, Some((0.0, 0.0)))], keys: vec![], drops: vec![], cards: vec![], hidden: vec![], looks: (0.25, 0.17), missed: 0.0, unread: 0.0, never: vec![], until: None, acts: vec![], dice: Dice(1), list: vec![] }
+        Play { loot, things, marks, way: vec![(0.0, (0.0, 0.0))], off: vec![(0.0, Some((0.0, 0.0)))], keys: vec![], drops: vec![], cards: vec![], hidden: vec![], away: vec![], looks: (0.25, 0.17), missed: 0.0, unread: 0.0, blind: (0.05, 0.1), never: vec![], until: None, acts: vec![], dice: Dice(1), trace: None, list: vec![] }
     }
 
     fn sort(&self, thing: usize) -> Sort {
@@ -256,6 +268,9 @@ impl Play {
 
     /// Where the player is at a moment, as it is known.
     fn place(&self, t: f64) -> Option<P2> {
+        if self.hidden.iter().chain(&self.away).any(|h| (h.0..h.1).contains(&t)) {
+            return None;
+        }
         let i = self.way.partition_point(|k| k.0 <= t).max(1);
         let (a, p) = self.way[i - 1];
         let (b, q) = *self.way.get(i).unwrap_or(&(a, p));
@@ -283,10 +298,15 @@ impl Play {
         self.acts.sort_by(|a, b| a.0.total_cmp(&b.0));
         let cards = self.cards.clone();
         let rows = shown(std::mem::take(&mut self.drops), &|t| since(&cards, t, 0), &self.hidden);
+        // (what is asked of the reader changes with what the rules make of it: its luck is not to change the rest)
+        let mut luck = Dice(self.dice.0 ^ 0x5EED);
+        let blind: Vec<bool> = rows.iter().map(|_| luck.roll() < self.blind.0).collect();
         let never: Vec<bool> = rows.iter().map(|r| self.dice.roll() < self.unread || self.never.contains(&r.item) || self.until.is_some_and(|t| r.born > t)).collect();
         let (mut acts, mut keys) = (std::mem::take(&mut self.acts).into_iter().peekable(), std::mem::take(&mut self.keys).into_iter().peekable());
         let (mut said, mut placed) = (vec![], 0u32);
         let mut t = self.dice.from(0.0, self.looks.0);
+        // (as taken.rs looks: the bars alone while nothing stands, whole rows from the first bar on until a second after)
+        let mut stood = f64::MIN;
         while t < until {
             while f64::from(placed) * 0.05 <= t {
                 let at = f64::from(placed) * 0.05;
@@ -299,19 +319,32 @@ impl Play {
             while let Some(a) = acts.next_if(|a| a.0 <= t) {
                 a.1(&mut self.loot, &mut self.marks);
             }
-            let mut stands = false;
-            if !self.hidden.iter().any(|h| (h.0..h.1).contains(&t)) {
-                let mut bars = self.bars(&rows, t);
+            let words = t - stood < 1.0;
+            let mut bars_alone = false;
+            // (under a panel nothing is seen, and after five seconds without the player's place it isn't looked at)
+            let hidden = self.hidden.iter().any(|h| (h.0..h.1).contains(&t));
+            if !self.away.iter().any(|h| (h.0..h.1).contains(&t)) && !self.hidden.iter().any(|h| (h.0 + 5.0..h.1).contains(&t)) {
+                let mut bars = if hidden { vec![] } else { self.bars(&rows, t) };
                 bars.retain(|_| self.dice.roll() >= self.missed);
                 bars.sort_by(|a, b| PLACES[usize::from(a.0.place)].total_cmp(&PLACES[usize::from(b.0.place)]));
                 let only: Vec<Bar> = bars.iter().map(|b| b.0).collect();
-                let wanted = if self.loot.to_read(&only) { self.loot.wanted(t) } else { vec![] };
+                let wanted = if words && self.loot.to_read(&only) { self.loot.wanted(t) } else { vec![] };
                 let look: Vec<Seen> = bars.iter().map(|(bar, r)| {
-                    let clear = t >= r.born + 0.4 + if gold(r.item) { 0.5 } else { 0.0 } && !never[rows.partition_point(|x| x.born < r.born)];
+                    let row = rows.partition_point(|x| x.born < r.born);
+                    let there = t >= r.born + 0.4 + if gold(r.item) { 0.5 } else { 0.0 };
+                    let clear = there && !never[row];
                     let name = Some(r.item).filter(|n| clear && wanted.contains(n));
-                    Seen { bar: *bar, name, number: name.filter(|n| self.loot.counted(*n)).map(|_| r.number) }
+                    let wide = Some(long(r.item)).filter(|_| words && there && !blind[row] && luck.roll() >= self.blind.1).map(|w| (w + luck.from(-3.0, 3.0)).round() as u16);
+                    Seen { bar: *bar, name, number: name.filter(|n| self.loot.counted(*n)).map(|_| r.number), wide }
                 }).collect();
-                stands = !look.is_empty();
+                if self.trace.is_some_and(|s| s.0 <= t && t <= s.1) {
+                    let all: Vec<String> = bars.iter().zip(&look).map(|((b, r), s)| format!("{}:{}{}{}", b.place, r.item, if s.name.is_some() { "*" } else { "" }, s.wide.map_or(String::new(), |w| format!("({w})")))).collect();
+                    println!("   {t:.3} {}{}", if words { "" } else { "- " }, all.join(" "));
+                }
+                if !look.is_empty() {
+                    stood = t;
+                    bars_alone = !words;
+                }
                 self.loot.look(&Look { at: t, rows: look });
             }
             for s in self.loot.judge(t, &|i| self.marks[i]) {
@@ -320,7 +353,7 @@ impl Play {
                 }
                 said.push(s);
             }
-            t += self.dice.from(0.95, 1.1) * if stands { self.looks.1 } else { self.looks.0 };
+            t += self.dice.from(0.95, 1.1) * if bars_alone { 0.05 } else if t - stood < 1.0 { self.looks.1 } else { self.looks.0 };
         }
         self.list = rows;
         said
@@ -332,8 +365,17 @@ impl Play {
     }
 }
 
+/// By hand: the walks whose looks are told one by one, and from when to when (`OW_TRACE`: seed,from,to;...).
+fn traced() -> &'static [(u64, f64, f64)] {
+    static SPANS: std::sync::OnceLock<Vec<(u64, f64, f64)>> = std::sync::OnceLock::new();
+    SPANS.get_or_init(|| std::env::var("OW_TRACE").unwrap_or_default().split(';').filter_map(|s| {
+        let v: Vec<f64> = s.split(',').filter_map(|v| v.parse().ok()).collect();
+        Some((*v.first()? as u64, *v.get(1)?, *v.get(2)?))
+    }).collect())
+}
+
 /// How things go wrong in a walk, as shares: a place 4 m off and one up to 15, no place for some seconds; a name never told, a
-/// bar missed in a look; a panel opened right after; the button pressed many times over; things marked by mistake before.
+/// bar missed in a look; a panel opened right after, or another window; the button pressed many times over; things marked by mistake before.
 #[derive(Clone, Copy, Default)]
 struct Flaws {
     off: f64,
@@ -342,12 +384,15 @@ struct Flaws {
     unread: f64,
     missed: f64,
     panel: f64,
+    away: f64,
     spam: f64,
     mistaken: f64,
+    /// (Play::blind)
+    blind: (f64, f64),
 }
 
-const GOOD: Flaws = Flaws { off: 0.0, far_off: 0.0, lost: 0.0, unread: 0.0035, missed: 0.0, panel: 0.0, spam: 0.3, mistaken: 0.0 };
-const FLAWED: Flaws = Flaws { off: 0.08, far_off: 0.02, lost: 0.03, unread: 0.01, missed: 0.01, panel: 0.03, spam: 0.5, mistaken: 0.005 };
+const GOOD: Flaws = Flaws { off: 0.0, far_off: 0.0, lost: 0.0, unread: 0.0035, missed: 0.0, panel: 0.0, away: 0.0, spam: 0.3, mistaken: 0.0, blind: (0.05, 0.1) };
+const FLAWED: Flaws = Flaws { off: 0.08, far_off: 0.02, lost: 0.03, unread: 0.01, missed: 0.01, panel: 0.03, away: 0.01, spam: 0.5, mistaken: 0.005, blind: (0.1, 0.2) };
 
 /// What came of a walk: finds, those counted twice, wrong marks, and what was taken and marked of what is found once and of
 /// plants.
@@ -408,7 +453,7 @@ fn walk(seed: u64, share: f64, mates: bool, looks: (f64, f64), flaws: Flaws) -> 
     let mut dice = Dice(seed * 7919);
     let things = scene(&mut dice);
     let mut p = Play::new(&things);
-    (p.looks, p.missed, p.unread) = (looks, flaws.missed, flaws.unread);
+    (p.looks, p.missed, p.unread, p.blind) = (looks, flaws.missed, flaws.unread, flaws.blind);
     for i in 0..things.len() {
         let plant = !p.sort(i).chest;
         p.marks[i].pin = dice.roll() > if plant { 0.12 } else { 0.05 };
@@ -424,6 +469,7 @@ fn walk(seed: u64, share: f64, mates: bool, looks: (f64, f64), flaws: Flaws) -> 
     let (mut left, mut mine) = ((0..things.len()).collect::<Vec<_>>(), vec![false; things.len()]);
     let (mut t, mut at) = (3.0, (0.0, 0.0));
     p.off.clear();
+    p.trace = traced().iter().find(|t| t.0 == seed).map(|t| (t.1, t.2));
     let metres = |a: P2, i: usize| (a.0 - things[i].1).hypot(a.1 - things[i].2);
     while let Some(n) = (0..left.len()).min_by(|a, b| metres(at, left[*a]).total_cmp(&metres(at, left[*b]))) {
         let i = left.swap_remove(n);
@@ -459,6 +505,10 @@ fn walk(seed: u64, share: f64, mates: bool, looks: (f64, f64), flaws: Flaws) -> 
             let from = t + dice.from(0.4, 2.5);
             p.hidden.push((from, from + dice.from(1.0, 8.0)));
         }
+        if flaws.away > 0.0 && dice.roll() < flaws.away {
+            let from = t + dice.from(0.0, 2.5);
+            p.away.push((from, from + dice.from(0.6, 6.0)));
+        }
         let trip = dice.from(0.04, 0.2) + if s.pot() { dice.from(0.3, 1.3) } else { 0.0 };
         p.gives(t + s.takes + trip, i);
         t += s.takes + 0.25;
@@ -482,13 +532,30 @@ fn walk(seed: u64, share: f64, mates: bool, looks: (f64, f64), flaws: Flaws) -> 
     // (panels one after the other)
     let mut end = 0.0;
     p.hidden.retain(|h| h.0 > end + 1.0 && { end = h.1; true });
+    let mut end = 0.0;
+    p.away.retain(|h| h.0 > end + 1.0 && { end = h.1; true });
+    let truth: Vec<(f64, Vec<u16>, usize)> = p.drops.iter().map(|d| (d.at, d.items.clone(), d.giver)).collect();
     let said = p.run(t + 20.0);
     let mut came = Came { finds: said.len(), ..Came::default() };
     let mut wrong = vec![];
     for s in &said {
         for m in s.mark.iter().filter(|m| when[m.thing].is_none_or(|w| w > s.at)) {
             came.wrong += 1;
-            wrong.push(format!("seed {seed}, {:.2}: {} marked wrongly by {}", s.at, m.thing, s.line()));
+            // (with what came of its sort in the ten minutes before, and what was said of it)
+            let rows: Vec<u16> = p.sort(m.thing).rows.iter().map(|i| *i as u16).collect();
+            let mut text = format!("seed {seed}, {:.2}: {} (taken {:?}) marked wrongly by {}", s.at, m.thing, when[m.thing], s.line());
+            for d in truth.iter().filter(|d| (s.at - 610.0..s.at + 1.0).contains(&d.0) && d.1.iter().any(|i| rows.contains(i))) {
+                let of: Vec<String> = (0..things.len()).filter(|j| things[*j].0 == things[m.thing].0 && when[*j].is_some_and(|w| w < d.0 && w > d.0 - 4.0)).map(|j| format!("{j}, {:.1} m from it, taken {:.2}{}", metres((things[m.thing].1, things[m.thing].2), j), when[j].unwrap(), if p.marks[j].pin { "" } else { ", no pin" })).collect();
+                text += &format!("\n      came {:.2} {:?} of {}", d.0, d.1, of.join("; "));
+            }
+            for f in said.iter().filter(|f| f.what == s.what && f.at > s.at - 610.0 && f.at <= s.at) {
+                text += &format!("\n      said {:.2} x{} {:?} of {:?}: {:?}", f.at, f.number, f.why, f.near.iter().map(|n| (n.thing, (n.far * 10.0).round() / 10.0, n.open)).collect::<Vec<_>>(), f.mark.iter().map(|m| m.thing).collect::<Vec<_>>());
+            }
+            // (as many said to have come as came: then it is other loot with a plant's own item, and nothing was counted twice)
+            let came_so_often = |from: f64| truth.iter().filter(|d| (from - 10.0..s.at + 1.0).contains(&d.0) && d.1.contains(&rows[0])).count();
+            let said_so_often = |from: f64| said.iter().filter(|f| f.what == s.what && f.at >= from && f.at <= s.at).count();
+            let twice = said.iter().filter(|f| f.what == s.what && f.at > s.at - 610.0 && f.at <= s.at).any(|f| said_so_often(f.at) > came_so_often(f.at));
+            wrong.push(format!("{} {text}", if twice { "TWICE" } else { "OTHER" }));
         }
     }
     // (each find has a first row of its own; two added up are one row)
@@ -505,12 +572,20 @@ fn walk(seed: u64, share: f64, mates: bool, looks: (f64, f64), flaws: Flaws) -> 
         let c = if p.sort(i).chest { &mut came.once } else { &mut came.plants };
         (c.0, c.1) = (c.0 + 1, c.1 + usize::from(p.marks[i].since.is_some()));
     }
+    // by hand: why things found once were missed
+    if std::env::var("OW_MISSED").is_ok() {
+        for i in (0..things.len()).filter(|i| mine[*i] && p.marks[*i].pin && p.marks[*i].since.is_none() && p.sort(*i).chest && !p.sort(*i).a_chest()) {
+            let w = when[i].unwrap();
+            let f = said.iter().find(|f| f.near.iter().any(|n| n.thing == i) && (w..w + 9.0).contains(&f.at)).or(said.iter().find(|f| f.what.rsplit(' ').next() == Some(&things[i].0.to_string()) && (w..w + 9.0).contains(&f.at)));
+            wrong.push(format!("MISSED {} seed {seed} {i} taken {w:.2} sort {}", f.map_or("no find".into(), |f| format!("{:?} pot {}", f.why, p.sort(i).pot())), things[i].0));
+        }
+    }
     (came, wrong)
 }
 
 fn walks(seeds: std::ops::Range<u64>, share: f64, mates: bool, looks: (f64, f64), flaws: Flaws) -> Came {
     let mut sum = Came::default();
-    for seed in seeds {
+    for seed in seeds.filter(|s| traced().is_empty() || traced().iter().any(|t| t.0 == *s)) {
         let (came, wrong) = walk(seed, share, mates, looks, flaws);
         sum += came;
         wrong.iter().for_each(|w| println!("{w}"));
@@ -559,10 +634,13 @@ fn what_the_walks_say_by_hand() {
         ("half, a mate, good", 0.5, true, LOOKS, GOOD), ("half, a mate, flaws", 0.5, true, LOOKS, FLAWED),
         ("4 looks a second", 0.5, false, (0.25, 0.25), GOOD), ("3 looks a second", 0.5, false, (0.33, 0.33), GOOD), ("2 looks a second", 0.5, false, (0.48, 0.48), GOOD), ("1.8 looks a second", 0.5, false, (0.55, 0.55), GOOD),
         ("1.5 looks a second", 0.5, false, (0.65, 0.65), GOOD), ("1 % of bars missed", 0.5, false, LOOKS, Flaws { missed: 0.01, ..GOOD }), ("5 % of bars missed", 0.5, false, LOOKS, Flaws { missed: 0.05, ..GOOD }),
-        ("panels after 10 %", 0.5, false, LOOKS, Flaws { panel: 0.1, ..GOOD }), ("one name in ten never told", 0.5, false, LOOKS, Flaws { unread: 0.1, ..GOOD }),
+        ("panels after 10 %", 0.5, false, LOOKS, Flaws { panel: 0.1, ..GOOD }), ("another window after 10 %", 0.5, false, LOOKS, Flaws { away: 0.1, ..GOOD }), ("one name in ten never told", 0.5, false, LOOKS, Flaws { unread: 0.1, ..GOOD }),
+        ("no name's length", 1.0, false, LOOKS, Flaws { blind: (1.0, 0.0), ..GOOD }),
     ] {
-        println!("== {what}");
-        walks(100..140, share, mates, looks, flaws);
+        if what.contains(&std::env::var("OW_WHICH").unwrap_or_default()) {
+            println!("== {what}");
+            walks(100..140, share, mates, looks, flaws);
+        }
     }
 }
 
@@ -635,7 +713,7 @@ fn the_models_walks_by_hand() {
                 let (wanted, to_read) = if wired { (loot.wanted(at), loot.to_read(&only)) } else { (vec![], true) };
                 let rows = bars.iter().map(|(bar, r)| {
                     let name = r[1].as_u64().filter(|n| if wired { to_read && *n < own && wanted.contains(&(*n as u16)) } else { true }).map(|n| n as u16);
-                    Seen { bar: *bar, name, number: name.and_then(|_| r[2].as_u64()).map(|n| n as u8) }
+                    Seen { bar: *bar, name, number: name.and_then(|_| r[2].as_u64()).map(|n| n as u8), wide: None }
                 }).collect();
                 let began = std::time::Instant::now();
                 loot.look(&Look { at, rows });
