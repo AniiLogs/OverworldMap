@@ -17,6 +17,8 @@ mod ground;
 mod journal;
 mod keyed;
 mod live;
+#[allow(dead_code)] // (until it is wired in)
+mod loot;
 mod height;
 mod icons;
 mod fullmap;
@@ -36,6 +38,8 @@ mod place;
 mod prompt;
 mod proof;
 mod route;
+#[allow(dead_code)]
+mod rows;
 mod scenes;
 mod settings;
 #[cfg(all(test, windows))]
