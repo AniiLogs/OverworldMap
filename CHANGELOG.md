@@ -6,6 +6,9 @@ first; group under **New**, **Improved** and **Fixed**. The build fails when plu
 
 ## 0.5.20
 
+### New
+- **Resize the map by its corners:** pull any corner of the small map, as you would with a window. The opposite corner stays where it is. It works in the game while you hold Alt, and after Move the map on the Map tab. A green frame shows when you can.
+
 ### Improved
 - **The small map starts larger, and in a better place.** If you've never moved or resized it, it moves there once, by itself. One you placed or resized yourself stays as it is.
 - **Loot messages have moved to a plug-in of their own, Pickup Feed.** The option for them on the Map tab is gone; get Pickup Feed in aLogs to keep seeing them. It works without Idyll Helper too.
@@ -16,6 +19,8 @@ first; group under **New**, **Improved** and **Fixed**. The build fails when plu
 ### Fixed
 - **Pins jumping on the full map with a controller:** when you moved the map with the stick, our pins came after it late and slid on past it when you let go. They now move with the map as you push the stick, as they already did with the mouse, and stay up while you zoom with the right stick.
 - **The small map's Opacity setting** was forgotten as soon as the map moved. It now holds.
+- **The small map stays exactly where you put it:** on a 4K screen it could shift by a pixel or two just after you let go of it.
+- **Letting go of the small map always works:** if a loading screen came up while you were dragging it, it could stick to the mouse afterwards. It now stays where you had it, also when you let go of Alt first.
 
 ## 0.5.19
 

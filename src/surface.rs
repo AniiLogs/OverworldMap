@@ -69,17 +69,21 @@ mod imp {
             true
         }
 
-        /// The premultiplied RGBA picture (tiny-skia's) as the whole of the window `hwnd` at screen (x, y), at this
-        /// strength (255: as it is). A new picture replaces the strength the window had, so it comes along each time.
-        pub fn show(&mut self, hwnd: usize, rgba: &[u8], (w, h): (i32, i32), (x, y): (i32, i32), strength: u8) -> bool {
-            if w <= 0 || h <= 0 || rgba.len() != (w * h * 4) as usize || !self.sized(w, h) {
+        /// The premultiplied RGBA picture (tiny-skia's) there on the screen (left, top, width, height), at this strength
+        /// (255: as it is). A new picture replaces the strength the window had, so it comes along each time. The window
+        /// `hwnd` is `room` then: as large as the picture, or larger, with nothing beside it but this cover (0 to 255: a
+        /// window gets the mouse only where it has some).
+        pub fn show(&mut self, hwnd: usize, rgba: &[u8], at: (i32, i32, i32, i32), room: (i32, i32, i32, i32), cover: u8, strength: u8) -> bool {
+            let (x, y) = (at.0 - room.0, at.1 - room.1);
+            let fits = at.2 > 0 && at.3 > 0 && x >= 0 && y >= 0 && x + at.2 <= room.2 && y + at.3 <= room.3;
+            if !fits || rgba.len() != (at.2 * at.3 * 4) as usize || !self.sized(room.2, room.3) {
                 return false;
             }
             unsafe {
-                let out = std::slice::from_raw_parts_mut(self.bits, rgba.len());
-                super::swapped(rgba, out);
+                let out = std::slice::from_raw_parts_mut(self.bits, (room.2 * room.3 * 4) as usize);
+                super::placed(rgba, at.2 as usize, out, room.2 as usize, (x as usize, y as usize), cover);
                 let blend = BLENDFUNCTION { BlendOp: 0, BlendFlags: 0, SourceConstantAlpha: strength, AlphaFormat: AC_SRC_ALPHA as u8 };
-                let (pt, sz, src) = (POINT { x, y }, SIZE { cx: w, cy: h }, POINT { x: 0, y: 0 });
+                let (pt, sz, src) = (POINT { x: room.0, y: room.1 }, SIZE { cx: room.2, cy: room.3 }, POINT { x: 0, y: 0 });
                 UpdateLayeredWindow(hwnd as HWND, std::ptr::null_mut(), &pt, &sz, self.mem, &src, 0, &blend, ULW_ALPHA) != 0
             }
         }
@@ -101,7 +105,7 @@ mod imp {
             Surface
         }
 
-        pub fn show(&mut self, _: usize, _: &[u8], _: (i32, i32), _: (i32, i32), _: u8) -> bool {
+        pub fn show(&mut self, _: usize, _: &[u8], _: (i32, i32, i32, i32), _: (i32, i32, i32, i32), _: u8, _: u8) -> bool {
             false
         }
     }
@@ -109,11 +113,29 @@ mod imp {
 
 pub use imp::Surface;
 
-/// RGBA into BGRA (or back), four bytes at a time.
+/// The picture, `wide` pixels wide, put into one of `all` pixels with its corner at (x, y), red and blue swapped on the
+/// way. That one is emptied beside it, and nowhere has less cover than this.
 #[cfg_attr(not(windows), allow(dead_code))]
-fn swapped(from: &[u8], to: &mut [u8]) {
+fn placed(from: &[u8], wide: usize, to: &mut [u8], all: usize, (x, y): (usize, usize), cover: u8) {
+    let empty = |to: &mut [u8]| to.chunks_exact_mut(4).for_each(|p| p.copy_from_slice(&[0, 0, 0, cover]));
+    let (above, rest) = to.split_at_mut(y * all * 4);
+    let (there, below) = rest.split_at_mut(from.len() / wide * all);
+    empty(above);
+    empty(below);
+    for (row, from) in there.chunks_exact_mut(all * 4).zip(from.chunks_exact(wide * 4)) {
+        let (left, row) = row.split_at_mut(x * 4);
+        let (own, right) = row.split_at_mut(wide * 4);
+        empty(left);
+        swapped(from, own, cover);
+        empty(right);
+    }
+}
+
+/// RGBA into BGRA (or back), four bytes at a time, with no less cover than this.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn swapped(from: &[u8], to: &mut [u8], cover: u8) {
     for (o, p) in to.chunks_exact_mut(4).zip(from.chunks_exact(4)) {
-        o.copy_from_slice(&[p[2], p[1], p[0], p[3]]);
+        o.copy_from_slice(&[p[2], p[1], p[0], p[3].max(cover)]);
     }
 }
 
@@ -125,8 +147,28 @@ mod tests {
     fn red_and_blue_change_places_and_nothing_else() {
         let from = [1, 2, 3, 4, 50, 60, 70, 80];
         let mut to = [0u8; 8];
-        swapped(&from, &mut to);
+        swapped(&from, &mut to, 0);
         assert_eq!(to, [3, 2, 1, 4, 70, 60, 50, 80]);
+    }
+
+    /// Wherever in a larger window the picture is put, it is there whole and nothing of the one before is left beside it;
+    /// and all of the window has the cover asked for.
+    #[test]
+    fn a_picture_in_a_larger_window_has_nothing_beside_it() {
+        let (wide, high, all, down) = (5, 4, 9, 7);
+        let from: Vec<u8> = (0..wide * high * 4).map(|i| i as u8 + 1).collect();
+        for ((x, y), cover) in [(0, 0), (4, 3), (2, 1), (0, 3), (4, 0)].into_iter().flat_map(|at| [(at, 0), (at, 2), (at, 40), (at, 255)]) {
+            let mut to = vec![200u8; all * down * 4];
+            placed(&from, wide, &mut to, all, (x, y), cover);
+            for (i, p) in to.chunks_exact(4).enumerate() {
+                let (px, py) = (i % all, i / all);
+                let own = ((x..x + wide).contains(&px) && (y..y + high).contains(&py)).then(|| &from[((py - y) * wide + px - x) * 4..][..4]);
+                assert_eq!(p, own.map_or([0, 0, 0, cover], |o| [o[2], o[1], o[0], o[3].max(cover)]), "{px},{py}, put at {x},{y}, cover {cover}");
+            }
+        }
+        let mut to = vec![200u8; wide * high * 4];
+        placed(&from, wide, &mut to, wide, (0, 0), 0);
+        assert_eq!((&to[..4], to.last()), (&[3, 2, 1, 4][..], from.last()), "as large as the window");
     }
 
     /// The kept bitmap holds what aLogs' own way hands the window: the picture with red and blue swapped, at every
@@ -138,9 +180,12 @@ mod tests {
         let mut s = Surface::new();
         for (w, h) in [(64, 48), (64, 48), (120, 90), (64, 48)] {
             let pic: Vec<u8> = (0..w * h * 4).map(|i| (i * 7 % 256) as u8).collect();
-            assert!(s.show(win.hwnd, &pic, (w, h), (-32000, -32000), 255), "{w}x{h}");
+            let at = (-32000, -32000, w, h);
+            assert!(s.show(win.hwnd, &pic, at, at, 0, 255), "{w}x{h}");
+            assert!(s.show(win.hwnd, &pic, at, (-32010, -32000, w + 10, h + 1), 2, 255), "{w}x{h} in a larger window");
+            assert!(!s.show(win.hwnd, &pic, at, (-32000, -32000, w, h - 1), 0, 255) && !s.show(win.hwnd, &pic, at, (-31999, -32000, w, h), 0, 255), "past the window's edge");
         }
-        assert!(!s.show(win.hwnd, &[0; 16], (64, 48), (0, 0), 255), "a picture of another size than said");
+        assert!(!s.show(win.hwnd, &[0; 16], (0, 0, 64, 48), (0, 0, 64, 48), 0, 255), "a picture of another size than said");
         win.park();
     }
 
@@ -167,7 +212,7 @@ mod tests {
         let mut seen = vec![];
         for kept in [false, true] {
             if kept {
-                assert!(Surface::new().show(win.hwnd, &pic, (w, h), (200, 200), 255));
+                assert!(Surface::new().show(win.hwnd, &pic, (200, 200, w, h), (200, 200, w, h), 0, 255));
             } else {
                 assert!(win.show_premultiplied(&pic, w, h, 200, 200));
             }
@@ -187,7 +232,7 @@ mod tests {
         let before: Vec<[u8; 3]> = spots.iter().map(|&(x, y)| on_screen(x, y)).collect();
         let mut s = Surface::new();
         for strength in [255, 1] {
-            assert!(s.show(win.hwnd, &pic, (w, h), (200, 200), strength));
+            assert!(s.show(win.hwnd, &pic, (200, 200, w, h), (200, 200, w, h), 0, strength));
         }
         alogs_capture::layered::pump();
         std::thread::sleep(std::time::Duration::from_millis(300));

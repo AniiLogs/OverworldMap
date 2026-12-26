@@ -107,6 +107,9 @@ pub struct Settings {
 /// game's messages beside it: those go by the game's interface too, and the two keep their places to one another.
 pub const START: (f64, f64) = (2.7, 68.8);
 
+/// The smallest and the largest `size` there are: on the page, with the wheel and with a corner of the map pulled.
+pub const SIZES: (f64, f64) = (120.0, 640.0);
+
 impl Default for Settings {
     fn default() -> Settings {
         Settings {
@@ -123,7 +126,7 @@ impl Settings {
     /// Every number inside what the drawing can take, whatever the file says.
     fn checked(mut self) -> Settings {
         let c = |v: f64, lo: f64, hi: f64, d: f64| if v.is_finite() { v.clamp(lo, hi) } else { d };
-        self.size = c(self.size, 120.0, 640.0, 400.0);
+        self.size = c(self.size, SIZES.0, SIZES.1, 400.0);
         // both or neither: beside one alone the other is as the map starts
         if self.x.is_some() || self.y.is_some() {
             let put = |v: Option<f64>, start: f64| Some(c(v.unwrap_or(start), 0.0, 100.0, start));
@@ -366,14 +369,16 @@ fn migrate(path: &Path) {
 
 /// What was changed with the mouse on the map itself, put into the file beside everything else there (aLogs does the
 /// same with what the page saves). The place only once it is the player's: a map that was only zoomed is still where it
-/// starts, on another screen too.
+/// starts, on another screen too. As fine as it takes for the map to be the same to the pixel when this is read back, which
+/// it is a moment later (up to 0.5.19 the place had tenths of a percent: at 4K the map went up to 2 px aside once it was
+/// let go).
 pub fn keep_hand(data: &Path, s: &Settings) -> std::io::Result<()> {
     let path = data.join("settings.json");
     let mut all = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(t.trim_start_matches('\u{feff}')).ok())
         .and_then(|v| v.as_object().cloned()).unwrap_or_default();
     let round = |v: f64, by: f64| serde_json::json!((v * by).round() / by);
-    let place = s.x.zip(s.y).map(|(x, y)| [("x", round(x, 10.0)), ("y", round(y, 10.0))]);
-    for (key, value) in place.into_iter().flatten().chain([("zoom", round(s.zoom, 100.0)), ("size", round(s.size, 1.0))]) {
+    let place = s.x.zip(s.y).map(|(x, y)| [("x", round(x, 1000.0)), ("y", round(y, 1000.0))]);
+    for (key, value) in place.into_iter().flatten().chain([("zoom", round(s.zoom, 100.0)), ("size", round(s.size, 10.0))]) {
         all.insert(key.into(), value);
     }
     let tmp = path.with_extension("hand.tmp");
@@ -467,9 +472,9 @@ mod tests {
         std::fs::create_dir_all(&data).unwrap();
         let file = data.join("settings.json");
         std::fs::write(&file, r#"{"collect": ["eggs|Alpha Egg"], "x": 1}"#).unwrap();
-        keep_hand(&data, &Settings { x: Some(42.123), y: Some(7.0), size: 500.0, ..Settings::default() }).unwrap();
+        keep_hand(&data, &Settings { x: Some(42.12345), y: Some(7.0), size: 436.5, ..Settings::default() }).unwrap();
         let f = File::open(&data);
-        assert_eq!((f.now.x, f.now.y, f.now.size, f.now.collect.len()), (Some(42.1), Some(7.0), 500.0, 1));
+        assert_eq!((f.now.x, f.now.y, f.now.size, f.now.collect.len()), (Some(42.123), Some(7.0), 436.5, 1));
         // only zoomed: no place of the player's goes into the file, and the map is still where it starts
         std::fs::write(&file, r#"{"settings_version": 4, "lumin": false}"#).unwrap();
         keep_hand(&data, &Settings { zoom: 1.5, ..Settings::default() }).unwrap();
@@ -642,6 +647,8 @@ mod tests {
         assert_eq!(theirs.len(), ours.as_object().unwrap().len());
         assert_eq!(parse(line).unwrap(), Settings::default());
         let main = include_str!("../page/index.html");
+        // the slider goes as far as a corner of the map pulled, and tells its size to the pixel of 1080p
+        assert!(main.contains(&format!(r#"id="size" min="{}" max="{}" step="1""#, SIZES.0, SIZES.1)));
         for key in theirs.keys() {
             // the place is dragged, and the three beside it have a control of their own
             assert!(matches!(key.as_str(), "x" | "y" | "show" | "shape" | "size" | "zoom") || main.contains(&format!("data-key=\"{key}\"")) || main.contains(&format!("keep({{ {key} }})")) || main.contains(&format!("save({{ {key}")), "{key} has no control");
