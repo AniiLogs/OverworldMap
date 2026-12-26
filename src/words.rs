@@ -72,10 +72,14 @@ struct Glyph {
     /// How high the font's capitals are, and how much nearer than `on` the next letter stands (a share of the size).
     cap: f64,
     closer: f64,
+    /// How far a line with it reaches up and down (shares of the size): what the game counts for a line's height.
+    high: (f64, f64),
 }
 
 pub struct Font {
     glyphs: HashMap<char, Glyph>,
+    /// What it leaves between two lines beside their own heights (a share of the size; less than nothing in some fonts).
+    gap: f64,
 }
 
 /// A line of text as light on nothing (0 to 1).
@@ -108,6 +112,11 @@ pub struct Written {
     pub shade: Vec<i16>,
 }
 
+/// How far a line of these letters reaches up and down (shares of its size).
+fn reach(line: &[&Glyph]) -> (f64, f64) {
+    line.iter().fold((0.0, 0.0), |r, g| (r.0.max(g.high.0), r.1.max(g.high.1)))
+}
+
 /// Where such a piece is: pixels to one of the game's interface units, its left and upper edge in pixels, and how many
 /// pixels a letter takes from bare to covered at its edge.
 #[derive(Clone, Copy, Debug)]
@@ -118,15 +127,19 @@ pub struct Piece {
     pub soft: f64,
 }
 
-/// The letters of one of the game's fonts, each with its own piece of the font's picture.
-fn face(env: &Env, o: alogs_unity::Obj, f: &alogs_unity::value::V, only: Option<&HashSet<char>>) -> Option<HashMap<char, Glyph>> {
+/// The letters of one of the game's fonts, each with its own piece of the font's picture, and what the font leaves
+/// between two lines.
+fn face(env: &Env, o: alogs_unity::Obj, f: &alogs_unity::value::V, only: Option<&HashSet<char>>) -> Option<(HashMap<char, Glyph>, f64)> {
     let n = |v: &alogs_unity::value::V, k: &str| v.get(k).as_f64();
     let picture = env.deref(o, f.get("m_AtlasTextures").as_list().first()?, CLASS_TEXTURE2D)?;
     let (wide, high, near) = distances(env, &env.read(picture).ok()?)?;
     let (pad, point) = (n(f, "m_AtlasPadding")?, n(f.get("m_FaceInfo"), "m_PointSize").filter(|p| *p > 0.0)?);
     let (cap, closer) = (n(f.get("m_FaceInfo"), "m_CapLine")?, -n(f, "normalSpacingOffset").unwrap_or(0.0) / 100.0);
+    let info = |k: &str| n(f.get("m_FaceInfo"), k).unwrap_or(0.0) / point;
+    let high = (info("m_AscentLine"), -info("m_DescentLine"));
+    let gap = info("m_LineHeight") - high.0 - high.1;
     let shapes: HashMap<i64, &alogs_unity::value::V> = f.get("m_GlyphTable").as_list().iter().filter_map(|g| Some((g.get("m_Index").as_i64()?, g))).collect();
-    Some(f.get("m_CharacterTable").as_list().iter().filter_map(|c| {
+    let letters = f.get("m_CharacterTable").as_list().iter().filter_map(|c| {
         let letter = char::from_u32(c.get("m_Unicode").as_i64()? as u32).filter(|c| only.is_none_or(|o| o.contains(c) || " '・".contains(*c)))?;
         let g = shapes.get(&c.get("m_GlyphIndex").as_i64()?)?;
         let (m, r) = (g.get("m_Metrics"), g.get("m_GlyphRect"));
@@ -141,8 +154,9 @@ fn face(env: &Env, o: alogs_unity::Obj, f: &alogs_unity::value::V, only: Option<
         }
         let near = (y0..y1).flat_map(|y| &near[y * wide + x0..y * wide + x1]).copied().collect();
         let (left, top, on) = (n(m, "m_HorizontalBearingX")?, n(m, "m_HorizontalBearingY")?, n(m, "m_HorizontalAdvance")?);
-        Some((letter, Glyph { near, w: x1 - x0, h: y1 - y0, at: (at.0 - x0 as f64, at.1 - y0 as f64), pad, point, left, top, size, on, whole, cap, closer }))
-    }).collect())
+        Some((letter, Glyph { near, w: x1 - x0, h: y1 - y0, at: (at.0 - x0 as f64, at.1 - y0 as f64), pad, point, left, top, size, on, whole, cap, closer, high }))
+    }).collect();
+    Some((letters, gap))
 }
 
 impl Glyph {
@@ -176,7 +190,7 @@ impl Font {
         let of_fonts = |n: &str| n.ends_with(".uab") && n.contains("xgui") && !n.contains("exmat") && (n.contains("font") || chain.len() > 1 && n.contains("atlase"));
         let files: Vec<_> = dir.flatten().map(|e| e.path()).filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(of_fonts)).collect();
         let env = Env::load(&files).ok()?;
-        let mut faces: Vec<Option<HashMap<char, Glyph>>> = chain.iter().map(|_| None).collect();
+        let mut faces: Vec<Option<(HashMap<char, Glyph>, f64)>> = chain.iter().map(|_| None).collect();
         for o in env.objects().filter(|&o| env.class_id(o) == CLASS_MONOBEHAVIOUR) {
             let Ok(f) = env.read(o) else { continue };
             let Some(i) = f.get("m_Name").as_str().and_then(|n| chain.iter().position(|c| *c == n)).filter(|&i| faces[i].is_none()) else { continue };
@@ -186,31 +200,43 @@ impl Font {
             }
         }
         // (without the language's own letters there is nothing to write its names with)
-        faces[0].as_ref()?;
+        let gap = faces[0].as_ref()?.1;
         let mut glyphs = HashMap::new();
-        for face in faces.into_iter().flatten() {
+        for (face, _) in faces.into_iter().flatten() {
             for (c, g) in face {
                 glyphs.entry(c).or_insert(g);
             }
         }
-        (glyphs.len() > if only.is_some() { 0 } else { 50 }).then_some(Font { glyphs })
+        (glyphs.len() > if only.is_some() { 0 } else { 50 }).then_some(Font { glyphs, gap })
     }
 
     /// A line of text at this size (px), with as much room around it (px) as a prompt has free. None when the font has
     /// not all of its letters.
     pub fn line(&self, text: &str, px: f64, room: (usize, usize)) -> Option<Line> {
-        let text: Vec<char> = text.chars().map(|c| if self.glyphs.contains_key(&c) { c } else { match c { '’' => '\'', '·' => '・', '\u{a0}' => ' ', c => c } }).collect();
-        let of: Vec<&Glyph> = text.iter().map(|c| self.glyphs.get(c)).collect::<Option<_>>()?;
-        let across: f64 = of.iter().map(|g| g.on * px / g.point).sum();
+        self.lines(&[text], px, room)
+    }
+
+    /// The same of a text the game breaks into these lines, one under the other as it writes them.
+    pub fn lines(&self, texts: &[&str], px: f64, room: (usize, usize)) -> Option<Line> {
+        let of: Vec<Vec<&Glyph>> = texts.iter().map(|t| self.letters(t)).collect::<Option<_>>()?;
+        let across = of.iter().map(|l| l.iter().map(|g| g.on * px / g.point).sum::<f64>()).fold(0.0, f64::max);
         // (as high as Latin letters stand, or higher: a Thai vowel's tone over it, a Vietnamese capital's accents)
-        let up = of.iter().map(|g| g.top * px / g.point).fold(0.80 * px, f64::max).ceil() as usize;
-        let down = of.iter().map(|g| (g.size.1 - g.top) * px / g.point).fold(0.26 * px, f64::max).ceil() as usize;
-        let (w, h) = (across.ceil() as usize + 2 * room.0, up + down + 2 * room.1);
+        let up = of.first()?.iter().map(|g| g.top * px / g.point).fold(0.80 * px, f64::max).ceil() as usize;
+        let down = of.last()?.iter().map(|g| (g.size.1 - g.top) * px / g.point).fold(0.26 * px, f64::max).ceil() as usize;
+        // how far each line stands under the first
+        let under: Vec<f64> = std::iter::once(0.0).chain(of.windows(2).scan(0.0, |y, two| {
+            *y += (reach(&two[0]).1 + reach(&two[1]).0 + self.gap) * px;
+            Some(*y)
+        })).collect();
+        let (w, h) = (across.ceil() as usize + 2 * room.0, up + under.last()?.ceil() as usize + down + 2 * room.1);
         let mut lit = vec![0f32; w * h];
-        let mut pen = room.0 as f64;
-        for g in of {
+        for (y, g, pen) in of.iter().zip(&under).flat_map(|(l, y)| l.iter().scan(room.0 as f64, move |pen, g| {
+            let at = *pen;
+            *pen += g.on * px / g.point;
+            Some((*y, *g, at))
+        })) {
             let k = px / g.point;
-            let (x0, y0) = (pen + g.left * k, (room.1 + up) as f64 - g.top * k);
+            let (x0, y0) = (pen + g.left * k, (room.1 + up) as f64 + y - g.top * k);
             let (gw, gh) = (g.size.0 * k, g.size.1 * k);
             for y in (y0 - 1.0).floor().max(0.0) as usize..((y0 + gh + 1.0).ceil() as usize).min(h) {
                 for x in (x0 - 1.0).floor().max(0.0) as usize..((x0 + gw + 1.0).ceil() as usize).min(w) {
@@ -224,9 +250,64 @@ impl Font {
                     *o = o.max(on);
                 }
             }
-            pen += g.on * k;
         }
         Some(Line { w, h, lit })
+    }
+
+    /// A text's letters. None when the font has not all of them.
+    fn letters(&self, text: &str) -> Option<Vec<&Glyph>> {
+        text.chars().map(|c| self.glyphs.get(&c).or_else(|| self.glyphs.get(&match c { '’' => '\'', '·' => '・', '\u{a0}' => ' ', c => c }))).collect()
+    }
+
+    /// How wide a line of text is at this size (px). None when the font has not all of its letters.
+    pub fn wide(&self, text: &str, px: f64) -> Option<f64> {
+        Some(self.letters(text)?.iter().map(|g| g.on * px / g.point).sum())
+    }
+
+    /// How the game writes a text into a box this wide and high (px) when it may make it smaller, from `px` down to
+    /// `least`: its size and its lines. The largest at which it fits: on one line, or broken after a space or a hyphen
+    /// (between any two signs in Chinese and Japanese) where two lines are low enough. What doesn't fit at the least
+    /// either, the game ends with dots: then its first line. None when the font has not all of its letters.
+    pub fn fitted(&self, text: &str, (px, least): (f64, f64), (w, h): (f64, f64)) -> Option<(f64, Vec<String>)> {
+        if self.wide(text, px)? <= w {
+            return Some((px, vec![text.to_string()]));
+        }
+        // (the game tries sizes 0.05 of its units apart, 0.02 of a 1080p pixel)
+        let sizes = (0i32..).map(|i| px - 0.02 * f64::from(i)).take_while(|s| *s >= least);
+        for size in sizes {
+            let Some(lines) = self.broken(text, size, w) else { continue };
+            let of: Vec<(f64, f64)> = lines.iter().filter_map(|l| self.letters(l)).map(|l| reach(&l)).collect();
+            let high: f64 = of.iter().map(|r| r.0 + r.1).sum::<f64>() + self.gap * (of.len() as f64 - 1.0);
+            if high * size <= h {
+                return Some((size, lines));
+            }
+        }
+        let first = self.broken(text, least, w).and_then(|l| l.into_iter().next()).unwrap_or_else(|| {
+            let mut end = 0.0;
+            text.chars().take_while(|c| { end += self.wide(&c.to_string(), least).unwrap_or(0.0); end <= w }).collect()
+        });
+        Some((least, vec![first]))
+    }
+
+    /// A text's lines at this size in a box this wide. None when one of its words alone is wider.
+    fn broken(&self, text: &str, px: f64, w: f64) -> Option<Vec<String>> {
+        let each: Vec<(char, f64)> = text.chars().zip(self.letters(text)?).map(|(c, g)| (c, g.on * px / g.point)).collect();
+        let (mut lines, mut from, mut can, mut pen, mut i) = (vec![], 0, None, 0.0, 0);
+        while i < each.len() {
+            let (c, on) = each[i];
+            if c != ' ' && pen + on > w {
+                let at = can.take()?;
+                lines.push(each[from..at].iter().map(|e| e.0).collect::<String>().trim_end().to_string());
+                (from, i, pen) = (at, at, 0.0);
+                continue;
+            }
+            (pen, i) = (pen + on, i + 1);
+            if matches!(c, ' ' | '-') || ('\u{2e80}'..='\u{9fff}').contains(&c) {
+                can = Some(i);
+            }
+        }
+        lines.push(each[from..].iter().map(|e| e.0).collect());
+        Some(lines)
     }
 
     /// Forgets all letters but these.
@@ -416,7 +497,7 @@ pub mod tests {
             o 3,2 3,27 20,27 20,2 3,2;r 3,0 3,27 15,27;s 20,27 3,27 3,15 20,15 20,2 3,2;t 8,0 8,38/1,27 16,27;u 3,27 3,2 20,2/20,27 20,0;v 2,27 11,2 20,27;\
             x 2,1 23,28/2,28 23,1;C 27,38 3,38 3,3 27,3;V 2,40 16,2 30,40;R 3,0 3,38 25,38 25,20 3,20/12,20 26,1;0 3,2 3,38 22,38 22,2 3,2;1 3,33 11,39 11,0;\
             2 3,38 22,38 22,20 3,20 3,2 22,2;3 3,38 22,38 22,2 3,2/6,20 22,20;4 18,0 18,39 2,12 25,12;\
-            5 22,38 3,38 3,20 22,20 22,2 3,2;6 22,38 3,38 3,2 22,2 22,20 3,20;7 3,38 22,38 10,0;8 3,2 3,38 22,38 22,2 3,2/3,20 22,20;9 22,20 3,20 3,38 22,38 22,2 3,2";
+            5 22,38 3,38 3,20 22,20 22,2 3,2;6 22,38 3,38 3,2 22,2 22,20 3,20;7 3,38 22,38 10,0;8 3,2 3,38 22,38 22,2 3,2/3,20 22,20;9 22,20 3,20 3,38 22,38 22,2 3,2;- 3,15 14,15";
         let (pad, point, room) = (2.0, 59.0, 4.0);
         let mut glyphs: HashMap<char, Glyph> = STROKES.split(';').map(|l| {
             let (letter, strokes) = l.trim().split_once(' ').unwrap();
@@ -435,10 +516,10 @@ pub mod tests {
                 (127.5 + (3.0 - d) / (pad + 1.0) * 127.5).clamp(0.0, 255.0) as u8
             }).collect();
             let on = most(|p| p.0) + 3.0;
-            (letter.chars().next().unwrap(), Glyph { near, w, h, at: (room, room), pad, point, left: 1.0, top: size.1 - 3.0, size, on, whole, cap: 41.0, closer: 0.024 })
+            (letter.chars().next().unwrap(), Glyph { near, w, h, at: (room, room), pad, point, left: 1.0, top: size.1 - 3.0, size, on, whole, cap: 41.0, closer: 0.024, high: (1.0, 0.428) })
         }).collect();
-        glyphs.insert(' ', Glyph { near: vec![0; 4], w: 2, h: 2, at: (0.0, 0.0), pad, point: 43.0, left: 0.0, top: 0.0, size: (0.0, 0.0), on: 19.0, whole: (0.0, 0.0), cap: 30.0, closer: 0.024 });
-        Font { glyphs }
+        glyphs.insert(' ', Glyph { near: vec![0; 4], w: 2, h: 2, at: (0.0, 0.0), pad, point: 43.0, left: 0.0, top: 0.0, size: (0.0, 0.0), on: 19.0, whole: (0.0, 0.0), cap: 30.0, closer: 0.024, high: (1.0, 0.428) });
+        Font { glyphs, gap: 0.0 }
     }
 
     #[test]
@@ -465,6 +546,37 @@ pub mod tests {
         assert!((shade.1 - ink.1 - 0.4).abs() < 0.1 && (shade.2 - ink.2 - 1.2).abs() < 0.1, "{shade:?}");
         to.done();
         assert!(to.ink.iter().zip(&to.shade).all(|(i, s)| i32::from(*i) + i32::from(*s) <= 256) && to.shade.iter().any(|s| *s > 60));
+    }
+
+    /// A name too wide for its box is written smaller, or on two lines where these fit larger (the game's "Pearl-Strung
+    /// Blossom", 214 px in a box of 190 to 198, was never found: 26 Dec 2026). Looked for in its full size it isn't there.
+    #[test]
+    fn a_name_too_wide_for_its_box_is_written_as_the_game_fits_it() {
+        let font = made();
+        let name = "dream bloom";
+        let whole = font.wide(name, 20.8).unwrap();
+        let fit = |text: &str, share: f64| font.fitted(text, (20.8, 16.0), (whole * share, 48.0)).unwrap();
+        assert_eq!(fit(name, 1.001), (20.8, vec![name.to_string()]));
+        let (size, lines) = fit(name, 0.9);
+        assert!((size - 18.72).abs() < 0.03 && lines == [name], "{size} {lines:?}");
+        // two lines fit the box from 16.8 px on
+        let (size, lines) = fit(name, 0.7);
+        assert!((size - 16.8).abs() < 0.03 && lines == ["dream", "bloom"], "{size} {lines:?}");
+        assert_eq!(fit("dream-bloom", 0.7).1, ["dream-", "bloom"]);
+        // one long word is made smaller only, and ends in dots where that isn't enough
+        assert!((fit("dreambloom", 0.8).0 - 18.28).abs() < 0.05 && fit("dreambloom", 0.8).1 == ["dreambloom"]);
+        let cut = fit("dreambloom", 0.4);
+        assert!(cut.0 == 16.0 && cut.1.len() == 1 && "dreambloom".starts_with(&cut.1[0]) && cut.1[0].len() >= 4, "{cut:?}");
+        assert!(font.fitted("Qxx", (20.8, 16.0), (100.0, 48.0)).is_none(), "a letter the font hasn't");
+
+        let draw = |(size, lines): &(f64, Vec<String>), room| font.lines(&lines.iter().map(String::as_str).collect::<Vec<_>>(), *size, room).unwrap();
+        for share in [0.9, 0.7] {
+            let l = draw(&fit(name, share), (45, 20));
+            let shown = Gray::new(l.w, l.h, l.lit.iter().map(|v| 20.0 + v * 220.0).collect());
+            let best = |l: &Line| shown.find(l, 0..80, 0.0).first().map_or(0.0, |f| f.0);
+            assert!(best(&draw(&fit(name, share), (5, 3))) > 0.95, "{share}");
+            assert!(best(&font.line(name, 20.8, (5, 3)).unwrap()) < 0.8, "{share}");
+        }
     }
 
     /// By hand: a picture of play (`OW_PIC`, 16:9) with a prompt naming `OW_NAME`: how alike it is to the game's font at

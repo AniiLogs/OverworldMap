@@ -14,6 +14,7 @@ first; group under **New**, **Improved** and **Fixed**. The build fails when plu
 
 ### Improved
 - **Fewer missed pickups:** some plants and ore stayed unmarked although you had picked them up. The map now also goes by the game's own list of what you just picked up, at the lower left. You can switch this off on the Collection tab.
+- **Long names count too:** the game shrinks a name that is too long for its prompt, or puts it on two lines, and the map didn't recognize it then. That's why Pearl-Strung Blossom, for one, never marked itself.
 
 ### Fixed
 - **One pickup no longer marks two things:** if you picked something up and also pressed the shortcut to mark it as collected, the next one of its kind nearby could be marked too. Now both count as one, whichever comes first. Pressed right after a pickup, the shortcut takes a second or so to act, because the map first looks whether the pickup marks itself.

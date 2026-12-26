@@ -1131,9 +1131,14 @@ const ALIKE: f64 = 0.82;
 const BESIDE: f64 = 0.06;
 /// The size prompts are written in, and where across this part of the picture their names begin (1080p pixels).
 const WRITTEN: f64 = 20.8;
+/// A name too wide for its room is written smaller, down to this, or on two lines, as high as the room at most (the
+/// game's own interface file: 52 and 40 of its units, 120 high). How wide the room is, is known but for a few pixels: 476
+/// of its units by the file, and a name of 199 px was read in its full size (26 Dec 2026).
+const SMALLEST: f64 = 16.0;
+const ROOM: ([f64; 3], f64) = ([198.4, 194.4, 190.4], 48.0);
 const BEGINS: std::ops::Range<usize> = 85..126;
 
-/// A name found on a prompt: how alike, how far down, what the game says for it and how wide that is written.
+/// A name found on a prompt: how alike, how far down, what the game says for it and how wide that is in its full size.
 struct Found<'a> {
     alike: f64,
     y: usize,
@@ -1151,16 +1156,28 @@ impl Found<'_> {
     }
 }
 
+/// A name as a prompt may show it: in its full size, or as it is fitted to the room there is.
+fn written(font: &crate::words::Font, name: &str) -> Option<Vec<crate::words::Line>> {
+    let mut ways: Vec<(f64, Vec<String>)> = vec![];
+    for wide in ROOM.0 {
+        let way = font.fitted(name, (WRITTEN, SMALLEST), (wide, ROOM.1))?;
+        if !ways.iter().any(|w| w.1 == way.1 && (w.0 - way.0).abs() < 0.1) {
+            ways.push(way);
+        }
+    }
+    ways.iter().map(|(size, lines)| font.lines(&lines.iter().map(String::as_str).collect::<Vec<_>>(), *size, (5, 3))).collect()
+}
+
 /// The names of these the prompts show, each as often as it is there, the uppermost first: looked for as the game says
 /// them in its language, and told in English. None when the font has not the letters of any of them.
 pub fn shown(tongue: &crate::tongue::Tongue, m: &alogs_sanctum::cv::Mat, ui: f64, names: &[String]) -> Option<Vec<String>> {
     let font = tongue.font.as_ref()?;
-    let lines: Vec<_> = names.iter().flat_map(|n| tongue.wordings(n).into_iter().map(move |w| (n, w))).filter_map(|(n, w)| { let l = font.line(&w, WRITTEN, (5, 3))?; Some((n, w, l)) }).collect();
+    let lines: Vec<_> = names.iter().flat_map(|n| tongue.wordings(n).into_iter().map(move |w| (n, w))).filter_map(|(n, w)| { let (l, wide) = (written(font, &w)?, font.wide(&w, WRITTEN)?); Some((n, w, l, wide.ceil() as usize)) }).collect();
     if lines.is_empty() && !names.is_empty() {
         return None;
     }
     let gray = crate::words::Gray::of(m, 1.0 / ui.max(1.0));
-    let mut all: Vec<Found> = lines.iter().flat_map(|(n, w, l)| gray.find(l, BEGINS, ALIKE).into_iter().map(move |f| Found { alike: f.0, y: f.2, name: n, says: w, wide: l.w - 10 })).collect();
+    let mut all: Vec<Found> = lines.iter().flat_map(|(n, w, ways, wide)| ways.iter().flat_map(|l| gray.find(l, BEGINS, ALIKE)).map(move |f| Found { alike: f.0, y: f.2, name: n, says: w, wide: *wide })).collect();
     let meant: Vec<bool> = all.iter().map(|a| !all.iter().any(|b| b.instead_of(a))).collect();
     let mut at = meant.iter();
     all.retain(|_| *at.next().unwrap());
@@ -2105,7 +2122,8 @@ mod tests {
         let ground = real(260);
         let prompt = |name: &str, faint: f32| {
             let mut m = alogs_sanctum::cv::Mat { w: ground.w, h: ground.h, c: 3, data: ground.data.clone() };
-            let l = font.line(&tongue.wordings(name)[0], WRITTEN + 0.1, (0, 0))?;
+            // (as the game fits it to a room of its file's width)
+            let l = written(font, &tongue.wordings(name)[0])?.pop()?;
             for y in 0..44 { for x in 18..320 { let i = ((143 + y) * m.w + x) * 3; m.data[i..i + 3].iter_mut().zip([56u8, 40, 40]).for_each(|(o, c)| *o = (f32::from(*o) * 0.2 + f32::from(c) * 0.8) as u8); } }
             for y in 0..l.h { for x in 0..l.w.min(m.w - 110) { let i = ((156 + y) * m.w + 110 + x) * 3; let a = l.lit[y * l.w + x] * faint; m.data[i..i + 3].iter_mut().for_each(|o| *o = (f32::from(*o) * (1.0 - a) + 245.0 * a) as u8); } }
             Some(m)
