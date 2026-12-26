@@ -4,6 +4,24 @@ Each `## x.y.z` section is that version's patch notes: aLogs shows them (General
 the build puts them on the GitHub release. Write for players: what is different for them, not how it was done. Newest
 first; group under **New**, **Improved** and **Fixed**. The build fails when plugin.json's version has no section.
 
+## 0.5.20
+
+### Improved
+- **The small map starts larger, and in a better place.** If you've never moved or resized it, it moves there once, by itself. One you placed or resized yourself stays as it is.
+- **Loot messages have moved to a plug-in of their own, Pickup Feed.** The option for them on the Map tab is gone; get Pickup Feed in aLogs to keep seeing them. It works without Idyll Helper too.
+- **Made to work with Pickup Feed on Windows 10:** while Pickup Feed is running, the map is left out of screenshots and recordings, so it can read the messages behind the map. Without Pickup Feed the map shows in them as before.
+- **Less marking and skipping by accident:** both shortcuts now work only when you're next to the thing and the game's minimap is showing, so not in menus or on the full map. The buttons on the Collection tab still work from anywhere.
+- **New default controller shortcuts:** press up on the D-pad twice to mark as collected, and down twice to skip. The game still switches Aniimo or scrolls its list with those presses. They were on the sticks' buttons, tapped and then held. Any you had chosen yourself stay as they are.
+
+### Fixed
+- **Fast pickups count:** if you tapped the pick-up button again and again, took something the moment its prompt came up, or took several things in a row, some pins stayed on the map. Now that happens far less: with plants, dig spots, chests and eggs, on foot or riding, with F or on a controller.
+- **Fewer wrong marks from picking up:** walking off just before you pressed the button, breaking off a dig or a chest, or starting a talk beside a plant could mark something you never took. Now it hardly ever does, and if a prompt comes back, its mark goes by itself. Of two different things side by side, the one you took is marked, also when you chose the lower one in the list.
+- **Pins jumping on the full map with a controller:** when you moved the map with the stick, our pins came after it late and slid on past it when you let go. They now move with the map as you push the stick, as they already did with the mouse, and stay up while you zoom with the right stick.
+- **The small map's Opacity setting** was forgotten as soon as the map moved. It now holds.
+- **Ultrawide (21:9) screens:** the map now follows you, and what you pick up with F is marked. Before, it looked for the game's minimap in the wrong place.
+- **Your progress** on the Collection tab stayed at 0% while collected pins were kept on the map. It now counts what you've collected.
+- **Shortcut keys** such as Page Up or Tab are now called by their names on the Collection tab too, not by a number.
+
 ## 0.5.19
 
 ### New

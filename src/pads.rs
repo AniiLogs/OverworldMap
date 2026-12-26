@@ -8,6 +8,9 @@ pub const LB: u32 = 0x100;
 pub const RB: u32 = 0x200;
 pub const XBOX: u32 = 0x400;
 pub const LS: u32 = 0x40;
+/// Up and down on the D-pad.
+pub const UP: u32 = 0x1;
+pub const DOWN: u32 = 0x2;
 pub const RS: u32 = 0x80;
 pub const Y: u32 = 0x8000;
 pub const LT: u32 = 0x1_0000;
@@ -106,10 +109,10 @@ impl Pads {
     }
 }
 
-/// What is held on a controller, None where there is none. The Xbox button comes only from XInput's unnamed function
+/// A controller as it is held, None where there is none. The Xbox button comes only from XInput's unnamed function
 /// (xinput1_4.dll, number 100: XInputGetState, and that button too), as aLogs reads it; without it the rest still works.
 #[cfg(windows)]
-pub fn pad(i: u32) -> Option<Held> {
+fn state(i: u32) -> Option<windows_sys::Win32::UI::Input::XboxController::XINPUT_GAMEPAD> {
     use std::sync::OnceLock;
     use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryA};
     use windows_sys::Win32::UI::Input::XboxController::{XINPUT_STATE, XInputGetState};
@@ -124,13 +127,27 @@ pub fn pad(i: u32) -> Option<Held> {
     #[repr(C)]
     struct Room(XINPUT_STATE, u32);
     let mut s: Room = unsafe { std::mem::zeroed() };
-    if unsafe { get(i, &raw mut s.0) } != 0 {
-        return None;
-    }
-    let g = s.0.Gamepad;
+    (unsafe { get(i, &raw mut s.0) } == 0).then_some(s.0.Gamepad)
+}
+
+/// What is held on a controller, None where there is none.
+#[cfg(windows)]
+pub fn pad(i: u32) -> Option<Held> {
+    let g = state(i)?;
     let buttons = u32::from(g.wButtons) | if g.bLeftTrigger > 128 { LT } else { 0 } | if g.bRightTrigger > 128 { RT } else { 0 };
     let stick = [g.sThumbLX, g.sThumbLY, g.sThumbRX, g.sThumbRY].iter().any(|v| v.unsigned_abs() > 12_000);
     Some(Held { buttons, used: buttons != 0 || stick })
+}
+
+/// Where its sticks are, as Windows has them: the left one's way right and up, then the right one's (stick.rs).
+#[cfg(windows)]
+pub fn sticks(i: u32) -> Option<[i16; 4]> {
+    state(i).map(|g| [g.sThumbLX, g.sThumbLY, g.sThumbRX, g.sThumbRY])
+}
+
+#[cfg(not(windows))]
+pub fn sticks(_: u32) -> Option<[i16; 4]> {
+    None
 }
 
 #[cfg(not(windows))]
@@ -311,6 +328,15 @@ pub fn key_name(code: i32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A key has one name: the program's is the page's, and the page has one list of them for all its tabs.
+    #[test]
+    fn a_key_is_called_the_same_everywhere() {
+        let list = include_str!("../page/settings.js").split("const NAMES = { 0: \"None\", ").nth(1).and_then(|t| t.split("\" };").next()).unwrap();
+        let names: Vec<(i32, String)> = list.split("\", ").map(|e| e.split_once(": \"").map(|(code, name)| (code.parse().unwrap(), name.replace("\\\\", "\\"))).unwrap()).collect();
+        assert!(names.len() > 30 && names.iter().all(|(code, name)| key_name(*code) == *name), "{names:?}");
+        assert!(!include_str!("../page/index.html").contains("\"Insert\""), "the Collection tab with names of its own: Page Up was \"key 33\" there");
+    }
 
     #[test]
     fn a_combination_counts_once_and_only_with_the_other_held() {

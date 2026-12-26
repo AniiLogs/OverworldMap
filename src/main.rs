@@ -24,7 +24,6 @@ mod mapcoord;
 mod measure;
 mod mouse;
 mod news;
-mod notices;
 mod controls;
 mod pads;
 mod preview;
@@ -40,12 +39,14 @@ mod scenes;
 mod settings;
 #[cfg(all(test, windows))]
 mod shake;
+mod stick;
 mod surface;
 mod sync;
 mod ticks;
 mod tongue;
 mod track;
 mod tracker;
+mod trail;
 mod words;
 mod world;
 
@@ -115,8 +116,6 @@ fn main() {
         std::thread::spawn(move || draw::run(sh, s, w, d, |s| { let _ = settings::keep_hand(&data, s); }))
     });
     if try_for.is_none() {
-        let (sh, s) = (shared.clone(), settings.clone());
-        std::thread::spawn(move || notices::run(&sh, &s));
         let sh = shared.clone();
         std::thread::spawn(move || party::run(&sh));
     }
@@ -127,6 +126,8 @@ fn main() {
     }
     let mut walker = ground::Walker::new();
     let mut heights = height::Heights::new();
+    // the pickups told of these last seconds, and what was marked for them (prompt.rs)
+    let mut ledger = prompt::Ledger::default();
     // how high the player was by a prompt or a pickup (prompt.rs)
     let mut stood: Option<height::Stood> = None;
     let mut level_said: Option<f32> = None;
@@ -230,19 +231,31 @@ fn main() {
             // what the game offers says how high the player is (before a pickup of it is marked: marked things count as
             // less likely)
             let sure = heights.now.me.filter(|_| heights.now.sure && heights.now.map == world.region.id);
-            let known = |stood: &Option<height::Stood>, at: (f64, f64)| stood.filter(|s| s.0 == world.region.id && s.3.elapsed() < Duration::from_secs(8) && (s.1.0 - at.0).hypot(s.1.1 - at.1) <= 8.0 * world.region.metre).map(|s| s.2).or(sure);
-            for (map, names, at, taken) in std::mem::take(&mut *shared.offered.lock().unwrap()) {
-                if map == world.region.id && let Some(h) = prompt::height(world, &names, at, known(&stood, at), |i| route.is_marked(world, i)) {
+            // (`then`: as it was known at the time, for what is told late)
+            let known = |stood: &Option<height::Stood>, at: (f64, f64), then: Option<f32>| stood.filter(|s| s.0 == world.region.id && s.3.elapsed() < Duration::from_secs(8) && (s.1.0 - at.0).hypot(s.1.1 - at.1) <= 8.0 * world.region.metre).map(|s| s.2).or(then).or(sure);
+            // (taken out first: held through all that follows, the lock would keep the follower waiting)
+            let offered = std::mem::take(&mut *shared.offered.lock().unwrap());
+            for (map, names, at, taken) in offered {
+                if map == world.region.id && let Some(h) = prompt::height(world, &names, at, known(&stood, at, None), |i| route.is_marked(world, i)) {
                     stood = Some((map, at, h, taken));
                 }
             }
             // picked up in the game (prompt.rs)
-            for (map, p) in std::mem::take(&mut *shared.picked.lock().unwrap()) {
-                let taken = if map == world.region.id { prompt::picked(world, &p.names, p.at, p.went, known(&stood, p.at), |i| route.is_marked(world, i) || !route.done.can(&world.pins[i])) } else { vec![] };
-                // (what the prompt said is in the log only when it is a pin's name: it may be a player's else)
-                if taken.is_empty() {
-                    crate::proof::line(&format!("F or Y on a prompt, gone since ({:.0} m on): no pin beside the player to mark", p.went));
+            let picked = std::mem::take(&mut *shared.picked.lock().unwrap());
+            for (map, p) in picked {
+                if map != world.region.id {
+                    continue;
                 }
+                let told = ledger.hear(world, &p, known(&stood, p.at, p.height), |i| route.is_marked(world, i) || !route.done.can(&world.pins[i]));
+                // (what the prompt said is in the log only when it is a pin's name: it may be a player's else)
+                if !told.why.is_empty() {
+                    crate::proof::line(&format!("F or Y on a prompt, gone since ({:.0} m on): {}", p.went, told.why));
+                }
+                if let Some(i) = told.unmark.first() {
+                    route.take_back(world, &told.unmark);
+                    crate::proof::line(&format!("not picked up after all: {}, its prompt came back; its mark is taken back", world.kinds[world.pins[*i].kind].name));
+                }
+                let taken = told.mark;
                 // (they stood by it: as high as it, though its prompt was never read before)
                 if let Some(h) = taken.first().and_then(|i| world.pins[*i].height) {
                     stood = Some((map, p.at, h, Instant::now()));
@@ -278,7 +291,8 @@ fn main() {
                     proof::line(&format!("marked by {on} ({}): {}", world.region.name, kinds.iter().map(|(k, n)| format!("{n} {k}")).collect::<Vec<_>>().join(", ")));
                 }
             }
-            // the shortcut: what the player is at, else what the route leads to
+            // the shortcuts: only for what the player is at (pressed by accident they did away with things far off; the
+            // page's buttons are for those)
             let open = |route: &route::Route, i: usize| { let p = &world.pins[i]; (file.now.shows(p) || file.now.kinds().contains(&world.kinds[p.kind].id)) && file.now.markable(p) && !route.is_marked(world, i) };
             if away && pressed.done.swap(0, Ordering::Relaxed) + pressed.skip.swap(0, Ordering::Relaxed) > 0 {
                 proof::line("a shortcut pressed with another world's map open: nothing done");
@@ -286,20 +300,25 @@ fn main() {
             if pressed.done.swap(0, Ordering::Relaxed) > 0 {
                 let levels = heights_of(&way, world);
                 let at = found.map_or(vec![], |at| prompt::beside(world, at, route.target(world), &levels, |i| open(&route, i)));
-                let said = at.first().or(route.target(world).as_ref()).map(|&i| world.kinds[world.pins[i].kind].name.clone());
-                if at.is_empty() {
-                    route.collect(world);
-                }
+                let said = at.first().map(|&i| world.kinds[world.pins[i].kind].name.clone());
                 for &i in &at {
                     route.mark(world, i, true);
                 }
                 proof::line(&match said {
-                    Some(name) => format!("marked by the shortcut: {name}{}", if at.is_empty() { ", what the route leads to" } else { "" }),
+                    Some(name) => format!("marked by the shortcut: {name}"),
                     None => "the shortcut pressed: nothing beside the player to mark".into(),
                 });
             }
             if pressed.skip.swap(0, Ordering::Relaxed) > 0 {
-                route.skip(world);
+                let name = |i: usize| &world.kinds[world.pins[i].kind].name;
+                proof::line(&match route.target(world) {
+                    Some(i) if found.is_some_and(|at| prompt::by(world, at, i)) => {
+                        route.skip(world);
+                        format!("skipped by the shortcut: {}", name(i))
+                    }
+                    Some(i) => format!("the shortcut to skip pressed: nothing done, the player isn't by the {} the route leads to", name(i)),
+                    None => "the shortcut to skip pressed: the route leads to nothing".into(),
+                });
             }
             sync.step(file.now.sync, &mut route.done.site);
             if file.now.sync && sync.wants(world.region.id) {
@@ -318,6 +337,11 @@ fn main() {
             // what the player can walk to, worked out for this very map (a newer one is on its way otherwise)
             let lv = heights.step(world, found, hint, stood).clone();
             let (me, mut marks, mut version) = if lv.map == world.region.id { (lv.me, lv.marks, lv.version) } else { (None, Arc::default(), 0) };
+            // for the pickups (follow.rs): how high the player is, and whether something that can be marked is near them
+            if let Some(at) = found {
+                *shared.height.lock().unwrap() = me.filter(|_| lv.sure).map(|h| (world.region.id, h));
+                shared.to_pick_up.store(prompt::near(world, at, |i| route.is_marked(world, i) || !route.done.can(&world.pins[i])), Ordering::Relaxed);
+            }
             // what the game's own minimap shows as on another level is (ticks.rs): up or down by its height
             let other = shared.other.lock().unwrap().clone();
             let said = on_another_level(world, &other, &marks, me);
@@ -441,8 +465,8 @@ fn status(sh: &follow::Shared, d: &draw::Drawn, s: &settings::Settings) -> Value
 
 /// What the page's collecting part shows: the kinds of this world with how many are left, and the route.
 fn collecting(status: &mut Value, world: &Arc<world::World>, way: &route::Shown, route: &route::Route, counted: &mut Option<Counted>) {
-    let of = counted.take().filter(|c| Arc::ptr_eq(&c.0, world) && Arc::ptr_eq(&c.1, &way.hidden) && c.2 == route.done.rematches_from);
-    let of = of.unwrap_or_else(|| (world.clone(), way.hidden.clone(), route.done.rematches_from, kinds_left(world, way, route)));
+    let of = counted.take().filter(|c| Arc::ptr_eq(&c.0, world) && Arc::ptr_eq(&c.1, &way.done) && c.2 == route.done.rematches_from);
+    let of = of.unwrap_or_else(|| (world.clone(), way.done.clone(), route.done.rematches_from, kinds_left(world, way, route)));
     status["world"] = world.region.name.into();
     status["kinds"] = of.3.clone();
     *counted = Some(of);
@@ -450,7 +474,7 @@ fn collecting(status: &mut Value, world: &Arc<world::World>, way: &route::Shown,
         "away": route.away(world), "undo": route.can_undo(), "error": route.error });
 }
 
-/// The kinds as the page has them (`kinds_left`), and what they were counted for: the map, the pins not drawn, and which
+/// The kinds as the page has them (`kinds_left`), and what they were counted for: the map, the pins done, and which
 /// Pathfinders are never done.
 type Counted = (Arc<world::World>, Arc<std::collections::HashSet<usize>>, u8, Value);
 
@@ -465,7 +489,7 @@ fn kinds_left(world: &world::World, way: &route::Shown, route: &route::Route) ->
         rank[p.kind] = Some(if count[p.kind].0 == 0 || rank[p.kind] == Some(is) { is } else { "" });
         count[p.kind].0 += 1;
         once[p.kind] &= p.check.is_some() && !p.respawns();
-        count[p.kind].1 += u32::from(!way.hidden.contains(&i));
+        count[p.kind].1 += u32::from(!way.done.contains(&i));
     }
     world.kinds.iter().zip(&count).enumerate().filter(|(_, (_, count))| count.0 > 0).map(|(n, (k, (all, left)))| {
         // (the site calls it by its bare name, beside "Blazen (Basic Form)")
@@ -501,32 +525,33 @@ struct Pressed {
     pad: AtomicBool,
 }
 
-/// Watches the two keys and the controller, only while the map follows the player in the game (so not in a menu, and not
-/// in another program). They are only looked at: the game gets them as ever.
+/// Watches the two keys and the controller, only while the game's minimap is up and the player is followed on it (so not
+/// in a menu, and not in another program); and the game's own pick-up button all the while the game is in front, for the
+/// place is not known at every moment one is pressed. They are only looked at: the game gets them as ever.
 fn keys(sh: &follow::Shared, settings: &Mutex<settings::Settings>, pressed: &Pressed) {
     use alogs_sanctum::input::key_held;
     let (mut done, mut skip, mut on_pad, mut skip_pad) = (pads::Combo::default(), pads::Combo::default(), pads::Combo::default(), pads::Combo::default());
-    let (mut pads, mut using) = (pads::Pads::default(), pads::Using::default());
-    let mut looked: Option<Instant> = None;
+    let (mut pads, mut using, mut pick_up) = (pads::Pads::default(), pads::Using::default(), prompt::Button::default());
     while !sh.quit.load(Ordering::Relaxed) {
-        let on = { let s = sh.seen.lock().unwrap(); s.client.is_some() && s.place.is_some() };
+        let now = Instant::now();
+        let (front, on) = { let s = sh.seen.lock().unwrap(); (s.client.is_some(), s.playing(now)) };
+        let pad = if front { pads.look(now) } else { pads::Held::default() };
+        if front {
+            pick_up.look(pad.buttons, now);
+        }
         if !on {
             // a key already down when this starts isn't a press
             for c in [&mut done, &mut skip, &mut on_pad, &mut skip_pad] {
                 c.forget();
             }
-            looked = None;
-            std::thread::sleep(Duration::from_millis(150));
+            std::thread::sleep(Duration::from_millis(if front { 12 } else { 150 }));
             continue;
         }
         let (key, key_skip, mark, not_now, how) = { let s = settings.lock().unwrap(); ((s.key_hold, s.key_done), (s.key_skip_hold, s.key_skip), (s.pad_hold, s.pad_press), (s.pad_skip_hold, s.pad_skip), [&s.key_how, &s.key_skip_how, &s.pad_how, &s.pad_skip_how].map(|h| pads::How::of(h))) };
-        let now = Instant::now();
         // (the two on one button, told apart by how it is pressed)
         let (keys_apart, pad_apart) = (key != key_skip, mark != not_now);
         let down = |key: i32| key != 0 && key_held(key);
-        let pad = pads.look(now);
         let held = |button: u32| pad.buttons & button != 0;
-        prompt::watch(pad.buttons, looked.replace(now).map(|l| now.saturating_duration_since(l)));
         if done.step(pads::ready(key, key_skip, down), down(key.1), how[0], keys_apart, now) | on_pad.step(pads::pad_ready(mark, not_now, pad.buttons), held(mark.1), how[2], pad_apart, now) {
             pressed.done.fetch_add(1, Ordering::Relaxed);
         }
@@ -611,6 +636,32 @@ mod tests {
         let told = kinds_left(&w, &route::Shown::default(), &route);
         assert_eq!(told.as_array().unwrap().iter().map(|k| (k[0].as_str().unwrap(), k[1].as_str().unwrap())).collect::<Vec<_>>(),
             [("aniimo|Blazen", "Blazen (Alpha)"), ("aniimo|Blazen (Basic Form)", "Blazen (Basic Form)"), ("aniimo|Tuckin", "Tuckin")]);
+    }
+
+    /// How many are left goes by what is done, not by what is off the map: as the settings come, done ones stay on it,
+    /// with a tick.
+    #[test]
+    fn what_is_done_is_counted_though_it_stays_on_the_map() {
+        let kinds = vec![world::Kind { id: "items|A".into(), name: "A".into(), layer: "items".into() }];
+        let w = Arc::new(world::World::of(&world::REGIONS[0], ["a", "b", "c"].map(|k| world::Pin { check: Some(k.into()), ..pin(k, 1.0) }).into(), kinds));
+        let file = std::env::temp_dir().join(format!("ow-counted-{}.json", std::process::id()));
+        let mut route = route::Route::new(route::Done::open(file.clone()));
+        let mut counted = None;
+        let mut left = |route: &mut route::Route| {
+            let mut way = route.step(&w, None, &[], &Default::default());
+            // (as the loop above has it)
+            way.hidden = Arc::new(way.done.iter().copied().filter(|i| !settings::Settings::default().keeps(&w.pins[*i])).collect());
+            assert!(way.hidden.is_empty(), "all of them on the map");
+            let mut status = json!({});
+            collecting(&mut status, &w, &way, route, &mut counted);
+            (status["kinds"][0][3].as_u64().unwrap(), status["kinds"][0][4].as_u64().unwrap())
+        };
+        assert_eq!(left(&mut route), (3, 3));
+        route.mark(&w, 1, true);
+        assert_eq!(left(&mut route), (3, 2), "one of three done");
+        route.undo();
+        assert_eq!(left(&mut route), (3, 3), "and not done after all");
+        let _ = std::fs::remove_file(file);
     }
 
     #[test]

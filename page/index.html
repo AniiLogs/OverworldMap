@@ -31,8 +31,6 @@
     <label class="check"><input type="checkbox" data-key="turn"> Turn the map with the camera <span class="note">(off: north is up)</span></label>
     <label class="check"><input type="checkbox" data-key="cone"> Show where the camera is facing</label>
     <label class="check"><input type="checkbox" data-key="locked"> Lock it in place <span class="note">(no moving or zooming by accident)</span></label>
-    <label class="check"><input type="checkbox" data-key="notices"> Show the game's loot messages beside it <span class="note">(when the map covers them)</span></label>
-    <p class="note">On Windows 10 the map is then left out of your screenshots and recordings.</p>
   </div>
   <div class="card">
     <h2>Move it</h2>
@@ -167,7 +165,7 @@
   <section data-panel="shortcuts" class="cols" hidden>
   <div class="card">
     <h2>Mark as collected</h2>
-    <p class="note">Marks what you're standing at, or else where your route leads.</p>
+    <p class="note">Marks what you're standing next to. Anywhere else it does nothing.</p>
     <div class="hotkey">
       <span></span><span class="note">Holding</span><span></span><span class="note">Button or key</span><span class="note">How</span>
       <span>Keyboard</span><select data-key="key_hold" data-number data-with="key_done" aria-label="Mark, keyboard: key to hold"><option value="0">Nothing</option><option value="16">Shift</option><option value="17">Ctrl</option><option value="18">Alt</option></select><span>+</span><button type="button" class="key" data-key="key_done" aria-label="Mark, keyboard: key to press"></button><select data-key="key_how" data-how="key_done" aria-label="Mark, keyboard: how to press it"><option value="press">Press once</option><option value="hold">Hold</option><option value="double">Press twice</option><option value="triple">Press 3 times</option><option value="four">Press 4 times</option><option value="double_hold">Tap, then hold</option></select>
@@ -178,7 +176,7 @@
   </div>
   <div class="card">
     <h2>Skip for now</h2>
-    <p class="note">Leads you to the next thing on your route. The skipped one comes back within 10 minutes.</p>
+    <p class="note">Works when you're next to the thing your route leads to, and leads you to the next one. The skipped one comes back within 10 minutes. From further away, use the button on the Collection tab.</p>
     <div class="hotkey">
       <span></span><span class="note">Holding</span><span></span><span class="note">Button or key</span><span class="note">How</span>
       <span>Keyboard</span><select data-key="key_skip_hold" data-number data-with="key_skip" aria-label="Skip, keyboard: key to hold"><option value="0">Nothing</option><option value="16">Shift</option><option value="17">Ctrl</option><option value="18">Alt</option></select><span>+</span><button type="button" class="key" data-key="key_skip" aria-label="Skip, keyboard: key to press"></button><select data-key="key_skip_how" data-how="key_skip" aria-label="Skip, keyboard: how to press it"><option value="press">Press once</option><option value="hold">Hold</option><option value="double">Press twice</option><option value="triple">Press 3 times</option><option value="four">Press 4 times</option><option value="double_hold">Tap, then hold</option></select>
@@ -213,8 +211,8 @@
     <label class="row">Performance <select data-key="performance"><option value="auto">Automatic</option><option value="lighter">Lighter (least work)</option><option value="balanced">Balanced</option><option value="faster">Faster (pins soonest)</option></select></label>
     <p class="note">Automatic picks what suits your PC, and does less while your PC is busy<span id="level"></span>. Lighter shows pins a little later and draws the small map at 30 FPS.</p>
     <label class="row">Frame rate <select data-key="fps" data-number><option value="60">60 FPS (smoother)</option><option value="30">30 FPS (less power)</option></select></label>
-    <label class="check"><input type="checkbox" data-key="recordable"> Show the map in screenshots and recordings</label>
-    <p class="note">On some PCs, mostly with Windows 10, it stays out of them either way.</p>
+    <label class="check"><input type="checkbox" data-key="recordable"> Show the map in screenshots and recordings <span class="note">(on Windows 10 not while Pickup Feed is running)</span></label>
+    <p class="note">On Windows 10 the small map shows in them even with this off, and the pins on the full map usually stay out even with it on.</p>
     <hr>
     <p class="buttons"><button type="button" id="reset">Restore default settings</button></p>
   </div>
@@ -243,7 +241,7 @@
       no_capture: "Waiting for aLogs' screen capture", instance: "Not available in matches or instances", no_map: "There's no map for this area yet", failed: "The map couldn't be loaded",
     };
     const LAYERS = { ambers: "Lumin", eggs: "Eggs", items: "Items", misc: "Explore", teleports: "Travel", aniimo: "Aniimo" };
-    const KEY = (c) => ({ 0: "", 186: ";", 187: "=", 188: ",", 189: "-", 190: ".", 191: "/", 192: "`", 219: "[", 220: "\\", 221: "]", 222: "'", 32: "Space", 13: "Enter", 35: "End", 36: "Home", 45: "Insert", 46: "Delete" }[c] ?? (c >= 112 && c <= 135 ? `F${c - 111}` : c >= 96 && c <= 105 ? `Num ${c - 96}` : c >= 48 && c <= 90 ? String.fromCharCode(c) : `key ${c}`));
+    const KEY = (c) => c ? keyName(c) : "";      // (settings.js)
     let chosen = new Set(), kinds = [], saving = 0, drawnAs = "";
     const listsOpen = new Set();      // the lists that are open, by layer; kept in the settings
     const formsOpen = new Set();      // the Aniimo whose forms are shown, while the page is open
@@ -320,7 +318,7 @@
     }
     async function keep(changes) {
       saving = Date.now();
-      try { await alogs.save(changes); } catch (e) { $("more").textContent = String(e.message || e); }
+      try { await alogs.save(whole(changes)); } catch (e) { $("more").textContent = String(e.message || e); }
     }
     $("kinds").addEventListener("change", (e) => {
       const ids = e.target.dataset.id ? [e.target.dataset.id] : e.target.ids;
@@ -354,7 +352,7 @@
       no_character: "Sync starts once aLogs detects which character you're playing. What you mark until then is added.", not_linked: "This character isn't linked to your AniiLogs account yet, so nothing is being synced.",
       offline: "Can't reach the site. What you mark is saved here and will sync later.", dev: "Sync is unavailable in aLogs' developer mode. What you mark is added later.",
     };
-    // the shortcuts as they are set, on the keyboard and on a controller: "] on the keyboard or tap LS, then hold it, on a controller",
+    // the shortcuts as they are set, on the keyboard and on a controller: "] on the keyboard or D-pad up twice on a controller",
     // the controller's buttons as their icons (buttons.js); [] when there is none
     function shortcuts(s) {
       const HOW = { hold: ["hold ", ""], double: ["", " twice"], triple: ["", " 3 times"], four: ["", " 4 times"], double_hold: ["tap ", ", then hold it,"] };
@@ -364,7 +362,7 @@
         return [...(key ? [`${k0}${key}${k1} on the keyboard`] : []), ...(key && pad.length ? [" or "] : []), ...pad];
       };
       const keyed = (hold, key) => key && ({ 16: "Shift + ", 17: "Ctrl + ", 18: "Alt + " }[hold] || "") + key;
-      return [say(keyed(s.key_hold, KEY(s.key_done ?? 221)), s.key_how, s.pad_hold ?? 0, s.pad_press ?? 64, s.pad_how ?? "double_hold"), say(keyed(s.key_skip_hold, KEY(s.key_skip ?? 219)), s.key_skip_how, s.pad_skip_hold ?? 0, s.pad_skip ?? 128, s.pad_skip_how ?? "double_hold")];
+      return [say(keyed(s.key_hold, KEY(s.key_done ?? 221)), s.key_how, s.pad_hold ?? 0, s.pad_press ?? 1, s.pad_how ?? "double"), say(keyed(s.key_skip_hold, KEY(s.key_skip ?? 219)), s.key_skip_how, s.pad_skip_hold ?? 0, s.pad_skip ?? 2, s.pad_skip_how ?? "double")];
     }
     let sure = 0, synced = false, settled = 0;
     $("over").addEventListener("click", () => {
@@ -418,8 +416,8 @@
         : !r.all ? `There are none of these in ${s.status.world}` : !r.left ? `All ${r.all} collected in ${s.status.world}` : "Finding your position";
       for (const b of document.querySelectorAll("[data-do]")) b.disabled = b.dataset.do === "undo" ? !r?.undo : !r?.target;
       $("over").disabled = !r?.away;
-      const [mark, skip] = shortcuts(s.settings || {});
-      $("keys").replaceChildren(...(r?.error ? [r.error] : skip.length ? ["To skip to the next one in the game: ", ...skip, "."] : []));
+      const [mark, skip] = shortcuts(steps(s.settings || {}));
+      $("keys").replaceChildren(...(r?.error ? [r.error] : skip.length ? ["To skip it in the game, stand next to it: ", ...skip, "."] : []));
       $("marking").replaceChildren("What you pick up in the game is marked by itself.", ...(mark.length ? [" To mark something yourself, stand next to it: ", ...mark, "."] : []), " Change it under Shortcuts.");
       list();
       progress(s.status?.world || "");
@@ -469,12 +467,12 @@
       $("places").textContent = now?.places ? `${now.places} per second (${now.place_ms} ms each)` : "–";
       $("score").textContent = now?.state === "following" ? `${Math.round(now.score * 100)}%` : "–";
     }
-    $("show").addEventListener("change", () => alogs.save({ show: $("show").checked }).catch((e) => { $("more").textContent = String(e.message || e); }));
+    $("show").addEventListener("change", () => alogs.save(whole({ show: $("show").checked })).catch((e) => { $("more").textContent = String(e.message || e); }));
     // look and place
     let placing = 0;
     function look_of(s) {
       if (Date.now() - saving < 2500) return;
-      const now = { shape: "square", size: 320, zoom: 0.5, ...(s.settings || {}) };
+      const now = { shape: "square", size: 400, zoom: 0.5, ...(s.settings || {}) };
       for (const b of document.querySelectorAll("[data-shape]")) b.setAttribute("aria-pressed", String(b.dataset.shape === now.shape));
       for (const id of ["size", "zoom"]) if (document.activeElement !== $(id)) { $(id).value = now[id]; said_of(id); }
     }

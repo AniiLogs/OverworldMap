@@ -4,7 +4,7 @@
 
 use crate::follow::{Seen, Shared, below_normal};
 use crate::route::Shown;
-use crate::settings::Settings;
+use crate::settings::{START, Settings};
 use crate::world::{Pin, World};
 use alogs_capture::layered::{self, Layered, Mouse};
 use alogs_sanctum::cv::Mat;
@@ -127,8 +127,7 @@ struct Look {
 
 impl Look {
     fn new(s: &Settings, world: &World, client: (i32, i32, i32, i32), route: u64, marks: u64) -> Look {
-        let ui = ui_scale(client.2.max(1) as usize, client.3.max(1) as usize);
-        let side = (s.size * ui).round().clamp(80.0, 1600.0) as usize;
+        let (ui, side) = (ui_scale(client.2.max(1) as usize, client.3.max(1) as usize), side_of(s, client));
         // a smaller art (Astra's) covers more world a pixel: the same zoom shows as much of each world as its own minimap
         Look { scene: world.region.scene, side, scale: s.zoom * ui, pin: s.pin_size * ui, settings: s.clone(), route, marks, party: world.region.scene == crate::party::SCENE && crate::party::on() }
     }
@@ -902,7 +901,7 @@ impl Hand {
             self.through = Some(through);
         }
         for &(hwnd, what, x, y) in events {
-            let (true, Some((sx, sy, side))) = (hwnd == win.hwnd, spot) else { continue };
+            let (true, Some((sx, sy, _))) = (hwnd == win.hwnd, spot) else { continue };
             match what {
                 _ if locked => {}
                 // the pin menu open: a click on it chooses, one anywhere else closes it
@@ -913,23 +912,16 @@ impl Hand {
                 Mouse::Down => self.held = Some((x - sx, y - sy)),
                 Mouse::Move if self.held.is_some() => {
                     let (hx, hy) = self.held.unwrap();
-                    let share = |at: i32, from: i32, all: i32| (f64::from(at - from) / f64::from((all - side).max(1)) * 100.0).clamp(0.0, 100.0);
-                    (s.x, s.y) = (share(x - hx, client.0, client.2), share(y - hy, client.1, client.3));
-                    self.changed = Some(Instant::now());
+                    if drag(s, client, (x - hx, y - hy)) {
+                        self.changed = Some(Instant::now());
+                    }
                 }
                 Mouse::Up => self.held = None,
                 Mouse::Right if s.menu => self.right = Some((x, y)),
                 Mouse::WheelUp | Mouse::WheelDown => {
                     let up = what == Mouse::WheelUp;
                     if shift() {
-                        let (size, by) = (s.size, if up { 20.0 } else { -20.0 });
-                        s.size = (size + by).clamp(120.0, 640.0);
-                        // about its middle
-                        let grown = f64::from(side) * (s.size / size - 1.0);
-                        for (v, all) in [(&mut s.x, client.2), (&mut s.y, client.3)] {
-                            let at = *v / 100.0 * f64::from(all - side) - grown / 2.0;
-                            *v = (at / (f64::from(all - side) - grown).max(1.0) * 100.0).clamp(0.0, 100.0);
-                        }
+                        resize(s, client, up);
                     } else {
                         // to the hundredth the file keeps (settings::keep_hand): read back from it, the zoom is the same, and
                         // the map doesn't shift a hair a moment after the wheel stopped
@@ -983,12 +975,56 @@ fn pin_under(world: &World, look: &Look, way: &Shown, at: P2, turn: f64, (sx, sy
         .map(|(i, _, _)| i)
 }
 
+/// The map's side on the screen, in pixels.
+fn side_of(s: &Settings, client: (i32, i32, i32, i32)) -> usize {
+    (s.size * ui_scale(client.2.max(1) as usize, client.3.max(1) as usize)).round().clamp(80.0, 1600.0) as usize
+}
 
-/// Where the map's corner goes: its place in percent of the room there is.
+/// The map's corner, from the picture's: where the player put it, in percent of the room it leaves in the picture; else
+/// where it starts (`START`), in percent of the room it leaves in the game's interface. That is a 16:9 box as large as
+/// the picture has room for (`ui_scale`), at the picture's lower left corner: what the game says there hangs at that
+/// corner on a wider or a taller picture too, and the map starts at the same place to it on them all.
+fn corner(s: &Settings, client: (i32, i32, i32, i32), side: usize) -> P2 {
+    let share = |percent: f64, all: f64| percent / 100.0 * (all - side as f64).max(0.0);
+    let Some((x, y)) = s.x.zip(s.y) else {
+        let ui = ui_scale(client.2.max(1) as usize, client.3.max(1) as usize);
+        return (share(START.0, 1920.0 * ui), f64::from(client.3) - 1080.0 * ui + share(START.1, 1080.0 * ui));
+    };
+    (share(x, client.2.into()), share(y, client.3.into()))
+}
+
+/// Where the map goes on the screen, `high` with the words' room under it.
 fn place_of(s: &Settings, client: (i32, i32, i32, i32), side: usize, high: usize) -> (i32, i32) {
-    let room = |all: i32| f64::from((all - side as i32).max(0));
-    let x = client.0 + (s.x / 100.0 * room(client.2)).round() as i32;
-    (x, client.1 + ((s.y / 100.0 * room(client.3)).round() as i32).min((client.3 - high as i32).max(0)))
+    let (x, y) = corner(s, client, side);
+    (client.0 + x.round() as i32, client.1 + (y.round() as i32).min((client.3 - high as i32).max(0)))
+}
+
+/// The map dragged until its corner is `to` on the screen: that is the player's place for it from then on. False: it is
+/// there already. (Windows tells of moves of a mouse that stands, too: a click on the map doesn't take it from where it
+/// starts.)
+fn drag(s: &mut Settings, client: (i32, i32, i32, i32), to: (i32, i32)) -> bool {
+    let side = side_of(s, client);
+    if to == place_of(s, client, side, side) {
+        return false;
+    }
+    let share = |at: i32, all: i32| Some((f64::from(at) / f64::from((all - side as i32).max(1)) * 100.0).clamp(0.0, 100.0));
+    (s.x, s.y) = (share(to.0 - client.0, client.2), share(to.1 - client.1, client.3));
+    true
+}
+
+/// Shift and the wheel: the map a step bigger or smaller about its middle, from where it stands, and that is the player's
+/// place for it from then on. As large or small as it gets, it stays where it is.
+fn resize(s: &mut Settings, client: (i32, i32, i32, i32), up: bool) {
+    // (its side by its size now, not by the frame shown last: the wheel may turn twice before the next one)
+    let was = side_of(s, client);
+    let at = corner(s, client, was);
+    s.size = (s.size + if up { 20.0 } else { -20.0 }).clamp(120.0, 640.0);
+    let now = side_of(s, client);
+    if now != was {
+        let grown = now as f64 - was as f64;
+        let share = |at: f64, all: i32| Some(((at - grown / 2.0) / (f64::from(all) - now as f64).max(1.0) * 100.0).clamp(0.0, 100.0));
+        (s.x, s.y) = (share(at.0, client.2), share(at.1, client.3));
+    }
 }
 
 /// Where the cursor is, while it shows.
@@ -1037,16 +1073,19 @@ fn example(s: &Settings, side: usize, mask: &[u8], ui: f32, out: &mut [u8]) {
     }
 }
 
-/// The small map in a window that copies of the screen leave out, for reading the game's notices behind it (notices.rs)
-/// where aLogs copies the screen: Windows 10 keeps no window like the map's own (`Layered`) out of them. The map's own
+/// The small map in a window that copies of the screen leave out, for Pickup Feed to read the game's loot messages
+/// behind it (`feed_runs`) where aLogs copies the screen: Windows 10 keeps no window like the map's own (`Layered`) out of them. The map's own
 /// stays where it is for the mouse, so faint that nobody sees it, and the graphics card's (card.rs) shows the map.
 #[derive(Default)]
 struct Face {
     win: Option<crate::card::Window>,
-    /// It could not be had: not tried again.
-    no: bool,
+    /// It could not be had: when that was, and how often in a row.
+    no: Option<(Instant, u32)>,
     /// A frame is with it that it has not shown yet; and where the map's own window was last put, and how large.
     asked: bool,
+    /// The map is seen in it.
+    seen: bool,
+    /// (none: the map's own window is to get the next picture too)
     under: Option<(i32, i32, i32, i32)>,
 }
 
@@ -1076,25 +1115,38 @@ impl Face {
             if self.win.take().is_some() {
                 crate::proof::line("the map is drawn in its own window again");
             }
-            (self.no, self.asked, self.under) = (false, false, None);
+            (self.no, self.asked, self.seen, self.under) = (None, false, false, None);
             return false;
         }
         if self.win.as_ref().is_some_and(crate::card::Window::gone) {
-            (self.win, self.asked, self.under) = (None, false, None);
+            self.lost();
         }
-        if self.win.is_none() && !self.no {
+        if self.win.is_none() && self.no.is_none_or(|(since, times)| since.elapsed() >= Face::pause(times)) {
             self.win = crate::card::Window::new().filter(|w| w.card() && w.hide_from_capture(true));
-            self.no = self.win.is_none();
-            crate::proof::line(if self.no { "the game's notices can't be read behind the map: Windows keeps no window of ours out of copies of the screen here" } else {
-                "the map is drawn in a window that copies of the screen leave out: the game's notices are read behind it" });
+            self.no = if self.win.is_some() { None } else { Some((Instant::now(), self.no.map_or(1, |n| n.1 + 1))) };
+            crate::proof::line(if self.no.is_some() { "Pickup Feed can't read behind the map for now: Windows gave no window that it keeps out of copies of the screen (tried again later)" } else {
+                "the map is drawn in a window that copies of the screen leave out: Pickup Feed reads behind it" });
         }
         self.win.is_some()
+    }
+
+    /// The graphics card let go of the window: as good as refused once. The map is in its own again in this turn, not
+    /// only once another is made, and a card that fails at every picture isn't asked for a new one at every turn.
+    fn lost(&mut self) {
+        (self.win, self.no, self.asked, self.seen, self.under) = (None, Some((Instant::now(), 1)), false, false, None);
+    }
+
+    /// How long until it is tried again after so many refusals in a row: Windows may only have been slow (a loading
+    /// screen), but a PC that never has one isn't asked all the time.
+    fn pause(times: u32) -> Duration {
+        Duration::from_secs(10 << times.saturating_sub(1).min(5))
     }
 
     /// The last frame asked for, seen as soon as it is painted; true while one is still being painted.
     fn turn(&mut self) -> bool {
         if self.asked && let Some(w) = &self.win {
             self.asked = !w.turn((0, 0, 0, 0), crate::card::Lies { by: 1.0, at: (0.0, 0.0) });
+            self.seen |= !self.asked;
         }
         self.asked
     }
@@ -1116,8 +1168,38 @@ impl Face {
         if let Some(w) = &self.win {
             w.park();
         }
-        (self.asked, self.under) = (false, None);
+        (self.asked, self.seen, self.under) = (false, false, None);
     }
+}
+
+/// What the plug-in Pickup Feed (it copies the game's loot messages) holds for as long as it runs. That it exists is all
+/// it says; Windows takes it away when that program ends, however it ends.
+const FEED: &str = "Local\\AniiLogs.PickupFeed.Running";
+
+/// Whether a program holds the event of this name.
+fn feed_runs(name: &str) -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::OpenEventW;
+        const SYNCHRONIZE: u32 = 0x0010_0000;
+        let name: Vec<u16> = name.encode_utf16().chain([0]).collect();
+        unsafe {
+            let event = OpenEventW(SYNCHRONIZE, 0, name.as_ptr());
+            !event.is_null() && CloseHandle(event) != 0
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = name;
+        false
+    }
+}
+
+/// How strongly the map's own window shows, of 255: as the player set it, or, with the map in `Face`, as faint as
+/// Windows has it (still there for the mouse).
+fn strength(face_on: bool, opacity: f64) -> i32 {
+    if face_on { 1 } else { (opacity.clamp(0.0, 1.0) * 255.0) as i32 }
 }
 
 /// The thread that draws: while nothing is shown it waits, and the follower wakes it with the first place (follow.rs).
@@ -1153,6 +1235,8 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
     let mut surface = crate::surface::Surface::new();
     let mut face = Face::default();
     let mut faced = false;
+    // whether Pickup Feed runs, and when that was last looked at
+    let (mut looked, mut feeding) = (None::<Instant>, false);
     // something moved while the graphics card still had the frame before
     let mut late = false;
     let mut shots = (last, None::<std::path::PathBuf>);
@@ -1176,7 +1260,7 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
         let (window, unlocked) = (*sh.window.lock().unwrap(), sh.placing.load(Ordering::Relaxed));
         if let Some(client) = window {
             let mut s = settings.lock().unwrap();
-            let side = (s.size * ui_scale(client.2.max(1) as usize, client.3.max(1) as usize)).round() as i32;
+            let side = side_of(&s, client) as i32;
             let locked = s.locked && !unlocked;
             hand.step(&win, &events, &mut s, client, (!parked).then_some((spot.0, spot.1, side)), locked, &save);
         }
@@ -1206,11 +1290,15 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
             over.step(&sh, &s, &way, window, hide, &events);
         }
         let mut moved = glide.step(&seen, now, dt);
-        sh.unseen.store(hide, Ordering::Relaxed);
-        let face_on = face.ready(s.notices && s.show && copied);
+        if looked.is_none_or(|t| t.elapsed() >= Duration::from_millis(500)) {
+            (looked, feeding) = (Some(now), feed_runs(FEED));
+        }
+        let face_on = face.ready(feeding && s.show && copied);
         if face_on != faced {
             (faced, moved, alpha) = (face_on, true, -1);
         }
+        // (its window was lost and made anew: nothing is in it yet)
+        moved |= face_on && face.under.is_none();
         let painting = face.turn();
         if shots.0.elapsed() >= Duration::from_secs(1) {
             shots = (now, shot_asked("shot-small-map"));
@@ -1220,8 +1308,7 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
         moved |= shots.1.is_some();
         let (Some(client), Some(world), Some(at), true) = (seen.client, &seen.world, glide.at, s.show) else {
             if let (true, Some(client)) = (unlocked, window) {
-                let ui = ui_scale(client.2.max(1) as usize, client.3.max(1) as usize);
-                let side = (s.size * ui).round().clamp(80.0, 1600.0) as usize;
+                let (ui, side) = (ui_scale(client.2.max(1) as usize, client.3.max(1) as usize), side_of(&s, client));
                 let circle = s.shape != "square";
                 let (x, y) = place_of(&s, client, side, side);
                 let new = (mask.0, mask.1) != (side, circle);
@@ -1244,7 +1331,6 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
             if !parked {
                 win.park();
                 face.park();
-                *sh.small.lock().unwrap() = None;
                 parked = true;
                 crate::proof::line(&format!("the map is taken off: {}", if !s.show { "switched off" } else if seen.client.is_none() { "the game is not in front" } else if seen.world.is_none() { "no world's map yet" } else { "no place" }));
             }
@@ -1323,7 +1409,7 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
             let circle = s.shape != "square";
             if (mask.0, mask.1) != (look.side, circle) {
                 mask = (look.side, circle, shape(look.side, circle));
-                moved = true;
+                (moved, face.under) = (true, None);
             }
             // the words' room hangs under the map: the map itself stays where it is, unless it would push them off
             let high = look.side + strip(&way, ui_scale(client.2.max(1) as usize, client.3.max(1) as usize));
@@ -1340,7 +1426,8 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
                     let words = if done { format!("{name}: mark as not {what}") } else { format!("{name}: mark as {what}") };
                     Popup::new(world.region.id, p.key.clone(), !done, words, (cx - spot.0, cy - spot.1), look.side, ui)
                 });
-                moved = true;
+                // (the map's own window takes the clicks, and only where its picture has something: it gets the menu too)
+                (moved, face.under) = (true, None);
                 front(sh.game.load(Ordering::Relaxed));
             }
             if let Some(chosen) = hand.pick.take() {
@@ -1348,12 +1435,12 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
                     sh.marking.lock().unwrap().push((m.map, m.key, m.on));
                 }
                 popup = None;
-                moved = true;
+                (moved, face.under) = (true, None);
                 front(sh.game.load(Ordering::Relaxed));
             }
             if popup.as_ref().is_some_and(|m| m.since.elapsed() > Duration::from_secs(8) || m.map != world.region.id) {
                 popup = None;
-                moved = true;
+                (moved, face.under) = (true, None);
             }
             hand.popup = popup.as_ref().map(|m| (spot.0 + m.rect.0, spot.1 + m.rect.1, m.rect.2, m.rect.3));
             late |= moved;
@@ -1370,14 +1457,15 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
                 }
                 // through one kept bitmap (surface.rs), not a new one a frame
                 let place = (x, y, look.side as i32, high as i32);
-                if !face_on || face.under != Some(place) {
-                    surface.show(win.hwnd, &out, look.side as i32, high as i32, x, y);
-                }
+                // (the window copies leave out first: the map's own turns faint only once the map is seen there)
                 if face_on {
-                    face.under = Some(place);
                     face.show(&out, place, s.opacity);
                 }
-                *sh.small.lock().unwrap() = Some((x, y, look.side as i32, look.side as i32));
+                if !face_on || face.under != Some(place) {
+                    alpha = strength(face_on && face.seen, s.opacity);
+                    surface.show(win.hwnd, &out, (place.2, place.3), (x, y), alpha as u8);
+                    face.under = face_on.then_some(place);
+                }
                 if parked {
                     crate::proof::line(&format!("the map is shown: {} at zoom {:.2}, {} px, at {x},{y} of the screen", world.region.name, s.zoom, look.side));
                 }
@@ -1392,8 +1480,8 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
             } else {
                 did = "drawing: nothing moved";
             }
-            // (as faint as Windows has it: still there for the mouse)
-            let a = if face_on { 1 } else { (s.opacity * 255.0) as i32 };
+            // (changed with no new picture)
+            let a = strength(face_on && face.seen, s.opacity);
             if a != alpha {
                 win.set_alpha(a);
                 alpha = a;
@@ -1458,6 +1546,8 @@ struct Over {
     /// The mouse, event by event (mouse.rs), while the pins are shown; and whether listening was tried.
     hand: Option<crate::mouse::Hand>,
     hand_tried: bool,
+    /// The controller's sticks (stick.rs), while the pins are shown.
+    sticks: Option<crate::stick::Sticks>,
     /// For the trace: the wheel's turn since its last line, whether a new drawing was put on the screen (1 made on
     /// the side, 2 at once), and how many things the mouse was heard to do.
     wheel: i32,
@@ -1679,7 +1769,10 @@ impl Over {
             w.park();
         }
         (self.parked, self.drawn, self.drawn_at, self.popup, self.seen, self.glanced, self.empty) = (true, None, None, None, None, None, None);
-        (self.job, self.hand, self.hand_tried, self.glancer) = (None, None, false, None);
+        (self.job, self.hand, self.hand_tried, self.sticks, self.glancer) = (None, None, false, None, None);
+        if let Some(told) = self.track.sticks_told() {
+            crate::proof::line(&told);
+        }
         self.track.forget();
         sh.near.lock().unwrap().clear();
         CANVAS.lock().unwrap().take();
@@ -1773,6 +1866,11 @@ impl Over {
         let held = crate::mouse::drags(u8::from(button(0x01)) | u8::from(button(0x02)) << 1, swapped);
         let pointer = cursor();
         self.track.mouse(at, pointer, held && self.popup.is_none(), on_interface(pointer));
+        // and what the controller's sticks did
+        for (when, left, right) in self.sticks.as_ref().map(crate::stick::Sticks::take).unwrap_or_default() {
+            self.track.stick(when, left);
+            self.track.turn(when, right);
+        }
         // the map going with the hand, at a speed of its own, or followed by glances: the watch keeps the view it has
         // through a look that finds none (the pins know where the map is)
         let dragging = self.track.dragging() || self.track.going() || self.glanced.is_some_and(|t| t.elapsed() < Duration::from_millis(300));
@@ -1793,7 +1891,7 @@ impl Over {
             f.blind = self.gone.look(&sh.full, &sh.went, sh.game.load(Ordering::Relaxed), (client.2, client.3), f.taken);
         }
         if !self.hand_tried {
-            (self.hand, self.hand_tried) = (crate::mouse::Hand::start(), true);
+            (self.hand, self.hand_tried, self.sticks) = (crate::mouse::Hand::start(), true, Some(crate::stick::Sticks::start()));
             crate::proof::line(if self.hand.is_some() { "the pins over the full map go with the mouse as it moves, event by event" } else { "the mouse's events could not be listened to: the pins over the full map go by where it is each frame" });
         }
         // Where the map is now (tracker.rs): told of the game's picture and its map's ends, of each new look, of the
@@ -1825,6 +1923,7 @@ impl Over {
         // the map dragged on since: the pins with it, where the mouse had the map `PANE_AHEAD` ago
         // (counted from the screen's own frame, not from when this turn happens to begin)
         let frame = screen_clock().and_then(|(next, each)| next.checked_sub(each)).filter(|t| *t <= at && at.duration_since(*t) < Duration::from_millis(20)).unwrap_or(at);
+        self.track.turned(frame.checked_sub(PANE_AHEAD).unwrap_or(at));
         let view = self.track.at(frame.checked_sub(PANE_AHEAD).unwrap_or(at)).unwrap_or(f.view);
         // (and on its way to the zoom the wheel has sent it to: where the pane goes; `view` is where that ends)
         let going = self.track.on_its_way(frame.checked_sub(PANE_AHEAD).unwrap_or(at)).unwrap_or(view);
@@ -2055,7 +2154,8 @@ impl Over {
         // zoom the map is no longer going to gives way to the one for where it is.
         let hand_off = !self.track.dragging() && !self.track.going();
         let zoom_new = hand_off && self.drawn.as_ref().is_some_and(|d| (d.0 / now.0 - 1.0).abs() > 1e-9);
-        let overtaken = zoom_new && self.job.as_ref().is_some_and(|j| (j.key.0 / now.0 - 1.0).abs() > 1e-9);
+        // (not while the stick zooms it, which is another zoom at every frame: the one being made is finished)
+        let overtaken = zoom_new && !self.track.turning() && self.job.as_ref().is_some_and(|j| (j.key.0 / now.0 - 1.0).abs() > 1e-9);
         // The card's window: whenever other pins are wanted, moving or not (none of this costs the screen anything).
         let may = free || self.shot.is_some() || self.parked || first_of_rest || long_rest || gone_far && self.track.zoom_stands(at) || zoom_new;
         if self.job.is_some() && !overtaken || !wanted || !may {
@@ -2423,6 +2523,7 @@ mod tests {
 
     /// By hand (a screen is needed; 16 s, nothing is shown): how long before the next frame by the screen's own clock each turn of the drawing
     /// begins, at the usual priority and above it.
+    #[cfg(windows)]
     #[test]
     #[ignore]
     fn how_late_turns_begin() {
@@ -2563,20 +2664,97 @@ mod tests {
         assert_eq!(way(350.0, 10.0), -20.0);
     }
 
+    /// Where a map with these settings goes on such a picture: its corner and its side.
+    fn lies(s: &Settings, client: (i32, i32, i32, i32)) -> (i32, i32, i32) {
+        let side = side_of(s, client);
+        let (x, y) = place_of(s, client, side, side);
+        (x, y, side as i32)
+    }
+
+    /// The map starts where the owner has it on their 4K screen, at the same place in the game's interface on every
+    /// screen: on a wider and a taller one too it is as far from the lower left corner, where the interface hangs.
     #[test]
     fn the_map_keeps_its_place_on_every_screen() {
         let s = Settings::default();
-        // under the quest text on the left, the same share of a 1080p, 1440p and 4K screen
-        for (w, h) in [(1920, 1080), (2560, 1440), (3840, 2160)] {
-            let k = f64::from(h) / 1080.0;
-            let side = (s.size * ui_scale(w as usize, h as usize)).round() as usize;
-            let (x, y) = place_of(&s, (0, 0, w, h), side, side);
-            assert!((f64::from(x) / k - 48.0).abs() < 1.5 && (f64::from(y) / k - 509.0).abs() < 1.5 && (side as f64 / k - 320.0).abs() < 1.0, "{w}x{h}: {x} {y} {side}");
+        for (w, h, place) in [
+            (1280, 720, (27, 312, 267)), (1920, 1080, (41, 468, 400)), (2560, 1440, (55, 624, 533)), (3840, 2160, (82, 936, 800)),
+            (1920, 1200, (41, 588, 400)), (1280, 1024, (27, 616, 267)), (1024, 768, (22, 442, 213)),
+            (3440, 1440, (55, 624, 533)), (2560, 1080, (41, 468, 400)), (5120, 1440, (55, 624, 533)),
+        ] {
+            assert_eq!(lies(&s, (0, 0, w, h)), place, "{w}x{h}");
+            assert_eq!(lies(&s, (-7, 31, w, h)), (place.0 - 7, place.1 + 31, place.2), "{w}x{h}, not at the screen's corner");
+            // the interface's own unit, 2700 to a 16:9 picture's height: 102.6 from the left, 1530.4 above the foot, 1000 a side
+            let k = (f64::from(w) / 4800.0).min(f64::from(h) / 2700.0);
+            let off = [f64::from(place.0) - 102.6 * k, f64::from(h - place.1) - 1530.4 * k, f64::from(place.2) - 1000.0 * k];
+            assert!(off.iter().all(|o| o.abs() <= 1.0), "{w}x{h}: {off:?} px off");
+            // the words under it have their room: it isn't pushed up for them
+            let words = strip(&Shown { stops: vec![(0.0, 0.0)], room: true, ..Shown::default() }, ui_scale(w as usize, h as usize));
+            assert!(words > 0 && place_of(&s, (0, 0, w, h), place.2 as usize, place.2 as usize + words) == (place.0, place.1), "{w}x{h}");
+            // at 16:9 it is where the same numbers put it as the player's, and so is one of another size (set on the page)
+            if w * 9 == h * 16 {
+                for size in [120.0, 400.0, 640.0] {
+                    let (starts, put) = (Settings { size, ..s.clone() }, Settings { size, x: Some(START.0), y: Some(START.1), ..s.clone() });
+                    assert_eq!(lies(&starts, (0, 0, w, h)), lies(&put, (0, 0, w, h)), "{w}x{h}, {size}");
+                }
+            }
         }
-        // an ultrawide: still at the left edge, and whole
-        let side = (s.size * ui_scale(3440, 1440)).round() as usize;
-        let (x, y) = place_of(&s, (0, 0, 3440, 1440), side, side + 40);
-        assert!((0..120).contains(&x) && y + side as i32 + 40 <= 1440);
+        // the player's own place is in percent of the whole picture on every screen: at a wide one's middle and right edge
+        let put = |x: f64| lies(&Settings { size: 320.0, x: Some(x), y: Some(100.0), ..s.clone() }, (0, 0, 3440, 1440));
+        assert_eq!([put(0.0), put(50.0), put(100.0)], [(0, 1013, 427), (1507, 1013, 427), (3013, 1013, 427)]);
+    }
+
+    /// Dragged or resized from where it starts, the map goes on from where it stands, and the file has that place after. A
+    /// click on it, and a turn of the wheel when it gets no bigger or smaller, leave it where it starts.
+    #[test]
+    fn a_map_moved_from_where_it_starts_goes_on_from_there() {
+        let data = std::env::temp_dir().join(format!("overworld-moved-{}", std::process::id()));
+        std::fs::create_dir_all(&data).unwrap();
+        let start = crate::settings::File::open(&data).now;
+        assert_eq!(start, Settings::default());
+        for (w, h) in [(1280, 720), (1920, 1080), (3840, 2160), (1920, 1200), (1024, 768), (3440, 1440), (5120, 1440)] {
+            let client = (100, 50, w, h);
+            let (x, y, side) = lies(&start, client);
+            let kept = |s: &Settings| {
+                crate::settings::keep_hand(&data, s).unwrap();
+                let (now, then) = (lies(s, client), lies(&crate::settings::File::open(&data).now, client));
+                // (the file has tenths of a percent)
+                assert!((now.0 - then.0).abs() <= 1 + w / 2000 && (now.1 - then.1).abs() <= 1 + h / 2000 && now.2 == then.2, "{w}x{h}: {now:?}, from the file {then:?}");
+            };
+            let mut s = start.clone();
+            assert!(!drag(&mut s, client, (x, y)) && s == start, "{w}x{h}: a click");
+            for (dx, dy) in [(1, 0), (0, -1), (37, -113), (200, 50)] {
+                let mut s = start.clone();
+                assert!(drag(&mut s, client, (x + dx, y + dy)) && s.x.is_some() && s.y.is_some());
+                assert_eq!(lies(&s, client), (x + dx, y + dy, side), "{w}x{h}");
+                kept(&s);
+                // back again with the button still held: from now on it is there because the player put it there
+                assert!(!drag(&mut s, client, (x + dx, y + dy)) && drag(&mut s, client, (x, y)));
+                assert_eq!((lies(&s, client), s.x.is_some()), ((x, y, side), true), "{w}x{h}");
+            }
+            // about its middle, turn after turn before the next frame (half pixels of the corner and of the side); a fifth
+            // turn up would bring it against the picture's edge
+            let middle = |s: &Settings| { let (x, y, side) = lies(s, client); (2 * x + side, 2 * y + side) };
+            for up in [true, false] {
+                let mut s = start.clone();
+                for turns in 1..=4 {
+                    resize(&mut s, client, up);
+                    assert_eq!(s.size, 400.0 + f64::from(turns) * if up { 20.0 } else { -20.0 });
+                    let (is, was) = (middle(&s), middle(&start));
+                    assert!(s.x.is_some() && s.y.is_some() && (is.0 - was.0).abs() <= 2 && (is.1 - was.1).abs() <= 2, "{w}x{h}, {turns} turns: {is:?}, not {was:?}");
+                }
+                kept(&s);
+            }
+            for (size, up) in [(640.0, true), (120.0, false)] {
+                let mut s = Settings { size, ..start.clone() };
+                resize(&mut s, client, up);
+                assert_eq!(s, Settings { size, ..start.clone() }, "{w}x{h}");
+            }
+        }
+        // on a small screen the smallest sizes are as large (80 px): the wheel still gets past them
+        let mut s = Settings { size: 120.0, ..start };
+        (0..3).for_each(|_| resize(&mut s, (0, 0, 1024, 768), true));
+        assert_eq!((s.size, side_of(&s, (0, 0, 1024, 768))), (180.0, 96));
+        let _ = std::fs::remove_dir_all(&data);
     }
 
     fn sheet(turn: bool) -> Sheet {
@@ -3032,7 +3210,7 @@ mod cost_by_hand {
                 }
                 let shown = Instant::now();
                 if case == "60kept" {
-                    kept.show(win.hwnd, &out, w as i32, h as i32, gx + 96, gy + gh * 55 / 100);
+                    kept.show(win.hwnd, &out, (w as i32, h as i32), (gx + 96, gy + gh * 55 / 100), 255);
                 } else {
                     win.show_premultiplied(&out, w as i32, h as i32, gx + 96, gy + gh * 55 / 100);
                 }
@@ -3057,6 +3235,47 @@ mod cost_by_hand {
         let mean = if fps.is_empty() { 0.0 } else { fps.iter().sum::<f64>() / fps.len() as f64 };
         println!("{case}: {frames} pictures shown ({:.2} ms each); the game {:.0} frames a second usually (mean {mean:.1}, lowest {:.0}, {} readings)",
             spent.as_secs_f64() * 1000.0 / f64::from(frames.max(1)), fps.get(fps.len() / 2).copied().unwrap_or(0.0), fps.first().copied().unwrap_or(0.0), fps.len());
+    }
+}
+
+#[cfg(test)]
+mod feed_tests {
+    /// Pickup Feed is seen for as long as it holds its event, and no longer. (Under a name of this test's own: the real
+    /// one may be running on this PC.)
+    #[cfg(windows)]
+    #[test]
+    fn pickup_feed_is_seen_while_it_runs() {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::CreateEventW;
+        let name = format!("{}.test{}", super::FEED, std::process::id());
+        assert!(!super::feed_runs(&name));
+        let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
+        let held = unsafe { CreateEventW(std::ptr::null(), 1, 0, wide.as_ptr()) };
+        assert!(super::feed_runs(&name) && super::feed_runs(&name));
+        unsafe { CloseHandle(held) };
+        assert!(!super::feed_runs(&name));
+    }
+
+    /// A window that Windows did not give is asked for again, later each time.
+    #[test]
+    fn a_window_refused_is_asked_for_again() {
+        assert_eq!([1, 2, 3, 6, 40].map(|n| super::Face::pause(n).as_secs()), [10, 20, 40, 320, 320]);
+    }
+
+    /// One the graphics card let go of is asked for again later, not in the same turn.
+    #[test]
+    fn a_window_lost_is_asked_for_again_later() {
+        let mut face = super::Face { asked: true, seen: true, under: Some((41, 468, 400, 400)), ..Default::default() };
+        face.lost();
+        let no = face.no;
+        assert!(no.is_some_and(|n| n.1 == 1) && !face.ready(true) && face.no == no, "asked for in the same turn");
+        assert!(!face.asked && !face.seen && face.under.is_none(), "the map's own window gets the next picture");
+    }
+
+    /// Faint under the window that copies leave out, else as the player set it.
+    #[test]
+    fn the_maps_own_window_is_faint_under_the_other() {
+        assert_eq!([(true, 1.0), (true, 0.2), (false, 1.0), (false, 0.2)].map(|(face, o)| super::strength(face, o)), [1, 1, 255, 51]);
     }
 }
 

@@ -9,16 +9,17 @@
 
 use alogs_capture::shared::SharedCapture;
 use alogs_sanctum::cv::Mat;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub struct Part {
     reader: SharedCapture,
+    asked: Option<Instant>,
 }
 
 impl Part {
     /// `tag`: which of this process's extra readers (1 to 15, each with a slot of its own).
     pub fn new(tag: u32) -> Part {
-        Part { reader: SharedCapture::new(tag) }
+        Part { reader: SharedCapture::new(tag), asked: None }
     }
 
     /// The part `sub` (x, y, w, h in client pixels) of the game's picture (`size` across and down) as BGR, or None while
@@ -26,6 +27,17 @@ impl Part {
     pub fn read(&mut self, hwnd: usize, size: (i32, i32), sub: (i32, i32, i32, i32)) -> Option<Mat> {
         let im = self.reader.read_area(hwnd, shares(size, sub)?, 0)?;
         bgr(im.width, im.height, im.data)
+    }
+
+    /// The same, wanted `every` so long from now on; with it when the game showed it, which may have been a while ago (the
+    /// app copies no more often than it is asked, and gives the last copy again until there is a new one).
+    pub fn paced(&mut self, hwnd: usize, size: (i32, i32), sub: (i32, i32, i32, i32), every: Duration) -> Option<(Mat, Instant)> {
+        let since = self.asked.replace(Instant::now()).map_or(every, |a| a.elapsed());
+        self.reader.interval = pace(every, since);
+        let m = self.read(hwnd, size, sub)?;
+        // (the app says how old the image was that it copied, a tenth of a second and more with the graphics card busy;
+        // where it can't, this is the time of the copy)
+        Some((m, Instant::now() - self.since(self.reader.frame_time)))
     }
 
     /// The whole picture as BGR, averaged down `shrink` times each way (2 or 4; 0 for as it is) by the graphics card
@@ -55,12 +67,16 @@ impl Part {
 
     /// How old the picture last read is: since the app copied it.
     pub fn age(&self) -> Duration {
+        self.since(self.reader.picture_time)
+    }
+
+    fn since(&self, time: f64) -> Duration {
         #[cfg(test)]
         if let Some((_, taken)) = PLAYED.lock().unwrap().as_ref() {
             return taken.elapsed();
         }
         let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
-        Duration::from_secs_f64((now - self.reader.picture_time).clamp(0.0, 1.5))
+        Duration::from_secs_f64((now - time).clamp(0.0, 1.5))
     }
 }
 
@@ -81,6 +97,12 @@ fn bgr(w: usize, h: usize, mut data: Vec<u8>) -> Option<Mat> {
     })
 }
 
+/// The reader tells the app how often it wants a picture by how often it asks, seven tenths of what it said before and
+/// three of the time since the last call: what it is to have said before, so that the app knows a new pace at once.
+fn pace(every: Duration, since: Duration) -> f64 {
+    (every.as_secs_f64() - 0.3 * since.as_secs_f64()) * 1e3 / 0.7
+}
+
 /// A part of the picture as shares of it, left, top, right and bottom; None when none of it is on the picture.
 fn shares((w, h): (i32, i32), (x, y, pw, ph): (i32, i32, i32, i32)) -> Option<(f64, f64, f64, f64)> {
     let (x0, y0, x1, y1) = (x.max(0), y.max(0), (x + pw).min(w), (y + ph).min(h));
@@ -90,6 +112,16 @@ fn shares((w, h): (i32, i32), (x, y, pw, ph): (i32, i32, i32, i32)) -> Option<(f
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Asked for once in a quarter of a second, and now at every turn: the app hears of it with this very call.
+    #[test]
+    fn a_new_pace_is_told_at_once() {
+        let ms = |n: f64| Duration::from_secs_f64(n / 1e3);
+        for (every, since) in [(33.0, 250.0), (33.0, 33.0), (100.0, 35.0), (250.0, 100.0), (33.0, 5000.0)] {
+            let said = 0.7 * pace(ms(every), ms(since)) + 0.3 * since;
+            assert!((said - every).abs() < 1e-6, "{every} after {since}: {said}");
+        }
+    }
 
     #[test]
     fn a_part_is_asked_for_as_its_share_of_the_picture() {
