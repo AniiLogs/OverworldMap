@@ -206,12 +206,13 @@ pub struct Said {
     pub mark: Vec<Mark>,
 }
 
-/// A thing to mark: the game's number of it, and when it was taken.
+/// A thing to mark: the game's number of it, when it was taken, and how far off it was then (metres).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Mark {
     pub thing: usize,
     pub id: i64,
     pub at: f64,
+    pub far: f64,
 }
 
 impl By {
@@ -289,6 +290,8 @@ struct Held {
     at: f64,
     things: Vec<usize>,
     until: f64,
+    /// How far off each of those near was.
+    near: Vec<(usize, f64)>,
 }
 
 /// What belongs to one scene.
@@ -1119,22 +1122,22 @@ impl Loot {
         held.retain(|h| now < h.until);
         let here = &self.here;
         let mut loose = vec![];
-        let mut mark = |t: usize, at: f64, said: &mut Said, taken: &mut Vec<usize>| {
+        let mut mark = |t: usize, (far, at): (f64, f64), said: &mut Said, taken: &mut Vec<usize>| {
             taken.push(t);
-            if state(t).pin && here.sort(t).is_some_and(|s| !s.a_chest()) { said.mark.push(Mark { thing: t, id: here.things.all[t].id, at }) } else { loose.push(t) }
+            if state(t).pin && here.sort(t).is_some_and(|s| !s.a_chest()) { said.mark.push(Mark { thing: t, id: here.things.all[t].id, at, far }) } else { loose.push(t) }
         };
         let beyond = |n: &Near| n.far - here.sort(n.thing).map_or(0.0, |s| s.reach);
         if let ([one], true) = (&open[..], doubt.is_empty()) {
             if beyond(one) > 0.0 && said.near.iter().any(|n| !n.open && beyond(n) <= NEARER) {
                 said.why = Why::Further;
             } else {
-                mark(one.thing, f.first, &mut said, taken);
+                mark(one.thing, (one.far, f.first), &mut said, taken);
                 said.why = if said.mark.is_empty() { Why::Loose } else { Why::One };
             }
         } else {
             let things: Vec<usize> = open.iter().map(|n| n.thing).chain(doubt).collect();
             let back = things.iter().map(|t| { let m = state(*t); m.back.filter(|_| m.pin).unwrap_or(SOONEST).min(here.short(*t)) }).fold(f64::INFINITY, f64::min);
-            held.push(Held { at: f.first, things, until: f.first + (back * SHARE).min(HOLDS) });
+            held.push(Held { at: f.first, things, until: f.first + (back * SHARE).min(HOLDS), near: said.near.iter().map(|n| (n.thing, n.far)).collect() });
             said.why = Why::Waits;
         }
         // as many finds as things they can be: all of those were taken. That may settle others in turn
@@ -1149,7 +1152,9 @@ impl Loot {
                 said.why = Why::All;
             }
             for t in things {
-                mark(t, at, &mut said, taken);
+                // (each was taken at the find it was nearest at)
+                let own = finds.iter().flat_map(|i| { let h = &held[*i]; h.near.iter().filter(|n| n.0 == t).map(|n| (n.1, h.at)) }).min_by(|a, b| a.0.total_cmp(&b.0));
+                mark(t, own.unwrap_or((f64::INFINITY, at)), &mut said, taken);
             }
             let mut i = 0;
             held.retain(|_| { i += 1; !finds.contains(&(i - 1)) });

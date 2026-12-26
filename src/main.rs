@@ -247,10 +247,10 @@ fn main() {
                     }
                     Some("skip") => route.skip(world),
                     Some("undo") => {
-                        // (in a cave it may have been marked on the world's own map)
+                        // (it may have been marked on another map of this world: its own, or a cave's)
                         let top = shared.world.lock().unwrap().clone();
                         if let Some((map, keys)) = route.undo()
-                            && let Some(world) = std::iter::once(world).chain(&top).find(|w| w.region.id == map)
+                            && let Some(world) = std::iter::once(world).chain(top.iter().flat_map(|t| std::iter::once(t).chain(&t.floors))).find(|w| w.region.id == map)
                         {
                             let pins: Vec<usize> = world.pins.iter().enumerate().filter(|(_, p)| keys.contains(&p.key)).map(|(i, _)| i).collect();
                             proof::line(&format!("undone on the page: {} on {map}", pins.len()));
@@ -355,7 +355,7 @@ fn main() {
             }
             // What the game's list of pickups says was taken (taken.rs): marked where it can only be the one thing. What is found
             // once goes to the player's checklist on the site and stays, so that is said, and marked only where no prompt told of
-            // something else in that time. (A clay pot has no prompt: one that tells of something else says nothing against it.)
+            // something else in that time. (A clay pot or an Amber has no prompt: one that tells of something else says nothing against it.)
             let top = shared.world.lock().unwrap().clone();
             let judged = top.as_ref().map_or(vec![], |top| shared.taken.judge(top, &route.done));
             for said in judged {
@@ -376,13 +376,15 @@ fn main() {
                     let pin = &on.pins[pins[0]];
                     let name = &on.kinds[pin.kind].name;
                     if !pin.respawns() {
-                        let far = said.near.iter().find(|n| n.thing == own.thing).map_or(f64::MAX, |n| n.far);
-                        if prompt::breaks(pin) && far > prompt::POT_NEAR {
-                            proof::line(&format!("not marked by the game's list of pickups: {name}, too far off or long ago, it may be a team-mate's"));
+                        // (to the list's rules it counts as marked: not any more)
+                        if prompt::breaks(pin) && own.far > prompt::POT_NEAR {
+                            proof::line(&format!("not marked by the game's list of pickups: {name}, {:.1} m off, it may be a team-mate's", own.far));
+                            shared.taken.marked(on, &pins, None);
                             continue;
                         }
-                        if !prompt::breaks(pin) && ledger.told_of_another(on, pins[0], from, when) {
+                        if !prompt::by_itself(pin) && ledger.told_of_another(on, pins[0], from, when) {
                             proof::line(&format!("not marked by the game's list of pickups: {name}, for a prompt told of something else then"));
+                            shared.taken.marked(on, &pins, None);
                             continue;
                         }
                         note.marked(name, Instant::now());
@@ -397,6 +399,9 @@ fn main() {
             // page's buttons are for those)
             let on_map = |world: &world::World, i: usize| { let p = &world.pins[i]; file.now.shows(p) || file.now.kinds().contains(&world.kinds[p.kind].id) };
             let open = |world: &world::World, route: &route::Route, i: usize| { let p = &world.pins[i]; on_map(world, i) && (file.now.markable(p) || p.loose()) && !route.is_marked(world, i) };
+            if let Some(down) = prompt::down() {
+                ledger.button(world, found, down);
+            }
             if away && pressed.done.swap(0, Ordering::Relaxed) + pressed.skip.swap(0, Ordering::Relaxed) > 0 {
                 proof::line("nothing done by the shortcuts: another world's map is open");
             }
@@ -406,7 +411,7 @@ fn main() {
             // (into a cave or out of it since: it is for what is on the map they were on)
             let there = ledger.pressed_on().filter(|m| *m != world.region.id).and_then(|m| top.iter().flat_map(|t| std::iter::once(t).chain(&t.floors)).find(|w| w.region.id == m));
             let on = there.unwrap_or(world);
-            let shortcut = ledger.shortcut(on, Instant::now(), route.target(on), |i| open(on, &route, i), |at| prompt::beside(on, at, route.target(on), &heights_of(&way, on), |i| open(on, &route, i)));
+            let shortcut = ledger.shortcut(on, Instant::now(), route.target(on), |i| on_map(on, i), |i| route.is_marked(on, i), |at| prompt::beside(on, at, route.target(on), &heights_of(&way, on), |i| open(on, &route, i)));
             if let Some(prompt::Shortcut::Had) = shortcut {
                 note.say(say::Say::Already, Instant::now());
                 proof::line("nothing more marked by the shortcut: what was picked up is marked already");
@@ -521,7 +526,7 @@ fn main() {
             let words = file.now.shortcut(pressed.pad.load(Ordering::Relaxed)).filter(|_| file.now.hint);
             now.room = words.is_some() && !now.stops.is_empty();
             // (not of the next thing while the shortcut would still be taken for the last one)
-            if let (Some(words), Some(at)) = (words, found.filter(|at| !ledger.just(world.region.id, Instant::now()) && ledger.loose(world, Some(*at), Instant::now(), |i| open(world, &route, i)).is_none())) {
+            if let (Some(words), Some(at)) = (words, found.filter(|at| !ledger.just(world.region.id, Instant::now()) && ledger.loose(world, Some(*at), Instant::now(), |i| on_map(world, i), |i| route.is_marked(world, i)).is_none())) {
                 let target = route.target(world);
                 if let Some(&i) = prompt::beside(world, at, target, &now.marks, |i| open(world, &route, i)).first() {
                     let (p, name) = (&world.pins[i], &world.kinds[world.pins[i].kind].name);

@@ -490,6 +490,18 @@ mod tests {
         assert_eq!(of(0, Some(5.0)).since, Some(5.0));
     }
 
+    /// What the map refused to mark is open again to the rules: broken from near later, it is that one, and not its like.
+    #[test]
+    fn what_was_refused_is_open_again() {
+        let taken = Taken::default();
+        let a = world(0, vec![pin("a", Some(NEVER)), pin("b", Some(NEVER))], &[(0, 0), (1, 1)]);
+        taken.scene(&a, None);
+        let scene = taken.kept.lock().unwrap().scene;
+        taken.kept.lock().unwrap().would.extend([((scene, 0), 1.0), ((scene, 1), 1.0)]);
+        taken.marked(&a, &[0], None);
+        assert_eq!(taken.kept.lock().unwrap().would.keys().copied().collect::<Vec<_>>(), [(scene, 1)]);
+    }
+
     /// The rules are asked only with the numbers of the things they were given.
     #[test]
     fn another_reading_of_the_world_is_not_judged_with_the_old_numbers() {

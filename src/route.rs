@@ -20,7 +20,7 @@ pub fn now() -> u64 {
 }
 
 /// The world a map belongs to, by the maps' ids: itself, or the one a cave or floor is in ("map-3000-layer-2-...").
-fn world_of(map: &str) -> &str {
+pub fn world_of(map: &str) -> &str {
     let scene = map.strip_prefix("map-").and_then(|m| m.split('-').next()).and_then(|s| s.parse().ok());
     scene.and_then(crate::world::region).map_or(map, |r| r.id)
 }
@@ -369,7 +369,8 @@ impl Route {
 
     /// Pins on the route that were picked up and will be there again: what `reset` brings back now.
     pub fn away(&self, world: &World) -> usize {
-        world.pins.iter().filter(|p| p.respawns() && self.kinds.contains(&world.kinds[p.kind].id) && self.done.is(world.region.id, p, now())).count()
+        let (kin, now) = (self.done.kin(world.region.id), now());
+        world.pins.iter().filter(|p| p.respawns() && self.kinds.contains(&world.kinds[p.kind].id) && self.done.is_by(&kin, p, now)).count()
     }
 
     /// Starts over with what respawns of what is on the route in this world: none of it counts as collected any more.
