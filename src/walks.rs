@@ -206,12 +206,22 @@ pub struct Play {
     /// Items whose names are never told, and from when on none is.
     pub never: Vec<u16>,
     pub until: Option<f64>,
+    /// The share of rows hard to read, and how often such a row's name isn't told in a look; and the share of names told as
+    /// another one of the same colour that is around.
+    pub dim: (f64, f64),
+    pub misread: f64,
+    /// The game stands still: from when on (by its own clock) and for how long, and whether new pictures come meanwhile. And
+    /// the button pressed then, by the real clock.
+    pub still: Vec<(f64, f64)>,
+    pub frames: bool,
+    pub mash: Vec<f64>,
     /// What else is done, and when.
     pub acts: Vec<(f64, Act)>,
     pub dice: Dice,
     pub trace: Option<(f64, f64)>,
-    /// The rows there were.
+    /// The rows there were, and when each find was said.
     list: Vec<Shown>,
+    heard: Vec<f64>,
 }
 
 /// The value from the last time on that has come.
@@ -230,11 +240,30 @@ impl Play {
         let mut loot = Loot::new();
         loot.scene(3000, &things, &|i| Some(i as u16));
         loot.watched(0.0, true);
-        Play { loot, things, marks, way: vec![(0.0, (0.0, 0.0))], off: vec![(0.0, Some((0.0, 0.0)))], keys: vec![], drops: vec![], cards: vec![], hidden: vec![], away: vec![], looks: (0.25, 0.17), missed: 0.0, unread: 0.0, blind: (0.05, 0.1), wild: 0.0, never: vec![], until: None, acts: vec![], dice: Dice(1), trace: None, list: vec![] }
+        Play { loot, things, marks, way: vec![(0.0, (0.0, 0.0))], off: vec![(0.0, Some((0.0, 0.0)))], keys: vec![], drops: vec![], cards: vec![], hidden: vec![], away: vec![], looks: (0.25, 0.17), missed: 0.0, unread: 0.0, blind: (0.05, 0.1), wild: 0.0, never: vec![], until: None, dim: (0.0, 0.0), misread: 0.0, still: vec![], frames: true, mash: vec![], acts: vec![], dice: Dice(1), trace: None, list: vec![], heard: vec![] }
     }
 
     fn sort(&self, thing: usize) -> Sort {
         self.things.sort(thing).unwrap().clone()
+    }
+
+    /// From the game's clock to the real one; and back, and whether it stands still then.
+    fn real(&self, g: f64) -> f64 {
+        g + self.still.iter().filter(|s| s.0 < g).map(|s| s.1).sum::<f64>()
+    }
+
+    fn game(&self, t: f64) -> (f64, bool) {
+        let mut gone = 0.0;
+        for s in &self.still {
+            if t < s.0 + gone {
+                break;
+            }
+            if t < s.0 + gone + s.1 {
+                return (s.0, true);
+            }
+            gone += s.1;
+        }
+        (t - gone, false)
     }
 
     /// The player at a place at a moment.
@@ -296,6 +325,9 @@ impl Play {
     /// All that happens up to a moment, and what the rules said of it.
     pub fn run(&mut self, until: f64) -> Vec<Said> {
         self.way.sort_by(|a, b| a.0.total_cmp(&b.0));
+        self.still.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mash = std::mem::take(&mut self.mash);
+        self.keys = self.keys.iter().map(|k| self.real(*k)).chain(mash).collect();
         self.keys.sort_by(f64::total_cmp);
         self.acts.sort_by(|a, b| a.0.total_cmp(&b.0));
         let cards = self.cards.clone();
@@ -304,6 +336,7 @@ impl Play {
         let mut luck = Dice(self.dice.0 ^ 0x5EED);
         let blind: Vec<bool> = rows.iter().map(|_| luck.roll() < self.blind.0).collect();
         let never: Vec<bool> = rows.iter().map(|r| self.dice.roll() < self.unread || self.never.contains(&r.item) || self.until.is_some_and(|t| r.born > t)).collect();
+        let dim: Vec<bool> = rows.iter().map(|_| luck.roll() < self.dim.0).collect();
         let (mut acts, mut keys) = (std::mem::take(&mut self.acts).into_iter().peekable(), std::mem::take(&mut self.keys).into_iter().peekable());
         let (mut said, mut placed) = (vec![], 0u32);
         let mut t = self.dice.from(0.0, self.looks.0);
@@ -312,7 +345,8 @@ impl Play {
         while t < until {
             while f64::from(placed) * 0.05 <= t {
                 let at = f64::from(placed) * 0.05;
-                self.loot.place(at, self.place(at));
+                let (g, frozen) = self.game(at);
+                self.loot.place(at, self.place(g).filter(|_| self.frames || !frozen));
                 placed += 1;
             }
             while let Some(k) = keys.next_if(|k| *k <= t) {
@@ -325,17 +359,25 @@ impl Play {
             let mut bars_alone = false;
             // (under a panel nothing is seen, and after five seconds without the player's place it isn't looked at)
             let hidden = self.hidden.iter().any(|h| (h.0..h.1).contains(&t));
-            if !self.away.iter().any(|h| (h.0..h.1).contains(&t)) && !self.hidden.iter().any(|h| (h.0 + 5.0..h.1).contains(&t)) {
-                let mut bars = if hidden { vec![] } else { self.bars(&rows, t) };
+            let (g, frozen) = self.game(t);
+            if !(frozen && !self.frames) && !self.away.iter().any(|h| (h.0..h.1).contains(&t)) && !self.hidden.iter().any(|h| (h.0 + 5.0..h.1).contains(&t)) {
+                let mut bars = if hidden { vec![] } else { self.bars(&rows, g) };
                 bars.retain(|_| self.dice.roll() >= self.missed);
                 bars.sort_by(|a, b| PLACES[usize::from(a.0.place)].total_cmp(&PLACES[usize::from(b.0.place)]));
                 let only: Vec<Bar> = bars.iter().map(|b| b.0).collect();
                 let wanted = if words && self.loot.to_read(&only) { self.loot.wanted(t) } else { vec![] };
                 let look: Vec<Seen> = bars.iter().map(|(bar, r)| {
                     let row = rows.partition_point(|x| x.born < r.born);
-                    let there = t >= r.born + 0.4 + if gold(r.item) { 0.5 } else { 0.0 };
+                    let there = g >= r.born + 0.4 + if gold(r.item) { 0.5 } else { 0.0 };
                     let clear = there && !never[row];
-                    let name = Some(r.item).filter(|n| clear && wanted.contains(n));
+                    let clear = clear && !(dim[row] && luck.roll() < self.dim.1);
+                    let mut name = Some(r.item).filter(|n| clear && wanted.contains(n));
+                    if name.is_some() && self.misread > 0.0 && luck.roll() < self.misread {
+                        let like: Vec<u16> = wanted.iter().copied().filter(|n| n / 100 == r.item / 100 && *n != r.item).collect();
+                        if !like.is_empty() {
+                            name = Some(like[luck.of(like.len())]);
+                        }
+                    }
                     let wide = Some(long(r.item)).filter(|_| words && there && !blind[row] && luck.roll() >= self.blind.1).map(|w| if self.wild > 0.0 && luck.roll() < self.wild { luck.from(400.0, 1100.0) } else { w + luck.from(-3.0, 3.0) }.round() as u16);
                     Seen { bar: *bar, name, number: name.filter(|n| self.loot.counted(*n)).map(|_| r.number), wide }
                 }).collect();
@@ -354,6 +396,7 @@ impl Play {
                     self.marks[m.thing].since = Some(m.at);
                 }
                 said.push(s);
+                self.heard.push(t);
             }
             t += self.dice.from(0.95, 1.1) * if bars_alone { 0.05 } else if t - stood < 1.0 { self.looks.1 } else { self.looks.0 };
         }
@@ -395,10 +438,18 @@ struct Flaws {
     wild: f64,
     /// Some of the other loot is just what a plant gives: taken right beside such a plant, nobody can tell the two apart.
     alike: bool,
+    /// (Play::dim, misread; `still`: after which share of what is taken, and from how long to how long; frames)
+    dim: (f64, f64),
+    misread: f64,
+    still: (f64, f64, f64),
+    frames: bool,
+    /// The share of things taken that are rightly marked by somebody else some seconds later. `silent`: nobody tells the rules.
+    hand: f64,
+    silent: bool,
 }
 
-const GOOD: Flaws = Flaws { off: 0.0, far_off: 0.0, lost: 0.0, unread: 0.0035, missed: 0.0, panel: 0.0, away: 0.0, spam: 0.3, mistaken: 0.0, blind: (0.05, 0.1), wild: 0.0, alike: true };
-const FLAWED: Flaws = Flaws { off: 0.08, far_off: 0.02, lost: 0.03, unread: 0.01, missed: 0.01, panel: 0.03, away: 0.01, spam: 0.5, mistaken: 0.005, blind: (0.1, 0.2), wild: 0.0, alike: true };
+const GOOD: Flaws = Flaws { off: 0.0, far_off: 0.0, lost: 0.0, unread: 0.0035, missed: 0.0, panel: 0.0, away: 0.0, spam: 0.3, mistaken: 0.0, blind: (0.05, 0.1), wild: 0.0, alike: true, dim: (0.0, 0.0), misread: 0.0, still: (0.0, 0.0, 0.0), frames: true, hand: 0.0, silent: false };
+const FLAWED: Flaws = Flaws { off: 0.08, far_off: 0.02, lost: 0.03, unread: 0.01, missed: 0.01, panel: 0.03, away: 0.01, spam: 0.5, mistaken: 0.005, blind: (0.1, 0.2), wild: 0.0, alike: true, dim: (0.0, 0.0), misread: 0.0, still: (0.0, 0.0, 0.0), frames: true, hand: 0.0, silent: false };
 
 /// What came of a walk: finds, those counted twice, wrong marks, and what was taken and marked of what is found once and of
 /// plants.
@@ -468,6 +519,8 @@ fn walk(seed: u64, share: f64, mates: bool, looks: (f64, f64), flaws: Flaws) -> 
     let things = scene(&mut dice);
     let mut p = Play::new(&things);
     (p.looks, p.missed, p.unread, p.blind, p.wild) = (looks, flaws.missed, flaws.unread, flaws.blind, flaws.wild);
+    (p.dim, p.misread, p.frames) = (flaws.dim, flaws.misread, flaws.frames);
+    let mut more = Dice(seed * 104_729 + 3);
     for i in 0..things.len() {
         let plant = !p.sort(i).chest;
         p.marks[i].pin = dice.roll() > if plant { 0.12 } else { 0.05 };
@@ -523,6 +576,25 @@ fn walk(seed: u64, share: f64, mates: bool, looks: (f64, f64), flaws: Flaws) -> 
             let from = t + dice.from(0.0, 2.5);
             p.away.push((from, from + dice.from(0.6, 6.0)));
         }
+        if flaws.hand > 0.0 && more.roll() < flaws.hand && p.marks[i].pin {
+            let (at, silent) = (t + more.from(0.3, 8.0), flaws.silent);
+            p.then(at, move |loot, marks| if marks[i].since.is_none() {
+                marks[i].since = Some(at);
+                if !silent {
+                    loot.marked_by_another(at, i, crate::loot::By::Hand);
+                }
+            });
+        }
+        if flaws.still.0 > 0.0 && more.roll() < flaws.still.0 {
+            let (from, long) = (t + more.from(0.2, 3.5), more.from(flaws.still.1, flaws.still.2));
+            if p.still.last().is_none_or(|s| s.0 + 0.1 < from) {
+                if more.roll() < flaws.spam {
+                    let real = p.real(from);
+                    p.mash.extend((0..(long * 8.0) as usize).map(|n| real + n as f64 / 8.0));
+                }
+                p.still.push((from, long));
+            }
+        }
         let trip = dice.from(0.04, 0.2) + if s.pot() { dice.from(0.3, 1.3) } else { 0.0 };
         p.gives(t + s.takes + trip, i);
         t += s.takes + 0.25;
@@ -549,7 +621,10 @@ fn walk(seed: u64, share: f64, mates: bool, looks: (f64, f64), flaws: Flaws) -> 
     let mut end = 0.0;
     p.away.retain(|h| h.0 > end + 1.0 && { end = h.1; true });
     let truth: Vec<(f64, Vec<u16>, usize)> = p.drops.iter().map(|d| (d.at, d.items.clone(), d.giver)).collect();
-    let said = p.run(t + 20.0);
+    let end = p.real(t + 20.0);
+    let mut said = p.run(end);
+    said.iter_mut().for_each(|s| s.at = p.game(s.at).0);
+    let heard: Vec<f64> = p.heard.iter().map(|t| p.game(*t).0).collect();
     let mut came = Came { finds: said.len(), ..Came::default() };
     let mut wrong = vec![];
     for s in &said {
@@ -573,8 +648,9 @@ fn walk(seed: u64, share: f64, mates: bool, looks: (f64, f64), flaws: Flaws) -> 
             }
         }
     }
-    for s in &said {
-        for m in s.mark.iter().filter(|m| when[m.thing].is_none_or(|w| w > s.at)) {
+    for (s, heard) in said.iter().zip(heard) {
+        // (a find may be said after one that came later: what counts is whether it was taken by the time it was marked)
+        for m in s.mark.iter().filter(|m| when[m.thing].is_none_or(|w| w > heard)) {
             came.wrong += 1;
             // (with what came of its sort in the ten minutes before, and what was said of it)
             let rows: Vec<u16> = p.sort(m.thing).rows.iter().map(|i| *i as u16).collect();
@@ -689,6 +765,23 @@ fn what_the_walks_say_by_hand() {
         ("one length in fifty wrong, good", 1.0, false, LOOKS, Flaws { wild: 0.02, ..GOOD }),
         ("no name's length, flaws", 0.5, false, LOOKS, Flaws { blind: (1.0, 0.0), ..FLAWED }),
         ("no name's length", 1.0, false, LOOKS, Flaws { blind: (1.0, 0.0), ..GOOD }),
+        ("one in ten marked by hand, half", 0.5, false, LOOKS, Flaws { hand: 0.1, ..TOLD }),
+        ("one in ten marked by hand, all", 1.0, false, LOOKS, Flaws { hand: 0.1, ..TOLD }),
+        ("three in ten marked by hand, half", 0.5, false, LOOKS, Flaws { hand: 0.3, ..TOLD }),
+        ("three in ten marked by hand, all", 1.0, false, LOOKS, Flaws { hand: 0.3, ..TOLD }),
+        ("one in ten marked unsaid, half", 0.5, false, LOOKS, Flaws { hand: 0.1, silent: true, ..TOLD }),
+        ("one in ten marked unsaid, all", 1.0, false, LOOKS, Flaws { hand: 0.1, silent: true, ..TOLD }),
+        ("stands still 0.3 to 1 s, half", 0.5, false, LOOKS, Flaws { still: (0.05, 0.3, 1.0), ..TOLD }),
+        ("stands still 0.3 to 1 s, all", 1.0, false, LOOKS, Flaws { still: (0.05, 0.3, 1.0), ..TOLD }),
+        ("stands still 1 to 6 s, half", 0.5, false, LOOKS, Flaws { still: (0.05, 1.0, 6.0), ..TOLD }),
+        ("no pictures for 0.3 to 1 s, half", 0.5, false, LOOKS, Flaws { still: (0.05, 0.3, 1.0), frames: false, ..TOLD }),
+        ("no pictures for 3 to 6 s, half", 0.5, false, LOOKS, Flaws { still: (0.05, 3.0, 6.0), frames: false, ..TOLD }),
+        ("no pictures for 3 to 6 s, all", 1.0, false, LOOKS, Flaws { still: (0.05, 3.0, 6.0), frames: false, ..TOLD }),
+        ("one name in 1,000 told wrongly, half", 0.5, false, LOOKS, Flaws { misread: 0.001, ..TOLD }),
+        ("one name in 1,000 told wrongly, all", 1.0, false, LOOKS, Flaws { misread: 0.001, ..TOLD }),
+        ("one name in 100 told wrongly, half", 0.5, false, LOOKS, Flaws { misread: 0.01, ..TOLD }),
+        ("names told in half of the looks, half", 0.5, false, LOOKS, Flaws { dim: (1.0, 0.5), ..TOLD }),
+        ("names told in half of the looks, all", 1.0, false, LOOKS, Flaws { dim: (1.0, 0.5), ..TOLD }),
     ] {
         if what.contains(&std::env::var("OW_WHICH").unwrap_or_default()) {
             println!("== {what}");
