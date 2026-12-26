@@ -823,6 +823,9 @@ fn build_of(list: &str) -> Option<&str> {
     Some(&b[..b.find(|c: char| !c.is_ascii_digit()).unwrap_or(b.len())]).filter(|b| !b.is_empty())
 }
 
+/// Raised when what is made of the same list and the same game changes: kept files of another are made again.
+const RULE: u32 = 12;
+
 /// The kept pins (pins.json) from the site's list, with the kinds in live.rs read from the game's data (`game`, from
 /// live_spots) when there is one; remade when the list or the game's data changes. Icons not kept yet are fetched.
 /// One that could not be had (the site not answering for it) leaves its pins undrawn: up to 0.5.6 for as long as the
@@ -831,7 +834,7 @@ fn build_of(list: &str) -> Option<&str> {
 fn make_pins(home: &Path, region: &Region, game: Option<&Value>, online: bool, anew: bool, said: &dyn Fn(String)) -> Result<(), String> {
     let url = std::fs::read_to_string(home.join("site-url.txt")).map_err(|e| e.to_string())?;
     let data_links: Value = std::fs::read(home.join("lumin-data.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-    let made = key(&format!("11 {url} {} {}", game.map_or("site".to_string(), |g| g["build"].to_string()), if data_links.is_null() { String::new() } else { data_links.to_string() }));
+    let made = key(&format!("{RULE} {url} {} {}", game.map_or("site".to_string(), |g| g["build"].to_string()), if data_links.is_null() { String::new() } else { data_links.to_string() }));
     let kept: Option<Value> = std::fs::read(home.join("pins.json")).ok().and_then(|b| serde_json::from_slice(&b).ok());
     if let Some(k) = kept.filter(|k| !anew && k["made"] == made.as_str()) {
         // (the folder listed once: looking for each of Breezy Plains' 256 icons by itself took 50 to 90 ms beside the game)
@@ -849,10 +852,11 @@ fn make_pins(home: &Path, region: &Region, game: Option<&Value>, online: bool, a
     let mut lumin = Lumin { links: serde_json::from_value(lumin_kept["links"].clone()).unwrap_or_default(), sanctums: serde_json::from_value(lumin_kept["sanctums"].clone()).unwrap_or_default() };
     lumin.add_data_links(&data_links);
     if let Some(things) = game.and_then(|g| g["scenes"][region.scene.to_string()]["things"].as_array()).filter(|t| !t.is_empty()) {
-        // the game's rows this list left out when it was first laid over the game: the site's choice, not new
+        // the game's rows this list left out when it was first laid over the game: the site's choice, not new (by the rules of
+        // today: found by others, they are found again; what we added is looked at again either way)
         let kept: Option<Value> = std::fs::read(home.join("left-out.json")).ok().and_then(|b| serde_json::from_slice(&b).ok());
         let set = |k: &Value| serde_json::from_value::<HashSet<String>>(k.clone()).ok();
-        let left_out = kept.as_ref().filter(|k| k["list"] == url.as_str()).and_then(|k| set(&k["rows"]));
+        let left_out = kept.as_ref().filter(|k| k["list"] == url.as_str()).filter(|k| k["rule"] == RULE).and_then(|k| set(&k["rows"]));
         // a list written anew from the same game: what we added to the one before is still new to the site
         let ours = kept.as_ref().filter(|k| k["list"].as_str().is_some_and(|l| build_of(l).is_some() && build_of(l) == build_of(&url))).and_then(|k| set(&k["added"])).unwrap_or_default();
         let merged = crate::live::merge(&mut pins, things, region, f64::from(aw), f64::from(ah), left_out.as_ref(), &ours);
@@ -865,7 +869,7 @@ fn make_pins(home: &Path, region: &Region, game: Option<&Value>, online: bool, a
             said(format!("{}: {added} new in the game, {gone} gone from it", region.name));
         }
         let rows = left_out.unwrap_or(merged.lacks);
-        whole(&home.join("left-out.json"), serde_json::json!({ "list": url, "rows": rows, "added": merged.added }).to_string().as_bytes())?;
+        whole(&home.join("left-out.json"), serde_json::json!({ "list": url, "rule": RULE, "rows": rows, "added": merged.added }).to_string().as_bytes())?;
         for (a, b) in merged.links {
             let to = lumin.links.entry(a).or_default();
             if !to.contains(&b) {
@@ -1940,6 +1944,30 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
         println!("{} pairs, {wrong} wrong", pairs.as_array().unwrap().len());
         assert_eq!(wrong, 0);
+    }
+
+    /// By hand (`OW_DATA`: a copy of the data folder with the lists to look at as its `site.json`s): the pins made of them,
+    /// kind by kind: how many, how many for the checklist, and how many nothing can be marked at. Asks the site for nothing.
+    #[test]
+    #[ignore]
+    fn kinds_of_the_lists() {
+        let data = PathBuf::from(std::env::var("OW_DATA").unwrap());
+        let game = live_spots(&data).unwrap();
+        for region in &REGIONS {
+            let home = data.join("maps").join(region.id);
+            make_pins(&home, region, Some(&game), false, false, &|s| println!("{s}")).unwrap();
+            let left: Value = serde_json::from_slice(&std::fs::read(home.join("left-out.json")).unwrap()).unwrap();
+            println!("LEFT {} {} {}", region.id, left["rows"].as_array().unwrap().len(), left["added"]);
+            let w = kept(&data, region).unwrap();
+            let mut all: std::collections::BTreeMap<String, (usize, usize, usize)> = Default::default();
+            for p in &w.pins {
+                let e = all.entry(format!("{} {}", w.kinds[p.kind].layer, w.kinds[p.kind].name)).or_default();
+                *e = (e.0 + 1, e.1 + usize::from(p.check.is_some()), e.2 + usize::from(p.stays()));
+            }
+            for (k, n) in all {
+                println!("KIND {}|{k}|{n:?}", region.id);
+            }
+        }
     }
 
     /// By hand: the ids of every pin of the kept maps (`OW_DATA`), to set beside the website's own.

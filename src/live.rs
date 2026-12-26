@@ -301,6 +301,11 @@ pub fn merge(data: &mut Value, things: &[Value], region: &Region, w: f64, h: f64
         if crate::world::repeats(s) {
             return None;
         }
+        // the same without that mark, since the site knows of 136 that they are taken once (26 Dec 2026): a chest's row,
+        // shown as what is in it
+        if ["collect_item", "physical_reward_source"].contains(&t) && s["chest_type_id"].is_string() {
+            return None;
+        }
         // an event's chests are put there by the server: no thing of the game's data is one
         if s["item_id"].as_str().is_some_and(|i| i.starts_with("event_chest:")) {
             return None;
@@ -616,6 +621,16 @@ mod tests {
         data["spawns"][0]["respawn_seconds"] = json!(900);
         let back = crate::world::take_pins(&data, w, h, &HashSet::new()).0.swap_remove(0);
         assert!(back.check.is_none() && !back.stays() && back.respawns(), "marked until it is back");
+        // taken once, as the site knows by now: no such mark on it, only the chest it is of
+        let mut once = pin("15011", "T", 10.5, false);
+        once["chest_type_id"] = json!("19017");
+        let mut data = json!({ "spawns": [once, pin("14004", "R", 10.0, false)] });
+        for x in 0..12 { data["spawns"].as_array_mut().unwrap().push(pin("14004", &format!("m{x}"), 200.0 + 10.0 * f64::from(x), false)); }
+        let merged = merge(&mut data, &things, r, w, h, None, &HashSet::new());
+        let s = data["spawns"].as_array().unwrap();
+        assert_eq!((s.len(), s[0]["normalized"].clone(), s[1]["normalized"].clone(), merged.added.len()), (14, norm(10.5), norm(10.6), 0), "its place, and the Red Cap's row for the Red Cap");
+        let (world, _, _) = crate::world::take_pins(&data, w, h, &HashSet::new());
+        assert!(world[0].check.is_some() && !world[0].stays() && !world[0].respawns(), "found once");
     }
 
     /// A Lumin Marking and the Amber in its sandbox are one find; an Amber of another sandbox isn't.
