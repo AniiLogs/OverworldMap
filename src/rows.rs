@@ -55,6 +55,7 @@ const X: f64 = 28.3;
 /// What a number is written with; and a figure of it is at most so wide.
 const NUMBER: &str = "x0123456789";
 const FIGURE: f64 = 36.0;
+/// The soft edges of a figure's neighbour reach so far into its place.
 const EDGE: f64 = 5.0;
 /// Between a name and its number nothing is written for at least so long.
 const BARE: f64 = 27.0;
