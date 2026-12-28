@@ -1756,6 +1756,9 @@ impl Tracker {
         // (the drag taken up, at a frame of the game's that is not known)
         if self.drag.taken_up && !taken {
             self.stick.since = None;
+            if let Some(crossed) = self.drag.crossed {
+                self.stops_zooming(crossed + FRAME / 2);
+            }
             (self.began, self.behind) = (self.drag.crossed.and_then(|c| Some((self.place(c)?, c))).filter(|_| self.going.is_none()), None);
             self.unsure += (PRESSED * ui).powi(2) + self.drag.doubt;
         }
@@ -1812,6 +1815,20 @@ impl Tracker {
         self.looks.clear();
         (self.zoomed, self.stirred, self.zooms_until) = (Some(when), Some(when), Some(when + NOTCH_TAKES));
         (self.zoom_of, self.zoom_was, self.began) = (Some(when + NOTCH_TAKES), None, None);
+    }
+
+    /// The map begins to be dragged with the mouse: the game stops a zoom of the wheel's that is still on its way (its script does so as a drag
+    /// begins), and the map stays at the zoom it had come to. (The pins went on to where the wheel had sent it, and were off until a look
+    /// told, a quarter of a second later.)
+    fn stops_zooming(&mut self, when: Instant) {
+        let (Some(is), Some(to), Some((_, since))) = (self.on_its_way(when), self.at(when), self.glide) else { return };
+        if (is.by / to.by - 1.0).abs() < 1e-4 {
+            return;
+        }
+        (self.told, self.over, self.settle) = (Some((is, when)), (0.0, 0.0), None);
+        // (known all along, so the pins stay on; and a glance on its way was given the zoom the map no longer goes to)
+        self.glide = Some((is, since));
+        (self.zooms_until, self.zoom_of, self.zoom_was) = (Some(when), Some(when), Some((to.by, when)));
     }
 
     /// The picture of the map was seen to change (before any view of it is had): it may be moving.
@@ -3981,7 +3998,7 @@ mod tests {
             tracker.zooms(IDYLL);
             // (700 px in 700 ms, from half a second on)
             let hand = |ms: u64| ms.clamp(500, 1200) - 500;
-            let map = |ms: u64| View { by: 0.3125, at: (2000.0 - 0.3125 * hand(ms) as f64, 2000.0) };
+            let map = |ms: u64| View { by: 0.5, at: (2000.0 - 0.5 * hand(ms) as f64, 2000.0) };
             let (mut worst, mut over) = (0.0f64, 0);
             for ms in 0..2000u64 {
                 tracker.mouse(at(ms), Some((900 + hand(ms) as i32, 700)), (400..1200).contains(&ms), false);
@@ -4008,10 +4025,79 @@ mod tests {
         let mut tracker = Tracker::default();
         tracker.of(BIG, 2.0, None);
         tracker.zooms(IDYLL);
-        tracker.view(View { by: 0.3125, at: (2000.0, 2000.0) }, at(0), at(0), true);
+        tracker.view(View { by: 0.5, at: (2000.0, 2000.0) }, at(0), at(0), true);
         tracker.mouse(at(100), Some((900, 700)), true, false);
         tracker.wheel(at(200), -1.0, Some((900.0, 700.0)));
-        assert!((tracker.place(at(200)).unwrap().by / 0.3125 - IDYLL.notch).abs() < 1e-6);
+        assert!((tracker.place(at(200)).unwrap().by / 0.5 - IDYLL.notch).abs() < 1e-6);
+    }
+
+    /// The map taken hold of while the wheel's zoom is on its way: the game stops the zoom there, and so do the pins.
+    #[test]
+    fn a_map_dragged_while_it_zooms_stops_zooming() {
+        let t0 = Instant::now() + Duration::from_secs(5);
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let pointer = (900.0, 700.0);
+        for (notches, before) in [(1.0, 20), (-1.0, 20), (-1.0, 40), (-1.0, 60), (-1.0, 90), (3.0, 40), (-3.0, 40), (-3.0, 90)] {
+            let (mut worst, mut over, mut hidden) = (0.0f64, 0, 0);
+            for phase in 0..8u64 {
+                let mut tracker = Tracker::default();
+                tracker.of(BIG, 2.0, None);
+                tracker.zooms(IDYLL);
+                // (the button goes down 30 ms before the mouse has gone 5 px, and the wheel is turned `before` ms before that; a frame of the
+                // game's every 8 ms, its zoom a thirtieth of a second behind the wheel, until the frame that sees the drag)
+                let (crossed, down) = (1000, 970);
+                let x = |ms: u64| if ms < down { 900.0 } else if ms <= crossed { 900.0 + 5.0 * (ms - down) as f64 / 30.0 } else { 905.0 + (ms - crossed) as f64 };
+                let (mut is, mut goal, mut had) = (View { by: 0.5, at: (2000.0, 2000.0) }, 0.5, None::<f64>);
+                let mut map = vec![is];
+                for ms in 1..2200u64 {
+                    if ms % 8 == phase {
+                        let hand = x(ms).floor();
+                        if ms >= crossed + 1 - before && had.is_none() && goal == 0.5 {
+                            goal = 0.5 / IDYLL.notch.powf(notches);
+                        }
+                        if ms < 1700 && hand - 900.0 >= 5.0 && had.is_none() {
+                            had = Some(hand);
+                        }
+                        if let Some(l) = had {
+                            is.at.0 -= is.by * (hand - l);
+                            had = Some(hand);
+                        } else {
+                            let ground = is.to_art(pointer);
+                            is.by = goal * (is.by / goal).powf((-8.0f64 / 30.0).exp());
+                            is.at = (ground.0 - is.by * pointer.0, ground.1 - is.by * pointer.1);
+                        }
+                    }
+                    map.push(is);
+                }
+                for ms in 0..1700u64 {
+                    tracker.mouse(at(ms), Some((x(ms).floor() as i32, 700)), ms >= down, false);
+                    if ms == crossed - before {
+                        tracker.wheel(at(ms), notches, Some(pointer));
+                    }
+                    // (a glance has the zoom it was given, and the middle of the picture right)
+                    if ms % 40 == 9 && ms > 60 {
+                        let (shows, given) = (map[ms as usize - 14], tracker.place(at(ms - 14)).unwrap().by);
+                        let middle = shows.to_art((1920.0, 1080.0));
+                        tracker.view(View { by: given, at: (middle.0 - given * 1920.0, middle.1 - given * 1080.0) }, at(ms - 14), at(ms), false);
+                    }
+                    if ms == 0 || ms % 130 == phase * 16 {
+                        tracker.view(map[ms.saturating_sub(90) as usize], at(ms.saturating_sub(90)), at(ms), true);
+                    }
+                    if ms % 8 == 0 {
+                        tracker.turned(at(ms));
+                        let (v, m) = (tracker.on_its_way(at(ms)).unwrap(), map[ms as usize]);
+                        let off = [(0.0, 0.0), (3840.0, 0.0), (0.0, 2160.0), (3840.0, 2160.0)].map(|c| { let q = v.to_screen(m.to_art(c)); (q.0 - c.0).hypot(q.1 - c.1) }).into_iter().fold(0.0, f64::max);
+                        if ms > crossed + 20 {
+                            let shown = tracker.zoom_known(at(ms));
+                            hidden += if shown { 0 } else { 8 };
+                            (worst, over) = (if shown { worst.max(off) } else { worst }, over + if shown && off > 60.0 { 8 } else { 0 });
+                        }
+                    }
+                }
+            }
+            println!("{notches} notches {before} ms before the drag: a corner's pins {worst:.0} px off at the worst, over 60 px for {} ms, and not shown for {} ms", over / 8, hidden / 8);
+            assert!(worst < 30.0 + 35.0 * notches.abs(), "{notches} notches {before} ms before the drag: {worst:.0} px off");
+        }
     }
 
     /// A look need not follow a look while the mouse drags the map or the stick pushes it; but for the zoom, and once it is let go.

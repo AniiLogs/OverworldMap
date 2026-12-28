@@ -7,10 +7,10 @@ first; group under **New**, **Improved** and **Fixed**. The build fails when plu
 ## 0.5.26
 
 ### Improved
-- **Less work for your PC while you drag the full map with the mouse:** Idyll Helper now searches the map at most 8 times a second while you drag it, as it already does with a controller. Before, it started the next search as soon as the last one was done. The pins go with your mouse, so they stay just as exact.
+- **Less work for your PC while you drag the full map with the mouse:** Idyll Helper now usually searches the map at most 8 times a second while you drag it, as it already does with a controller. Before, it started the next search as soon as the last one was done. The pins go with your mouse, so they stay just as exact.
 
 ### Fixed
-- **Pins that zoomed when the map didn't:** if you turned the mouse wheel while dragging the full map, the pins jumped away from their places for a moment. The game doesn't zoom while you drag, and now the pins don't either.
+- **Pins that zoomed when the map didn't:** if you turned the mouse wheel while dragging the full map, or grabbed the map while it was still zooming, the pins jumped away from their places for a moment. The game doesn't zoom while you drag, and now the pins don't either.
 
 ## 0.5.25
 
