@@ -381,6 +381,9 @@ const ASKS: Duration = Duration::from_millis(250);
 const ASKED_OVER: f64 = 0.045;
 /// Such a stick is taken to have been pushed for this long already.
 const HELD_FOR: Duration = Duration::from_millis(300);
+/// And one that pushes nothing for so long was let go, though it lies a little off the middle, as a worn one does: on its way from one
+/// side to the other a stick is through there in a few hundredths of a second.
+const RESTED: Duration = Duration::from_millis(60);
 
 /// The stick is known here this long before the game has it: its engine asks for the controllers 60 times a second.
 const STICK_LATE: Duration = Duration::from_millis(8);
@@ -1104,6 +1107,9 @@ impl Tracker {
             return;
         }
         let when = when + STICK_LATE;
+        // (a worn one never came to rest: each first push after an opening on the way was taken for one the map may not go with, and the
+        // pins set off 140 to 390 px behind it)
+        self.stick.before &= !(was == (0.0, 0.0) && self.stick.trail.back().is_some_and(|l| when >= l.0 + RESTED));
         if was == (0.0, 0.0) {
             self.stick.since = self.stick.since.or(Some(when));
         }
@@ -3421,8 +3427,12 @@ mod tests {
     #[test]
     fn a_stick_held_as_the_map_comes_up() {
         fn on(t: f64, from: f64, to: f64) -> f64 { f64::from(u8::from((from..to).contains(&t))) }
-        let pushes: [(&str, (f64, f64), fn(f64) -> (f64, f64), u64); 10] = [
+        let pushes: [(&str, (f64, f64), fn(f64) -> (f64, f64), u64); 13] = [
             ("held by a player on the way", (0.0, 420.0), |t| (push(t, 1500.0, 2500.0) - f64::from(u8::from(t < 330.0)), 0.0), 0),
+            // (a worn stick, which lies a little off the middle when it is let go; and one flicked over it, at rest for no reading)
+            ("held, and off the middle since", (0.0, 420.0), |t| (if t < 330.0 { -1.0 } else { push(t, 1500.0, 2500.0).max(0.14) }, 0.0), 0),
+            ("held, and further off since", (0.0, 420.0), |t| (if t < 330.0 { -1.0 } else { push(t, 1500.0, 2500.0).max(0.24) }, 0.0), 0),
+            ("held, and flicked over", (0.0, 420.0), |t| (push(t, 1500.0, 2500.0) - on(t, 0.0, 180.0) + 0.2 * on(t, 180.0, 200.0) + on(t, 200.0, 400.0), 0.0), 0),
             ("and turned another way", (0.0, 420.0), |t| (push(t, 1500.0, 2500.0) - f64::from(u8::from(t < 200.0)), -f64::from(u8::from((200.0..330.0).contains(&t)))), 0),
             ("let go, and pushed again", (0.0, 420.0), |t| (push(t, 1500.0, 2500.0) - f64::from(u8::from(t < 120.0)), f64::from(u8::from((220.0..400.0).contains(&t)))), 0),
             ("the map with it already", (0.0, 0.0), |t| (push(t, 1500.0, 2500.0) - f64::from(u8::from(t < 1000.0)), 0.0), 300),
@@ -3446,7 +3456,7 @@ mod tests {
                 usual.sort_by(f64::total_cmp);
                 println!("{name}, {}: kept off for {kept_off} ms at most; then at worst {:.0} px off in the middle one of twelve and {opening:.0} in the worst, and {first:.0} at the first push after", if quick { "with glances" } else { "looks only" }, usual[6]);
                 // (where the map goes with a stick that is let go or turned so soon, how fast it goes is not known yet)
-                let most = if n > 4 { 120.0 } else if quick { 45.0 } else { 80.0 };
+                let most = if n > 7 { 120.0 } else if quick { 45.0 } else { 80.0 };
                 assert!(kept_off < if quick { 200 } else { 260 } && opening < most && usual[6] < 60.0 && first < 110.0, "{name}");
             }
         }

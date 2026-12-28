@@ -1849,7 +1849,7 @@ pub enum Ours {
     Here,
     /// None is in this one, as none was drawn yet; they may be in the next.
     NotYet,
-    /// They are in no picture ever: Windows keeps them out of copies of the screen.
+    /// They are in no picture ever: Windows keeps them out of copies of the screen, or the pictures are of the game's window alone.
     Never,
 }
 
@@ -1904,6 +1904,8 @@ impl Doubt {
 const WHOLE_ICON: f64 = 4.0;
 /// One of the game's icons lies over a place this near (px, 1080p).
 const LIES_OVER: f64 = 18.0;
+/// And one of our pins this much further off still hides a third of the icon's place, where it is in the pictures.
+const BESIDE: f64 = 10.0;
 
 impl Icons {
     /// A look at a picture `taken` then settles a doubt: the game's icons would be on by now.
@@ -1922,8 +1924,10 @@ impl Icons {
     ///
     /// A pin is only asked once the game's icon there would be in the picture whole: told from half of one at the
     /// picture's edge, some were drawn, and taken off again further in. With none of our pins in the picture (`ours`) one
-    /// not told yet of a kind the game has no mark for is free until it is told, so that it comes in with the map; and once drawn it
-    /// stays, though the next picture may have it in it and tell nothing (they all went off then, and came back at the look after).
+    /// not told yet of a kind the game has no mark for is free until it is told, so that it comes in with the map. Where the files say
+    /// so of its sort at this zoom it stays once drawn, though the next picture has it in it and tells nothing (they all went off then,
+    /// and came back at the look after); any other is lifted for that look, as the game's icon may be under it. And one that comes in
+    /// later is asked first: drawn at once, it would hide a mark of the game's beside it, which then counts as none (`stops`).
     ///
     /// And with our pins in no picture ever, those of the sorts the game's files have no mark for at this zoom are free without being
     /// asked, but where a mark it does have there lies over them, or the player's own arrow (`arrow`). With the map zoomed all the way
@@ -1966,12 +1970,13 @@ impl Icons {
             self.shown.retain(|i, shown| !(*shown && never(*i)));
         }
         let e = WHOLE_ICON * pic.per();
+        let whole = |q: (f64, f64)| q.0 >= e && q.1 >= e && q.0 < pic.size.0 as f64 - e && q.1 < pic.size.1 as f64 - e;
         let in_view: Vec<(usize, (f64, f64), bool, Option<bool>)> = sorts.iter().enumerate().filter_map(|(i, p)| {
             if never_seen && never(i) {
                 return None;
             }
             let q = view.to_screen((f64::from(p.x), f64::from(p.y)));
-            if !(q.0 >= e && q.1 >= e && q.0 < pic.size.0 as f64 - e && q.1 < pic.size.1 as f64 - e) {
+            if !whole(q) {
                 return None;
             }
             let was = self.shown.get(&i).copied();
@@ -2046,9 +2051,10 @@ impl Icons {
         let told = self.shown.iter().filter(|(i, shown)| **shown && sorts[**i].mark).map(|(i, _)| *i);
         let always = sorts.iter().enumerate().filter(|(i, p)| p.always && !self.shown.contains_key(i)).map(|(i, _)| i);
         let arrow = arrow.map(|a| (a.0 as f32, a.1 as f32));
-        let mut has: Vec<(f32, f32)> = if never_seen && step.is_some() { told.chain(always).filter(|i| !never(*i)).map(|i| (sorts[i].x, sorts[i].y)).chain(arrow).collect() } else { vec![] };
+        let mut has: Vec<(f32, f32)> = if step.is_some() { told.chain(always).filter(|i| !never(*i)).map(|i| (sorts[i].x, sorts[i].y)).chain(arrow).collect() } else { vec![] };
         has.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
-        let far = (LIES_OVER * ui * view.by) as f32;
+        // (at another zoom its marks are asked anew: none of ours stays so near one that it hides a good part of it in the next picture)
+        let far = ((LIES_OVER + if another && !unseen { BESIDE } else { 0.0 }) * ui * view.by) as f32;
         // (from left to right: Breezy Plains has 11,000 pins, and this is asked of most of them at every look)
         let under = |i: usize| never(i) && {
             let p = &sorts[i];
@@ -2056,7 +2062,7 @@ impl Icons {
         };
         let mut free: HashSet<usize> = HashSet::with_capacity(had.len() + 64);
         free.extend(self.shown.iter().filter(|(_, shown)| !**shown).map(|(i, _)| *i)
-            .chain(sorts.iter().enumerate().filter(|(i, p)| (if unseen { ours(*i, p) || held.contains(i) } else { same && had.contains(i) && (never(*i) || !another && ours(*i, p)) }) && !self.shown.contains_key(i)).map(|(i, _)| i))
+            .chain(sorts.iter().enumerate().filter(|(i, p)| (if unseen { ours(*i, p) || held.contains(i) } else { same && had.contains(i) && never(*i) && whole(view.to_screen((f64::from(p.x), f64::from(p.y)))) }) && !self.shown.contains_key(i)).map(|(i, _)| i))
             .filter(|i| !under(*i)));
         // the same list as before stays the very same: the drawing tells by that that nothing is to be drawn anew
         let free = if free == **had { had.clone() } else { Arc::new(free) };
@@ -4042,6 +4048,56 @@ mod tests {
             let (_, free) = Icons::default().after(id, &world, &shot(view, false), &k, view, &Arc::default(), false, Ours::Never, t0, arrow);
             assert!(free.len() == all && free.contains(&9) == arrow.is_none(), "{} free", free.len());
         }
+    }
+
+    /// But none of ours stays over an icon of the game's: not at a teleport that comes into the picture with it, nor as the map is zoomed out
+    /// until it lies under one, nor where the game marks some of a sort after three it does not. (They did: once drawn there, our pin was
+    /// left out of every picture, and nothing said otherwise.)
+    #[test]
+    fn no_pin_stays_over_an_icon_of_the_games() {
+        let k = keys(4000, 3000);
+        let pin = |v: View, x: f64, y: f64, kind: usize, key: &str| crate::world::Pin { x: (v.at.0 + v.by * x) as f32, y: (v.at.1 + v.by * y) as f32, layer: "items".into(), icon: 0, kind, key: key.into(), respawn: None, check: None, height: None, badge: None, rematch: 0, when: vec![] };
+        // the looks one after the other, what was drawn after one being in the next picture: how many looks in a row, at most, one of `near` was
+        // free with an icon of the game's (`game`) under it, and how many marks the map is taken to stop at in the end
+        let over = |pins: Vec<crate::world::Pin>, views: &[View], game: &[usize], near: &[usize]| {
+            let world = World::of(&crate::world::REGIONS[0], pins, vec![]);
+            let (mut icons, mut free, mut was) = (Icons::default(), Arc::<HashSet<usize>>::default(), None::<View>);
+            let (mut most, mut now, t0) = (0, 0, Instant::now());
+            for (n, v) in views.iter().enumerate() {
+                let place = |i: usize| v.to_screen((f64::from(world.pins[i].x), f64::from(world.pins[i].y)));
+                let inside = |q: &(f64, f64)| q.0 > -14.0 && q.1 > -14.0 && q.0 < 1934.0 && q.1 < 1094.0;
+                let mut m = picture(*v, (1920, 1080));
+                for (x, y) in game.iter().map(|i| place(*i)).filter(inside) {
+                    for row in (y as i64 - 18).max(0)..(y as i64 + 18).min(1080) {
+                        let at = |x: i64| (row * 1920 + x.clamp(0, 1920)) as usize;
+                        m.data[at(x as i64 - 18)..at(x as i64 + 18)].fill(252);
+                    }
+                }
+                let ours: Vec<(f32, f32)> = free.iter().map(|i| place(*i)).filter(inside).map(|q| (q.0 as f32, q.1 as f32)).collect();
+                let moving = was.is_some_and(|w| w.by == v.by && w.at != v.at);
+                let which = if ours.is_empty() { Ours::NotYet } else { Ours::Here };
+                (icons, free) = icons.after(world.region.id, &world, &Picture::of(&m).without(&ours, 19.8), &k, *v, &free, moving, which, t0 + Duration::from_millis(60 * n as u64), None);
+                now = if near.iter().any(|i| free.contains(i) && inside(&place(*i))) { now + 1 } else { 0 };
+                (most, was) = (most.max(now), Some(*v));
+            }
+            (most, super::stops(std::iter::once((&world, (0.0, 0.0), &icons))).len())
+        };
+        let pushed = |v: View, looks: usize, stands: usize| (0..looks + stands).map(|i| View { by: v.by, at: (v.at.0 + v.by * 60.0 * i.min(looks) as f64, v.at.1) }).collect::<Vec<_>>();
+        let a = View { by: 1.2, at: (300.0, 700.0) };
+        let there = vec![pin(a, 700.0, 500.0, 0, "chest:treasure@plain"), pin(a, 900.0, 700.0, 3, "source:x@plain"), pin(a, 2300.0, 500.0, 1, "current-poi-10406@t"), pin(a, 2306.0, 503.0, 0, "chest:treasure@at"), pin(a, 2297.0, 497.0, 3, "source:x@at")];
+        let teleport = over(there, &pushed(a, 9, 5), &[2], &[3, 4]);
+        let (near, least) = (View { by: 1.0, at: (1000.0, 700.0) }, 1.0 / crate::world::REGIONS[0].wheel_zooms().least);
+        let far = View { by: least, at: (near.at.0 + 960.0 * (1.0 - least), near.at.1 + 540.0 * (1.0 - least)) };
+        let there = vec![pin(near, 700.0, 500.0, 0, "chest:treasure@plain"), pin(near, 960.0, 540.0, 1, "current-poi-10406@t"), pin(near, 978.0, 540.0, 0, "chest:treasure@at")];
+        let zoomed = over(there, &[vec![near; 1], vec![far; 6]].concat(), &[1], &[2]);
+        // (and beside it there, on both sides, a little further off than what lies over it)
+        let there = vec![pin(far, 700.0, 500.0, 0, "chest:treasure@plain"), pin(far, 960.0, 540.0, 1, "current-poi-10406@t"), pin(far, 982.0, 540.0, 0, "chest:treasure@right"), pin(far, 937.0, 540.0, 0, "chest:treasure@left")];
+        let beside = over(there, &[vec![near; 2], vec![far; 6]].concat(), &[1], &[]);
+        let c = View { by: 0.65, at: (300.0, 700.0) };
+        let there = (0..6).map(|i| pin(c, if i < 3 { 600.0 + 200.0 * f64::from(i) } else { 1750.0 + 150.0 * f64::from(i) }, 500.0, 0, "chest:treasure@a")).collect();
+        let chests = over(there, &pushed(c, 12, 5), &[3, 4, 5], &[3, 4, 5]);
+        println!("looks in a row over the game's icon, and its marks: at a teleport {teleport:?}, zoomed out {zoomed:?}, beside it {beside:?}, chests {chests:?}");
+        assert_eq!([teleport, zoomed, beside, chests], [(0, 1), (0, 1), (0, 1), (0, 3)]);
     }
 
     /// Our own pin drawn over a place hides whether the game's icon comes on there: it stays as it was told, and counts as one of the

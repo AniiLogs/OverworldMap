@@ -2183,8 +2183,8 @@ pub fn run(sh: Arc<Shared>, settings: Arc<Mutex<Settings>>, route: Arc<Mutex<Sho
 struct Over {
     win: Option<crate::card::Window>,
     excluded: Option<bool>,
-    /// The window is kept out of copies of the screen now (asked for, and Windows did it): the pictures the full map
-    /// is read from have no pin of ours in them, and nothing need be left out of them.
+    /// The pictures the full map is read from have no pin of ours in them, and nothing need be left out of them: the window is kept
+    /// out of copies of the screen now (asked for, and Windows did it), or they are of the game's window alone.
     unseen: bool,
     /// They are kept off for a moment: until it is told how the sticks are, and whether the map goes with one that is pushed.
     waits: bool,
@@ -2676,7 +2676,7 @@ impl Over {
             was.clone()
         };
         crate::perf::followed_by_glances(self.track.pushed_lately(at) && !self.track.zooming(at) && self.glanced.is_some_and(|t| t.elapsed() < Duration::from_millis(100)));
-        // Glances while the map moves or may be about to, when no pin of ours is in a copy of the screen (a glance
+        // Glances while the map moves or may be about to, when no pin of ours is in the pictures (a glance
         // leaves nothing out of its picture).
         let stirring = self.track.stirring(at);
         if self.unseen && stirring && !f.blind {
@@ -2710,7 +2710,7 @@ impl Over {
             }
         }
         let Some(win) = &self.win else { return };
-        let hide = hide && !self.marked;
+        let (window_alone, hide) = (!hide, hide && !self.marked);
         // Nothing in the picture tells where the map is (fullmap.rs `Shown::blind`): no pins by a place only the
         // mouse knows. The place is kept, above, for the watch to follow on from.
         if f.blind {
@@ -2721,11 +2721,15 @@ impl Over {
             return;
         }
         if self.excluded != Some(hide) {
-            self.unseen = win.hide_from_capture(hide);
+            // (they need to be hidden from a copy of the screen alone. A picture of the game's own window, which aLogs takes wherever
+            // Windows lets it, never has another window in it (`window_alone`). Their places were left out of those all the same, and the pins
+            // had no glances to follow a controller by, on every PC with Windows 11)
+            self.unseen = win.hide_from_capture(hide) || window_alone;
             sh.kept_out.store(self.unseen, Ordering::Relaxed);
             self.excluded = Some(hide);
             crate::proof::line(match (hide, self.unseen) {
-                (false, _) => "the pins over the full map are in screenshots and recordings",
+                (false, true) => "the pins over the full map are in screenshots and recordings; aLogs' pictures are of the game's window alone and have none of them",
+                (false, false) => "the pins over the full map are in screenshots and recordings",
                 (true, true) => "the pins over the full map are out of screenshots and recordings: aLogs' pictures of the map have none of them",
                 (true, false) => "the pins over the full map could not be kept out of copies of the screen: their places are left out of the pictures the map is read from",
             });

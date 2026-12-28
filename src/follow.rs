@@ -134,7 +134,7 @@ pub struct Shared {
     pub went: Arc<Mutex<Option<Instant>>>,
     /// Since when the game's map may be open (the minimap went), for as long as it may be.
     pub opens: Arc<Mutex<Option<Instant>>>,
-    /// Our pins over the full map are in no copy of the screen (told as they are put there).
+    /// Our pins over the full map are in none of the pictures it is read from (told as they are put there).
     pub kept_out: Arc<AtomicBool>,
     /// The place to teleport to that was clicked last on the game's map: the world's id, the place, and when.
     pub aimed: Mutex<Option<(&'static str, P2, Instant)>>,

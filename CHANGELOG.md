@@ -8,6 +8,7 @@ first; group under **New**, **Improved** and **Fixed**. The build fails when plu
 
 ### Improved
 - **Less work for your PC while you move the full map:** your graphics card now draws the pins, so there's almost nothing left for the processor to do for them. Finding where the map is takes less than half the work it did. With a controller, Idyll Helper also reads smaller pictures of the map, and searches it about half as often.
+- **Windows 11 with a controller:** Idyll Helper now checks where the map is just as often as on Windows 10, so the pins can follow your stick as closely there.
 
 ### Fixed
 - **Pins that still jumped or trailed when you moved the full map with a controller:** the game puts its own icons on the map a moment after a place comes into view. Idyll Helper looked too early, took many of them for missing, and was then surprised each time the map stopped at one. It now looks again until it's sure. It also knows which icons the game shows at each zoom, which helps most when you are zoomed far out and move from one region to the next. And it notices much sooner when the map stops at something it doesn't know, such as a marker of your own; the pins may still jump a little there.
