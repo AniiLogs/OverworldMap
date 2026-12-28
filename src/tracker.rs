@@ -413,6 +413,10 @@ const HALTS_LEAST: Duration = Duration::from_millis(100);
 const HALTS_YET: Duration = Duration::from_millis(8);
 /// How well the end of a stand is foreseen (seconds).
 const HALTS_END: f64 = 0.015;
+/// Still where it stood when the stick would have taken it this far on (px, 1080p) since its first change that was to: then
+/// it does not go with the stick, a panel of the game's over the map has that. (34 recorded stands went on 86 px of the 4K
+/// picture after that at most; without this the pins swung by 190 px three times a second for as long as it was pushed.)
+const HELD: f64 = 100.0;
 
 /// The map standing at one of the game's own marks though the stick is pushed (`Tracker::foresee`).
 #[derive(Clone)]
@@ -431,6 +435,17 @@ struct Halt {
     place: Option<((f64, f64), Instant)>,
     late: Option<f64>,
     moved: bool,
+    /// Which of `Came::marks` it counts as, until it does.
+    counts: Option<usize>,
+}
+
+/// What a view says of the stands at the game's marks: nothing new, that one is another than was foreseen, or that the map
+/// does not go with the stick at all.
+#[derive(Clone, Copy, PartialEq)]
+enum Halts {
+    AsForeseen,
+    Changed,
+    Held,
 }
 
 /// The marks within so much of a place, the nearest first.
@@ -443,7 +458,7 @@ fn near(marks: &[(f64, f64)], at: (f64, f64), within: f64) -> Vec<(f64, f64)> {
 
 impl Halt {
     fn new(from: Instant, marks: Vec<(f64, f64)>) -> Halt {
-        Halt { from, may: from + Duration::from_secs_f64(SNAPPED), to: None, marks, left: None, place: None, late: None, moved: false }
+        Halt { from, may: from + Duration::from_secs_f64(SNAPPED), to: None, marks, left: None, place: None, late: None, moved: false, counts: Some(0) }
     }
 
     fn at(&self, when: Instant) -> bool {
@@ -692,6 +707,18 @@ impl Stick {
     fn between(&self, from: Instant, to: Instant) -> f64 {
         let secs = |a: Instant, b: Instant| b.saturating_duration_since(a).as_secs_f64();
         (secs(from, to) - self.halts.iter().map(|h| secs(h.from.max(from), h.to.map_or(to, |t| t.min(to)))).sum::<f64>()).max(0.0)
+    }
+
+    /// How far the stick would have taken the map since the change of it that was to end a stand (px), had it gone with it.
+    fn past(&self, h: &Halt, now: Instant) -> f64 {
+        let may = h.from + Duration::from_secs_f64(SNAPPED);
+        let Some(first) = self.trail.iter().position(|l| l.0 >= may && l.1 != (0.0, 0.0)) else { return 0.0 };
+        let way = (first..self.trail.len()).fold((0.0, 0.0), |sum, i| {
+            let (from, v) = self.trail[i];
+            let long = self.trail.get(i + 1).map_or(now, |n| n.0.min(now)).saturating_duration_since(from).as_secs_f64();
+            (sum.0 + v.0 * long, sum.1 + v.1 * long)
+        });
+        way.0.hypot(way.1) * self.times()
     }
 
     /// Whether it stood at one at some time between two moments.
@@ -991,12 +1018,14 @@ impl Tracker {
             h.left = h.left.filter(|l| *l <= t);
             h.to = h.to.filter(|e| *e <= t).or((!by_stick).then_some(t));
         }
-        if !by_stick {
+        if !by_stick || !self.stick.pushed_since(t) {
             return;
         }
         let ui = self.ui.max(0.1);
         let (reach, middle) = (SNAPS * ui * v.by, (self.size.0 / 2.0, self.size.1 / 2.0));
         let far = |a: (f64, f64), b: (f64, f64)| (a.0 - b.0).hypot(a.1 - b.1);
+        // (a drag let go since: that way counts too)
+        let dragged = self.drag.way(t, to) != (0.0, 0.0);
         let (from, most) = (v.to_art(middle), reach + PACE_IS.1 * STICK * ui * v.by * 1.5 * to.saturating_duration_since(t).as_secs_f64());
         let marks: Vec<(f64, f64)> = self.marks.iter().copied().filter(|m| far(*m, from) <= most && !self.stick.by.contains(m) && !((self.passed.0 / v.by - 1.0).abs() <= ONE_ZOOM && self.passed.1.contains(m))).collect();
         let out = reach + BESIDE * ui * v.by;
@@ -1010,7 +1039,7 @@ impl Tracker {
                 continue;
             }
             let next = (t + STEP).min(to);
-            let way = self.way(t, next);
+            let way = if dragged { self.way(t, next) } else { self.stick.way(t, next, false) };
             v = self.within(View { by: v.by, at: (v.at.0 - v.by * way.0, v.at.1 - v.by * way.1) });
             t = next;
             let is = v.to_art(middle);
@@ -1028,11 +1057,11 @@ impl Tracker {
     }
 
     /// What a view says of the stands at the game's marks: where one foreseen is, and since when; that the map is not there yet,
-    /// or goes by, or has gone on; or that it stands at a mark where none was foreseen. Whether that changed any.
-    fn halts_seen(&mut self, v: View, moment: Instant) -> bool {
-        let Some((had, when)) = self.told.filter(|t| t.1 <= moment && (t.0.by / v.by - 1.0).abs() < ONE_ZOOM) else { return false };
+    /// or goes by, or has gone on; or that it stands at a mark where none was foreseen; or that the stick is not the map's.
+    fn halts_seen(&mut self, v: View, moment: Instant) -> Halts {
+        let Some((had, when)) = self.told.filter(|t| t.1 <= moment && (t.0.by / v.by - 1.0).abs() < ONE_ZOOM) else { return Halts::AsForeseen };
         if self.stick.since.is_none() || self.drag.dragging() || self.over != (0.0, 0.0) {
-            return false;
+            return Halts::AsForeseen;
         }
         let ui = self.ui.max(0.1);
         let (reach, middle) = (SNAPS * ui * v.by, (self.size.0 / 2.0, self.size.1 / 2.0));
@@ -1044,6 +1073,10 @@ impl Tracker {
         self.stick.by.retain(|m| far(is, *m) <= out);
         // (the way the picture goes over the map by the stick then, art px a second)
         let push = self.stick.trail.iter().rev().find(|l| l.0 <= moment).map_or((0.0, 0.0), |l| l.1);
+        if push != (0.0, 0.0) && !(push.0 != 0.0 && self.stick.goes_now(0) || push.1 != 0.0 && self.stick.goes_now(1)) {
+            // (it does not go with the stick now)
+            return Halts::AsForeseen;
+        }
         let (push, times) = ((-push.0 * v.by, -push.1 * v.by), self.stick.times());
         let fast = push.0.hypot(push.1) * times;
         let after = |from: (f64, f64), to: (f64, f64)| if fast > 0.0 { (((to.0 - from.0) * push.0 + (to.1 - from.1) * push.1) * times / (fast * fast)).clamp(-1.0, 1.0) } else { 0.0 };
@@ -1059,33 +1092,37 @@ impl Tracker {
                 if nearest > out {
                     halts.truncate(i);
                     self.stick.came.marks[1] += 1;
-                    return true;
+                    return Halts::Changed;
                 }
-                self.stick.came.marks[0] += 1;
                 (h.place, h.late) = (Some((is, moment)), Some(after(foreseen, is).clamp(-0.03, 0.03)));
                 if well(is) {
                     h.settled(moment);
                 }
-                return true;
+                return Halts::Changed;
             };
             if far(was, is) <= 2.0 * one && nearest <= out {
                 h.place = Some((was, moment));
-                return h.settled(last);
+                if moment >= h.from + 2 * HALTS_ABOUT
+                    && let Some(counts) = h.counts.take()
+                {
+                    self.stick.came.marks[counts] += 1;
+                }
+                return if h.settled(last) { Halts::Changed } else { Halts::AsForeseen };
             }
             let on_its_way = h.late.is_some() || !h.moved && last <= h.from + HALTS_ABOUT;
             if on_its_way && nearest <= reach + one {
                 // (come to there from where it was seen before)
                 h.from = moved(last, after(was, is).max(0.0)).min(moment);
                 (h.moved, h.place, h.late, h.may) = (true, Some((is, moment)), None, h.from + Duration::from_secs_f64(SNAPPED));
-                return true;
+                return Halts::Changed;
             }
             if moment >= h.from + HALTS_LEAST {
                 // it goes again already
                 h.to = Some(moved(moment, -after(was, is).max(0.0)).max(h.from));
-                return true;
+                return Halts::Changed;
             }
             // it goes by. (Nearer to a mark than half its reach some frame of the game's found it there: that one never stops it)
-            let by = h.marks.clone();
+            let (by, counts) = (h.marks.clone(), h.counts);
             let gone = ((is.0 - was.0), (is.1 - was.1));
             let near = |m: (f64, f64)| {
                 let share = (((m.0 - was.0) * gone.0 + (m.1 - was.1) * gone.1) / (gone.0 * gone.0 + gone.1 * gone.1)).clamp(0.0, 1.0);
@@ -1094,33 +1131,42 @@ impl Tracker {
             self.passed.1.extend(by.iter().filter(|m| near(**m) < reach / 2.0));
             self.stick.by.extend(by);
             self.stick.halts.truncate(i);
-            self.stick.came.marks[1] += 1;
-            return true;
+            if counts == Some(0) {
+                self.stick.came.marks[1] += 1;
+            }
+            return Halts::Changed;
         }
         if fast == 0.0 || !self.marks.iter().any(|m| far(is, *m) <= reach) {
-            return false;
+            return Halts::AsForeseen;
         }
-        if let Some(h) = halts.iter_mut().rev().find(|h| h.from <= moment)
-            && h.marks.first().is_some_and(|m| far(is, *m) <= SNAPS_AGAIN * ui * v.by)
+        if let Some(i) = halts.iter().rposition(|h| h.from <= moment)
+            && halts[i].marks.first().is_some_and(|m| far(is, *m) <= SNAPS_AGAIN * ui * v.by)
         {
             // gone on from it by what was foreseen: it has not yet, where it is still at the same place
-            if h.place.is_some_and(|p| far(p.0, is) <= 2.0 * one) {
-                (h.may, h.to) = (moment + HALTS_YET, None);
-                return true;
+            if halts[i].place.is_none_or(|p| far(p.0, is) > 2.0 * one) {
+                return Halts::AsForeseen;
             }
-            return false;
+            let held = self.stick.past(&self.stick.halts[i], moment) > HELD * ui;
+            let h = &mut self.stick.halts[i];
+            if held {
+                h.to = Some(moment);
+                return Halts::Held;
+            }
+            (h.may, h.to) = (moment + HALTS_YET, None);
+            return Halts::Changed;
         }
         let marks = near(&self.marks, is, out);
         if marks.first().is_none_or(|m| self.passed.1.contains(m) || self.stick.by.contains(m)) {
-            return false;
+            return Halts::AsForeseen;
         }
         let from = moved(moment, after(foreseen, is)).clamp(when, moment);
+        // (foreseen for a moment later is foreseen too)
+        let counts = if self.stick.halts.iter().any(|h| h.from >= from && h.marks.iter().any(|m| marks.contains(m))) { 0 } else { 2 };
         while self.stick.halts.back().is_some_and(|h| h.from >= from) {
             self.stick.halts.pop_back();
         }
-        self.stick.halts.push_back(Halt { place: Some((is, moment)), ..Halt::new(from, marks) });
-        self.stick.came.marks[2] += 1;
-        true
+        self.stick.halts.push_back(Halt { place: Some((is, moment)), counts: Some(counts), ..Halt::new(from, marks) });
+        Halts::Changed
     }
 
     /// The map taken along with the right stick up to a moment (the one it is asked for at next): as large as the game has
@@ -1583,8 +1629,14 @@ impl Tracker {
         self.foresee(now);
         let shown = self.at(now);
         self.left_behind(v, moment);
-        let halted = self.halts_seen(v, moment);
-        let says = self.stick_says(v, moment, exact);
+        let halts = self.halts_seen(v, moment);
+        let mut says = self.stick_says(v, moment, exact);
+        if halts == Halts::Held {
+            let push = self.stick.now();
+            for (way, push) in [push.0, push.1].into_iter().enumerate() {
+                says[way] = says[way].or((push != 0.0 && self.stick.goes_now(way)).then_some(false));
+            }
+        }
         if self.seen.back().is_some_and(|l| moment <= l.1) {
             if exact && !self.going() && self.way(moment.checked_sub(Duration::from_millis(60)).unwrap_or(moment), now) == (0.0, 0.0)
                 && let (Some(is), Some((told, when))) = (self.at(now), self.told)
@@ -1614,6 +1666,9 @@ impl Tracker {
                     }
                 } else {
                     self.stick.came.stood += 1;
+                    // (and the marks it was taken to go by there may be what stopped it)
+                    let is = v.to_art((self.size.0 / 2.0, self.size.1 / 2.0));
+                    self.passed.1.retain(|m| (m.0 - is.0).hypot(m.1 - is.1) > SNAPS * ui * v.by);
                 }
                 self.stick.pace.seen.clear();
                 if self.stick.goes_now(way) != goes {
@@ -1712,7 +1767,7 @@ impl Tracker {
             (0.0, 0.0)
         };
         // (a drag found not to be the map's, or to be its after all: from where the pins had gone with the mouse, back to the map)
-        let stopped_short = (turned || halted || self.drag.not_the_map || self.told.is_none()) && shown.zip(self.at(now)).is_some_and(|(a, b)| same(a.by, b.by) && (a.at.0 - b.at.0).hypot(a.at.1 - b.at.1) / a.by > 0.5);
+        let stopped_short = (turned || halts != Halts::AsForeseen || self.drag.not_the_map || self.told.is_none()) && shown.zip(self.at(now)).is_some_and(|(a, b)| same(a.by, b.by) && (a.at.0 - b.at.0).hypot(a.at.1 - b.at.1) / a.by > 0.5);
         let (before, plain_before, ongoing) = if stopped_short { (shown, None, None) } else { (self.at(now), self.place(now), self.settle) };
         // (and how fast the map goes by the stick, once where the pins were is had: what it changes is let in with the rest)
         if self.stick.since.is_some() && !by_mouse && !at_end && !turned {
@@ -2957,6 +3012,21 @@ mod tests {
         for (false_ones, missed) in [(5, 0), (0, 5)] {
             let now = at_marks(120.0, true, false_ones, missed, true);
             assert!(now.1 < before.1 - 30.0 && now.2 < before.2, "{false_ones} of ten false, {missed} missed: {now:.0?}, not told {before:.0?}");
+        }
+    }
+
+    /// A panel of the game's over the map has the stick while the map stands at one of its marks: the pins stay with the map
+    /// (told of the mark they swung up to 190 px off it three times a second, for as long as the stick was pushed).
+    #[test]
+    fn a_panel_opened_at_a_mark_has_the_stick_to_itself() {
+        let at = vec![(2606.0, 2337.5)];
+        for seed in 1..=4 {
+            let stick = |t: f64| (push(t, 600.0, 3600.0) * (0.95 + 0.03 * (t / 37.0).sin()), 0.0);
+            let game = ByStick { others: (400.0, 5000.0), looks: 110.0, uneven: 1.5, stands: 145.0, reach: 36.0, again: 72.0, middle: true, marks: at.clone(), known: at.clone(), quick: true, seed, ..ByStick::of(stick) };
+            let off: Vec<_> = game.run(4500, true).into_iter().filter(|o| (1200..3600).contains(&o.0)).collect();
+            let wandered: f64 = off.windows(2).map(|w| (w[1].1 - w[0].1).hypot(w[1].2 - w[0].2)).sum();
+            let most = off.iter().map(|o| o.1.hypot(o.2)).fold(0.0, f64::max);
+            assert!(wandered < 250.0 && most < 80.0, "seed {seed}: {wandered:.0} px in all, {most:.0} px off at most");
         }
     }
 
