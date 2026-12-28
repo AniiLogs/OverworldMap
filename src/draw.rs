@@ -2186,6 +2186,8 @@ struct Over {
     /// The window is kept out of copies of the screen now (asked for, and Windows did it): the pictures the full map
     /// is read from have no pin of ours in them, and nothing need be left out of them.
     unseen: bool,
+    /// They are kept off for a moment: until it is told how the sticks are, and whether the map goes with one that is pushed.
+    waits: bool,
     /// What is drawn now: the view it was read at, the route's and marks' versions, the settings, the game's place on
     /// the screen, the menu open or not, and which list of pins the game leaves us.
     drawn: Option<Key>,
@@ -2475,10 +2477,10 @@ fn over_pins(world: &World, look: &Look, hidden: &HashSet<usize>, free: &HashSet
     let chosen: Vec<bool> = world.kinds.iter().map(|k| look.settings.kinds().contains(&k.id)).collect();
     let r = if past > 0.0 { -past - look.pin / 2.0 } else { look.pin / 2.0 };
     // only where the game's own map shows nothing of its own (`free`)
-    world.pins.iter().enumerate().filter_map(|(i, p)| {
+    world.sorts().iter().enumerate().filter_map(|(i, p)| {
         // (where it is first: that leaves out most of the 17,000)
         let (x, y) = view.to_screen((f64::from(p.x), f64::from(p.y)));
-        if !(x >= r && y >= r && x <= size.0 as f64 - r && y <= size.1 as f64 - r) || !free.contains(&i) || hidden.contains(&i) || !(look.settings.layer(&p.layer) || chosen[p.kind]) {
+        if !(x >= r && y >= r && x <= size.0 as f64 - r && y <= size.1 as f64 - r) || !free.contains(&i) || hidden.contains(&i) || !(look.settings.layer(&world.pins[i].layer) || chosen[p.kind]) {
             return None;
         }
         // (not under the game's own buttons, nor under a menu it has open over its map)
@@ -2494,7 +2496,7 @@ impl Over {
         {
             w.park();
         }
-        (self.parked, self.drawn, self.drawn_at, self.popup, self.seen, self.glanced, self.empty) = (true, None, None, None, None, None, None);
+        (self.parked, self.waits, self.drawn, self.drawn_at, self.popup, self.seen, self.glanced, self.empty) = (true, false, None, None, None, None, None, None);
         (self.job, self.hand, self.hand_tried, self.sticks, self.glancer) = (None, None, false, None, None);
         if let Some(told) = self.track.sticks_told() {
             crate::proof::line(&told);
@@ -2525,9 +2527,10 @@ impl Over {
     /// dragged on over ground without a pin of ours (`rest`) counts too: looked at every 60 ms then, as a map that
     /// shows nothing, the pins of the ground after it came in late and 130 px off, and the mouse's way was let go by
     /// in steps as long (the map dragged by a program with the pins' trace beside it, 23 Dec 2026). And so does a first
-    /// drawing on its way, which is there within a frame or two and was only seen at the next look.
+    /// drawing on its way, which is there within a frame or two and was only seen at the next look. And pins kept off for a moment
+    /// (`waits`): what they wait for is told within a few hundredths of a second, and every opening of the map took those 60 ms longer.
     fn shown(&self) -> bool {
-        self.drawn.is_some() || self.job.is_some() || self.empty.is_some() && self.track.stirring(Instant::now())
+        self.drawn.is_some() || self.job.is_some() || self.waits || self.empty.is_some() && self.track.stirring(Instant::now())
     }
 
     /// Whether the pins' places are being written down (see `trace`).
@@ -2563,6 +2566,7 @@ impl Over {
     }
 
     fn step(&mut self, sh: &Shared, s: &Settings, way: &Shown, window: Option<(i32, i32, i32, i32)>, hide: bool, events: &[(usize, Mouse, i32, i32)]) {
+        self.waits = false;
         let full = sh.full.lock().unwrap().clone();
         let on_interface = |pointer: Option<(i32, i32)>| window.is_some_and(|c| pointer.is_none_or(|(x, y)| x < c.0 || y < c.1 || x >= c.0 + c.2 || y >= c.1 + c.3
             || crate::fullmap::covered((f64::from(x - c.0), f64::from(y - c.1)), (c.2.max(1) as usize, c.3.max(1) as usize))));
@@ -2718,6 +2722,7 @@ impl Over {
         }
         if self.excluded != Some(hide) {
             self.unseen = win.hide_from_capture(hide);
+            sh.kept_out.store(self.unseen, Ordering::Relaxed);
             self.excluded = Some(hide);
             crate::proof::line(match (hide, self.unseen) {
                 (false, _) => "the pins over the full map are in screenshots and recordings",
@@ -2726,7 +2731,8 @@ impl Over {
             });
         }
         // The pins come up while a stick is pushed: they are kept off until it is seen whether the map goes with it (tracker.rs `held`).
-        if !known || self.track.asks(at) {
+        self.waits = !known || self.track.asks(at);
+        if self.waits {
             if !self.parked && self.seen_now {
                 win.show(false);
             }
@@ -5675,7 +5681,8 @@ mod corner_tests {
         let now = Now { at: Some((client.0 + 241, client.1 + 668)), alt: true, ..Now::default() };
         until("the map is shown", || PICTURES.load(Ordering::Relaxed) > 0 && l.window() != 0);
         l.mouse(now, &[]);
-        std::thread::sleep(Duration::from_millis(100));
+        // (a turn of the wheel before the map takes the mouse is the game's: a tenth of a second was not enough on a busy PC)
+        until("the map takes the mouse", || l.gets(now.at.unwrap()));
         l.mouse(now, &[Mouse::WheelUp]);
         until("kept", || !l.saved.lock().unwrap().is_empty());
         let file = l.settings.lock().unwrap().clone();

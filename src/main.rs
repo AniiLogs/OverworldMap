@@ -16,6 +16,7 @@ mod gives;
 mod ground;
 mod journal;
 mod keyed;
+mod lineup;
 mod live;
 #[allow(dead_code)] // (some of it only the marks themselves will ask for)
 mod loot;

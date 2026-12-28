@@ -134,6 +134,8 @@ pub struct Shared {
     pub went: Arc<Mutex<Option<Instant>>>,
     /// Since when the game's map may be open (the minimap went), for as long as it may be.
     pub opens: Arc<Mutex<Option<Instant>>>,
+    /// Our pins over the full map are in no copy of the screen (told as they are put there).
+    pub kept_out: Arc<AtomicBool>,
     /// The place to teleport to that was clicked last on the game's map: the world's id, the place, and when.
     pub aimed: Mutex<Option<(&'static str, P2, Instant)>>,
     /// The pins drawn over the full map of late (draw.rs `Over`): since when, where on the game's picture, and how
@@ -581,7 +583,7 @@ pub fn run(sh: Arc<Shared>, data: PathBuf, assets: PathBuf) {
         });
     }
     let mut found_here = false;
-    let mut watch = crate::fullmap::Maps::new(sh.went.clone(), sh.opens.clone());
+    let mut watch = crate::fullmap::Maps::new(sh.went.clone(), sh.opens.clone(), sh.kept_out.clone());
     // the world of the space entered, as the game's bundles say it (scenes.rs)
     let mut named = crate::scenes::Named::new(player_log());
     let mut bundles = crate::scenes::Bundles::new(game_data.join().ok().flatten()).kept_in(data.join("bundles.txt"));
@@ -1527,7 +1529,7 @@ mod live {
         std::fs::create_dir_all(&home).unwrap();
         art.save(home.join("art.png")).unwrap();
         let art = world::art_of(&home, 3000, (part.width(), part.height())).unwrap();
-        let world = World { region: &world::REGIONS[0], number: 0, small: place::Small::new(&art), half: None, art, pins: vec![], icons: vec![], kinds: vec![], links: Default::default(), floors: vec![], outline: vec![], within: None, beside: vec![], said: Default::default(), twins: Default::default(), turns: None, things: Default::default() };
+        let world = World { region: &world::REGIONS[0], number: 0, sorted: Default::default(), small: place::Small::new(&art), half: None, art, pins: vec![], icons: vec![], kinds: vec![], links: Default::default(), floors: vec![], outline: vec![], within: None, beside: vec![], said: Default::default(), twins: Default::default(), turns: None, things: Default::default() };
         let mut game = GameWindow::default();
         game.refresh("Aniimo");
         for k in 0..6 {

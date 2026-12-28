@@ -316,9 +316,38 @@ pub struct World {
     pub turns: Option<i64>,
     /// What gives loot here, and which pins stand for it (gives.rs).
     pub things: crate::gives::Things,
+    /// Its pins as the full map's looks ask of them (`sorts`).
+    pub sorted: std::sync::OnceLock<Vec<Sort>>,
+}
+
+/// What a look at the full map asks of each pin, read off its key once: Breezy Plains has 11,000, their keys lie all over the memory,
+/// and each look read them all several times over, 3 ms of work.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Sort {
+    pub x: f32,
+    pub y: f32,
+    pub kind: usize,
+    /// `Pin::marked`, or that or one of its bosses (`mark`); `Pin::always_shown`.
+    pub marked: bool,
+    pub mark: bool,
+    pub always: bool,
+    /// From this step of its zoom on the game has no mark for it, by its files (`Pin::shown_at`).
+    pub gone: u8,
+}
+
+impl Sort {
+    fn of(p: &Pin) -> Sort {
+        let gone = (1..=4).find(|s| p.shown_at(*s) == Some(false)).unwrap_or(u8::MAX);
+        Sort { x: p.x, y: p.y, kind: p.kind, marked: p.marked(), mark: p.marked() || p.boss(), always: p.always_shown(), gone }
+    }
 }
 
 impl World {
+    /// Its pins, one after the other as in `pins`, by what a look asks of them.
+    pub fn sorts(&self) -> &[Sort] {
+        self.sorted.get_or_init(|| self.pins.iter().map(Sort::of).collect())
+    }
+
     /// A place on this world's art lies within `margin` pixels of the floor's outline.
     pub fn near_outline(&self, p: (f64, f64), margin: f64) -> bool {
         let o = &self.outline;
@@ -373,7 +402,7 @@ fn halved(a: &Mat) -> Mat {
 impl World {
     pub fn of(region: &'static Region, pins: Vec<Pin>, kinds: Vec<Kind>) -> World {
         let art = Arc::new(Mat::filled(64, 64, 3, 90));
-        let mut world = World { region, number: numbered(), small: crate::place::Small::new(&art), half: half(region, &art), art, pins, icons: vec![], kinds, links: HashMap::new(), floors: vec![], outline: vec![], within: None, beside: vec![], said: HashMap::new(), twins: HashMap::new(), turns: None, things: Default::default() };
+        let mut world = World { region, number: numbered(), sorted: Default::default(), small: crate::place::Small::new(&art), half: half(region, &art), art, pins, icons: vec![], kinds, links: HashMap::new(), floors: vec![], outline: vec![], within: None, beside: vec![], said: HashMap::new(), twins: HashMap::new(), turns: None, things: Default::default() };
         pair_pages(&mut world);
         world
     }
@@ -1335,7 +1364,7 @@ fn pins_of(home: &Path, region: &'static Region) -> Result<World, String> {
         runs.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
     });
     let art = Arc::new(Mat { w: 0, h: 0, c: 3, data: vec![] });
-    Ok(World { region, number: numbered(), half: None, art, small: crate::place::Small::of(&Mat { w: 4, h: 4, c: 3, data: vec![0; 48] }), pins, icons, kinds, links, floors: vec![], outline: vec![], within: None, beside: vec![], said: HashMap::new(), twins: HashMap::new(), turns, things: Default::default() })
+    Ok(World { region, number: numbered(), sorted: Default::default(), half: None, art, small: crate::place::Small::of(&Mat { w: 4, h: 4, c: 3, data: vec![0; 48] }), pins, icons, kinds, links, floors: vec![], outline: vec![], within: None, beside: vec![], said: HashMap::new(), twins: HashMap::new(), turns, things: Default::default() })
 }
 
 /// The `art.png` kept in `home`, `size` big, as place.rs reads art. Decoding the PNG takes seconds (Whisperwake's about
@@ -1570,6 +1599,10 @@ mod tests {
     fn the_games_marks_by_the_step_of_its_zoom() {
         let of = |key: &str, layer: &str, badge| {
             let p = Pin { x: 0.0, y: 0.0, layer: layer.into(), icon: 0, kind: 0, key: key.into(), respawn: None, check: None, height: None, badge, rematch: 0, when: vec![] };
+            // (what the looks go by, read off the key once, says the same)
+            let sort = Sort::of(&p);
+            assert_eq!([1, 2, 3, 4].map(|s| s >= sort.gone), [1, 2, 3, 4].map(|s| p.shown_at(s) == Some(false)), "{key}");
+            assert_eq!((sort.marked, sort.mark, sort.always, sort.kind), (p.marked(), p.marked() || p.boss(), p.always_shown(), p.kind), "{key}");
             ([1, 2, 3, 4].map(|s| p.shown_at(s)), p.always_shown())
         };
         let (yes, no) = (Some(true), Some(false));
