@@ -83,6 +83,38 @@ impl Region {
         if self.shared().is_some() { crate::tracker::IDYLL } else { crate::tracker::Zooms { notch: 1.1189, least: 0.3903, most: 2.099 } }
     }
 
+    /// Which of its steps the game's map is at, 1 the closest, shown `zoom` pixels an art pixel (at 1080p): which marks it has
+    /// goes by that (`Pin::shown_at`). The nearest of its zooms counts, by how many times it is as large, and the furthest only
+    /// all the way out; about halfway between two it stays with the one it `came` from (its `mapImageScale` and
+    /// `mapLevelBreakdown` in scene_data, `getStage` and ZOOM_STAGE_HYSTERESIS in MapZoomHelper.lua, build 4238634). Where that
+    /// is not known it is taken for the closer one, which has all the marks of the other and more.
+    ///
+    /// The wheel stops at those zooms alone, the controller's stick at any between them. (Not told a hundredth to either side of
+    /// halfway, nor of all the way out: two of the three zooms the owner stopped at in a minute fell there, 28 Dec 2026, and the pins
+    /// waited at up to 336 places for a stop when the game had 193 marks at the one and 78 at the other.)
+    pub fn step(&self, zoom: f64, came: Option<u8>) -> u8 {
+        const IDYLL: [(f64, u8); 7] = [(4.0, 1), (3.51, 1), (3.03, 2), (2.55, 2), (2.07, 3), (1.59, 3), (1.11, 4)];
+        const ASTRA: [(f64, u8); 6] = [(3.5, 1), (2.6, 1), (1.9, 1), (1.4, 1), (1.0, 2), (0.65, 2)];
+        let (steps, out): (&[(f64, u8)], _) = if self.shared().is_some() { (&IDYLL[..6], Some(IDYLL[6])) } else { (&ASTRA, None) };
+        let zoom = zoom * steps[0].0 / self.wheel_zooms().most;
+        // (a zoom read off a picture is right to a few parts in ten thousand)
+        if let Some((all, step)) = out && zoom < all * 1.004 {
+            return step;
+        }
+        let Some(i) = steps.iter().position(|s| s.0 <= zoom) else { return steps[steps.len() - 1].1 };
+        let ((near, closer), (far, further)) = (steps[i.saturating_sub(1)], steps[i]);
+        // (how much of the way from the closer one to the further it is, and how far either side of the middle it stays)
+        let whole = (near / far).ln().max(1e-9);
+        let (on, stays) = ((near / zoom).ln() / whole, 0.05 + 0.001 / whole);
+        if i == 0 || on < 0.5 - stays {
+            closer
+        } else if on > 0.5 + stays {
+            further
+        } else {
+            came.map_or(closer, |c| c.clamp(closer, further))
+        }
+    }
+
     pub fn to_game(&self, p: (f64, f64)) -> (f64, f64) {
         ((p.0 - self.lies.0) / self.lies.1, (self.lies.2 - p.1) / self.lies.3)
     }
@@ -195,6 +227,34 @@ impl Pin {
         ["current-poi-", "chest:", "current-field-boss-"].iter().any(|p| self.key.starts_with(p))
     }
 
+    /// Whether the game's map shows its mark for this pin at this step of its zoom (`Region::step`), if there is one to show (an
+    /// opened chest has none). None: not known. Its files say it of each mark (`scale1` to `scale4` of
+    /// scene_mark_point_data, build 4238634), of all of a sort alike but for Alphas and Omegas, and villages.
+    pub fn shown_at(&self, step: u8) -> Option<bool> {
+        let sort: u32 = match self.key.strip_prefix("current-poi-") {
+            Some(rest) => rest.split('@').next()?.parse().ok()?,
+            None if self.key.starts_with("chest:") => 10506,
+            None if self.field_boss() || self.boss() => 10404,
+            None => return None,
+        };
+        // (up to which step for sure, and at most)
+        let (sure, most) = match sort {
+            10400 => (0, 0),
+            16 | 10401..=10403 | 10412..=10414 | 10505 | 10506 | 10510..=10512 => (1, 1),
+            20 | 1028 | 10202..=10204 | 10410 | 10600 => (2, 2),
+            10304 | 10404 => (2, 3),
+            30 | 32 | 35 | 1027 | 2000 | 10305 => (3, 3),
+            33 => (0, 3),
+            29 | 31 | 121 | 10301 | 10406 | 10407 | 10520 => (4, 4),
+            _ => return None,
+        };
+        if step <= sure { Some(true) } else if step > most { Some(false) } else { None }
+    }
+
+    /// The game's map has its mark for this pin at every zoom, whatever the player has done: a teleport, a camp, a Leyline Tree.
+    pub fn always_shown(&self) -> bool {
+        self.key.strip_prefix("current-poi-").and_then(|k| k.split('@').next()).is_some_and(|sort| ["10301", "10406", "10407", "10520"].contains(&sort))
+    }
 
     /// A page of the Journey Journal (journal_pins): pinned by this plug-in, not on the game's own map.
     pub fn page(&self) -> bool {
@@ -228,9 +288,18 @@ pub struct Kind {
     pub layer: String,
 }
 
+/// A number no world had before.
+pub fn numbered() -> u64 {
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    LAST.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+}
+
 /// One region, ready to follow and draw.
 pub struct World {
     pub region: &'static Region,
+    /// Another one for each world read (`numbered`): what is kept of a world is told by it, not by where in memory it lies, where
+    /// the next one may come to lie once it is let go.
+    pub number: u64,
     /// The art in colour, shared by the follower and the drawing: the one copy in memory.
     pub art: Arc<Mat>,
     pub small: crate::place::Small,
@@ -261,9 +330,38 @@ pub struct World {
     pub turns: Option<i64>,
     /// What gives loot here, and which pins stand for it (gives.rs).
     pub things: crate::gives::Things,
+    /// Its pins as the full map's looks ask of them (`sorts`).
+    pub sorted: std::sync::OnceLock<Vec<Sort>>,
+}
+
+/// What a look at the full map asks of each pin, read off its key once: Breezy Plains has 11,000, their keys lie all over the memory,
+/// and each look read them all several times over, 3 ms of work.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Sort {
+    pub x: f32,
+    pub y: f32,
+    pub kind: usize,
+    /// `Pin::marked`, or that or one of its bosses (`mark`); `Pin::always_shown`.
+    pub marked: bool,
+    pub mark: bool,
+    pub always: bool,
+    /// From this step of its zoom on the game has no mark for it, by its files (`Pin::shown_at`).
+    pub gone: u8,
+}
+
+impl Sort {
+    fn of(p: &Pin) -> Sort {
+        let gone = (1..=4).find(|s| p.shown_at(*s) == Some(false)).unwrap_or(u8::MAX);
+        Sort { x: p.x, y: p.y, kind: p.kind, marked: p.marked(), mark: p.marked() || p.boss(), always: p.always_shown(), gone }
+    }
 }
 
 impl World {
+    /// Its pins, one after the other as in `pins`, by what a look asks of them.
+    pub fn sorts(&self) -> &[Sort] {
+        self.sorted.get_or_init(|| self.pins.iter().map(Sort::of).collect())
+    }
+
     /// A place on this world's art lies within `margin` pixels of the floor's outline.
     pub fn near_outline(&self, p: (f64, f64), margin: f64) -> bool {
         let o = &self.outline;
@@ -318,7 +416,7 @@ fn halved(a: &Mat) -> Mat {
 impl World {
     pub fn of(region: &'static Region, pins: Vec<Pin>, kinds: Vec<Kind>) -> World {
         let art = Arc::new(Mat::filled(64, 64, 3, 90));
-        let mut world = World { region, small: crate::place::Small::new(&art), half: half(region, &art), art, pins, icons: vec![], kinds, links: HashMap::new(), floors: vec![], outline: vec![], within: None, beside: vec![], said: HashMap::new(), twins: HashMap::new(), turns: None, things: Default::default() };
+        let mut world = World { region, number: numbered(), sorted: Default::default(), small: crate::place::Small::new(&art), half: half(region, &art), art, pins, icons: vec![], kinds, links: HashMap::new(), floors: vec![], outline: vec![], within: None, beside: vec![], said: HashMap::new(), twins: HashMap::new(), turns: None, things: Default::default() };
         pair_pages(&mut world);
         world
     }
@@ -1280,7 +1378,7 @@ fn pins_of(home: &Path, region: &'static Region) -> Result<World, String> {
         runs.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
     });
     let art = Arc::new(Mat { w: 0, h: 0, c: 3, data: vec![] });
-    Ok(World { region, half: None, art, small: crate::place::Small::of(&Mat { w: 4, h: 4, c: 3, data: vec![0; 48] }), pins, icons, kinds, links, floors: vec![], outline: vec![], within: None, beside: vec![], said: HashMap::new(), twins: HashMap::new(), turns, things: Default::default() })
+    Ok(World { region, number: numbered(), sorted: Default::default(), half: None, art, small: crate::place::Small::of(&Mat { w: 4, h: 4, c: 3, data: vec![0; 48] }), pins, icons, kinds, links, floors: vec![], outline: vec![], within: None, beside: vec![], said: HashMap::new(), twins: HashMap::new(), turns, things: Default::default() })
 }
 
 /// The `art.png` kept in `home`, `size` big, as place.rs reads art. Decoding the PNG takes seconds (Whisperwake's about
@@ -1494,6 +1592,56 @@ mod tests {
         game_icons(&mut floor, &game, &home, Some(&w));
         assert_eq!(sizes(&floor), [7]);
         std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    /// Which step the game's map is at: at every one of its own zooms, halfway between two the one it came from, and all the way out only
+    /// there.
+    #[test]
+    fn the_step_of_the_games_zoom() {
+        let (idyll, astra) = (&REGIONS[0], &REGIONS[2]);
+        let step = |r: &Region, scale: f64, came| r.step(scale * r.wheel_zooms().most / if r.id == "astra" { 3.5 } else { 4.0 }, came);
+        for came in [None, Some(1), Some(2), Some(3), Some(4)] {
+            assert_eq!([4.0, 3.51, 3.03, 2.55, 2.07, 1.59, 1.11].map(|s| step(idyll, s, came)), [1, 1, 2, 2, 3, 3, 4]);
+            assert_eq!([3.5, 2.6, 1.9, 1.4, 1.0, 0.65].map(|s| step(astra, s, came)), [1, 1, 1, 1, 2, 2]);
+            // (as read off a 4K picture: art px a pixel of it. The last three are the owner's by the stick: a little past halfway to the
+            // next step, and a hundredth short of all the way out)
+            assert_eq!([0.3125, 0.356, 0.3704, 0.4135, 0.463, 0.888, 1.1265, 0.3792, 1.1127, 1.1121].map(|by| idyll.step(1.0 / (by * 2.0), came)), [1, 1, 1, 2, 2, 3, 4, 1, 3, 3]);
+            assert_eq!([1.115, 1.12, 1.2].map(|s| step(idyll, s, came)), [3; 3], "not all the way out yet");
+        }
+        // (halfway: from the closer one, from the further, and from one beyond either)
+        let halfway = [(3.51f64 * 3.03).sqrt(), (2.55f64 * 2.07).sqrt()];
+        assert_eq!([Some(1), Some(2), Some(4), None].map(|came| halfway.map(|s| step(idyll, s, came))), [[1, 2], [2, 2], [2, 3], [1, 2]]);
+        assert_eq!([Some(3), Some(4)].map(|came| step(idyll, halfway[1], came)), [3, 3]);
+        assert_eq!([None, Some(1), Some(2)].map(|came| step(astra, 1.4f64.sqrt(), came)), [1, 1, 2]);
+        // (and it stays for a twentieth of the way between the two either side)
+        let on = |share: f64| 3.51 * (3.03f64 / 3.51).powf(0.5 + share);
+        assert_eq!([-0.06, -0.045, 0.045, 0.06].map(|s| [step(idyll, on(s), Some(1)), step(idyll, on(s), Some(2))]), [[1, 1], [1, 2], [1, 2], [2, 2]]);
+    }
+
+    /// Which of its marks the game's map has at which step.
+    #[test]
+    fn the_games_marks_by_the_step_of_its_zoom() {
+        let of = |key: &str, layer: &str, badge| {
+            let p = Pin { x: 0.0, y: 0.0, layer: layer.into(), icon: 0, kind: 0, key: key.into(), respawn: None, check: None, height: None, badge, rematch: 0, when: vec![] };
+            // (what the looks go by, read off the key once, says the same)
+            let sort = Sort::of(&p);
+            assert_eq!([1, 2, 3, 4].map(|s| s >= sort.gone), [1, 2, 3, 4].map(|s| p.shown_at(s) == Some(false)), "{key}");
+            assert_eq!((sort.marked, sort.mark, sort.always, sort.kind), (p.marked(), p.marked() || p.boss(), p.always_shown(), p.kind), "{key}");
+            ([1, 2, 3, 4].map(|s| p.shown_at(s)), p.always_shown())
+        };
+        let (yes, no) = (Some(true), Some(false));
+        assert_eq!(of("chest:treasure@a", "chests", None), ([yes, no, no, no], false));
+        assert_eq!(of("current-poi-10505@a", "items", None), ([yes, no, no, no], false));
+        assert_eq!(of("current-poi-10600@a", "items", None), ([yes, yes, no, no], false));
+        assert_eq!(of("current-poi-10305@a", "items", None), ([yes, yes, yes, no], false));
+        assert_eq!(of("current-poi-10406@a", "teleports", None), ([yes; 4], true));
+        assert_eq!(of("current-poi-121@a", "items", None), ([yes; 4], false));
+        assert_eq!(of("current-poi-10400@a", "items", None), ([no; 4], false));
+        assert_eq!(of("current-field-boss-lumin-rewards@a", "items", None), ([yes, yes, None, no], false));
+        assert_eq!(of("aniimo:1:special:alpha@a", "aniimo", Some(1)), ([yes, yes, None, no], false));
+        // not known: the pictures alone say
+        assert_eq!(of("current-poi-1040@a", "items", None), ([None; 4], false));
+        assert_eq!(of("source:hollow_stump@a", "items", None), ([None; 4], false));
     }
 
     /// A hiding spot and its dig spot: one find, whichever of the two was marked, and by whom.

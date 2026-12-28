@@ -2,21 +2,35 @@
 //!
 //! The window with one see-through colour (keyed.rs) is painted by Windows from the PC's own memory: one as large as a
 //! 4K screen that comes to show a new picture holds up the drawing of the whole screen, the game's with it, for 30 to
-//! 66 ms. Here the picture lies on the card and only the boxes around the pins are sent to it: 300 pins drawn anew at
-//! every frame of a 120 Hz screen, and the screen never waited more than 9 ms for its next, as with nothing drawn at
-//! all (scratch dcomp, the same 4K screen, one after the other, 22 Dec 2026). So a new drawing may be shown at any time,
-//! while the map moves too, and where the pins are and how large is a number told to Windows, not a picture made anew.
-//! Windows keeps this window out of copies of the screen as well.
+//! 66 ms. Here the picture lies on the card, and is put together there from each kind of pin's own small one, sent to it
+//! once (`Pieces`). So a new drawing may be shown at any time, while the map moves too, and where the pins are and how
+//! large is a number told to Windows, not a picture made anew. Windows keeps this window out of copies of the screen as well.
+//!
+//! (Until 0.5.24 all pins were drawn by the processor and the boxes around them sent, at every drawing. That cost the screen
+//! nothing with 300 pins and nothing else going on, but with 2400 in view, their drawing begun anew as soon as it was done,
+//! the game went from 100 pictures a second to 57 to 66 as its map was pushed by the stick: the owner's PC, 28 Dec 2026.)
 //!
 //! Where it cannot be had (no such graphics card, a remote desktop) the pins are drawn the way they were: `Window`.
 
 use crate::keyed::{Bits, Keyed};
+use std::sync::Arc;
+use tiny_skia::Pixmap;
 
 /// Takes a drawing: premultiplied RGBA (`w` x `h`), and the boxes (left, top, right, bottom) outside which it is nothing.
 pub type Take<'a> = &'a mut dyn FnMut(&[u8], usize, usize, &[[usize; 4]]);
 
+#[cfg(all(test, windows))]
+pub use imp::{Unseen, painted, unseen};
+
+/// A small picture (premultiplied RGBA), and where its corner goes on the drawing: over those before it.
+pub type Piece = (Arc<Pixmap>, i32, i32);
+
 /// A drawing still to be made, on the thread of the window that shows it.
 pub trait Picture: Send {
+    /// How large it is and the small pictures it is put together from, if it is.
+    fn pieces(&self) -> Option<((usize, usize), Vec<Piece>)> {
+        None
+    }
     /// As the pixels of a window with one see-through colour.
     fn bits(self: Box<Self>) -> Bits;
     /// As it is drawn.
@@ -171,14 +185,17 @@ fn stacked(boxes: &[[usize; 4]]) -> Vec<[usize; 4]> {
 
 #[cfg(windows)]
 pub mod imp {
-    use super::{Lies, Picture, stacked};
+    use super::{Lies, Picture, Piece, stacked};
     use std::cell::Cell;
-    use std::collections::VecDeque;
+    use std::collections::{HashMap, VecDeque};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc::{Sender, channel};
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
-    use windows::Win32::Foundation::{COLORREF, HINSTANCE, HMODULE, HWND, LPARAM, LRESULT, WPARAM};
+    use tiny_skia::Pixmap;
+    use windows::Win32::Foundation::{COLORREF, E_OUTOFMEMORY, HINSTANCE, HMODULE, HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::Graphics::Direct2D::Common::{D2D_RECT_F, D2D_RECT_U, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT};
+    use windows::Win32::Graphics::Direct2D::*;
     use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
     use windows::Win32::Graphics::Direct3D11::*;
     use windows::Win32::Graphics::DirectComposition::*;
@@ -381,6 +398,123 @@ pub mod imp {
         }
     }
 
+    /// How wide and high the sheet is that the small pictures lie on, and how large it may become.
+    const SHEET: (u32, u32) = (2048, 4096);
+
+    /// The small pictures the card has been sent, all on one sheet, and the drawings put together from them there (Direct2D).
+    struct Pieces {
+        ctx: ID2D1DeviceContext3,
+        batch: ID2D1SpriteBatch,
+        sheet: Option<(ID2D1Bitmap1, u32)>,
+        /// Where on the sheet each lies, by its address: it is held here, or another could come to have that. And where the
+        /// next one goes, and how high the row there is.
+        lies: HashMap<usize, (Arc<Pixmap>, D2D_RECT_U)>,
+        next: (u32, u32, u32),
+    }
+
+    fn made_as(options: D2D1_BITMAP_OPTIONS) -> D2D1_BITMAP_PROPERTIES1 {
+        let format = D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_R8G8B8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED };
+        D2D1_BITMAP_PROPERTIES1 { pixelFormat: format, dpiX: 96.0, dpiY: 96.0, bitmapOptions: options, colorContext: std::mem::ManuallyDrop::new(None) }
+    }
+
+    impl Pieces {
+        fn new(dx: &IDXGIDevice1) -> Result<Pieces> {
+            unsafe {
+                let ctx: ID2D1DeviceContext3 = D2D1CreateDevice(dx, None)?.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?.cast()?;
+                // (whole pixels on whole pixels; Direct2D draws many small pictures at once in no other way)
+                ctx.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+                let batch = ctx.CreateSpriteBatch()?;
+                Ok(Pieces { ctx, batch, sheet: None, lies: HashMap::new(), next: (0, 0, 0) })
+            }
+        }
+
+        fn rub_out(&mut self) {
+            self.lies.clear();
+            self.next = (0, 0, 0);
+        }
+
+        /// Those not on the sheet yet sent there. Whether all had room.
+        fn send(&mut self, list: &[Piece], side: u32) -> Result<bool> {
+            if self.sheet.as_ref().is_none_or(|s| s.1 != side) {
+                self.rub_out();
+                let made = unsafe { self.ctx.CreateBitmap(D2D_SIZE_U { width: side, height: side }, None, 0, &made_as(D2D1_BITMAP_OPTIONS_NONE))? };
+                self.sheet = Some((made, side));
+            }
+            let Some((sheet, _)) = &self.sheet else { return Ok(false) };
+            for (p, ..) in list {
+                let of = Arc::as_ptr(p) as usize;
+                if self.lies.contains_key(&of) {
+                    continue;
+                }
+                let (w, h) = (p.width(), p.height());
+                if self.next.0 + w > side {
+                    self.next = (0, self.next.1 + self.next.2, 0);
+                }
+                let (x, y, row) = self.next;
+                if x + w > side || y + h > side {
+                    return Ok(false);
+                }
+                let at = D2D_RECT_U { left: x, top: y, right: x + w, bottom: y + h };
+                unsafe { sheet.CopyFromMemory(Some(&at), p.data().as_ptr().cast(), w * 4)? };
+                self.lies.insert(of, (p.clone(), at));
+                self.next = (x + w + 1, y, row.max(h + 1));
+            }
+            Ok(true)
+        }
+
+        /// The drawing put together in `to`, and nothing else in it.
+        fn draw(&mut self, to: &IDXGISurface, list: &[Piece]) -> Result<()> {
+            let side = self.sheet.as_ref().map_or(SHEET.0, |s| s.1);
+            // (no room for the new ones: the sheet with those of this drawing alone, then a larger one)
+            if !self.send(list, side)? {
+                self.rub_out();
+                if !self.send(list, side)? && !self.send(list, SHEET.1)? {
+                    return Err(E_OUTOFMEMORY.into());
+                }
+            }
+            let Some((sheet, _)) = &self.sheet else { return Err(E_OUTOFMEMORY.into()) };
+            let (goes, lies): (Vec<D2D_RECT_F>, Vec<D2D_RECT_U>) = list.iter().filter_map(|(p, x, y)| {
+                let (x, y) = (*x as f32, *y as f32);
+                Some((D2D_RECT_F { left: x, top: y, right: x + p.width() as f32, bottom: y + p.height() as f32 }, self.lies.get(&(Arc::as_ptr(p) as usize))?.1))
+            }).unzip();
+            unsafe {
+                let target = self.ctx.CreateBitmapFromDxgiSurface(to, Some(&made_as(D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW)))?;
+                self.batch.Clear();
+                if !goes.is_empty() {
+                    self.batch.AddSprites(goes.len() as u32, goes.as_ptr(), Some(lies.as_ptr()), None, None, size_of::<D2D_RECT_F>() as u32, size_of::<D2D_RECT_U>() as u32, 0, 0)?;
+                }
+                self.ctx.SetTarget(&target);
+                self.ctx.BeginDraw();
+                self.ctx.Clear(None);
+                if !goes.is_empty() {
+                    self.ctx.DrawSpriteBatch(&self.batch, 0, goes.len() as u32, sheet, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, D2D1_SPRITE_OPTIONS_NONE);
+                }
+                let did = self.ctx.EndDraw(None, None);
+                self.ctx.SetTarget(None::<&ID2D1Image>);
+                did
+            }
+        }
+    }
+
+    /// The boxes of the drawing sent to `to`, and nothing else in it.
+    fn sent(dev: &ID3D11Device, ctx: &ID3D11DeviceContext, to: &ID3D11Texture2D, rgba: &[u8], w: usize, h: usize, boxes: &[[usize; 4]]) -> Result<()> {
+        unsafe {
+            let mut view = None;
+            dev.CreateRenderTargetView(to, None, Some(&mut view))?;
+            if let Some(view) = &view {
+                ctx.ClearRenderTargetView(view, &[0.0; 4]);
+            }
+            for [x0, y0, x1, y1] in stacked(boxes) {
+                let (x1, y1) = (x1.min(w), y1.min(h));
+                if x0 < x1 && y0 < y1 && rgba.len() >= w * h * 4 {
+                    let area = D3D11_BOX { left: x0 as u32, top: y0 as u32, front: 0, right: x1 as u32, bottom: y1 as u32, back: 1 };
+                    ctx.UpdateSubresource(to, 0, Some(&area), rgba[(y0 * w + x0) * 4..].as_ptr().cast(), (w * 4) as u32, 0);
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// The card's side of the pictures.
     struct Painter {
         dev: ID3D11Device,
@@ -390,6 +524,11 @@ pub mod imp {
         sides: [Option<(IDXGISwapChain1, (usize, usize))>; 2],
         /// Whether what a picture was painted with has reached the screen's side of the card.
         done: ID3D11Query,
+        /// The small pictures on the card; none before the first drawing that has such, nor (`no_pieces`) where that cannot be had.
+        pieces: Option<Pieces>,
+        no_pieces: bool,
+        /// How often in a row it could not.
+        failed: u8,
     }
 
     impl Painter {
@@ -402,7 +541,7 @@ pub mod imp {
                 let factory: IDXGIFactory2 = dx.GetAdapter()?.GetParent()?;
                 let mut done = None;
                 dev.CreateQuery(&D3D11_QUERY_DESC { Query: D3D11_QUERY_EVENT, MiscFlags: 0 }, Some(&mut done))?;
-                Ok(Painter { dev, ctx, dx, factory, sides: [None, None], done: done.ok_or_else(windows::core::Error::empty)? })
+                Ok(Painter { dev, ctx, dx, factory, sides: [None, None], done: done.ok_or_else(windows::core::Error::empty)?, pieces: None, no_pieces: false, failed: 0 })
             }
         }
 
@@ -421,20 +560,36 @@ pub mod imp {
 
         /// The drawing painted: rubbed out, the boxes sent, and waited for until the card has it.
         fn paint(&self, chain: &IDXGISwapChain1, rgba: &[u8], w: usize, h: usize, boxes: &[[usize; 4]]) -> Result<()> {
+            sent(&self.dev, &self.ctx, &unsafe { chain.GetBuffer(0)? }, rgba, w, h, boxes)?;
+            self.present(chain)
+        }
+
+        /// The drawing put together from small pictures on the card. None: not to be had, or it is not made of such.
+        fn placed(&mut self, side: usize, picture: &dyn Picture) -> Option<IDXGISwapChain1> {
+            if self.no_pieces {
+                return None;
+            }
+            let (size, list) = picture.pieces()?;
+            let did = (|| {
+                let chain = self.side(side, size)?;
+                let to: IDXGISurface = unsafe { chain.GetBuffer(0)? };
+                if self.pieces.is_none() {
+                    self.pieces = Some(Pieces::new(&self.dx)?);
+                }
+                self.pieces.as_mut().map_or(Ok(()), |p| p.draw(&to, &list))?;
+                self.present(&chain)?;
+                self.failed = 0;
+                Ok(chain)
+            })();
+            did.map_err(|e: windows::core::Error| {
+                crate::proof::line(&format!("the pins over the full map are drawn by the processor: {}", e.message()));
+                (self.pieces, self.no_pieces, self.failed) = (None, true, self.failed.saturating_add(1));
+            }).ok()
+        }
+
+        /// What was painted shown to Windows, and waited for until the card has it.
+        fn present(&self, chain: &IDXGISwapChain1) -> Result<()> {
             unsafe {
-                let to: ID3D11Texture2D = chain.GetBuffer(0)?;
-                let mut view = None;
-                self.dev.CreateRenderTargetView(&to, None, Some(&mut view))?;
-                if let Some(view) = &view {
-                    self.ctx.ClearRenderTargetView(view, &[0.0; 4]);
-                }
-                for [x0, y0, x1, y1] in stacked(boxes) {
-                    let (x1, y1) = (x1.min(w), y1.min(h));
-                    if x0 < x1 && y0 < y1 && rgba.len() >= w * h * 4 {
-                        let area = D3D11_BOX { left: x0 as u32, top: y0 as u32, front: 0, right: x1 as u32, bottom: y1 as u32, back: 1 };
-                        self.ctx.UpdateSubresource(&to, 0, Some(&area), rgba[(y0 * w + x0) * 4..].as_ptr().cast(), (w * 4) as u32, 0);
-                    }
-                }
                 chain.Present(0, DXGI_PRESENT(0)).ok()?;
                 self.ctx.End(&self.done);
                 self.ctx.Flush();
@@ -452,6 +607,104 @@ pub mod imp {
         fn finished(&self) -> bool {
             let mut said = 0i32;
             unsafe { self.ctx.GetData(&self.done, Some((&raw mut said).cast()), 4, 0).is_ok() && said != 0 }
+        }
+    }
+
+    /// Pictures painted as the window's thread does, one side after the other, and what Windows was given to show of each, without a
+    /// window. None: this PC has no graphics card for it.
+    #[cfg(test)]
+    pub fn painted(pictures: &[&dyn Picture]) -> Option<Vec<Result<Vec<u8>>>> {
+        let mut painter = Painter::new().ok()?;
+        painter.side(0, (16, 16)).ok()?;
+        Some(pictures.iter().enumerate().map(|(n, picture)| unsafe {
+            let chain = painter.placed(n % 2, *picture).ok_or_else(windows::core::Error::empty)?;
+            // (its other picture is the one shown last)
+            let from: ID3D11Texture2D = chain.GetBuffer(1)?;
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            from.GetDesc(&mut desc);
+            (desc.Usage, desc.BindFlags, desc.CPUAccessFlags, desc.MiscFlags) = (D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ.0 as u32, 0);
+            let mut back = None;
+            painter.dev.CreateTexture2D(&desc, None, Some(&mut back))?;
+            let back: ID3D11Texture2D = back.ok_or_else(windows::core::Error::empty)?;
+            painter.ctx.CopyResource(&back, &from);
+            let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+            painter.ctx.Map(&back, 0, D3D11_MAP_READ, 0, Some(&mut m))?;
+            let rgba = (0..desc.Height as usize).flat_map(|y| std::slice::from_raw_parts(m.pData.cast::<u8>().add(y * m.RowPitch as usize), desc.Width as usize * 4).iter().copied()).collect();
+            painter.ctx.Unmap(&back, 0);
+            Ok(rgba)
+        }).collect())
+    }
+
+    /// Drawings put together, or sent as boxes, on a picture of the card's that nobody sees: its pixels after each, how long
+    /// the card and this thread took, and the card alone (seconds). `own`: with the PC's graphics card, else by Windows' own
+    /// stand-in for one.
+    #[cfg(test)]
+    pub fn unseen(own: bool, size: (usize, usize), drawings: &[&dyn Fn(&mut Unseen) -> Result<()>]) -> Result<Vec<(Vec<u8>, f64, f64)>> {
+        use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_WARP;
+        unsafe {
+            let (mut dev, mut ctx) = (None, None);
+            D3D11CreateDevice(None, if own { D3D_DRIVER_TYPE_HARDWARE } else { D3D_DRIVER_TYPE_WARP }, HMODULE::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT, None, D3D11_SDK_VERSION, Some(&mut dev), None, Some(&mut ctx))?;
+            let (dev, ctx) = (dev.ok_or_else(windows::core::Error::empty)?, ctx.ok_or_else(windows::core::Error::empty)?);
+            let texture = |usage, bind: D3D11_BIND_FLAG, read: D3D11_CPU_ACCESS_FLAG| -> Result<ID3D11Texture2D> {
+                let mut made = None;
+                dev.CreateTexture2D(&D3D11_TEXTURE2D_DESC { Width: size.0 as u32, Height: size.1 as u32, MipLevels: 1, ArraySize: 1, Format: DXGI_FORMAT_R8G8B8A8_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Usage: usage, BindFlags: bind.0 as u32, CPUAccessFlags: read.0 as u32, MiscFlags: 0 }, None, Some(&mut made))?;
+                made.ok_or_else(windows::core::Error::empty)
+            };
+            let query = |of| -> Result<ID3D11Query> {
+                let mut made = None;
+                dev.CreateQuery(&D3D11_QUERY_DESC { Query: of, MiscFlags: 0 }, Some(&mut made))?;
+                made.ok_or_else(windows::core::Error::empty)
+            };
+            let back = texture(D3D11_USAGE_STAGING, D3D11_BIND_FLAG(0), D3D11_CPU_ACCESS_READ)?;
+            let (whole, from, until) = (query(D3D11_QUERY_TIMESTAMP_DISJOINT)?, query(D3D11_QUERY_TIMESTAMP)?, query(D3D11_QUERY_TIMESTAMP)?);
+            let mut on = Unseen { to: texture(D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET, D3D11_CPU_ACCESS_FLAG(0))?, pieces: Pieces::new(&dev.cast()?)?, dev: dev.clone(), ctx: ctx.clone() };
+            let said = |q: &ID3D11Query, to: *mut core::ffi::c_void, long: usize| { while ctx.GetData(q, Some(to), long as u32, 0).is_err() || *to.cast::<u64>() == 0 { std::thread::yield_now(); } };
+            drawings.iter().map(|draw| {
+                let t = Instant::now();
+                ctx.Begin(&whole);
+                ctx.End(&from);
+                draw(&mut on)?;
+                ctx.End(&until);
+                ctx.End(&whole);
+                let (mut per, mut a, mut b) = (D3D11_QUERY_DATA_TIMESTAMP_DISJOINT::default(), 0u64, 0u64);
+                said(&whole, (&raw mut per).cast(), size_of::<D3D11_QUERY_DATA_TIMESTAMP_DISJOINT>());
+                said(&from, (&raw mut a).cast(), 8);
+                said(&until, (&raw mut b).cast(), 8);
+                let took = t.elapsed().as_secs_f64();
+                ctx.CopyResource(&back, &on.to);
+                let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+                ctx.Map(&back, 0, D3D11_MAP_READ, 0, Some(&mut m))?;
+                let rgba = (0..size.1).flat_map(|y| std::slice::from_raw_parts(m.pData.cast::<u8>().add(y * m.RowPitch as usize), size.0 * 4).iter().copied()).collect();
+                ctx.Unmap(&back, 0);
+                Ok((rgba, took, b.saturating_sub(a) as f64 / per.Frequency.max(1) as f64))
+            }).collect()
+        }
+    }
+
+    #[cfg(test)]
+    pub struct Unseen {
+        to: ID3D11Texture2D,
+        pieces: Pieces,
+        dev: ID3D11Device,
+        ctx: ID3D11DeviceContext,
+    }
+
+    #[cfg(test)]
+    impl Unseen {
+        /// Put together (`Painter::placed`).
+        pub fn put(&mut self, list: &[Piece]) -> Result<()> {
+            self.pieces.draw(&self.to.cast()?, list)
+        }
+
+        /// How many small pictures the card has, and how wide the sheet is.
+        pub fn sheet(&self) -> (usize, u32) {
+            (self.pieces.lies.len(), self.pieces.sheet.as_ref().map_or(0, |s| s.1))
+        }
+
+        /// Sent (`Painter::paint`).
+        pub fn send(&mut self, rgba: &[u8], (w, h): (usize, usize), boxes: &[[usize; 4]]) -> Result<()> {
+            sent(&self.dev, &self.ctx, &self.to, rgba, w, h, boxes)
         }
     }
 
@@ -513,23 +766,26 @@ pub mod imp {
                             }
                             let order = if picture.in_front() { SWP_NOACTIVATE } else { SWP_NOACTIVATE | SWP_NOZORDER };
                             let jumps = picture.jumps();
-                            let mut did = Ok(());
-                            picture.hand(&mut |rgba, w, h, boxes| {
-                                did = painter.side(side, (w, h)).and_then(|chain| {
-                                    painter.paint(&chain, rgba, w, h, boxes)?;
-                                    // (only now: until the new picture is put in it the window shows the one before)
-                                    if place != client || order == SWP_NOACTIVATE {
-                                        // (right after a frame of the screen: the new picture is in it before the next, or the
-                                        // one before would be seen in the wrong place for one)
-                                        if jumps {
-                                            windows_sys::Win32::Graphics::Dwm::DwmFlush();
-                                        }
-                                        SetWindowPos(hwnd, Some(HWND_TOPMOST), client.0, client.1, client.2, client.3, order)?;
-                                        place = client;
-                                    }
-                                    *painted.lock().unwrap() = Some((n, Handed(chain)));
-                                    Ok(())
+                            let made = painter.placed(side, &*picture).map_or_else(|| {
+                                let mut did = Err(windows::core::Error::empty());
+                                picture.hand(&mut |rgba, w, h, boxes| {
+                                    did = painter.side(side, (w, h)).and_then(|chain| painter.paint(&chain, rgba, w, h, boxes).map(|()| chain));
                                 });
+                                did
+                            }, Ok);
+                            let did = made.and_then(|chain| {
+                                // (only now: until the new picture is put in it the window shows the one before)
+                                if place != client || order == SWP_NOACTIVATE {
+                                    // (right after a frame of the screen: the new picture is in it before the next, or the
+                                    // one before would be seen in the wrong place for one)
+                                    if jumps {
+                                        windows_sys::Win32::Graphics::Dwm::DwmFlush();
+                                    }
+                                    SetWindowPos(hwnd, Some(HWND_TOPMOST), client.0, client.1, client.2, client.3, order)?;
+                                    place = client;
+                                }
+                                *painted.lock().unwrap() = Some((n, Handed(chain)));
+                                Ok(())
                             });
                             if let Err(e) = did {
                                 crate::proof::line(&format!("the graphics card let go of the pins over the full map: {}", e.message()));
@@ -548,7 +804,11 @@ pub mod imp {
                             let _ = said.send(GetWindowDisplayAffinity(hwnd, &mut now).is_ok() && now == WDA_EXCLUDEFROMCAPTURE.0);
                         }
                         Some(Job::Forget) => {
-                            painter.sides = [None, None];
+                            // (where the card could not put a drawing together it is asked again at the next opening: pins so large that
+                            // their pictures had no room on it may be smaller by then)
+                            (painter.sides, painter.pieces, painter.no_pieces) = ([None, None], None, painter.failed >= 3);
+                            // (and one that was still being painted as the pins were put away: nobody takes it)
+                            painted.lock().unwrap().take();
                             painter.ctx.ClearState();
                             painter.ctx.Flush();
                             waiting = None;

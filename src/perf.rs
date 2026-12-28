@@ -2,7 +2,7 @@
 //! on and how busy that is. It says how many threads a search is split over and how often the plug-in looks; what is
 //! found is the same at every level, only sooner or later.
 
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -50,9 +50,18 @@ pub fn turn() -> Duration {
     Duration::from_millis(of(50, 33, 33))
 }
 
-/// From one look at the full map to the next at the least, once it is open and followed.
+/// The full map is followed by its short glances just now (the controller's stick pushes it, draw.rs).
+static GLANCED: AtomicBool = AtomicBool::new(false);
+
+pub fn followed_by_glances(is: bool) {
+    GLANCED.store(is, Ordering::Relaxed);
+}
+
+/// From one look at the full map to the next at the least, once it is open and followed. A look is 40 ms of work for all
+/// threads together, and one was begun as the last was done, 14 a second, while the game needs the PC most: with sixty
+/// glances a second saying where the map is, half as many tell its pins and its zoom as well.
 pub fn between() -> Duration {
-    Duration::from_millis(of(150, 0, 0))
+    Duration::from_millis(of(150, 0, 0).max(if GLANCED.load(Ordering::Relaxed) { 130 } else { 0 }))
 }
 
 /// How many times as long the short glances at a dragged map wait.

@@ -29,6 +29,14 @@ impl Part {
         bgr(im.width, im.height, im.data)
     }
 
+    /// `read`, averaged down by the graphics card before the app copies it: every 2 or 4 pixels one (1: as it is, and so where
+    /// the app can't). A glance's part at 4K read so is a quarter of the bytes, had 8 ms after its picture in the middle, not
+    /// 22, and 1.5 ms of work to read, not 6 (28 Dec 2026).
+    pub fn small(&mut self, hwnd: usize, size: (i32, i32), sub: (i32, i32, i32, i32), shrink: u8) -> Option<Mat> {
+        let im = self.reader.read_area(hwnd, shares(size, sub)?, shrink)?;
+        bgr(im.width, im.height, im.data)
+    }
+
     /// The same, wanted `every` so long from now on; with it when the game showed it, which may have been a while ago (the
     /// app copies no more often than it is asked, and gives the last copy again until there is a new one).
     pub fn paced(&mut self, hwnd: usize, size: (i32, i32), sub: (i32, i32, i32, i32), every: Duration) -> Option<(Mat, Instant)> {
