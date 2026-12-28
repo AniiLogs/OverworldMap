@@ -2202,6 +2202,8 @@ struct Over {
     plain: bool,
     /// Where the map is now: by the views read off its pictures and by the mouse (tracker.rs).
     track: crate::tracker::Tracker,
+    /// Which of the game's steps of zoom its map was at last (`Region::step`).
+    step: Option<u8>,
     /// The last look taken in (when its picture was taken).
     seen: Option<Instant>,
     /// Glances at the map's middle while it moves (fullmap.rs), and when one last gave a view.
@@ -2634,7 +2636,10 @@ impl Over {
         let ui_now = ui_scale(client.2.max(1) as usize, client.3.max(1) as usize);
         self.track.of((client.2.max(1) as usize, client.3.max(1) as usize), ui_now, ends_of(&f));
         self.track.zooms(f.world.region.wheel_zooms());
-        self.track.marks(&f.stops);
+        // (those at the zoom it has by now)
+        let step = f.world.region.step(1.0 / (self.track.place(at).unwrap_or(f.view).by * ui_now), self.step);
+        self.step = Some(step);
+        self.track.marks(&f.stops[usize::from(step) - 1]);
         let traced = self.trace();
         let wrote = |file: &mut Option<std::fs::File>, exact: bool, v: crate::fullmap::View, taken: Instant| {
             use std::io::Write;
@@ -3401,7 +3406,7 @@ mod tests {
                 if told.is_none_or(|t| t.elapsed() > Duration::from_millis(40)) {
                     let now = Instant::now();
                     told = Some(now);
-                    *sh.full.lock().unwrap() = Some(crate::fullmap::Shown { world: world.clone(), view: View { by: 1.0 / zoom, at }, size: (3840, 2160), taken: now, alive: now, free: free.clone(), also: vec![], stops: Arc::default(), menus: Arc::new((0, vec![])), arts: Arc::new(vec![]), blind: false });
+                    *sh.full.lock().unwrap() = Some(crate::fullmap::Shown { world: world.clone(), view: View { by: 1.0 / zoom, at }, size: (3840, 2160), taken: now, alive: now, free: free.clone(), also: vec![], stops: Default::default(), menus: Arc::new((0, vec![])), arts: Arc::new(vec![]), blind: false });
                 }
                 let turn = Instant::now();
                 over.step(&sh, &s, &way, Some(client), false, &[]);

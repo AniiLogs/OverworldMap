@@ -85,20 +85,34 @@ impl Region {
 
     /// Which of its steps the game's map is at, 1 the closest, shown `zoom` pixels an art pixel (at 1080p): which marks it has
     /// goes by that (`Pin::shown_at`). The nearest of its zooms counts, by how many times it is as large, and the furthest only
-    /// all the way out (its `mapImageScale` and `mapLevelBreakdown` in scene_data, `getStage` in MapZoomHelper.lua, build
-    /// 4238634). None: halfway between two steps, where it goes by the one it came from.
-    pub fn step(&self, zoom: f64) -> Option<u8> {
+    /// all the way out; about halfway between two it stays with the one it `came` from (its `mapImageScale` and
+    /// `mapLevelBreakdown` in scene_data, `getStage` and ZOOM_STAGE_HYSTERESIS in MapZoomHelper.lua, build 4238634). Where that
+    /// is not known it is taken for the closer one, which has all the marks of the other and more.
+    ///
+    /// The wheel stops at those zooms alone, the controller's stick at any between them. (Not told a hundredth to either side of
+    /// halfway, nor of all the way out: two of the three zooms the owner stopped at in a minute fell there, 28 Dec 2026, and the pins
+    /// waited at up to 336 places for a stop when the game had 193 marks at the one and 78 at the other.)
+    pub fn step(&self, zoom: f64, came: Option<u8>) -> u8 {
         const IDYLL: [(f64, u8); 7] = [(4.0, 1), (3.51, 1), (3.03, 2), (2.55, 2), (2.07, 3), (1.59, 3), (1.11, 4)];
         const ASTRA: [(f64, u8); 6] = [(3.5, 1), (2.6, 1), (1.9, 1), (1.4, 1), (1.0, 2), (0.65, 2)];
         let (steps, out): (&[(f64, u8)], _) = if self.shared().is_some() { (&IDYLL[..6], Some(IDYLL[6])) } else { (&ASTRA, None) };
         let zoom = zoom * steps[0].0 / self.wheel_zooms().most;
         // (a zoom read off a picture is right to a few parts in ten thousand)
-        if let Some((all, step)) = out && zoom < all * 1.015 {
-            return (zoom < all * 1.004).then_some(step);
+        if let Some((all, step)) = out && zoom < all * 1.004 {
+            return step;
         }
-        let nearest = |zoom: f64| steps.iter().min_by(|a, b| (a.0 / zoom).ln().abs().total_cmp(&(b.0 / zoom).ln().abs())).map(|s| s.1);
-        let (a, b) = (nearest(zoom / 1.012), nearest(zoom * 1.012));
-        a.filter(|_| a == b)
+        let Some(i) = steps.iter().position(|s| s.0 <= zoom) else { return steps[steps.len() - 1].1 };
+        let ((near, closer), (far, further)) = (steps[i.saturating_sub(1)], steps[i]);
+        // (how much of the way from the closer one to the further it is, and how far either side of the middle it stays)
+        let whole = (near / far).ln().max(1e-9);
+        let (on, stays) = ((near / zoom).ln() / whole, 0.05 + 0.001 / whole);
+        if i == 0 || on < 0.5 - stays {
+            closer
+        } else if on > 0.5 + stays {
+            further
+        } else {
+            came.map_or(closer, |c| c.clamp(closer, further))
+        }
     }
 
     pub fn to_game(&self, p: (f64, f64)) -> (f64, f64) {
@@ -1580,18 +1594,28 @@ mod tests {
         std::fs::remove_dir_all(&home).unwrap();
     }
 
-    /// Which step the game's map is at: at every one of its own zooms, halfway between two steps none, and all the way out only there.
+    /// Which step the game's map is at: at every one of its own zooms, halfway between two the one it came from, and all the way out only
+    /// there.
     #[test]
     fn the_step_of_the_games_zoom() {
         let (idyll, astra) = (&REGIONS[0], &REGIONS[2]);
-        let step = |r: &Region, scale: f64| r.step(scale * r.wheel_zooms().most / if r.id == "astra" { 3.5 } else { 4.0 });
-        assert_eq!([4.0, 3.51, 3.03, 2.55, 2.07, 1.59, 1.11].map(|s| step(idyll, s)), [1, 1, 2, 2, 3, 3, 4].map(Some));
-        assert_eq!([3.5, 2.6, 1.9, 1.4, 1.0, 0.65].map(|s| step(astra, s)), [1, 1, 1, 1, 2, 2].map(Some));
-        // (as read off a 4K picture: art px a pixel of it)
-        assert_eq!([0.3125, 0.356, 0.3704, 0.4135, 0.463, 0.888, 1.1265].map(|by| idyll.step(1.0 / (by * 2.0))), [1, 1, 1, 2, 2, 3, 4].map(Some));
-        assert_eq!([(3.51f64 * 3.03).sqrt(), (2.55f64 * 2.07).sqrt()].map(|s| step(idyll, s)), [None, None]);
-        assert_eq!([1.13, 1.2].map(|s| step(idyll, s)), [Some(3), Some(3)], "not all the way out yet");
-        assert_eq!(step(idyll, 1.12), None);
+        let step = |r: &Region, scale: f64, came| r.step(scale * r.wheel_zooms().most / if r.id == "astra" { 3.5 } else { 4.0 }, came);
+        for came in [None, Some(1), Some(2), Some(3), Some(4)] {
+            assert_eq!([4.0, 3.51, 3.03, 2.55, 2.07, 1.59, 1.11].map(|s| step(idyll, s, came)), [1, 1, 2, 2, 3, 3, 4]);
+            assert_eq!([3.5, 2.6, 1.9, 1.4, 1.0, 0.65].map(|s| step(astra, s, came)), [1, 1, 1, 1, 2, 2]);
+            // (as read off a 4K picture: art px a pixel of it. The last three are the owner's by the stick: a little past halfway to the
+            // next step, and a hundredth short of all the way out)
+            assert_eq!([0.3125, 0.356, 0.3704, 0.4135, 0.463, 0.888, 1.1265, 0.3792, 1.1127, 1.1121].map(|by| idyll.step(1.0 / (by * 2.0), came)), [1, 1, 1, 2, 2, 3, 4, 1, 3, 3]);
+            assert_eq!([1.115, 1.12, 1.2].map(|s| step(idyll, s, came)), [3; 3], "not all the way out yet");
+        }
+        // (halfway: from the closer one, from the further, and from one beyond either)
+        let halfway = [(3.51f64 * 3.03).sqrt(), (2.55f64 * 2.07).sqrt()];
+        assert_eq!([Some(1), Some(2), Some(4), None].map(|came| halfway.map(|s| step(idyll, s, came))), [[1, 2], [2, 2], [2, 3], [1, 2]]);
+        assert_eq!([Some(3), Some(4)].map(|came| step(idyll, halfway[1], came)), [3, 3]);
+        assert_eq!([None, Some(1), Some(2)].map(|came| step(astra, 1.4f64.sqrt(), came)), [1, 1, 2]);
+        // (and it stays for a twentieth of the way between the two either side)
+        let on = |share: f64| 3.51 * (3.03f64 / 3.51).powf(0.5 + share);
+        assert_eq!([-0.06, -0.045, 0.045, 0.06].map(|s| [step(idyll, on(s), Some(1)), step(idyll, on(s), Some(2))]), [[1, 1], [1, 2], [1, 2], [2, 2]]);
     }
 
     /// Which of its marks the game's map has at which step.
