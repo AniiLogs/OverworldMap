@@ -1799,9 +1799,8 @@ pub struct Icons {
     by: f64,
     /// Told: the game shows its own there, or not.
     shown: HashMap<usize, bool>,
-    /// Of the kinds the game has marks for: asked, and not shown for sure yet (`COMES_ON`, or no picture could tell), and
-    /// when the first picture was taken that had the place.
-    unsure: HashMap<usize, Instant>,
+    /// Of those of the kinds the game has marks for: told to have none, and not for sure yet (`COMES_ON`).
+    unsure: HashMap<usize, Doubt>,
     /// Not told yet, and how many pictures could not say.
     asked: HashMap<usize, u8>,
 }
@@ -1814,10 +1813,25 @@ pub struct Icons {
 /// looked at later than that they waited with it (24 stands in 29 s of the owner's pushes, 28 Dec 2026).
 const COMES_ON: Duration = Duration::from_millis(250);
 
+/// None of the game's icons was at a place, but one may come on yet.
+#[derive(Clone, Copy)]
+struct Doubt {
+    /// When the first picture was taken that had the place (at this zoom).
+    since: Instant,
+    /// The place came into the picture, and none was told of it before: the game may have a mark there for all we know. (Else it
+    /// was told to have none at the zoom before: that holds until the game's icon is seen there.)
+    came: bool,
+}
+
 /// Half of one of the game's icons, in pixels of a picture's `half`.
 const WHOLE_ICON: f64 = 4.0;
 
 impl Icons {
+    /// A look at a picture `taken` then settles a doubt: the game's icons would be on by now.
+    fn due(&self, taken: Instant) -> bool {
+        self.unsure.values().any(|d| taken.saturating_duration_since(d.since) >= COMES_ON)
+    }
+
     /// After a look at `pic` gave `view` of `world`: every pin in the picture asked again but those we draw (our own
     /// pin is over them: left out of the picture, they cannot be told, and stay as they were told). One that three
     /// pictures could not tell is drawn. The pins free to draw.
@@ -1847,7 +1861,8 @@ impl Icons {
             });
             let shown: HashMap<usize, bool> = self.shown.into_iter().filter(|(i, _)| in_picture(i)).collect();
             // (its icons come on as they do on a map that moves)
-            let unsure = shown.iter().filter(|(i, shown)| !**shown && world.pins.get(**i).is_some_and(mark)).map(|(i, _)| (*i, taken)).collect();
+            let unsure = shown.iter().filter(|(i, shown)| !**shown && world.pins.get(**i).is_some_and(mark))
+                .map(|(i, _)| (*i, Doubt { since: taken, came: self.unsure.get(i).is_some_and(|d| d.came) })).collect();
             self = Icons { world: id, by: view.by, before: shown.keys().copied().collect(), shown, unsure, ..Icons::default() };
         }
         let in_view: Vec<(usize, (f64, f64), bool, Option<bool>)> = world.pins.iter().enumerate().filter_map(|(i, p)| {
@@ -1859,6 +1874,18 @@ impl Icons {
             let e = WHOLE_ICON * pic.per();
             (q.0 >= e && q.1 >= e && q.0 < pic.size.0 as f64 - e && q.1 < pic.size.1 as f64 - e && ![(-e, -e), (e, -e), (-e, e), (e, e)].iter().any(|d| covered((q.0 + d.0, q.1 + d.1), pic.size))).then(|| (i, q, p.marked(), was))
         }).collect();
+        // (one in doubt that is not in the picture any more, or not whole, comes into it anew: seen once at the edge and then
+        // again much later, it would be told for sure by the first look, too early once more)
+        if !self.unsure.is_empty() {
+            let asked: HashSet<usize> = in_view.iter().map(|q| q.0).collect();
+            let gone: Vec<usize> = self.unsure.keys().copied().filter(|i| !asked.contains(i)).collect();
+            for i in gone {
+                self.unsure.remove(&i);
+                self.shown.remove(&i);
+                self.other.remove(&i);
+                self.before.remove(&i);
+            }
+        }
         // Drawn and in the picture, but not told yet (free by its kind): it stays until two looks say otherwise of the
         // pin itself. One icon told of a kind took all of the kind not told yet off at once, up to 16 at a time, and
         // most came back within half a second (the map zoomed all the way out in one go, 23 Dec 2026).
@@ -1869,9 +1896,10 @@ impl Icons {
                 // way and the other in turn, 1170 times in 300 pictures of a drag.)
                 Some(shown) if self.shown.get(&i).map_or(shown && held.contains(&i), |was| *was != shown) && self.other.insert(i) => {}
                 Some(shown) => {
-                    let new = self.shown.insert(i, shown).is_none();
-                    let since = if new || self.unsure.contains_key(&i) { *self.unsure.entry(i).or_insert(taken) } else { taken };
-                    if shown || !mark(&world.pins[i]) || taken.saturating_duration_since(since) >= COMES_ON {
+                    if self.shown.insert(i, shown).is_none() && !shown && mark(&world.pins[i]) {
+                        self.unsure.insert(i, Doubt { since: taken, came: true });
+                    }
+                    if shown || self.unsure.get(&i).is_some_and(|d| taken.saturating_duration_since(d.since) >= COMES_ON) {
                         self.unsure.remove(&i);
                     }
                     self.asked.remove(&i);
@@ -1879,16 +1907,18 @@ impl Icons {
                     self.before.remove(&i);
                 }
                 None if !self.shown.contains_key(&i) => {
-                    if mark(&world.pins[i]) {
-                        self.unsure.entry(i).or_insert(taken);
-                    }
                     let n = self.asked.entry(i).or_default();
                     *n += 1;
                     if *n >= 3 {
                         self.shown.insert(i, false);
                     }
                 }
-                None => {}
+                // (nor will a later one tell, as with our own pin over the place: it is as it was told)
+                None => {
+                    if self.unsure.get(&i).is_some_and(|d| taken.saturating_duration_since(d.since) >= COMES_ON) {
+                        self.unsure.remove(&i);
+                    }
+                }
             }
         }
         // (of a kind the game may have marks for: when it showed none of three or more told at this zoom)
@@ -1943,19 +1973,20 @@ fn mark(p: &Pin) -> bool {
 
 /// Where the game's map shows marks of its own: its map stands for a moment as the controller's stick takes one of them past
 /// the picture's middle (tracker.rs). Of each world in the picture, on the first one's art: the world, where that lies on its
-/// own, and what the pictures told of its pins. Those a picture showed, and those not told for sure yet, unless of a kind that
-/// is told not to be shown at this zoom.
+/// own, and what the pictures told of its pins. Those a picture showed, and those that have come into it and are not told for
+/// sure yet, unless of a kind that is told not to be shown at this zoom.
 fn stops<'a>(worlds: impl Iterator<Item = (&'a World, (f64, f64), &'a Icons)>) -> Arc<Vec<(f64, f64)>> {
     Arc::new(worlds.filter(|(w, _, icons)| icons.world == w.region.id).flat_map(|(w, lies, icons)| {
         let sure = icons.shown.iter().filter(|(i, _)| !icons.unsure.contains_key(i));
         let mut of_kind: HashMap<usize, (usize, usize)> = HashMap::new();
-        for (p, shown) in sure.clone().filter_map(|(i, shown)| Some((w.pins.get(*i)?, *shown))) {
+        for (p, shown) in sure.clone().filter(|(i, _)| !icons.before.contains(i)).filter_map(|(i, shown)| Some((w.pins.get(*i)?, *shown))) {
             let k = of_kind.entry(p.kind).or_default();
             if shown { k.1 += 1 } else { k.0 += 1 }
         }
         let may = |p: &&Pin| of_kind.get(&p.kind).is_none_or(|k| k.0 < 3 || k.1 > 0);
         let shown = sure.filter(|(_, shown)| **shown).filter_map(|(i, _)| w.pins.get(*i));
-        shown.chain(icons.unsure.keys().filter_map(|i| w.pins.get(*i)).filter(may)).filter(|p| mark(p)).map(|p| (f64::from(p.x) - lies.0, f64::from(p.y) - lies.1)).collect::<Vec<_>>()
+        let doubted = icons.unsure.iter().filter(|(_, d)| d.came).filter_map(|(i, _)| w.pins.get(*i)).filter(may);
+        shown.chain(doubted).filter(|p| mark(p)).map(|p| (f64::from(p.x) - lies.0, f64::from(p.y) - lies.1)).collect::<Vec<_>>()
     }).collect())
 }
 
@@ -3023,6 +3054,12 @@ impl Watch {
                 (self.asked, unchanged) = (Some(Instant::now()), true);
                 vec![false; squares]
             }
+            // Nor while the game's icons may still have come on since the last look at them (`COMES_ON`): one more look, for a
+            // push that begins now.
+            Some((_, None, squares)) if self.icons.due(taken) || self.icons_beside.iter().any(|i| i.due(taken)) => {
+                unchanged = true;
+                vec![false; squares]
+            }
             Some((view, None, _)) => {
                 crate::cost::count("full map pictures: the view stands");
                 let also = beside.iter().zip(&self.free_beside).map(|(b, free)| (b.0.clone(), b.2, free.clone())).collect();
@@ -3261,7 +3298,8 @@ impl Watch {
                 let known = {
                     let mut told = icons_told.lock().unwrap();
                     let same = told.is_some_and(|(v, _, _)| v == s.view);
-                    let known = same && told.is_some_and(|(_, t, n)| n >= ICONS.0 && t.elapsed() < ICONS.1);
+                    let due = icons.due(taken) || icons_beside.iter().any(|i| i.due(taken));
+                    let known = same && !due && told.is_some_and(|(_, t, n)| n >= ICONS.0 && t.elapsed() < ICONS.1);
                     if !known {
                         *told = Some((s.view, Instant::now(), if same { told.map_or(1, |t| t.2 + 1) } else { 1 }));
                     }
@@ -3741,7 +3779,7 @@ mod tests {
         let here = World::of(&crate::world::REGIONS[0], vec![pin(100.0, "chests", "chest:treasure@a", None), pin(200.0, "chests", "chest:treasure@b", None), pin(300.0, "items", "source:hollow_stump@c", None),
             pin(400.0, "aniimo", "aniimo:1:special:alpha@d", Some(1)), pin(500.0, "chests", "chest:treasure@not told yet", None)], vec![]);
         let beside = World::of(&crate::world::REGIONS[1], vec![pin(50.0, "teleports", "current-poi-10304@e", None)], vec![]);
-        let told = |id, shown: &[(usize, bool)], unsure: &[usize]| super::Icons { world: id, shown: shown.iter().copied().collect(), unsure: unsure.iter().map(|i| (*i, Instant::now())).collect(), ..Default::default() };
+        let told = |id, shown: &[(usize, bool)], unsure: &[usize]| super::Icons { world: id, shown: shown.iter().copied().collect(), unsure: unsure.iter().map(|i| (*i, super::Doubt { since: Instant::now(), came: true })).collect(), ..Default::default() };
         let (ours, theirs) = (told(here.region.id, &[(0, true), (1, false), (2, true), (3, true)], &[]), told(beside.region.id, &[(0, true)], &[]));
         let mut got = super::stops([(&here, (0.0, 0.0), &ours), (&beside, (1000.0, 500.0), &theirs)].into_iter()).to_vec();
         got.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -3755,6 +3793,63 @@ mod tests {
         };
         assert_eq!(xs(&[(0, false), (1, false), (3, true)], &[1, 4]), [200.0, 400.0, 500.0]);
         assert_eq!(xs(&[(0, false), (1, false), (2, false), (3, false)], &[4]), [] as [f64; 0]);
+        // one told to have none at the zoom before is none until the game's icon is seen there
+        let mut was = told(here.region.id, &[(0, false), (1, true)], &[0]);
+        was.unsure.values_mut().for_each(|d| d.came = false);
+        assert_eq!(**super::stops(std::iter::once((&here, (0.0, 0.0), &was))), [(200.0, 40.0)]);
+    }
+
+    /// Our own pin drawn over a place hides whether the game's icon comes on there: it stays as it was told, and counts as one of the
+    /// game's marks no longer than any other in doubt (it did for good, and the pins stopped at each of them). Nor does another zoom
+    /// make marks of the places that had none.
+    #[test]
+    fn a_doubt_does_not_last() {
+        let k = keys(4000, 3000);
+        let view = View { by: 1.2, at: (900.0, 700.0) };
+        let pin = |x: f64, y: f64| crate::world::Pin { x: (view.at.0 + view.by * x) as f32, y: (view.at.1 + view.by * y) as f32, layer: "items".into(), icon: 0, kind: 0, key: "chest:treasure@a".into(), respawn: None, check: None, height: None, badge: None, rematch: 0, when: vec![] };
+        let world = World::of(&crate::world::REGIONS[0], vec![pin(700.0, 800.0)], vec![]);
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let stops = |icons: &Icons| super::stops(std::iter::once((&world, (0.0, 0.0), &Icons { world: world.region.id, ..icons.clone() }))).len();
+        let bare = |v: View| Picture::of(&picture(v, (1920, 1080)));
+        let (icons, free) = Icons::default().after("a", &world, &bare(view), &k, view, &Arc::default(), false, false, at(0));
+        assert!(free.contains(&0) && stops(&icons) == 1 && !icons.due(at(200)) && icons.due(at(250)), "none there, and not for sure yet");
+        let ours = || bare(view).without(&[(700.0, 800.0)], 26.0);
+        let (icons, free) = icons.after("a", &world, &ours(), &k, view, &free, true, false, at(130));
+        let (icons, free) = icons.after("a", &world, &ours(), &k, view, &free, true, false, at(260));
+        assert!(free.contains(&0) && stops(&icons) == 0 && !icons.due(at(9000)), "under our own pin");
+        // (with our pins in no picture)
+        let (icons, free) = Icons::default().after("a", &world, &bare(view), &k, view, &Arc::default(), false, true, at(0));
+        let (icons, free) = icons.after("a", &world, &bare(view), &k, view, &free, false, true, at(260));
+        assert!(free.contains(&0) && stops(&icons) == 0 && !icons.due(at(9000)), "none for sure");
+        let zoomed = View { by: 1.0, at: (view.at.0 + 0.2 * 960.0, view.at.1 + 0.2 * 540.0) };
+        let (icons, free) = icons.after("a", &world, &bare(zoomed), &k, zoomed, &free, false, true, at(400));
+        assert!(free.contains(&0) && stops(&icons) == 0 && icons.due(at(650)), "asked again at another zoom, and no mark meanwhile");
+    }
+
+    /// A place seen for one look at the picture's edge comes in anew when it is back much later: its icon comes on late then too.
+    #[test]
+    fn a_place_back_in_the_picture_is_asked_anew() {
+        let k = keys(4000, 3000);
+        let view = View { by: 1.2, at: (900.0, 700.0) };
+        let pin = |x: f64, y: f64| crate::world::Pin { x: (view.at.0 + view.by * x) as f32, y: (view.at.1 + view.by * y) as f32, layer: "items".into(), icon: 0, kind: 0, key: "chest:treasure@a".into(), respawn: None, check: None, height: None, badge: None, rematch: 0, when: vec![] };
+        let world = World::of(&crate::world::REGIONS[0], vec![pin(600.0, 1060.0)], vec![]);
+        let (t0, mut icons, mut free, mut got) = (Instant::now(), Icons::default(), Arc::<HashSet<usize>>::default(), vec![]);
+        // (when, how far down the map has gone since: the place is out of the picture then, and the icon on it from the fourth look on)
+        for (ms, down, icon) in [(0u64, 0usize, false), (130, 100, false), (1000, 0, false), (1130, 0, true), (1260, 0, true)] {
+            let v = View { by: view.by, at: (view.at.0, view.at.1 - view.by * down as f64) };
+            let mut m = picture(v, (1920, 1080));
+            if icon {
+                for py in 1042..1078 {
+                    for px in 582..618 {
+                        m.data[py * 1920 + px] = 252;
+                    }
+                }
+            }
+            (icons, free) = icons.after("a", &world, &Picture::of(&m), &k, v, &free, ms > 0, true, t0 + Duration::from_millis(ms));
+            got.push((free.contains(&0), icons.unsure.contains_key(&0)));
+        }
+        assert_eq!(got, [(true, true), (false, false), (true, true), (true, true), (false, false)], "in doubt again as it is back, and then told");
     }
 
     /// A part of the picture the app made half or a quarter as large lies where it was asked for, less what does not go into it.
