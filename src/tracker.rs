@@ -43,7 +43,9 @@ const CATCHES_UP: f64 = 1.0;
 /// With the map seen to stand under a pushed stick they wait this long for it to go on (seconds), and go back to it in so
 /// long if it has not. (Nor do they take longer than that to catch up, or to be caught up with, however slowly it goes.)
 const WAITS: f64 = 0.3;
-const GOES_BACK: f64 = 0.12;
+const GOES_BACK: f64 = 0.3;
+/// Let go, or pushed the other way: in how long at most what is left of any of that is let in (seconds).
+const LET_GO_IN: f64 = 0.12;
 /// How well a picture's moment is known (seconds): the map's way in that long is how far off its view may be. (A
 /// hundredth of a second at first: but the lags of the two kinds of picture as the views told them went up and down
 /// by several of those within a run of strokes, and what the views then set right in the middle of a stroke threw the
@@ -403,6 +405,13 @@ impl Settle {
     fn left(&self, now: Instant) -> (f64, f64) {
         let of = |way: usize| self.off[way] * (1.0 - now.saturating_duration_since(self.from[way]).as_secs_f64() / self.over[way]).max(0.0);
         (of(0), of(1))
+    }
+
+    /// Let go that way, or pushed the other way: nothing is waited for any longer, and what is left goes soon.
+    fn let_go(&mut self, way: usize, when: Instant) {
+        let done = |t: Instant| t.saturating_duration_since(self.from[way]).as_secs_f64() / self.over[way];
+        let left = (1.0 - done(when)).clamp(0.0, 1.0);
+        (self.off[way], self.from[way], self.over[way]) = (self.off[way] * left, when, (self.over[way] * left).clamp(0.01, LET_GO_IN));
     }
 }
 
@@ -840,7 +849,7 @@ impl Tracker {
             if !same_way {
                 self.stick.waits[way] = None;
                 if let Some(settle) = &mut self.settle {
-                    settle.from[way] = settle.from[way].min(when);
+                    settle.let_go(way, when);
                 }
             }
         }
@@ -913,6 +922,10 @@ impl Tracker {
         let about = ((q.0 - middle.0).clamp(-middle.0, middle.0), (q.1 - middle.1).clamp(-middle.1, middle.1));
         self.turn.about = Some((about, to));
         let over = self.at_its_end(v, (about.0 / off, about.1 / off));
+        // (what is still being let in stays as far on the screen)
+        if let Some(settle) = &mut self.settle {
+            settle.off = settle.off.map(|off| off * v.by / told.by);
+        }
         // (the sticks have the map now, and where the pointer is counts for the next push of the left one)
         self.stick.since.get_or_insert(from);
         (self.told, self.over, self.unsure) = (Some((v, to)), over, (4.0 * ui).powi(2));
@@ -1083,7 +1096,8 @@ impl Tracker {
     /// after it say whether it did.
     pub fn wheel(&mut self, when: Instant, notches: f64, pointer: Option<(f64, f64)>) {
         self.wheeled = Some(when);
-        let (Some(from), Some(p)) = (self.at(when), pointer) else { return };
+        // (from where the map is taken to be, not from where pins that wait for it are)
+        let (Some(from), Some(p)) = (self.place(when), pointer) else { return };
         let ui = self.ui.max(0.1);
         // (art pixels a picture pixel: the least when the map is shown largest)
         let by = (from.by / self.zooms.notch.powf(notches)).clamp(1.0 / (self.zooms.most * ui), 1.0 / (self.zooms.least * ui));
@@ -1542,9 +1556,12 @@ impl Tracker {
         {
             let unmoved = plain_before.is_some_and(|p| same(p.by, a.by) && (p.at.0 - a.at.0).hypot(p.at.1 - a.at.1) / a.by < 0.5);
             let off = (b.at.0 - a.at.0, b.at.1 - a.at.1);
+            // (pushed a moment ago, though the map stands: the pins may be waiting 200 px ahead of it, and go back from there.
+            // They leapt, a quarter of a second into a stop, when that way was too far to be let in)
+            let waits = self.stick.since.is_some() && self.stick.pushed_since(lately);
             if unmoved {
                 self.settle = ongoing;
-            } else if (0.5..=FAR.0 * ui * if stopped_short || by_stick { 5.0 } else { 1.0 }).contains(&(off.0.hypot(off.1) / a.by)) {
+            } else if (0.5..=FAR.0 * ui * if stopped_short || by_stick || waits { 5.0 } else { 1.0 }).contains(&(off.0.hypot(off.1) / a.by)) {
                 self.settle = Some(self.let_in(off, a.by, now));
             }
         }
@@ -2510,7 +2527,7 @@ mod tests {
     /// has shown that, and it goes on by then or soon after. (What they did: thrown back to where it stood, and on again.)
     #[test]
     fn the_pins_do_not_jump_at_the_marks() {
-        for stands in [80.0, 120.0, 250.0] {
+        for stands in [80.0, 120.0, 250.0, 500.0] {
             for (name, stick) in PUSHES.into_iter().chain([("looking about", about as fn(f64) -> (f64, f64))]) {
                 let mut mean = [0.0f64; 5];
                 for seed in 1..=10 {
@@ -2527,6 +2544,44 @@ mod tests {
                 assert!(mean[3] < 0.5 && mean[2] < 30.0 && mean[4] < 25.0, "{stands} ms; {name}: {mean:.2?}");
             }
         }
+    }
+
+    /// Zoomed while the pins wait for a map that stands at a mark. By the wheel: they are on the map as it is then. (Where
+    /// they waited was taken for where the map was, 200 to 320 px off until the next look.) By the right stick: they stay as
+    /// far from it on the screen as they were. (That grew with the zoom.)
+    #[test]
+    fn zoomed_while_the_pins_wait() {
+        let t0 = Instant::now() + Duration::from_secs(5);
+        let at = |n: u64| t0 + Duration::from_millis(n);
+        let (by, middle) = (1.0 / (IDYLL.least * 2.4), (1920.0, 1080.0));
+        // pushed at a tenth of a second, it stands from one second on
+        let map = |n: u64| View { by, at: (2000.0 + by * 1.92 * (n.clamp(100, 1000) - 100) as f64, 2000.0) };
+        let waiting = || {
+            let mut t = Tracker::default();
+            t.of(BIG, 2.0, None);
+            t.view(map(0), at(0), at(0), true);
+            t.stick(at(92), (1.0, 0.0));
+            for n in (160..=1240).step_by(60) {
+                t.view(map(n - 40), at(n), at(n + 90), true);
+            }
+            t
+        };
+        let apart = |t: &Tracker, n: u64, map: View| { let p = t.at(at(n)).unwrap().to_screen(map.to_art(middle)); (p.0 - middle.0).hypot(p.1 - middle.1) / 2.0 };
+        let mut t = waiting();
+        let waits = apart(&t, 1335, map(1335));
+        assert!((60.0..250.0).contains(&waits), "they wait ahead of it: {waits:.0} px");
+        t.wheel(at(1340), 3.0, Some(middle));
+        let (zoom, ground) = (by / IDYLL.notch.powi(3), map(1340).to_art(middle));
+        let zoomed = View { by: zoom, at: (ground.0 - zoom * middle.0, ground.1 - zoom * middle.1) };
+        assert!(apart(&t, 1345, zoomed) < 4.0, "after the wheel: {:.0} px", apart(&t, 1345, zoomed));
+        let mut t = waiting();
+        t.turn(at(1335), (0.0, 1.0));
+        for n in (1335..=1400).step_by(5) {
+            t.turned(at(n));
+        }
+        let is = t.place(at(1400)).unwrap();
+        assert!(by / is.by > 1.05, "zoomed: {:.2}", by / is.by);
+        assert!((apart(&t, 1400, is) - waits).abs() < 8.0, "with the right stick: {:.0} px, before {waits:.0}", apart(&t, 1400, is));
     }
 
     /// The frames between two moments of a map moved by the stick, for a failing test's words.
