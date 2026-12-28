@@ -4,6 +4,11 @@ Each `## x.y.z` section is that version's patch notes: aLogs shows them (General
 the build puts them on the GitHub release. Write for players: what is different for them, not how it was done. Newest
 first; group under **New**, **Improved** and **Fixed**. The build fails when plugin.json's version has no section.
 
+## 0.5.24
+
+### Fixed
+- **Pins still jumped when you moved the full map with a controller:** about once a second the game stops its map for a moment, as one of its own icons comes to the middle of the screen. Idyll Helper only noticed after the pins had run on, so they jumped back and forth. It now knows where the map will stop, and the pins stop and go with it. At an icon Idyll Helper doesn't know, they can still jump for a moment.
+
 ## 0.5.23
 
 ### Fixed

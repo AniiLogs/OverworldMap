@@ -2525,6 +2525,7 @@ impl Over {
         let ui_now = ui_scale(client.2.max(1) as usize, client.3.max(1) as usize);
         self.track.of((client.2.max(1) as usize, client.3.max(1) as usize), ui_now, ends_of(&f));
         self.track.zooms(f.world.region.wheel_zooms());
+        self.track.marks(&f.stops);
         let traced = self.trace();
         let wrote = |file: &mut Option<std::fs::File>, exact: bool, v: crate::fullmap::View, taken: Instant| {
             use std::io::Write;
@@ -2567,7 +2568,7 @@ impl Over {
         // leaves nothing out of its picture).
         let stirring = self.track.stirring(at);
         if self.unseen && stirring && !f.blind {
-            let ask = crate::fullmap::Ask { game: sh.game.load(Ordering::Relaxed), size: (client.2, client.3), near: thought, was, arts: f.arts.clone(), zooming: self.track.zooming(at), fast: self.track.let_go_lately(at) || self.track.drag_begins(at) };
+            let ask = crate::fullmap::Ask { game: sh.game.load(Ordering::Relaxed), size: (client.2, client.3), near: thought, was, arts: f.arts.clone(), zooming: self.track.zooming(at), fast: self.track.let_go_lately(at) || self.track.drag_begins(at) || self.track.pushed_lately(at) };
             self.glancer.get_or_insert_with(crate::fullmap::Glancer::start).ask(Some(ask));
         } else if let Some(g) = &self.glancer {
             g.ask(None);
@@ -3272,7 +3273,7 @@ mod tests {
                 if told.is_none_or(|t| t.elapsed() > Duration::from_millis(40)) {
                     let now = Instant::now();
                     told = Some(now);
-                    *sh.full.lock().unwrap() = Some(crate::fullmap::Shown { world: world.clone(), view: View { by: 1.0 / zoom, at }, size: (3840, 2160), taken: now, alive: now, free: free.clone(), also: vec![], menus: Arc::new((0, vec![])), arts: Arc::new(vec![]), blind: false });
+                    *sh.full.lock().unwrap() = Some(crate::fullmap::Shown { world: world.clone(), view: View { by: 1.0 / zoom, at }, size: (3840, 2160), taken: now, alive: now, free: free.clone(), also: vec![], stops: Arc::default(), menus: Arc::new((0, vec![])), arts: Arc::new(vec![]), blind: false });
                 }
                 let turn = Instant::now();
                 over.step(&sh, &s, &way, Some(client), false, &[]);
