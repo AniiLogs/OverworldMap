@@ -50,7 +50,7 @@ pub fn turn() -> Duration {
     Duration::from_millis(of(50, 33, 33))
 }
 
-/// The full map is followed by its short glances just now (the controller's stick pushes it, draw.rs).
+/// The full map is followed by its short glances just now (the controller's stick pushes it or the mouse drags it, draw.rs).
 static GLANCED: AtomicBool = AtomicBool::new(false);
 
 pub fn followed_by_glances(is: bool) {
@@ -59,7 +59,8 @@ pub fn followed_by_glances(is: bool) {
 
 /// From one look at the full map to the next at the least, once it is open and followed. A look is 40 ms of work for all
 /// threads together, and one was begun as the last was done, 14 a second, while the game needs the PC most: with sixty
-/// glances a second saying where the map is, half as many tell its pins and its zoom as well.
+/// glances a second saying where the map is (25 with the mouse, whose own way the pins go), half as many tell its pins and its zoom as
+/// well. (By the stick alone at first. A look takes half as long since, so with the mouse there were only more of them.)
 pub fn between() -> Duration {
     Duration::from_millis(of(150, 0, 0).max(if GLANCED.load(Ordering::Relaxed) { 130 } else { 0 }))
 }
