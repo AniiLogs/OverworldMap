@@ -2567,6 +2567,16 @@ impl Over {
         }
     }
 
+    /// Which of the game's steps of zoom its map is at by now (`Region::step`), for the marks it may stand at. Halfway between two steps
+    /// that is the one it came from: as a new look has it once the zoom stands, for the pins may have passed the middle on their way to
+    /// that zoom where the game did not.
+    fn step_now(&mut self, f: &crate::fullmap::Shown, at: Instant, ui: f64) -> u8 {
+        let from = if self.seen != Some(f.taken) && self.track.zoom_stands(at) { f.step } else { self.step };
+        let step = f.world.region.step(1.0 / (self.track.place(at).unwrap_or(f.view).by * ui), from);
+        self.step = Some(step);
+        step
+    }
+
     fn step(&mut self, sh: &Shared, s: &Settings, way: &Shown, window: Option<(i32, i32, i32, i32)>, hide: bool, events: &[(usize, Mouse, i32, i32)]) {
         self.waits = false;
         let full = sh.full.lock().unwrap().clone();
@@ -2637,8 +2647,7 @@ impl Over {
         self.track.of((client.2.max(1) as usize, client.3.max(1) as usize), ui_now, ends_of(&f));
         self.track.zooms(f.world.region.wheel_zooms());
         // (those at the zoom it has by now)
-        let step = f.world.region.step(1.0 / (self.track.place(at).unwrap_or(f.view).by * ui_now), self.step);
-        self.step = Some(step);
+        let step = self.step_now(&f, at, ui_now);
         self.track.marks(&f.stops[usize::from(step) - 1]);
         let traced = self.trace();
         let wrote = |file: &mut Option<std::fs::File>, exact: bool, v: crate::fullmap::View, taken: Instant| {
@@ -3406,7 +3415,7 @@ mod tests {
                 if told.is_none_or(|t| t.elapsed() > Duration::from_millis(40)) {
                     let now = Instant::now();
                     told = Some(now);
-                    *sh.full.lock().unwrap() = Some(crate::fullmap::Shown { world: world.clone(), view: View { by: 1.0 / zoom, at }, size: (3840, 2160), taken: now, alive: now, free: free.clone(), also: vec![], stops: Default::default(), menus: Arc::new((0, vec![])), arts: Arc::new(vec![]), blind: false });
+                    *sh.full.lock().unwrap() = Some(crate::fullmap::Shown { world: world.clone(), view: View { by: 1.0 / zoom, at }, size: (3840, 2160), taken: now, alive: now, free: free.clone(), also: vec![], stops: Default::default(), step: None, menus: Arc::new((0, vec![])), arts: Arc::new(vec![]), blind: false });
                 }
                 let turn = Instant::now();
                 over.step(&sh, &s, &way, Some(client), false, &[]);
@@ -3429,6 +3438,30 @@ mod tests {
                 if plain { "one see-through colour" } else { "the graphics card" }, over.places.len(), within(1.0, 4.0), within(4.0, 5.0), within(5.0, 8.0));
             assert!(plain || over.win.as_ref().is_some_and(|w| w.free() && !w.gone()));
             over.park(&sh);
+        }
+    }
+
+    /// The map let stand halfway between two of the game's steps of zoom: a new look's step counts, not the one the pins' zoom passed.
+    #[test]
+    fn halfway_between_two_steps_of_zoom_a_look_tells_which() {
+        let t0 = Instant::now() + Duration::from_secs(5);
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let region = &crate::world::REGIONS[0];
+        let view = crate::fullmap::View { by: 2.5 / (3.267 * 2.0), at: (1000.0, 1000.0) };
+        let world = Arc::new(crate::world::World::of(region, vec![], vec![]));
+        let look = |step: u8, ms: u64| crate::fullmap::Shown {
+            world: world.clone(), view, size: (3840, 2160), taken: at(ms), alive: at(ms), free: Arc::default(), also: vec![],
+            stops: Default::default(), step: Some(step), menus: Arc::default(), arts: Arc::default(), blind: false,
+        };
+        for (pins, game) in [(1, 2), (2, 1), (1, 1), (2, 2)] {
+            let mut over = Over { step: Some(pins), ..Over::default() };
+            over.track.of((3840, 2160), 2.0, None);
+            over.track.zooms(region.wheel_zooms());
+            over.track.view(view, at(0), at(0), true);
+            let new = look(game, 300);
+            assert_eq!(over.step_now(&new, at(400), 2.0), game);
+            over.seen = Some(new.taken);
+            assert_eq!(over.step_now(&new, at(410), 2.0), game, "and from then on");
         }
     }
 

@@ -948,8 +948,8 @@ struct Turn {
     path: VecDeque<(Instant, View)>,
     seen: Option<Instant>,
     stood: Option<((f64, f64), Instant, f64)>,
-    /// Where the first of those views had the middle, and when.
-    first: Option<((f64, f64), Instant)>,
+    /// Where the first of those views had the middle, when, and at which zoom.
+    first: Option<((f64, f64), Instant, f64)>,
 }
 
 impl Turn {
@@ -1543,10 +1543,12 @@ impl Tracker {
         let one = ONE_PLACE * ui;
         // (pushed just as it came up, the map may not go with the stick yet, as far as is known (`COMES_UP`): it does if its middle went,
         // which a zoom alone leaves where it is. Not told so until the zoom was over, the pins trailed by 100 to 280 px for all of it)
-        let first = *self.turn.first.get_or_insert((is, moment));
+        // (as far as both views may be out: what the first was off by is up to four times as many pixels once the map is zoomed in)
+        let first = *self.turn.first.get_or_insert((is, moment, by));
+        let least = 3.0 * ui * (1.0 + by.max(first.2) / by);
         let due = self.stick.way(first.1, moment, true);
         for (way, (went, due)) in [((is.0 - first.0.0) / by, due.0), ((is.1 - first.0.1) / by, due.1)].into_iter().enumerate() {
-            if !self.stick.goes_now(way) && due.abs() >= TELLS * ui && went.abs() >= 6.0 * ui {
+            if !self.stick.goes_now(way) && due.abs() >= TELLS * ui && went.abs() >= least {
                 (self.stick.before, self.stick.up, self.stick.went[way], self.stick.stood[way]) = (false, None, true, 0.0);
                 self.stick.goes[way].push_back((moment, true));
                 self.stick.pace.seen.clear();
@@ -3902,6 +3904,58 @@ mod tests {
             wrong |= worst.0 >= worst_is;
         }
         assert!(!wrong);
+    }
+
+    /// The left stick held since before the map came up, which does not go with it: zoomed in from far out, with the glances 5 px off
+    /// one way and the other, the pins are not sent off with the stick.
+    #[test]
+    fn a_map_zoomed_in_with_the_walking_stick_held() {
+        let t0 = Instant::now() + Duration::from_secs(5);
+        let at = |n: i64| t0 + Duration::from_millis(n as u64);
+        let (least, most) = ((IDYLL.least * 2.0).ln(), (IDYLL.most * 2.0).ln());
+        for case in 0..96i64 {
+            let (angle, phase) = (0.785398 * (case % 8) as f64 + 0.05, case % 17);
+            let view = |large: f64| { let by = (-large).exp(); View { by, at: (1000.0 - by * 1920.0, 1000.0 - by * 1080.0) } };
+            let mut tracker = Tracker::default();
+            tracker.of(BIG, 2.0, None);
+            tracker.zooms(IDYLL);
+            let (mut goal, mut is) = (-(0.9f64.ln()), -(0.9f64.ln()));
+            let mut was = vec![];
+            for n in 0..1500i64 {
+                if n == 260 {
+                    tracker.view(view(is), at(150), at(n), true);
+                    tracker.opened(at(60));
+                    tracker.held(at(n), (0.95 * angle.cos(), 0.95 * angle.sin()), (0.0, 0.0));
+                }
+                if n == 600 || n == 1060 {
+                    tracker.turn(at(n), (0.0, if n == 600 { 1.0 } else { 0.0 }));
+                }
+                if n % 8 == 3 && (608..1068).contains(&n) {
+                    let next = (goal + (most - least) / 0.5 * 0.008).clamp(least, most);
+                    let (rate, rest) = ((next - goal) / 0.008, (-0.008f64 / 0.03).exp());
+                    (is, goal) = ((next - rate * 0.03 + (is - goal + rate * 0.03) * rest).clamp(least, most), next);
+                }
+                was.push(view(is));
+                if n <= 260 {
+                    continue;
+                }
+                let off = |k: i64| ((n * 7919 + k * 104729 + case * 31) % 1000) as f64 / 100.0 - 5.0;
+                if n % 17 == phase {
+                    let v = was[(n - 34) as usize];
+                    tracker.view(View { by: v.by, at: (v.at.0 + v.by * off(1), v.at.1 + v.by * off(2)) }, at(n - 14), at(n), false);
+                }
+                if n % 130 == 7 {
+                    tracker.view(was[(n - 130) as usize], at(n - 110), at(n), true);
+                }
+                if n % 8 == 0 {
+                    tracker.turned(at(n));
+                    let v = tracker.at(at(n)).unwrap();
+                    let (a, b) = (v.to_art((1920.0, 1080.0)), view(is).to_art((1920.0, 1080.0)));
+                    let far = (a.0 - b.0).hypot(a.1 - b.1) / view(is).by;
+                    assert!(far < 60.0, "case {case}, {} ms after the zoom began: {far:.0} px off", n - 600);
+                }
+            }
+        }
     }
 
     /// The mouse wheel turned as the right stick is let go: the views from before that, told only now, do not take the pins back to the
