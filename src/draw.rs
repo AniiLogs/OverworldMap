@@ -2689,7 +2689,7 @@ impl Over {
             }
             was.clone()
         };
-        crate::perf::followed_by_glances(self.track.pushed_lately(at) && !self.track.zooming(at) && self.glanced.is_some_and(|t| t.elapsed() < Duration::from_millis(100)));
+        crate::perf::followed_by_glances(self.track.led(at) && self.glanced.is_some_and(|t| t.elapsed() < Duration::from_millis(100)));
         // Glances while the map moves or may be about to, when no pin of ours is in the pictures (a glance
         // leaves nothing out of its picture).
         let stirring = self.track.stirring(at);
