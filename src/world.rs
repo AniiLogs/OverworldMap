@@ -83,6 +83,24 @@ impl Region {
         if self.shared().is_some() { crate::tracker::IDYLL } else { crate::tracker::Zooms { notch: 1.1189, least: 0.3903, most: 2.099 } }
     }
 
+    /// Which of its steps the game's map is at, 1 the closest, shown `zoom` pixels an art pixel (at 1080p): which marks it has
+    /// goes by that (`Pin::shown_at`). The nearest of its zooms counts, by how many times it is as large, and the furthest only
+    /// all the way out (its `mapImageScale` and `mapLevelBreakdown` in scene_data, `getStage` in MapZoomHelper.lua, build
+    /// 4238634). None: halfway between two steps, where it goes by the one it came from.
+    pub fn step(&self, zoom: f64) -> Option<u8> {
+        const IDYLL: [(f64, u8); 7] = [(4.0, 1), (3.51, 1), (3.03, 2), (2.55, 2), (2.07, 3), (1.59, 3), (1.11, 4)];
+        const ASTRA: [(f64, u8); 6] = [(3.5, 1), (2.6, 1), (1.9, 1), (1.4, 1), (1.0, 2), (0.65, 2)];
+        let (steps, out): (&[(f64, u8)], _) = if self.shared().is_some() { (&IDYLL[..6], Some(IDYLL[6])) } else { (&ASTRA, None) };
+        let zoom = zoom * steps[0].0 / self.wheel_zooms().most;
+        // (a zoom read off a picture is right to a few parts in ten thousand)
+        if let Some((all, step)) = out && zoom < all * 1.015 {
+            return (zoom < all * 1.004).then_some(step);
+        }
+        let nearest = |zoom: f64| steps.iter().min_by(|a, b| (a.0 / zoom).ln().abs().total_cmp(&(b.0 / zoom).ln().abs())).map(|s| s.1);
+        let (a, b) = (nearest(zoom / 1.012), nearest(zoom * 1.012));
+        a.filter(|_| a == b)
+    }
+
     pub fn to_game(&self, p: (f64, f64)) -> (f64, f64) {
         ((p.0 - self.lies.0) / self.lies.1, (self.lies.2 - p.1) / self.lies.3)
     }
@@ -195,6 +213,34 @@ impl Pin {
         ["current-poi-", "chest:", "current-field-boss-"].iter().any(|p| self.key.starts_with(p))
     }
 
+    /// Whether the game's map shows its mark for this pin at this step of its zoom (`Region::step`), if there is one to show (an
+    /// opened chest has none). None: not known. Its files say it of each mark (`scale1` to `scale4` of
+    /// scene_mark_point_data, build 4238634), of all of a sort alike but for Alphas and Omegas, and villages.
+    pub fn shown_at(&self, step: u8) -> Option<bool> {
+        let sort: u32 = match self.key.strip_prefix("current-poi-") {
+            Some(rest) => rest.split('@').next()?.parse().ok()?,
+            None if self.key.starts_with("chest:") => 10506,
+            None if self.field_boss() || self.boss() => 10404,
+            None => return None,
+        };
+        // (up to which step for sure, and at most)
+        let (sure, most) = match sort {
+            10400 => (0, 0),
+            16 | 10401..=10403 | 10412..=10414 | 10505 | 10506 | 10510..=10512 => (1, 1),
+            20 | 1028 | 10202..=10204 | 10410 | 10600 => (2, 2),
+            10304 | 10404 => (2, 3),
+            30 | 32 | 35 | 1027 | 2000 | 10305 => (3, 3),
+            33 => (0, 3),
+            29 | 31 | 121 | 10301 | 10406 | 10407 | 10520 => (4, 4),
+            _ => return None,
+        };
+        if step <= sure { Some(true) } else if step > most { Some(false) } else { None }
+    }
+
+    /// The game's map has its mark for this pin at every zoom, whatever the player has done: a teleport, a camp, a Leyline Tree.
+    pub fn always_shown(&self) -> bool {
+        self.key.strip_prefix("current-poi-").and_then(|k| k.split('@').next()).is_some_and(|sort| ["10301", "10406", "10407", "10520"].contains(&sort))
+    }
 
     /// A page of the Journey Journal (journal_pins): pinned by this plug-in, not on the game's own map.
     pub fn page(&self) -> bool {
@@ -1494,6 +1540,42 @@ mod tests {
         game_icons(&mut floor, &game, &home, Some(&w));
         assert_eq!(sizes(&floor), [7]);
         std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    /// Which step the game's map is at: at every one of its own zooms, halfway between two steps none, and all the way out only there.
+    #[test]
+    fn the_step_of_the_games_zoom() {
+        let (idyll, astra) = (&REGIONS[0], &REGIONS[2]);
+        let step = |r: &Region, scale: f64| r.step(scale * r.wheel_zooms().most / if r.id == "astra" { 3.5 } else { 4.0 });
+        assert_eq!([4.0, 3.51, 3.03, 2.55, 2.07, 1.59, 1.11].map(|s| step(idyll, s)), [1, 1, 2, 2, 3, 3, 4].map(Some));
+        assert_eq!([3.5, 2.6, 1.9, 1.4, 1.0, 0.65].map(|s| step(astra, s)), [1, 1, 1, 1, 2, 2].map(Some));
+        // (as read off a 4K picture: art px a pixel of it)
+        assert_eq!([0.3125, 0.356, 0.3704, 0.4135, 0.463, 0.888, 1.1265].map(|by| idyll.step(1.0 / (by * 2.0))), [1, 1, 1, 2, 2, 3, 4].map(Some));
+        assert_eq!([(3.51f64 * 3.03).sqrt(), (2.55f64 * 2.07).sqrt()].map(|s| step(idyll, s)), [None, None]);
+        assert_eq!([1.13, 1.2].map(|s| step(idyll, s)), [Some(3), Some(3)], "not all the way out yet");
+        assert_eq!(step(idyll, 1.12), None);
+    }
+
+    /// Which of its marks the game's map has at which step.
+    #[test]
+    fn the_games_marks_by_the_step_of_its_zoom() {
+        let of = |key: &str, layer: &str, badge| {
+            let p = Pin { x: 0.0, y: 0.0, layer: layer.into(), icon: 0, kind: 0, key: key.into(), respawn: None, check: None, height: None, badge, rematch: 0, when: vec![] };
+            ([1, 2, 3, 4].map(|s| p.shown_at(s)), p.always_shown())
+        };
+        let (yes, no) = (Some(true), Some(false));
+        assert_eq!(of("chest:treasure@a", "chests", None), ([yes, no, no, no], false));
+        assert_eq!(of("current-poi-10505@a", "items", None), ([yes, no, no, no], false));
+        assert_eq!(of("current-poi-10600@a", "items", None), ([yes, yes, no, no], false));
+        assert_eq!(of("current-poi-10305@a", "items", None), ([yes, yes, yes, no], false));
+        assert_eq!(of("current-poi-10406@a", "teleports", None), ([yes; 4], true));
+        assert_eq!(of("current-poi-121@a", "items", None), ([yes; 4], false));
+        assert_eq!(of("current-poi-10400@a", "items", None), ([no; 4], false));
+        assert_eq!(of("current-field-boss-lumin-rewards@a", "items", None), ([yes, yes, None, no], false));
+        assert_eq!(of("aniimo:1:special:alpha@a", "aniimo", Some(1)), ([yes, yes, None, no], false));
+        // not known: the pictures alone say
+        assert_eq!(of("current-poi-1040@a", "items", None), ([None; 4], false));
+        assert_eq!(of("source:hollow_stump@a", "items", None), ([None; 4], false));
     }
 
     /// A hiding spot and its dig spot: one find, whichever of the two was marked, and by whom.

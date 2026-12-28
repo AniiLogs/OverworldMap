@@ -527,6 +527,8 @@ struct Stick {
     trail: VecDeque<(Instant, (f64, f64))>,
     /// Since when the map goes with it (true) or stands, across and down: as the views have it. None: it goes.
     goes: [VecDeque<(Instant, bool)>; 2],
+    /// Pushed that way since before the game's map was there (`Tracker::held`), and not let go yet.
+    before: [bool; 2],
     /// The map was seen to go with it since it was last pushed that way; and how surely the last views have it standing
     /// (`SURE`).
     went: [bool; 2],
@@ -741,11 +743,12 @@ impl Stick {
             if was == 0.0 && is != 0.0 {
                 self.came.pushes += 1;
                 (self.went[way], self.gone[way], self.stood[way]) = (false, false, 0.0);
-            } else if was != 0.0 && is == 0.0 && self.went[way] && !self.goes_now(way) {
-                // (it went with this push and then stood: it goes with the next one. One it never went with is another's,
-                // a panel's of the game: the next is waited for)
+            } else if was != 0.0 && is == 0.0 && (self.went[way] || self.before[way]) && !self.goes_now(way) {
+                // (it went with this push and then stood: it goes with the next one, and so it does with the first one made on the
+                // map. One it never went with is another's, a panel's of the game: the next is waited for)
                 self.goes[way].push_back((when, true));
             }
+            self.before[way] &= is != 0.0;
         }
         self.trail.push_back((when, v));
         while self.trail.len() > 1 && when.saturating_duration_since(self.trail[1].0) > Duration::from_secs(3) {
@@ -1011,6 +1014,23 @@ impl Tracker {
     pub fn marks(&mut self, marks: &Arc<Vec<(f64, f64)>>) {
         if !Arc::ptr_eq(&self.marks, marks) {
             self.marks = marks.clone();
+        }
+    }
+
+    /// The two sticks as they were when the game's map came up. A player on the way holds them already, and the map stands all the
+    /// same while it opens: the pins came up with the left one 560 px to one side, and were a fifth of a second on the way back; and
+    /// the next push, the first one on the map, was not believed either: they set off 0.18 s after the map, up to 270 px behind
+    /// (28 Dec 2026). So the map does not go with these pushes until a view has it going, or a look at another zoom.
+    pub fn held(&mut self, when: Instant, left: (f64, f64), right: (f64, f64)) {
+        if crate::stick::zooms(right) != 0.0 {
+            self.turn.began = self.told.map(|t| (when, t.0.by, true));
+        }
+        let of = crate::stick::pushes(left);
+        for (way, of) in [of.0, of.1].into_iter().enumerate() {
+            if of != 0.0 {
+                self.stick.before[way] = true;
+                self.stick.goes[way].push_back((when, false));
+            }
         }
     }
 
@@ -1409,6 +1429,10 @@ impl Tracker {
                 continue;
             }
             let (share, goes) = (went[way] / due, self.stick.goes_now(way));
+            // (let go since the first of the two: that the map stood through that push says nothing of the next one)
+            if goes && self.stick.goes[way].back().is_some_and(|g| g.0 > when) {
+                continue;
+            }
             let went = went[way] * due.signum();
             // (6 px is more than a view is off by; and one that has it much further than the stick could is wrong)
             let moved = went >= 6.0 * ui && (0.15..3.0).contains(&share);
@@ -2626,6 +2650,8 @@ mod tests {
         quick: bool,
         /// The stick is another's between these moments (a panel of the game's is open).
         others: (f64, f64),
+        /// The pins are told how the stick was as the map came up (`Tracker::held`).
+        held: bool,
         /// How uneven the pictures' moments are (ms, the usual deviation).
         uneven: f64,
         /// How many times as fast as its script says the map goes, and how old it is in its pictures (ms; the pins take it
@@ -2644,7 +2670,7 @@ mod tests {
 
     impl ByStick {
         fn of(stick: fn(f64) -> (f64, f64)) -> ByStick {
-            ByStick { stick, ends: None, blindly: false, frames: 120.0, looks: 59.0, glances: 45.0, marks: vec![], reach: 29.0, again: 29.0, middle: false, known: vec![], quick: false, others: (0.0, 0.0), uneven: 9.0, fast: 1.0, old: 40.0, stands: 120.0, then: None, seed: 1 }
+            ByStick { stick, ends: None, blindly: false, frames: 120.0, looks: 59.0, glances: 45.0, marks: vec![], reach: 29.0, again: 29.0, middle: false, known: vec![], quick: false, held: false, others: (0.0, 0.0), uneven: 9.0, fast: 1.0, old: 40.0, stands: 120.0, then: None, seed: 1 }
         }
 
         /// For `ms` milliseconds, the tracker told of the stick (`told`) or not, as it was: at each frame of the screen,
@@ -2736,6 +2762,9 @@ mod tests {
                 // the stick as it is read here, and the mouse, which lies still
                 if told && n % 4 == 1 && (self.stick)(t) != read {
                     read = (self.stick)(t);
+                    if self.held && n < 4 {
+                        tracker.held(at(n), read, (0.0, 0.0));
+                    }
                     tracker.stick(at(n), read);
                 }
                 if n % 17 == 0 {
@@ -3286,6 +3315,24 @@ mod tests {
         }
     }
 
+    /// The stick held already as the map comes up, by a player on the way, and the map stands while it opens: so do the pins, and they
+    /// are with it at the first push on it. Held on, they go with the map once it is seen to go.
+    #[test]
+    fn a_stick_held_as_the_map_comes_up() {
+        for seed in 1..=8 {
+            let of = |held, stick: fn(f64) -> (f64, f64)| ByStick { others: (0.0, 420.0), held, quick: true, seed, ..ByStick::of(stick) }.run(3000, true);
+            let let_go = |t: f64| (push(t, 1500.0, 2500.0) - if t < 330.0 { 1.0 } else { 0.0 }, 0.0);
+            let (before, now) = (of(false, let_go), of(true, let_go));
+            println!("held as it comes up: worst while it opens {:.0} px, before {:.0}; at the first push {:.0}, before {:.0}", worst_of(&now, 0, 1480), worst_of(&before, 0, 1480), worst_of(&now, 1500, 2700), worst_of(&before, 1500, 2700));
+            assert!(worst_of(&now, 0, 1480) < 5.0, "it stands: {}", shown(&now, 0, 600));
+            assert!(worst_of(&now, 1500, 2700) < 70.0, "the first push on it: {}", shown(&now, 1500, 1900));
+            let on: fn(f64) -> (f64, f64) = |t| (-push(t, -200.0, 1400.0), 0.0);
+            let now = of(true, on);
+            println!("held on: worst while it opens {:.0} px, as it sets off {:.0}, from 0.2 s after that on {:.0}", worst_of(&now, 0, 420), worst_of(&now, 420, 620), worst_of(&now, 620, 1700));
+            assert!(worst_of(&now, 0, 420) < 5.0 && worst_of(&now, 420, 620) < 260.0 && worst_of(&now, 700, 1700) < 60.0, "{}", shown(&now, 400, 900));
+        }
+    }
+
     /// The map closed with both sticks still pushed, and opened again with them at rest (or the controller asleep), of
     /// which nothing is told: the map stands, as large as it is.
     #[test]
@@ -3522,6 +3569,33 @@ mod tests {
                 // (held on, a look has to say that the map zooms after all)
                 let from = if what == "held on" { until + 260 } else { until };
                 assert!(worst(from, 3600) < 90.0, "{what}: {:.0} px off, looks {phase} ms in: {out:.0?}", worst(from, 3600));
+            }
+        }
+    }
+
+    /// The camera's stick held as the map comes up does not zoom the pins; let go and pushed again it does.
+    #[test]
+    fn a_right_stick_held_as_the_map_comes_up() {
+        let t0 = Instant::now() + Duration::from_secs(5);
+        let at = |n: u64| t0 + Duration::from_millis(n);
+        let v = View { by: 0.6, at: (1000.0, 1000.0) };
+        for held in [true, false] {
+            let mut tracker = Tracker::default();
+            tracker.of(BIG, 2.0, None);
+            tracker.view(v, at(0), at(0), true);
+            if held {
+                tracker.held(at(1), (0.0, 0.0), (0.0, 1.0));
+            }
+            tracker.turn(at(1), (0.0, 1.0));
+            let mut by = |n: u64| { tracker.turned(at(n)); tracker.at(at(n)).unwrap().by };
+            let least = (5..300).step_by(16).map(&mut by).fold(1.0, f64::min);
+            assert_eq!(least == v.by, held, "{least}");
+            if held {
+                tracker.turn(at(300), (0.0, 0.0));
+                tracker.turned(at(350));
+                tracker.turn(at(700), (0.0, 1.0));
+                (700..900).step_by(16).for_each(|n| tracker.turned(at(n)));
+                assert!(tracker.at(at(900)).unwrap().by < 0.55, "the next push is the map's");
             }
         }
     }

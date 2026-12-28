@@ -55,19 +55,22 @@ pub fn zooms(at: Pushed) -> f64 {
 pub struct Sticks {
     held: Arc<Mutex<Vec<Held>>>,
     stop: Arc<AtomicBool>,
+    /// When this began: the moment told with what was pushed then already.
+    pub since: Instant,
 }
 
 impl Sticks {
     pub fn start() -> Sticks {
         let (held, stop) = (Arc::new(Mutex::new(vec![])), Arc::new(AtomicBool::new(false)));
-        let (h, s) = (held.clone(), stop.clone());
+        let (h, s, since) = (held.clone(), stop.clone(), Instant::now());
         std::thread::spawn(move || {
+            let mut first = Some(since);
             // (asking for a controller that isn't there takes Windows long: all four at first, then one missing a second)
             let mut there = [true; 4];
             let (mut asked, mut next) = (Instant::now(), 0);
             let mut was = [0i16; 4];
             while !s.load(Ordering::Relaxed) {
-                let now = Instant::now();
+                let now = first.take().unwrap_or_else(Instant::now);
                 if now.duration_since(asked) >= Duration::from_secs(1) {
                     (asked, next) = (now, (next + 1) % 4);
                     there[next] = true;
@@ -93,7 +96,7 @@ impl Sticks {
                 std::thread::sleep(if there.contains(&true) { EACH } else { Duration::from_millis(100) });
             }
         });
-        Sticks { held, stop }
+        Sticks { held, stop, since }
     }
 
     /// How they went since this was last asked, in order: only what changed.
