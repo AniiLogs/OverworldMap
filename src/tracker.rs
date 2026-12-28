@@ -1196,7 +1196,9 @@ impl Tracker {
         if fast == 0.0 || !known && !last.is_some_and(|i| halts[i].unknown) {
             return Halts::AsForeseen;
         }
+        // (one no mark is known at is over once the map had left it before the last view: back over the same place later it goes on)
         if let Some(i) = last
+            && !(halts[i].unknown && halts[i].left.is_some_and(|l| l <= when))
             && halts[i].marks.first().is_some_and(|m| far(is, *m) <= SNAPS_AGAIN * ui * v.by)
         {
             // gone on from it by what was foreseen: it has not yet, where it is still at the same place
@@ -1210,7 +1212,8 @@ impl Tracker {
                 h.to = Some(moment);
                 return Halts::Held;
             }
-            (h.may, h.to) = (moment + HALTS_YET, None);
+            // (nor has it left it, as was foreseen)
+            (h.may, h.to, h.left) = (moment + HALTS_YET, None, None);
             return Halts::Changed;
         }
         let marks = near(&self.marks, is, out);
@@ -2024,6 +2027,11 @@ impl Tracker {
                 settle.over[way] = (off.abs() / (CATCHES_UP * goes.abs())).clamp(SETTLES, WAITS);
             } else if !stands {
                 settle.over[way] = (off.abs() / goes.abs()).clamp(SETTLES, WAITS);
+                // (ahead of a map that stands at a mark for a moment they wait for it to go on. Taken back to it at once, and on with
+                // it a tenth of a second later, they jumped at every mark not known: 15 times in 26 s of the owner's pushes)
+                if let Some(h) = self.stick.halts.iter().rev().find(|h| h.at(now)) {
+                    settle.from[way] = now.max(h.to.unwrap_or(h.may));
+                }
             } else if self.stick.went[way] {
                 let until = *self.stick.waits[way].get_or_insert(now) + Duration::from_secs_f64(WAITS);
                 (settle.from[way], settle.over[way]) = (now.max(until), GOES_BACK);
@@ -3124,20 +3132,25 @@ mod tests {
 
     /// The map stands at a mark the pins are not told of (a player's own, a quest's), and the glances are as even as they were on
     /// the owner's PC: seen by two of them. Of all frames of pushes one in ten was 126 px off or more, and one in eight over a
-    /// hundred, while glances were taken to be as uneven as looks, and the pins only waited.
+    /// hundred, while glances were taken to be as uneven as looks. And they wait there for the map to go on: taken back to it at
+    /// once they were less off, and jumped at each of them.
     #[test]
     fn a_stand_at_a_mark_not_told_of_is_soon_seen() {
-        let mut all = vec![];
+        let (mut all, mut goes) = (vec![], [0.0f64; 5]);
         for (_, stick) in [PUSHES[0], PUSHES[1], PUSHES[5]] {
             for seed in 1..=8 {
                 let mut game = ByStick { frames: 117.0, looks: 140.0, glances: 17.0, uneven: 1.0, stands: 160.0, reach: 36.0, again: 72.0, middle: true, quick: true, seed, ..ByStick::of(stick) };
                 game.marks = strewn(&game, seed);
-                all.extend(game.run(12_000, true).iter().map(|r| r.1.hypot(r.2)));
+                let run = game.run_on(12_000, true);
+                all.extend(run.0.iter().map(|r| r.1.hypot(r.2)));
+                for (sum, one) in goes.iter_mut().zip(jumpy(&game, &run, 2000)) {
+                    *sum += one / 24.0;
+                }
             }
         }
         all.sort_by(f64::total_cmp);
         let far = all.iter().filter(|o| **o > 100.0).count() as f64 / all.len() as f64;
-        assert!(all[all.len() * 9 / 10] < 100.0 && far < 0.1, "one in ten {:.0} px off, {:.1}% over 100 px", all[all.len() * 9 / 10], 100.0 * far);
+        assert!(all[all.len() * 9 / 10] < 120.0 && far < 0.115 && goes[2] < 20.0 && goes[3] < 0.5, "one in ten {:.0} px off, {:.1}% over 100 px; {:.0} px back a second, {:.2} jumps a second", all[all.len() * 9 / 10], 100.0 * far, goes[2], goes[3]);
     }
 
     /// A panel of the game's over the map has the stick while the map stands at one of its marks: the pins stay with the map
@@ -3170,6 +3183,21 @@ mod tests {
                     let most = off.iter().filter(|o| o.0 > from + 1500).map(|o| o.1.hypot(o.2)).fold(0.0, f64::max);
                     assert!(wandered < 1400.0 && most < 10.0, "{what}, {frames} frames, seed {seed}: {wandered:.0} px in all, {most:.0} px off at most a second and a half later");
                 }
+            }
+        }
+    }
+
+    /// Once taken to stand where no mark is known (a panel open for a moment, a slow frame of the game's), the map goes back over
+    /// the same place soon after: the pins go with it. (Taken for the same stand still, they stopped there and were put back,
+    /// 100 to 160 px off in 34 of 100 runs.)
+    #[test]
+    fn back_over_a_place_the_map_once_stood_at() {
+        let stick = |t: f64| ((push(t, 600.0, 1700.0) - push(t, 1780.0, 3400.0)) * (0.95 + 0.03 * (t / 37.0).sin()), 0.0);
+        for frames in [60.0, 117.0] {
+            for seed in 2..=25 {
+                let game = ByStick { middle: true, others: (1300.0, 1450.0), frames, looks: 130.0, glances: 17.0, uneven: 1.0, quick: true, seed, ..ByStick::of(stick) };
+                let most = game.run(2500, true).iter().filter(|o| o.0 > 1880).map(|o| o.1.hypot(o.2)).fold(0.0, f64::max);
+                assert!(most < 60.0, "{frames} frames, seed {seed}: {most:.0} px off on the way back");
             }
         }
     }
