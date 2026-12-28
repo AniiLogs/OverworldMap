@@ -20,7 +20,7 @@ use tiny_skia::Pixmap;
 pub type Take<'a> = &'a mut dyn FnMut(&[u8], usize, usize, &[[usize; 4]]);
 
 #[cfg(all(test, windows))]
-pub use imp::{Unseen, unseen};
+pub use imp::{Unseen, painted, unseen};
 
 /// A small picture (premultiplied RGBA), and where its corner goes on the drawing: over those before it.
 pub type Piece = (Arc<Pixmap>, i32, i32);
@@ -527,6 +527,8 @@ pub mod imp {
         /// The small pictures on the card; none before the first drawing that has such, nor (`no_pieces`) where that cannot be had.
         pieces: Option<Pieces>,
         no_pieces: bool,
+        /// How often in a row it could not.
+        failed: u8,
     }
 
     impl Painter {
@@ -539,7 +541,7 @@ pub mod imp {
                 let factory: IDXGIFactory2 = dx.GetAdapter()?.GetParent()?;
                 let mut done = None;
                 dev.CreateQuery(&D3D11_QUERY_DESC { Query: D3D11_QUERY_EVENT, MiscFlags: 0 }, Some(&mut done))?;
-                Ok(Painter { dev, ctx, dx, factory, sides: [None, None], done: done.ok_or_else(windows::core::Error::empty)?, pieces: None, no_pieces: false })
+                Ok(Painter { dev, ctx, dx, factory, sides: [None, None], done: done.ok_or_else(windows::core::Error::empty)?, pieces: None, no_pieces: false, failed: 0 })
             }
         }
 
@@ -576,11 +578,12 @@ pub mod imp {
                 }
                 self.pieces.as_mut().map_or(Ok(()), |p| p.draw(&to, &list))?;
                 self.present(&chain)?;
+                self.failed = 0;
                 Ok(chain)
             })();
             did.map_err(|e: windows::core::Error| {
                 crate::proof::line(&format!("the pins over the full map are drawn by the processor: {}", e.message()));
-                (self.pieces, self.no_pieces) = (None, true);
+                (self.pieces, self.no_pieces, self.failed) = (None, true, self.failed.saturating_add(1));
             }).ok()
         }
 
@@ -605,6 +608,31 @@ pub mod imp {
             let mut said = 0i32;
             unsafe { self.ctx.GetData(&self.done, Some((&raw mut said).cast()), 4, 0).is_ok() && said != 0 }
         }
+    }
+
+    /// Pictures painted as the window's thread does, one side after the other, and what Windows was given to show of each, without a
+    /// window. None: this PC has no graphics card for it.
+    #[cfg(test)]
+    pub fn painted(pictures: &[&dyn Picture]) -> Option<Vec<Result<Vec<u8>>>> {
+        let mut painter = Painter::new().ok()?;
+        painter.side(0, (16, 16)).ok()?;
+        Some(pictures.iter().enumerate().map(|(n, picture)| unsafe {
+            let chain = painter.placed(n % 2, *picture).ok_or_else(windows::core::Error::empty)?;
+            // (its other picture is the one shown last)
+            let from: ID3D11Texture2D = chain.GetBuffer(1)?;
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            from.GetDesc(&mut desc);
+            (desc.Usage, desc.BindFlags, desc.CPUAccessFlags, desc.MiscFlags) = (D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ.0 as u32, 0);
+            let mut back = None;
+            painter.dev.CreateTexture2D(&desc, None, Some(&mut back))?;
+            let back: ID3D11Texture2D = back.ok_or_else(windows::core::Error::empty)?;
+            painter.ctx.CopyResource(&back, &from);
+            let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+            painter.ctx.Map(&back, 0, D3D11_MAP_READ, 0, Some(&mut m))?;
+            let rgba = (0..desc.Height as usize).flat_map(|y| std::slice::from_raw_parts(m.pData.cast::<u8>().add(y * m.RowPitch as usize), desc.Width as usize * 4).iter().copied()).collect();
+            painter.ctx.Unmap(&back, 0);
+            Ok(rgba)
+        }).collect())
     }
 
     /// Drawings put together, or sent as boxes, on a picture of the card's that nobody sees: its pixels after each, how long
@@ -776,7 +804,11 @@ pub mod imp {
                             let _ = said.send(GetWindowDisplayAffinity(hwnd, &mut now).is_ok() && now == WDA_EXCLUDEFROMCAPTURE.0);
                         }
                         Some(Job::Forget) => {
-                            (painter.sides, painter.pieces) = ([None, None], None);
+                            // (where the card could not put a drawing together it is asked again at the next opening: pins so large that
+                            // their pictures had no room on it may be smaller by then)
+                            (painter.sides, painter.pieces, painter.no_pieces) = ([None, None], None, painter.failed >= 3);
+                            // (and one that was still being painted as the pins were put away: nobody takes it)
+                            painted.lock().unwrap().take();
                             painter.ctx.ClearState();
                             painter.ctx.Flush();
                             waiting = None;

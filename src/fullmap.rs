@@ -1504,6 +1504,13 @@ const SHADE: usize = 24;
 /// What was told of a pin before (the last value given with it) holds until the picture says otherwise by a tenth more
 /// or less than that: a pin at the very edge of the rule was drawn in one look and not in the next.
 pub fn shown_by_game(pic: &Picture, keys: &Keys, view: View, pins: &[(usize, (f64, f64), bool, Option<bool>)]) -> Vec<(usize, Option<bool>)> {
+    let sure = |was: Option<bool>| was.map_or(0.0, |was| if was { -0.1 } else { 0.1 });
+    off_the_art(pic, keys, view, pins).into_iter().zip(pins).map(|((pin, off), p)| (pin, off.map(|off| off >= if p.2 { 0.3 } else { 0.5 } + sure(p.3)))).collect()
+}
+
+/// How much of the picture at each of these places is something of the game's own (`shown_by_game`): a share of the 7 x 7 pixels
+/// there, or of 5 x 5.
+fn off_the_art(pic: &Picture, keys: &Keys, view: View, pins: &[(usize, (f64, f64), bool, Option<bool>)]) -> Vec<(usize, Option<f64>)> {
     if pins.is_empty() {
         return vec![];
     }
@@ -1585,7 +1592,7 @@ pub fn shown_by_game(pic: &Picture, keys: &Keys, view: View, pins: &[(usize, (f6
         off[i] = told(i) && most[i] > ICON_OFF;
     }
     let (off, seen) = (Sums::of(w, h, |i| f64::from(u8::from(off[i]))), Sums::of(w, h, |i| f64::from(u8::from(told(i)))));
-    pins.iter().map(|&(pin, (x, y), marked, was)| {
+    pins.iter().map(|&(pin, (x, y), marked, _)| {
         let (cx, cy) = (px(x) - left as i64, px(y) - top as i64);
         let r = if marked { 3 } else { 2 };
         if cx < 0 || cy < 0 || cx >= w as i64 || cy >= h as i64 {
@@ -1596,12 +1603,7 @@ pub fn shown_by_game(pic: &Picture, keys: &Keys, view: View, pins: &[(usize, (f6
         if n * 10.0 < ((2 * r + 1) * (2 * r + 1)) as f64 * 6.0 {
             return (pin, None);
         }
-        let sure = match was {
-            Some(true) => -0.1,
-            Some(false) => 0.1,
-            None => 0.0,
-        };
-        (pin, Some(off.over(x0, y0, x1, y1) >= n * (if marked { 0.3 } else { 0.5 } + sure)))
+        (pin, Some(off.over(x0, y0, x1, y1) / n))
     }).collect()
 }
 
@@ -1851,6 +1853,8 @@ impl Doubt {
 
 /// Half of one of the game's icons, in pixels of a picture's `half`.
 const WHOLE_ICON: f64 = 4.0;
+/// One of the game's icons lies over a place this near (px, 1080p).
+const LIES_OVER: f64 = 18.0;
 
 impl Icons {
     /// A look at a picture `taken` then settles a doubt: the game's icons would be on by now.
@@ -1870,12 +1874,19 @@ impl Icons {
     /// A pin is only asked once the game's icon there would be in the picture whole: told from half of one at the
     /// picture's edge, some were drawn, and taken off again further in. `unseen`: our pins are in no picture. Then one
     /// not told yet of a kind the game has no mark for is free until it is told, so that it comes in with the map.
+    ///
+    /// And then those of the sorts the game's files have no mark for at this zoom are free without being asked, but where a mark
+    /// it does have there lies over them. With the map zoomed all the way out a picture says next to nothing: 46 in a hundred bare
+    /// places looked like an icon, and 25 of the pins the game has none for there (5400 looks of the owner's, 28 Dec 2026), so they came
+    /// in with the map as it was moved, and one in four went off each time it stopped.
     #[allow(clippy::too_many_arguments)]
     pub fn after(mut self, id: &'static str, world: &World, pic: &Picture, keys: &Keys, view: View, had: &Arc<HashSet<usize>>, moving: bool, unseen: bool, taken: Instant) -> (Icons, Arc<HashSet<usize>>) {
         // (with our own pins in the picture it begins with nothing: one kept drawn would hide the icon that says otherwise)
         let another = (self.by / view.by - 1.0).abs() > 0.005;
         let same = self.world == id;
-        let step = world.region.step(1.0 / (view.by * alogs_sanctum::vision::ui_scale(pic.size.0, pic.size.1)));
+        let ui = alogs_sanctum::vision::ui_scale(pic.size.0, pic.size.1);
+        // (a look at a map still on its way there may not have told the step)
+        let step = world.region.step(1.0 / (view.by * ui)).or(self.step.filter(|_| same && !another));
         let never = |p: &Pin| step.is_some_and(|s| p.shown_at(s) == Some(false));
         if self.world != id || another && !unseen {
             // (but where the game had none, it is taken to have none until its icon is seen there)
@@ -1897,9 +1908,13 @@ impl Icons {
                 .map(|(i, _)| (*i, Doubt { since: Some(taken), came: self.unsure.get(i).is_some_and(|d| d.came) })).collect();
             self = Icons { world: id, by: view.by, step, before: shown.keys().copied().collect(), shown, unsure, ..Icons::default() };
         }
+        self.step = step;
+        if unseen {
+            self.shown.retain(|i, shown| !(*shown && never(&world.pins[*i])));
+        }
         let in_view: Vec<(usize, (f64, f64), bool, Option<bool>)> = world.pins.iter().enumerate().filter_map(|(i, p)| {
             let was = self.shown.get(&i).copied();
-            if moving && if was.is_some() { !self.before.contains(&i) && !self.unsure.contains_key(&i) } else { unseen && never(p) } {
+            if unseen && never(p) || moving && was.is_some() && !self.before.contains(&i) && !self.unsure.contains_key(&i) {
                 return None;
             }
             let q = view.to_screen((f64::from(p.x), f64::from(p.y)));
@@ -1967,8 +1982,16 @@ impl Icons {
             if *shown { k.1 += 1 } else { k.0 += 1 }
         }
         let ours = |p: &Pin| !p.marked() || of_kind.get(&p.kind).is_some_and(|k| k.0 >= 3 && k.1 == 0) || never(p);
+        // (the marks it has, by the pictures; those it always has until a picture has none there)
+        let has = |i: &usize, p: &Pin| match self.shown.get(i) { Some(shown) => *shown && mark(p), None => p.always_shown() };
+        let mut has: Vec<(f32, f32)> = if unseen && step.is_some() { world.pins.iter().enumerate().filter(|(i, p)| has(i, p) && !never(p)).map(|(_, p)| (p.x, p.y)).collect() } else { vec![] };
+        has.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        let far = (LIES_OVER * ui * view.by) as f32;
+        // (from left to right: Breezy Plains has 11,000 pins, and this is asked of most of them at every look)
+        let under = |p: &Pin| has[has.partition_point(|m| m.0 <= p.x - far)..].iter().take_while(|m| m.0 < p.x + far).any(|m| (m.0 - p.x).hypot(m.1 - p.y) < far) && never(p);
         let free: HashSet<usize> = self.shown.iter().filter(|(_, shown)| !**shown).map(|(i, _)| *i)
-            .chain(world.pins.iter().enumerate().filter(|(i, p)| unseen && !self.shown.contains_key(i) && (held.contains(i) || ours(p))).map(|(i, _)| i)).collect();
+            .chain(world.pins.iter().enumerate().filter(|(i, p)| unseen && !self.shown.contains_key(i) && (held.contains(i) || ours(p))).map(|(i, _)| i))
+            .filter(|i| !under(&world.pins[*i])).collect();
         // the same list as before stays the very same: the drawing tells by that that nothing is to be drawn anew
         let free = if free == **had { had.clone() } else { Arc::new(free) };
         (self, free)
@@ -2191,6 +2214,8 @@ pub struct Maps {
     renewed: bool,
     /// When the map last went from under the pins, as last looked at here (`Watch::went`).
     went: Option<Instant>,
+    /// Since when the game's map may be open, told to the drawing (follow.rs `Shared`).
+    opens: Arc<Mutex<Option<Instant>>>,
     /// The views kept from the last time (`views.json`), as they stand in the file; None until read.
     views: Option<String>,
 }
@@ -2267,8 +2292,8 @@ fn views_of(text: &str) -> (Views, Views) {
 }
 
 impl Maps {
-    pub fn new(went: Arc<Mutex<Option<Instant>>>) -> Maps {
-        Maps { home: Watch { went, ..Default::default() }, ..Default::default() }
+    pub fn new(went: Arc<Mutex<Option<Instant>>>, opens: Arc<Mutex<Option<Instant>>>) -> Maps {
+        Maps { home: Watch { went, ..Default::default() }, opens, ..Default::default() }
     }
 
     /// The pins the full map was newly seen to tick, each once a run (one unmarked by hand after stays so).
@@ -2328,6 +2353,10 @@ impl Maps {
                 }
             }
             self.away = None;
+        }
+        {
+            let mut opens = self.opens.lock().unwrap();
+            *opens = (on && open).then(|| opens.unwrap_or_else(Instant::now));
         }
         let went = *self.home.went.lock().unwrap();
         if went != self.went {
@@ -3846,8 +3875,9 @@ mod tests {
         assert_eq!(**super::stops(std::iter::once((&here, (0.0, 0.0), &was))), [(200.0, 40.0)]);
     }
 
-    /// At a zoom the game has no marks of a sort, by its files: ours are on such pins as soon as they come in, and none is one of its
-    /// marks, whatever a picture says. Its teleports are before they come in, until a place is told to have none.
+    /// At a zoom the game has no marks of a sort, by its files: ours are on such pins as soon as they come in and stay on them, and none
+    /// is one of its marks, whatever a picture says; but under a mark it does have there none is drawn. Its teleports are marks before
+    /// they come in, until a place is told to have none.
     #[test]
     fn the_games_files_say_which_marks_it_has_at_a_zoom() {
         let k = keys(4000, 3000);
@@ -3855,17 +3885,22 @@ mod tests {
         let view = View { by: 1.2, at: (900.0, 700.0) };
         let pin = |x: f64, y: f64, kind: usize, key: &str| crate::world::Pin { x: (view.at.0 + view.by * x) as f32, y: (view.at.1 + view.by * y) as f32, layer: "items".into(), icon: 0, kind, key: key.into(), respawn: None, check: None, height: None, badge: None, rematch: 0, when: vec![] };
         let world = World::of(&crate::world::REGIONS[0], vec![pin(600.0, 400.0, 0, "chest:treasure@icon"), pin(900.0, 600.0, 0, "chest:treasure@bare"), pin(5000.0, 400.0, 0, "chest:treasure@out"),
-            pin(1200.0, 700.0, 1, "current-poi-10406@none"), pin(4000.0, 700.0, 1, "current-poi-10406@out"), pin(1500.0, 400.0, 2, "current-poi-10305@bare"), pin(4000.0, 900.0, 2, "current-poi-10305@out")], vec![]);
+            pin(1200.0, 700.0, 1, "current-poi-10406@none"), pin(4000.0, 700.0, 1, "current-poi-10406@out"), pin(1500.0, 400.0, 2, "current-poi-10305@bare"), pin(4000.0, 900.0, 2, "current-poi-10305@out"),
+            pin(1300.0, 300.0, 1, "current-poi-10406@icon"), pin(1312.0, 304.0, 0, "chest:treasure@under"), pin(1330.0, 300.0, 0, "chest:treasure@beside"), pin(4010.0, 700.0, 0, "chest:treasure@under, out")], vec![]);
         let mut m = picture(view, (1920, 1080));
-        for py in 382..418 {
-            for px in 582..618 {
-                m.data[py * 1920 + px] = 252;
+        for (x, y) in [(600, 400), (1300, 300)] {
+            for py in y - 18..y + 18 {
+                m.data[py * 1920 + x - 18..py * 1920 + x + 18].fill(252);
             }
         }
         let t0 = Instant::now();
         let (mut icons, mut free, mut got) = (Icons::default(), Arc::<HashSet<usize>>::default(), vec![]);
-        for ms in [0, 130, 260] {
-            (icons, free) = icons.after(world.region.id, &world, &Picture::of(&m), &k, view, &free, false, true, t0 + Duration::from_millis(ms));
+        for (ms, moving) in [(0, true), (130, false), (260, false), (390, true)] {
+            (icons, free) = icons.after(world.region.id, &world, &Picture::of(&m), &k, view, &free, moving, true, t0 + Duration::from_millis(ms));
+            // (the chests: the one a picture has an icon over, a bare one, one that comes in later, and one beside a teleport's icon. Not
+            // those under a teleport's, seen or still to come in)
+            let chests: Vec<usize> = (0..world.pins.len()).filter(|i| world.pins[*i].kind == 0 && free.contains(i)).collect();
+            assert_eq!(chests, [0, 1, 2, 9], "after {ms} ms");
             let stops = super::stops(std::iter::once((&world, (0.0, 0.0), &icons)));
             let mut is: Vec<usize> = (0..world.pins.len()).filter(|i| stops.contains(&(f64::from(world.pins[*i].x), f64::from(world.pins[*i].y)))).collect();
             is.sort();
@@ -3873,9 +3908,24 @@ mod tests {
             got.push(is);
         }
         assert_eq!(icons.step, Some(3));
-        // (the chest a picture has an icon over is left to it, but is no mark; the one out of the picture has ours when it comes in)
-        assert!(!free.contains(&0) && free.contains(&1) && free.contains(&2) && !free.contains(&4) && !free.contains(&6), "{free:?}");
-        assert_eq!(got, [vec![3, 4, 5], vec![3, 4, 5], vec![4]], "the teleport and the temple in the picture until they are told to have none");
+        assert!(free.contains(&3) && !free.contains(&4) && !free.contains(&6) && !free.contains(&7), "{free:?}");
+        assert_eq!(got, [vec![3, 4, 5, 7], vec![3, 4, 5, 7], vec![4, 7], vec![4, 7]], "the teleport and the temple in the picture until they are told to have none");
+        // (a first look at a map still on its way out does not know the step, and took bare ground for icons; the next one, as near as
+        // makes no other zoom, does)
+        let ui = 1.0;
+        let least = 1.0 / (crate::world::REGIONS[0].wheel_zooms().least * ui);
+        let at = |by: f64| View { by, at: (1500.0 - by * 960.0, 1300.0 - by * 540.0) };
+        let (soon, there) = (at(least / 1.0045), at(least));
+        let p = |x: f32, y: f32, key: &str| crate::world::Pin { x, y, key: key.into(), ..world.pins[0].clone() };
+        let world = World::of(&crate::world::REGIONS[0], vec![p(1500.0, 1300.0, "chest:treasure@a"), p(1200.0, 1000.0, "chest:treasure@b")], vec![]);
+        let shot = |v: View| { let mut m = picture(v, (1920, 1080)); for py in 522..558 { m.data[py * 1920 + 942..py * 1920 + 978].fill(252); } m };
+        assert_eq!((world.region.step(1.0 / soon.by), world.region.step(1.0 / there.by)), (None, Some(4)));
+        let (icons, _) = Icons::default().after(world.region.id, &world, &Picture::of(&shot(soon)), &k, soon, &Arc::default(), false, true, t0);
+        assert_eq!((icons.step, icons.shown.get(&0)), (None, Some(&true)));
+        let (icons, free) = icons.after(world.region.id, &world, &Picture::of(&shot(there)), &k, there, &Arc::default(), false, true, t0 + Duration::from_millis(100));
+        assert!(icons.step == Some(4) && free.contains(&0) && free.contains(&1) && super::stops(std::iter::once((&world, (0.0, 0.0), &icons))).is_empty());
+        let (icons, _) = icons.after(world.region.id, &world, &Picture::of(&shot(soon)), &k, soon, &free, false, true, t0 + Duration::from_millis(200));
+        assert_eq!(icons.step, Some(4), "nor is it forgotten again");
     }
 
     /// Our own pin drawn over a place hides whether the game's icon comes on there: it stays as it was told, and counts as one of the

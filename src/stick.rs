@@ -51,9 +51,28 @@ pub fn zooms(at: Pushed) -> f64 {
     up.signum() * ((up.abs() - 0.3) / 0.7).clamp(0.0, 1.0)
 }
 
+/// The stick is at rest, for the game: what is pushed after that is a push of its own.
+pub fn rests(at: Pushed) -> bool {
+    at.0.hypot(at.1) <= DEAD.0
+}
+
+/// Which of the four controllers are asked for from here on, a second after this was last told: those that are there, and one that is
+/// not (Windows takes long to say so). With none there all of them, as at first: one asleep as the map was opened, or that could
+/// not be read once, was not asked for again for up to four seconds.
+fn asked_again(there: &mut [bool; 4], next: &mut usize) {
+    if there.contains(&true) {
+        *next = (*next + 1) % 4;
+        there[*next] = true;
+    } else {
+        *there = [true; 4];
+    }
+}
+
 /// The sticks read while this is there.
 pub struct Sticks {
     held: Arc<Mutex<Vec<Held>>>,
+    /// They were read once.
+    read: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     /// When this began: the moment told with what was pushed then already.
     pub since: Instant,
@@ -61,19 +80,18 @@ pub struct Sticks {
 
 impl Sticks {
     pub fn start() -> Sticks {
-        let (held, stop) = (Arc::new(Mutex::new(vec![])), Arc::new(AtomicBool::new(false)));
-        let (h, s, since) = (held.clone(), stop.clone(), Instant::now());
+        let (held, read, stop) = (Arc::new(Mutex::new(vec![])), Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        let (h, r, s, since) = (held.clone(), read.clone(), stop.clone(), Instant::now());
         std::thread::spawn(move || {
             let mut first = Some(since);
-            // (asking for a controller that isn't there takes Windows long: all four at first, then one missing a second)
             let mut there = [true; 4];
             let (mut asked, mut next) = (Instant::now(), 0);
             let mut was = [0i16; 4];
             while !s.load(Ordering::Relaxed) {
                 let now = first.take().unwrap_or_else(Instant::now);
                 if now.duration_since(asked) >= Duration::from_secs(1) {
-                    (asked, next) = (now, (next + 1) % 4);
-                    there[next] = true;
+                    asked = now;
+                    asked_again(&mut there, &mut next);
                 }
                 // the one with a stick pushed furthest
                 let mut is = [0i16; 4];
@@ -93,10 +111,17 @@ impl Sticks {
                         was = is;
                     }
                 }
+                r.store(true, Ordering::Release);
                 std::thread::sleep(if there.contains(&true) { EACH } else { Duration::from_millis(100) });
             }
         });
-        Sticks { held, stop, since }
+        Sticks { held, read, stop, since }
+    }
+
+    /// What is pushed as this began is known: it is told next (`take`), if anything is. (Not waited for longer than Windows usually
+    /// takes to say that there is no controller.)
+    pub fn known(&self) -> bool {
+        self.read.load(Ordering::Acquire) || self.since.elapsed() > Duration::from_millis(40)
     }
 
     /// How they went since this was last asked, in order: only what changed.
@@ -135,6 +160,23 @@ mod tests {
         assert_eq!((zooms((0.0, 0.3)), zooms((1.0, 0.1)), zooms((0.0, 1.0)), zooms((0.0, -1.0))), (0.0, 0.0, 1.0, -1.0));
         assert!((zooms((0.0, 0.645)) - 0.5).abs() < 1e-9, "0.65 as the engine hands it on: half way from 0.3 to 1");
         assert!(near(pushes((0.7, 0.7)), (0.5f64.sqrt(), 0.5f64.sqrt())), "aslant, all the way: {:?}", pushes((0.7, 0.7)));
+    }
+
+    /// The controllers asked for: with none there each of them every second; else those there, and each other one every four.
+    #[test]
+    fn a_controller_that_wakes_up() {
+        let (mut there, mut next) = ([false; 4], 0);
+        asked_again(&mut there, &mut next);
+        assert_eq!(there, [true; 4]);
+        let mut asked = [0; 4];
+        for _ in 0..8 {
+            there = [false, true, false, false];
+            asked_again(&mut there, &mut next);
+            for (n, there) in asked.iter_mut().zip(there) {
+                *n += u32::from(there);
+            }
+        }
+        assert_eq!(asked, [2, 8, 2, 2]);
     }
 
     /// By hand, with a controller: what is read for `OW_SECONDS` (5): each change, and how often it was read as another.

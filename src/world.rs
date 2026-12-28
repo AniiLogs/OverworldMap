@@ -274,9 +274,18 @@ pub struct Kind {
     pub layer: String,
 }
 
+/// A number no world had before.
+pub fn numbered() -> u64 {
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    LAST.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+}
+
 /// One region, ready to follow and draw.
 pub struct World {
     pub region: &'static Region,
+    /// Another one for each world read (`numbered`): what is kept of a world is told by it, not by where in memory it lies, where
+    /// the next one may come to lie once it is let go.
+    pub number: u64,
     /// The art in colour, shared by the follower and the drawing: the one copy in memory.
     pub art: Arc<Mat>,
     pub small: crate::place::Small,
@@ -364,7 +373,7 @@ fn halved(a: &Mat) -> Mat {
 impl World {
     pub fn of(region: &'static Region, pins: Vec<Pin>, kinds: Vec<Kind>) -> World {
         let art = Arc::new(Mat::filled(64, 64, 3, 90));
-        let mut world = World { region, small: crate::place::Small::new(&art), half: half(region, &art), art, pins, icons: vec![], kinds, links: HashMap::new(), floors: vec![], outline: vec![], within: None, beside: vec![], said: HashMap::new(), twins: HashMap::new(), turns: None, things: Default::default() };
+        let mut world = World { region, number: numbered(), small: crate::place::Small::new(&art), half: half(region, &art), art, pins, icons: vec![], kinds, links: HashMap::new(), floors: vec![], outline: vec![], within: None, beside: vec![], said: HashMap::new(), twins: HashMap::new(), turns: None, things: Default::default() };
         pair_pages(&mut world);
         world
     }
@@ -1326,7 +1335,7 @@ fn pins_of(home: &Path, region: &'static Region) -> Result<World, String> {
         runs.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
     });
     let art = Arc::new(Mat { w: 0, h: 0, c: 3, data: vec![] });
-    Ok(World { region, half: None, art, small: crate::place::Small::of(&Mat { w: 4, h: 4, c: 3, data: vec![0; 48] }), pins, icons, kinds, links, floors: vec![], outline: vec![], within: None, beside: vec![], said: HashMap::new(), twins: HashMap::new(), turns, things: Default::default() })
+    Ok(World { region, number: numbered(), half: None, art, small: crate::place::Small::of(&Mat { w: 4, h: 4, c: 3, data: vec![0; 48] }), pins, icons, kinds, links, floors: vec![], outline: vec![], within: None, beside: vec![], said: HashMap::new(), twins: HashMap::new(), turns, things: Default::default() })
 }
 
 /// The `art.png` kept in `home`, `size` big, as place.rs reads art. Decoding the PNG takes seconds (Whisperwake's about

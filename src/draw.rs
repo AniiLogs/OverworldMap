@@ -328,9 +328,12 @@ fn away(world: &World, done: &HashSet<usize>, i: usize) -> bool {
 /// the picture as it is, made smaller each time, a pin took 38 millionths of a second, 44 ms for the 1159 of a 4K map
 /// zoomed all the way out (full_map_drawing_cost, 22 Dec 2026).
 fn sprite(world: &World, icon: usize, across: f64, shade: Shade) -> Option<Arc<Pixmap>> {
-    static KEPT: Mutex<Option<std::collections::HashMap<(usize, usize, u32, Shade), Arc<Pixmap>>>> = Mutex::new(None);
+    type Kept = std::collections::HashMap<(u64, usize, usize, u32, Shade), Arc<Pixmap>>;
+    static KEPT: Mutex<Option<Kept>> = Mutex::new(None);
     let from = world.icons.get(icon).and_then(Option::as_ref)?;
-    let key = (world.icons.as_ptr() as usize, icon, (across * 8.0).round() as u32, shade);
+    // (by the world's number: once one was let go, the next one read had its list at the same place, and its pins the pictures of
+    // the other until the program was started anew)
+    let key = (world.number, world.icons.as_ptr() as usize, icon, (across * 8.0).round() as u32, shade);
     let mut kept = KEPT.lock().unwrap();
     let kept = kept.get_or_insert_with(Default::default);
     if let Some(s) = kept.get(&key) {
@@ -2591,6 +2594,7 @@ impl Over {
         self.track.mouse(at, pointer, held && self.popup.is_none(), on_interface(pointer));
         // and what the controller's sticks did
         let since = self.sticks.as_ref().map(|s| s.since);
+        let known = self.sticks.as_ref().is_some_and(crate::stick::Sticks::known);
         for (when, left, right) in self.sticks.as_ref().map(crate::stick::Sticks::take).unwrap_or_default() {
             if since == Some(when) {
                 self.track.held(when, left, right);
@@ -2636,7 +2640,9 @@ impl Over {
             }
         };
         if self.seen != Some(f.taken) {
-            self.seen = Some(f.taken);
+            if self.seen.replace(f.taken).is_none() && let Some(opens) = *sh.opens.lock().unwrap() {
+                self.track.opened(opens);
+            }
             self.track.view(f.view, f.taken, at, true);
             wrote(&mut self.views, true, f.view, f.taken);
         }
@@ -2718,6 +2724,14 @@ impl Over {
                 (true, true) => "the pins over the full map are out of screenshots and recordings: aLogs' pictures of the map have none of them",
                 (true, false) => "the pins over the full map could not be kept out of copies of the screen: their places are left out of the pictures the map is read from",
             });
+        }
+        // The pins come up while a stick is pushed: they are kept off until it is seen whether the map goes with it (tracker.rs `held`).
+        if !known || self.track.asks(at) {
+            if !self.parked && self.seen_now {
+                win.show(false);
+            }
+            self.seen_now = false;
+            return;
         }
         let world = &f.world;
         // the route's done and hidden pins when they are this world's
@@ -3707,6 +3721,21 @@ mod tests {
         a.chunks_exact(4).zip(b.chunks_exact(4)).filter(|(a, b)| a.iter().zip(*b).any(|(a, b)| a.abs_diff(*b) > by)).count()
     }
 
+    /// A pin has its own world's picture, though the pictures of a world let go lay at the same place in memory before: kept by that
+    /// place, the pins of the next region had the icons of the last until the program was started anew.
+    #[test]
+    fn a_pins_picture_is_its_own_worlds() {
+        let all = |red: u8, green: u8| { let mut p = Pixmap::new(40, 40).unwrap(); p.fill(Color::from_rgba8(red, green, 0, 255)); Some(p) };
+        let mut world = World::of(&crate::world::REGIONS[0], vec![], vec![]);
+        world.icons = vec![all(250, 0)];
+        let is = |world: &World| { let p = sprite(world, 0, 20.0, Shade::Plain).unwrap().pixel(10, 10).unwrap(); (p.red() > 200, p.green() > 200) };
+        assert_eq!((is(&world), is(&world)), ((true, false), (true, false)));
+        let next = World::of(&crate::world::REGIONS[0], vec![], vec![]);
+        assert_ne!(next.number, world.number);
+        (world.icons[0], world.number) = (all(0, 250), next.number);
+        assert_eq!(is(&world), (false, true), "the next world's list where the last one's was");
+    }
+
     /// The pins over the full map put together by the graphics card are those the processor draws: with their badges, arrows and
     /// ticks, the grey and the faint ones, one over the other, half out of the picture, the menu over them, and the squares of a
     /// test; also when the card has them already, when its sheet is full, and with nothing on it.
@@ -3748,6 +3777,15 @@ mod tests {
             let (canvas, boxes) = d.canvas(true);
             assert_eq!(off_by(&canvas, card, 2), 0, "drawing {n}: of {} lit", canvas.chunks_exact(4).filter(|p| p[3] > 0).count());
             assert_eq!(boxes.is_empty(), n == 2);
+        }
+        // (and what Windows is given to show, where there is a graphics card: its two sides by turns, one of them of another size once)
+        let mut last: Vec<&Drawing> = drawings[..5].iter().collect();
+        let small = Drawing { size: (300, 200), ..drawing(26.0, 0.25, (0.0, 0.0), None, false) };
+        last.insert(3, &small);
+        if let Some(shown) = crate::card::painted(&last.iter().map(|d| *d as &dyn crate::card::Picture).collect::<Vec<_>>()) {
+            for (n, (d, got)) in last.iter().zip(shown).enumerate() {
+                assert_eq!(off_by(&d.canvas(true).0, &got.expect("the card puts it together"), 2), 0, "shown {n}");
+            }
         }
         let sheets = did.borrow().clone();
         assert!(sheets.iter().all(|s| s.1 == 2048) && sheets.windows(2).any(|s| s[1].0 < s[0].0), "rubbed out when full, and large enough: {sheets:?}");
