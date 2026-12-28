@@ -1901,6 +1901,8 @@ pub struct Shown {
     /// The worlds the game shows on the same map (`Region::beside`): each, where its art lies on `world`'s, and its
     /// pins free to draw.
     pub also: Vec<(Arc<World>, (f64, f64), Arc<HashSet<usize>>)>,
+    /// Where the game's map shows marks of its own (`stops`), on `world`'s art.
+    pub stops: Arc<Vec<(f64, f64)>>,
     /// Where the game has a menu of its own over the map (`menus`): no pin there.
     pub menus: Arc<(usize, Vec<bool>)>,
     /// The arts on the game's map, for glances: `world`'s, and those of the worlds beside it with where each lies.
@@ -1911,6 +1913,17 @@ pub struct Shown {
     /// was forgotten there, and looked for anew all over the art when the land came back: most of a second, after a
     /// wait of up to five. The map dragged against its ends by a program, 22 Dec 2026.)
     pub blind: bool,
+}
+
+/// Where the game's map shows marks of its own, as its pictures told (`Icons`): its map stands for a moment as the controller's
+/// stick takes one of them past the picture's middle (tracker.rs). Of each world in the picture, on the first one's art: the
+/// world, where that lies on its own, and what was told of its pins.
+fn stops<'a>(worlds: impl Iterator<Item = (&'a World, (f64, f64), &'a Icons)>) -> Arc<Vec<(f64, f64)>> {
+    Arc::new(worlds.filter(|(w, _, icons)| icons.world == w.region.id).flat_map(|(w, lies, icons)| {
+        icons.shown.iter().filter(|s| *s.1).filter_map(move |(i, _)| {
+            w.pins.get(*i).filter(|p| p.marked() || p.boss()).map(|p| (f64::from(p.x) - lies.0, f64::from(p.y) - lies.1))
+        })
+    }).collect())
 }
 
 /// What a glance is asked of: the game's window and its picture's size, the view the pins have now, the arts, and
@@ -1924,7 +1937,8 @@ pub struct Ask {
     pub was: Near,
     pub arts: Arc<Vec<(Arc<Keys>, (f64, f64))>>,
     pub zooming: bool,
-    /// As fast as they come, not one every 40 ms: for the quarter of a second after a stroke let go on the move.
+    /// As fast as they come, not one every 40 ms: for the quarter of a second after a stroke let go on the move, and while the
+    /// controller's stick is pushed (the game's map stands and goes on again by it once a second).
     pub fast: bool,
 }
 
@@ -2956,7 +2970,8 @@ impl Watch {
                 crate::cost::count("full map pictures: the view stands");
                 let also = beside.iter().zip(&self.free_beside).map(|(b, free)| (b.0.clone(), b.2, free.clone())).collect();
                 let arts = Arc::new(std::iter::once((keys.clone(), (0.0, 0.0))).chain(beside.iter().map(|b| (b.1.clone(), b.2))).collect::<Vec<_>>());
-                *full.lock().unwrap() = Some(Shown { world: world.clone(), view, size, taken, alive: Instant::now(), free: self.free.clone(), also, menus: self.menus.clone(), arts, blind: self.went.lock().unwrap().is_some_and(|w| taken <= w) });
+                let stops = stops(std::iter::once((&**world, (0.0, 0.0), &self.icons)).chain(beside.iter().zip(&self.icons_beside).map(|(b, icons)| (&*b.0, b.2, icons))));
+                *full.lock().unwrap() = Some(Shown { world: world.clone(), view, size, taken, alive: Instant::now(), free: self.free.clone(), also, stops, menus: self.menus.clone(), arts, blind: self.went.lock().unwrap().is_some_and(|w| taken <= w) });
                 self.stood = Some(Instant::now());
                 return;
             }
@@ -3175,7 +3190,8 @@ impl Watch {
                 let arts = Arc::new(std::iter::once((keys.clone(), (0.0, 0.0))).chain(beside.iter().map(|b| (b.1.clone(), b.2))).collect::<Vec<_>>());
                 let first = full.lock().unwrap().is_none();
                 let blind = went.lock().unwrap().is_some_and(|w| taken <= w);
-                *full.lock().unwrap() = Some(Shown { world, view: s.view, size: pic.size, taken, alive: Instant::now(), free: free.clone(), also, menus: menus_had.clone(), arts, blind });
+                let stops = stops(std::iter::once((&*world, (0.0, 0.0), &icons)).chain(beside.iter().zip(&others).map(|(b, o)| (&*b.0, b.2, &o.0))));
+                *full.lock().unwrap() = Some(Shown { world, view: s.view, size: pic.size, taken, alive: Instant::now(), free: free.clone(), also, stops, menus: menus_had.clone(), arts, blind });
                 if first && let Some(t) = crate::draw::DRAWING.get() {
                     t.unpark();
                 }
@@ -3214,7 +3230,8 @@ impl Watch {
                 let ticking = world.clone();
                 // (the map went since: its view is kept to follow on from, with no pins)
                 let blind = went.lock().unwrap().is_some_and(|w| taken <= w);
-                *full.lock().unwrap() = Some(Shown { world, view: s.view, size: pic.size, taken, alive: Instant::now(), free: free.clone(), also, menus: menus.clone(), arts, blind });
+                let stops = stops(std::iter::once((&*world, (0.0, 0.0), &icons)).chain(beside.iter().zip(&others).map(|(b, o)| (&*b.0, b.2, &o.0))));
+                *full.lock().unwrap() = Some(Shown { world, view: s.view, size: pic.size, taken, alive: Instant::now(), free: free.clone(), also, stops, menus: menus.clone(), arts, blind });
                 // (the drawing looks for something to show every 60 ms while there is nothing: now there is)
                 if first && let Some(t) = crate::draw::DRAWING.get() {
                     t.unpark();
@@ -3659,6 +3676,22 @@ mod tests {
         assert_eq!(wrong, 0, "{wrong} of 60 places of bare ground");
     }
 
+    /// The game's marks are those of its icons that its pictures showed, and its Alphas and Omegas; a world's beside this one lie
+    /// where its art does; and what was told of another world's map says nothing of this one's.
+    #[test]
+    fn the_games_marks_are_those_its_pictures_show() {
+        let pin = |x: f32, layer: &str, key: &str, badge| crate::world::Pin { x, y: 40.0, layer: layer.into(), icon: 0, kind: 0, key: key.into(), respawn: None, check: None, height: None, badge, rematch: 0, when: vec![] };
+        let here = World::of(&crate::world::REGIONS[0], vec![pin(100.0, "chests", "chest:treasure@a", None), pin(200.0, "chests", "chest:treasure@b", None), pin(300.0, "items", "source:hollow_stump@c", None),
+            pin(400.0, "aniimo", "aniimo:1:special:alpha@d", Some(1)), pin(500.0, "chests", "chest:treasure@not told yet", None)], vec![]);
+        let beside = World::of(&crate::world::REGIONS[1], vec![pin(50.0, "teleports", "current-poi-10304@e", None)], vec![]);
+        let told = |id, shown: &[(usize, bool)]| super::Icons { world: id, shown: shown.iter().copied().collect(), ..Default::default() };
+        let (ours, theirs) = (told(here.region.id, &[(0, true), (1, false), (2, true), (3, true)]), told(beside.region.id, &[(0, true)]));
+        let mut got = super::stops([(&here, (0.0, 0.0), &ours), (&beside, (1000.0, 500.0), &theirs)].into_iter()).to_vec();
+        got.sort_by(|a, b| a.0.total_cmp(&b.0));
+        assert_eq!(got, [(-950.0, -460.0), (100.0, 40.0), (400.0, 40.0)]);
+        assert!(super::stops(std::iter::once((&here, (0.0, 0.0), &theirs))).is_empty());
+    }
+
     /// What was told holds while we draw over it and cannot see; another zoom forgets it all (the game shows other
     /// icons there); a pin no picture could tell is drawn after three.
     #[test]
@@ -3950,7 +3983,7 @@ mod tests {
             let steady = Steady { same: SAME, ..Steady::after(None, region.id, with_list(0), &[], &seen, Instant::now()) };
             let mut watch = Watch { keys: Some((region.id, art.clone())), beside: Some((region.id, vec![])), had: Some(v), settled: (true, 0), sure: true, steady: Some(steady), ..Default::default() };
             let t = Instant::now();
-            let shown = Shown { world: world.clone(), view: v, size, taken: t, alive: t, free: Arc::default(), also: vec![], menus: Arc::default(), arts: Arc::default(), blind: false };
+            let shown = Shown { world: world.clone(), view: v, size, taken: t, alive: t, free: Arc::default(), also: vec![], stops: Arc::default(), menus: Arc::default(), arts: Arc::default(), blind: false };
             let full = Arc::new(Mutex::new(Some(shown)));
             let by = v.by * astray;
             let pins = View { by, at: (v.at.0 + (v.by - by) * 960.0, v.at.1 + (v.by - by) * 540.0) };
@@ -4042,7 +4075,7 @@ mod record_by_hand {
         let mut maps = Maps::default();
         for hand in [true, false] {
             let old = View { by: 1.0 / 4.2, at: (1946.0, 2330.0) };
-            let shown = Shown { world: here.clone(), view: old, size, taken: Instant::now(), alive: Instant::now(), free: Arc::default(), also: vec![], menus: Arc::default(), arts: Arc::default(), blind: false };
+            let shown = Shown { world: here.clone(), view: old, size, taken: Instant::now(), alive: Instant::now(), free: Arc::default(), also: vec![], stops: Arc::default(), menus: Arc::default(), arts: Arc::default(), blind: false };
             let (full, t) = (Arc::new(Mutex::new(Some(shown))), Instant::now());
             maps.away = None;
             maps.home.start(old);
