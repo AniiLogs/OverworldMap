@@ -4,6 +4,14 @@ Each `## x.y.z` section is that version's patch notes: aLogs shows them (General
 the build puts them on the GitHub release. Write for players: what is different for them, not how it was done. Newest
 first; group under **New**, **Improved** and **Fixed**. The build fails when plugin.json's version has no section.
 
+## 0.5.25
+
+### Improved
+- **Less work for your PC while you push the full map with a controller:** Idyll Helper now reads smaller pictures of the map, and searches it about half as often.
+
+### Fixed
+- **Pins that still jumped or trailed when you moved the full map with a controller:** the game puts its own icons on the map a moment after a place comes into view. Idyll Helper looked too early, took many of them for missing, and was then surprised each time the map stopped at one. It now looks again until it's sure. It also notices much sooner when the map stops at something it doesn't know, such as a marker of your own, and the pins may still jump a little there.
+
 ## 0.5.24
 
 ### Fixed
