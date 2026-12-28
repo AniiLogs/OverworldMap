@@ -2551,11 +2551,13 @@ impl Over {
         let frame = screen_clock().and_then(|(next, each)| next.checked_sub(each)).filter(|t| *t <= at && at.duration_since(*t) < Duration::from_millis(20)).unwrap_or(at);
         self.track.turned(frame.checked_sub(PANE_AHEAD).unwrap_or(at));
         let view = self.track.at(frame.checked_sub(PANE_AHEAD).unwrap_or(at)).unwrap_or(f.view);
+        // (it is looked for from where it is thought to be: the pins may be waiting for it, up to 200 px (1080p) ahead)
+        let thought = self.track.place(frame.checked_sub(PANE_AHEAD).unwrap_or(at)).unwrap_or(view);
         // (and on its way to the zoom the wheel has sent it to: where the pane goes; `view` is where that ends)
         let going = self.track.on_its_way(frame.checked_sub(PANE_AHEAD).unwrap_or(at)).unwrap_or(view);
         let was = {
             let mut was = sh.near.lock().unwrap();
-            was.push_back((view, at));
+            was.push_back((thought, at));
             while was.front().is_some_and(|w| at.saturating_duration_since(w.1) > crate::fullmap::WAS) {
                 was.pop_front();
             }
@@ -2565,7 +2567,7 @@ impl Over {
         // leaves nothing out of its picture).
         let stirring = self.track.stirring(at);
         if self.unseen && stirring && !f.blind {
-            let ask = crate::fullmap::Ask { game: sh.game.load(Ordering::Relaxed), size: (client.2, client.3), near: view, was, arts: f.arts.clone(), zooming: self.track.zooming(at), fast: self.track.let_go_lately(at) || self.track.drag_begins(at) };
+            let ask = crate::fullmap::Ask { game: sh.game.load(Ordering::Relaxed), size: (client.2, client.3), near: thought, was, arts: f.arts.clone(), zooming: self.track.zooming(at), fast: self.track.let_go_lately(at) || self.track.drag_begins(at) };
             self.glancer.get_or_insert_with(crate::fullmap::Glancer::start).ask(Some(ask));
         } else if let Some(g) = &self.glancer {
             g.ask(None);
