@@ -2611,7 +2611,7 @@ impl Over {
         // and what the controller's sticks did
         let since = self.sticks.as_ref().map(|s| s.since);
         let known = self.sticks.as_ref().is_some_and(crate::stick::Sticks::known);
-        self.track.steers(crate::filter::steers());
+        self.track.steers(crate::filter::steers(), at);
         for (when, left, right) in self.sticks.as_ref().map(crate::stick::Sticks::take).unwrap_or_default() {
             if since == Some(when) {
                 self.track.held(when, left, right);

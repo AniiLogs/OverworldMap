@@ -9,7 +9,7 @@ first; group under **New**, **Improved** and **Fixed**. The build fails when plu
 ### Fixed
 - **The game's "Other" filter with a controller:** switching it off on the full map now hides Idyll Helper's pins there with a controller too. Until now that only worked with mouse and keyboard.
 - **Pins that moved a little with your stick:** while you pushed the full map with a controller, the pins trailed behind it or ran a little ahead, and slid back when you let go. How quickly the map follows your stick is different each time you play. Idyll Helper now measures that and puts the pins where the map really is.
-- **Pins that slid away while the map stood still:** if you used the stick to go through the filters at the bottom of the map or to choose another area, the pins went along for a moment. Now they stay in their places.
+- **Pins that slid away while the map stood still:** if you used the stick to go through the filters at the bottom of the map or to choose another area, the pins went along for a moment. Now they stay in their places. Only if you push the stick in the very moment you get there can they still twitch once.
 
 ## 0.5.26
 
