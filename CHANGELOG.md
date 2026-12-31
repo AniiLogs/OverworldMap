@@ -4,6 +4,13 @@ Each `## x.y.z` section is that version's patch notes: aLogs shows them (General
 the build puts them on the GitHub release. Write for players: what is different for them, not how it was done. Newest
 first; group under **New**, **Improved** and **Fixed**. The build fails when plugin.json's version has no section.
 
+## 0.5.27
+
+### Fixed
+- **The game's "Other" filter with a controller:** switching it off on the full map now hides Idyll Helper's pins there with a controller too. Until now that only worked with mouse and keyboard.
+- **Pins that moved a little with your stick:** while you pushed the full map with a controller, the pins trailed behind it or ran a little ahead, and slid back when you let go. How quickly the map follows your stick is different each time you play. Idyll Helper now measures that and puts the pins where the map really is.
+- **Pins that slid away while the map stood still:** if you used the stick to go through the filters at the bottom of the map or to choose another area, the pins went along for a moment. Now they stay in their places.
+
 ## 0.5.26
 
 ### Improved

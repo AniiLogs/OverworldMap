@@ -2611,6 +2611,7 @@ impl Over {
         // and what the controller's sticks did
         let since = self.sticks.as_ref().map(|s| s.since);
         let known = self.sticks.as_ref().is_some_and(crate::stick::Sticks::known);
+        self.track.steers(crate::filter::steers());
         for (when, left, right) in self.sticks.as_ref().map(crate::stick::Sticks::take).unwrap_or_default() {
             if since == Some(when) {
                 self.track.held(when, left, right);
@@ -2672,15 +2673,18 @@ impl Over {
             wrote(&mut self.views, false, view, taken);
             (self.glanced, self.glances) = (Some(at), self.glances + 1);
         }
-        // the map dragged on since: the pins with it, where the mouse had the map `PANE_AHEAD` ago
+        // the map gone on since: the pins with it, where the mouse had the map `PANE_AHEAD` ago, or the stick so long ago as it takes
         // (counted from the screen's own frame, not from when this turn happens to begin)
-        let frame = screen_clock().and_then(|(next, each)| next.checked_sub(each)).filter(|t| *t <= at && at.duration_since(*t) < Duration::from_millis(20)).unwrap_or(at);
-        self.track.turned(frame.checked_sub(PANE_AHEAD).unwrap_or(at));
-        let view = self.track.at(frame.checked_sub(PANE_AHEAD).unwrap_or(at)).unwrap_or(f.view);
+        let clock = screen_clock();
+        let frame = clock.and_then(|(next, each)| next.checked_sub(each)).filter(|t| *t <= at && at.duration_since(*t) < Duration::from_millis(20)).unwrap_or(at);
+        let ahead = clock.and_then(|(_, each)| self.track.ahead(each)).unwrap_or(PANE_AHEAD);
+        let then = frame.checked_sub(ahead).unwrap_or(at);
+        self.track.turned(then);
+        let view = self.track.at(then).unwrap_or(f.view);
         // (it is looked for from where it is thought to be: the pins may be waiting for it, up to 200 px (1080p) ahead)
-        let thought = self.track.place(frame.checked_sub(PANE_AHEAD).unwrap_or(at)).unwrap_or(view);
+        let thought = self.track.place(then).unwrap_or(view);
         // (and on its way to the zoom the wheel has sent it to: where the pane goes; `view` is where that ends)
-        let going = self.track.on_its_way(frame.checked_sub(PANE_AHEAD).unwrap_or(at)).unwrap_or(view);
+        let going = self.track.on_its_way(then).unwrap_or(view);
         let was = {
             let mut was = sh.near.lock().unwrap();
             was.push_back((thought, at));
@@ -3004,6 +3008,10 @@ impl Over {
 /// counted from the turn itself the pins went in uneven steps on a map that went evenly: 2.0 px of shake from frame
 /// to frame usually and 7.6 at one frame in ten, against 1.4 and 4.5 so (every frame of the screen read while the map
 /// was dragged by a program, shake.rs, 23 Dec 2026).
+///
+/// By the controller's stick the game's map is 18 to 34 ms behind it, another time each time the game is played: what the views have
+/// told of that is taken there (`Tracker::ahead`). With these 13 ms the pins were 9 ms behind a map quick to follow, 18 px of a 4K
+/// picture at full push, and went back onto it when the stick was let go: they moved with the stick (30 Dec 2026).
 const PANE_AHEAD: Duration = Duration::from_millis(13);
 
 /// The map's frames, each begun as the screen shows one of its own: every one, or every second, third... so that there
