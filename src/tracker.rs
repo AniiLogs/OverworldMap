@@ -374,6 +374,9 @@ const POINTER: f64 = 1000.0;
 /// known, so it has to be seen. Taken to go with one it did not, the pins ran off by 250 px and came back; the other way round they are
 /// 140 px behind, and catch up.
 const COMES_UP: Duration = Duration::from_millis(600);
+/// A push begun no longer ago than this as the game's line of buttons is read to say that the stick moves the map again was made on the
+/// map: the line is read every 100 to 130 ms, in pictures some 30 ms old.
+const JUST_BACK: Duration = Duration::from_millis(200);
 /// The pins that come up while a stick is pushed are kept off for no longer than this until two views have said whether the map goes
 /// with it.
 const ASKS: Duration = Duration::from_millis(250);
@@ -550,7 +553,12 @@ struct Stick {
     before: bool,
     /// When the game's map came up, as far as that is known (`COMES_UP`).
     up: Option<Instant>,
-    /// Pushed that way so that the map may not have taken it, for one of these two reasons.
+    /// The game says itself that it moves something else now (`Tracker::steers`); it has said so since it last said that it moves
+    /// the map; and the map went with a push all the same: then that is not believed until it says the map again.
+    elsewhere: bool,
+    other: bool,
+    doubt: bool,
+    /// Pushed that way so that the map may not have taken it, for one of these three reasons.
     young: [bool; 2],
     /// The map was seen to go with it since it was last pushed that way; and how surely the last views have it standing
     /// (`SURE`).
@@ -648,11 +656,17 @@ const PACE_ODD: (f64, f64) = (4.0, 0.3);
 const PACE_OVER: (f64, f64) = (0.12, 0.6);
 /// What they tell is taken once it is about this many times as far off as they may be wrong by (`Pace::off`).
 const PACE_CLEAR: f64 = 2.0;
+/// What the three are taken to be until then: the script's speed, and pictures so much younger than `LAG_AT_FIRST` (seconds: 6 to 22
+/// ms in 18 uses of the map by the owner, another each time, 27 to 30 Dec 2026).
+const PACE_FIRST: [f64; 3] = [1.0, 0.013, 0.013];
+/// So long after the screen's frame it shows the map in is a picture taken (seconds): 3 to 5 ms in the mean of five recordings of the
+/// screen, and with 6 the pins were nearest to the map when the owner's pushes were played again (30 Dec 2026).
+const SHOWN: f64 = 0.006;
 
 impl Default for Pace {
     fn default() -> Pace {
         let (fast, age) = (PACE_AT_FIRST.0.powi(2), PACE_AT_FIRST.1.powi(2));
-        Pace { is: [1.0, 0.0, 0.0], unsure: [[fast, 0.0, 0.0], [0.0, age, 0.0], [0.0, 0.0, age]], odd: 0.0, seen: VecDeque::new() }
+        Pace { is: PACE_FIRST, unsure: [[fast, 0.0, 0.0], [0.0, age, 0.0], [0.0, 0.0, age]], odd: 0.0, seen: VecDeque::new() }
     }
 }
 
@@ -704,9 +718,9 @@ impl Pace {
     /// How far off one of the three is taken to be: all of what the views say once that is clearly more than they may be
     /// wrong by, next to nothing of it before, and never from the one to the other at once.
     fn off(&self, i: usize) -> f64 {
-        let off = self.is[i] - if i == 0 { 1.0 } else { 0.0 };
+        let off = self.is[i] - PACE_FIRST[i];
         let clear = off * off / (off * off + PACE_CLEAR.powi(2) * self.unsure[i][i]);
-        if off == 0.0 { 0.0 } else { off * clear }
+        (if i == 0 { 0.0 } else { PACE_FIRST[i] }) + if off == 0.0 { 0.0 } else { off * clear }
     }
 
     /// The moment a view of a kind (looks, glances) shows the map of, by when it was thought to be of.
@@ -758,6 +772,18 @@ impl Stick {
         self.goes[way].back().is_none_or(|g| g.1)
     }
 
+    /// Since when it has been pushed that way without a break.
+    fn push_began(&self, way: usize) -> Option<Instant> {
+        self.trail.iter().rev().take_while(|l| [l.1.0, l.1.1][way] != 0.0).last().map(|l| l.0)
+    }
+
+    /// The map goes with it, whatever the game's line of buttons was read to say.
+    fn goes_all_the_same(&mut self) {
+        if std::mem::take(&mut self.elsewhere) {
+            self.doubt = true;
+        }
+    }
+
     /// It is pushed otherwise from `when` on.
     fn pushed(&mut self, when: Instant, v: (f64, f64)) {
         let was = self.now();
@@ -766,7 +792,7 @@ impl Stick {
             if was == 0.0 && is != 0.0 {
                 self.came.pushes += 1;
                 (self.went[way], self.gone[way], self.stood[way]) = (false, false, 0.0);
-                self.young[way] = self.before || self.up.is_some_and(|u| when.saturating_duration_since(u) < COMES_UP);
+                self.young[way] = self.elsewhere || self.before || self.up.is_some_and(|u| when.saturating_duration_since(u) < COMES_UP);
                 if self.young[way] && self.goes_now(way) {
                     self.goes[way].push_back((when, false));
                 }
@@ -1142,6 +1168,35 @@ impl Tracker {
         let middle = (self.size.0 / 2.0, self.size.1 / 2.0);
         let (a, b) = (had.to_art(middle), v.to_art(middle));
         Some(((a.0 - b.0) * way.0 + (a.1 - b.1) * way.1) / v.by > 0.35 * due * due)
+    }
+
+    /// Whether the left stick moves the map, by the line of buttons at its foot (filter.rs `steers`): with a controller one goes
+    /// through the game's filters and other rows with the same stick, and the map stands. The first push there took the pins along
+    /// until two views had the map standing, a fifth of a second and a hundred pixels later, and the first one back on the map was
+    /// waited for (30 Dec 2026: "they move with the movement of the cursor").
+    pub fn steers(&mut self, map: Option<bool>, now: Instant) {
+        let stick = &mut self.stick;
+        stick.doubt &= map != Some(true);
+        stick.other |= map == Some(false);
+        stick.elsewhere = map == Some(false) && !stick.doubt;
+        if map != Some(true) || !std::mem::take(&mut stick.other) {
+            return;
+        }
+        for way in 0..2 {
+            // back on the map: at rest it goes with the next push, and with one just made it has gone from that push's start (the line
+            // is read every tenth of a second or so). One held for longer may be the panel's still: the views tell.
+            let since = stick.push_began(way);
+            if stick.goes_now(way) || since.is_some_and(|s| now.saturating_duration_since(s) > JUST_BACK) {
+                continue;
+            }
+            let Some(since) = since.or(stick.trail.back().map(|l| l.0)) else { continue };
+            while stick.goes[way].back().is_some_and(|g| !g.1 && g.0 >= since) {
+                stick.goes[way].pop_back();
+            }
+            if !stick.goes_now(way) {
+                stick.goes[way].push_back((since, true));
+            }
+        }
     }
 
     /// The game's map came up then.
@@ -1549,6 +1604,7 @@ impl Tracker {
         let due = self.stick.way(first.1, moment, true);
         for (way, (went, due)) in [((is.0 - first.0.0) / by, due.0), ((is.1 - first.0.1) / by, due.1)].into_iter().enumerate() {
             if !self.stick.goes_now(way) && due.abs() >= TELLS * ui && went.abs() >= least {
+                self.stick.goes_all_the_same();
                 (self.stick.before, self.stick.up, self.stick.went[way], self.stick.stood[way]) = (false, None, true, 0.0);
                 self.stick.goes[way].push_back((moment, true));
                 self.stick.pace.seen.clear();
@@ -1637,8 +1693,8 @@ impl Tracker {
         }
         let ((off, most), late, zooms, stands) = (Came::of(&mut came.off), Came::of(&mut came.late).0, Came::of(&mut came.zooms).0, Came::of(&mut came.stands));
         Some(format!(
-            "the map by the controller's sticks: {} pushes, the pins off by {off:.0} px in the middle and {most:.0} at one view in twenty (of 1080p, {} views), pictures {late:.0} ms later than thought ({}; looks taken as {:.0} ms younger than at first, glances {:.0}), {:.2} times as fast as the game's script says; seen to stand {} times, to go again {} (after {:.0} ms in the middle, {:.0} one time in twenty); at the game's marks {} times as foreseen, {} times not, {} times unforeseen; {} zooms, {zooms:.1}% off in the middle",
-            came.pushes, came.off.len(), came.late.len(), 1000.0 * self.stick.pace.off(1), 1000.0 * self.stick.pace.off(2), self.stick.times(), came.stood, came.again, stands.0, stands.1, came.marks[0], came.marks[1], came.marks[2], came.zooms.len()
+            "the map by the controller's sticks: {} pushes, the pins off by {off:.0} px in the middle and {most:.0} at one view in twenty (of 1080p, {} views), pictures {late:.0} ms later than thought ({}; looks taken as {:.0} ms younger than at first, glances {:.0}: {:.0} ms after the stick), {:.2} times as fast as the game's script says; seen to stand {} times, to go again {} (after {:.0} ms in the middle, {:.0} one time in twenty); at the game's marks {} times as foreseen, {} times not, {} times unforeseen; {} zooms, {zooms:.1}% off in the middle",
+            came.pushes, came.off.len(), came.late.len(), 1000.0 * self.stick.pace.off(1), 1000.0 * self.stick.pace.off(2), 1000.0 * (self.drag.lag(false).as_secs_f64() - self.stick.pace.off(2)), self.stick.times(), came.stood, came.again, stands.0, stands.1, came.marks[0], came.marks[1], came.marks[2], came.zooms.len()
         ))
     }
 
@@ -1922,6 +1978,18 @@ impl Tracker {
         !self.zoomed.is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(125))
     }
 
+    /// How long before the screen's frame a turn begins with the pins are put where the stick had the map, once it is used (the next
+    /// comes `each` later): that next one shows them, beside the map of its own moment. A picture taken `SHOWN` after a frame has
+    /// the map where the stick had it its lag before.
+    pub fn ahead(&self, each: Duration) -> Option<Duration> {
+        self.stick.since?;
+        let pace = &self.stick.pace;
+        // (by the kind of pictures that has told its lag more surely)
+        let exact = pace.unsure[1][1] < pace.unsure[2][2];
+        let lag = self.drag.lag(exact).as_secs_f64() - pace.off(if exact { 1 } else { 2 });
+        Some(Duration::from_secs_f64((lag - SHOWN - each.as_secs_f64()).clamp(0.0, 0.05)))
+    }
+
     /// How long before a picture's time the mouse was where its map shows it, as learned, a look's and a glance's
     /// (for the trace).
     pub fn lags(&self) -> (Duration, Duration) {
@@ -2050,6 +2118,7 @@ impl Tracker {
             if goes {
                 // (from then on, whichever way it was turned meanwhile)
                 (self.stick.before, self.stick.up) = (false, None);
+                self.stick.goes_all_the_same();
                 for way in 0..2 {
                     (self.stick.went[way], self.stick.gone[way]) = (true, true);
                     // (when it was let go or pushed anew since stays known: of a push that is over the next pair of views says nothing)
@@ -2102,6 +2171,7 @@ impl Tracker {
                 self.stick.stood[way] = 0.0;
                 if goes {
                     (self.stick.before, self.stick.up) = (false, None);
+                    self.stick.goes_all_the_same();
                     self.stick.came.again += 1;
                     if let Some(stood) = self.stick.goes[way].back().filter(|g| !g.1) {
                         self.stick.came.stands.push(1000.0 * moment.saturating_duration_since(stood.0).as_secs_f64());
@@ -2938,7 +3008,7 @@ mod tests {
     /// map goes by how far the stick is pushed, across and down each on its own; at its end the game's pointer goes on
     /// instead, and comes back first; and near a mark (36 units) the pointer is drawn onto it, during which the map
     /// stands, until the stick is next held otherwise. Its pictures come as they do in play: looks and glances so far
-    /// apart, so old when they are had, showing the map 40 ms back, all of it uneven; a glance finds nothing when the
+    /// apart, so old when they are had, showing the map 27 ms back, all of it uneven; a glance finds nothing when the
     /// pins were further than it can see.
     struct ByStick {
         stick: fn(f64) -> (f64, f64),
@@ -2971,13 +3041,17 @@ mod tests {
         /// How uneven the pictures' moments are (ms, the usual deviation).
         uneven: f64,
         /// How many times as fast as its script says the map goes, and how old it is in its pictures (ms; the pins take it
-        /// for 40 until they know better).
+        /// for 27 until they know better).
         fast: f64,
         old: f64,
         /// How long the map stands while the pointer is drawn onto a mark (ms).
         stands: f64,
         /// From when on (ms) it goes at another speed, and at which (as `fast`).
         then: Option<(f64, f64)>,
+        /// The game says at its foot whether the stick is another's, as each look's picture has it (`Tracker::steers`); and from
+        /// then on it is read to say so though the stick moves the map.
+        says: bool,
+        missed: f64,
         seed: u64,
     }
 
@@ -2986,7 +3060,7 @@ mod tests {
 
     impl ByStick {
         fn of(stick: fn(f64) -> (f64, f64)) -> ByStick {
-            ByStick { stick, ends: None, blindly: false, frames: 120.0, looks: 59.0, glances: 45.0, marks: vec![], reach: 29.0, again: 29.0, middle: false, known: vec![], quick: false, held: false, comes: 0, others: (0.0, 0.0), uneven: 9.0, fast: 1.0, old: 40.0, stands: 120.0, then: None, seed: 1 }
+            ByStick { stick, ends: None, blindly: false, frames: 120.0, looks: 59.0, glances: 45.0, marks: vec![], reach: 29.0, again: 29.0, middle: false, known: vec![], quick: false, held: false, comes: 0, others: (0.0, 0.0), uneven: 9.0, fast: 1.0, old: 27.0, stands: 120.0, then: None, says: false, missed: f64::INFINITY, seed: 1 }
         }
 
         /// For `ms` milliseconds, the tracker told of the stick (`told`) or not, as it was: at each frame of the screen,
@@ -3080,7 +3154,7 @@ mod tests {
                 // the stick as it is read here, and the mouse, which lies still
                 if self.held && n == self.comes.max(1) {
                     if n > 1 {
-                        tracker.view(was[n.saturating_sub(90) as usize], at(n.saturating_sub(50)), at(n), true);
+                        tracker.view(was[(n as f64 - 50.0 - self.old).max(0.0) as usize], at(n.saturating_sub(50)), at(n), true);
                     }
                     tracker.opened(at(n));
                 }
@@ -3102,6 +3176,9 @@ mod tests {
                 }
                 if t >= next_look {
                     next_look += self.looks * (1.0 + noise(0.25));
+                    if self.says {
+                        tracker.steers(Some(!(self.others.0..self.others.1).contains(&(t - self.old)) && t < self.missed), at(n));
+                    }
                     let off = self.uneven * (noise(1.0) + noise(1.0) + noise(1.0));
                     let v = was[(t - self.old - off).clamp(0.0, t) as usize];
                     coming.push(((t + 92.0 + noise(18.0)) as u64, n, View { by, at: (v.at.0 + noise(1.0) * by, v.at.1 + noise(1.0) * by) }, true));
@@ -3230,7 +3307,7 @@ mod tests {
     /// how fast it goes; and as well as ever where the script is right.
     #[test]
     fn a_map_slower_than_its_script_goes_steadily() {
-        for (what, fast, old, uneven) in [("as told", 1.0, 40.0, 3.0), ("slower, younger", 0.87, 25.0, 3.0), ("slower, older", 0.87, 55.0, 3.0), ("uneven, as told", 1.0, 40.0, 9.0), ("uneven, slower, younger", 0.87, 25.0, 9.0)] {
+        for (what, fast, old, uneven) in [("as told", 1.0, 27.0, 3.0), ("slower, younger", 0.87, 12.0, 3.0), ("slower, older", 0.87, 42.0, 3.0), ("uneven, as told", 1.0, 27.0, 9.0), ("uneven, slower, younger", 0.87, 12.0, 9.0)] {
             for (name, stick) in PUSHES {
                 let games: Vec<_> = (1..=12).map(|seed| ByStick { looks: 110.0, glances: 110.0, fast, old, uneven, seed, ..ByStick::of(stick) }.run_on(12_000, true)).collect();
                 let of = |from: u64, to: u64| {
@@ -3257,7 +3334,7 @@ mod tests {
                 for marked in [false, true] {
                     let mut mean = [[0.0f64; 4]; 3];
                     for seed in 1..=8 {
-                        let mut game = ByStick { frames: 117.0, looks: 110.0, glances: 110.0, fast: first, then: Some((12_000.0, second)), old: 25.0, uneven: 3.0, seed, ..ByStick::of(stick) };
+                        let mut game = ByStick { frames: 117.0, looks: 110.0, glances: 110.0, fast: first, then: Some((12_000.0, second)), old: 12.0, uneven: 3.0, seed, ..ByStick::of(stick) };
                         if marked {
                             game.marks = strewn(&game, seed);
                         }
@@ -3345,7 +3422,7 @@ mod tests {
             for (name, stick) in PUSHES.into_iter().chain([("looking about", about as fn(f64) -> (f64, f64))]) {
                 let mut mean = [0.0f64; 5];
                 for seed in 1..=10 {
-                    let mut game = ByStick { frames: 117.0, looks: 110.0, glances: 110.0, fast: 0.855, old: 25.0, uneven: 3.0, stands, seed, ..ByStick::of(stick) };
+                    let mut game = ByStick { frames: 117.0, looks: 110.0, glances: 110.0, fast: 0.855, old: 12.0, uneven: 3.0, stands, seed, ..ByStick::of(stick) };
                     game.marks = strewn(&game, seed);
                     let run = game.run_on(12_000, true);
                     let one = jumpy(&game, &run, 2000);
@@ -3642,6 +3719,42 @@ mod tests {
             assert!(worst_of(&now, 1560, 3700) < 5.0, "standing, though pushed: {}", shown(&now, 1400, 3000));
             assert!(worst_of(&now, 4050, 4900) < 45.0, "with it again: {}", shown(&now, 3700, 4400));
             assert!(worst_of(&now, 5000, 5200) < 3.0, "at rest: {}", shown(&now, 4700, 5200));
+        }
+        // (and where the game says so itself, not even once; and with the map from the first push on after it)
+        for seed in 1..=8 {
+            let game = ByStick {
+                others: (900.0, 3600.0),
+                says: true,
+                seed,
+                ..ByStick::of(|t| (push(t, 200.0, 700.0) + push(t, 1200.0, 1900.0) - push(t, 2200.0, 2900.0) + push(t, 3800.0, 4700.0), 0.0))
+            };
+            let now = game.run(5200, true);
+            println!("another's, and said so: {:.0?}, on the map again {:.0}", told_of(&now), worst_of(&now, 3700, 4900));
+            assert!(worst_of(&now, 1000, 3800) < 5.0, "standing, though pushed: {}", shown(&now, 1100, 3000));
+            assert!(worst_of(&now, 3800, 4900) < 60.0, "with it again: {}", shown(&now, 3700, 4400));
+        }
+        // (pushed as soon as it is back on the map, before that is read: with it once it is, a tenth of a second later)
+        let pushes: [(f64, fn(f64) -> (f64, f64)); 4] = [
+            (0.0, |t| (push(t, 200.0, 700.0) + push(t, 1200.0, 1500.0) + push(t, 2000.0, 2900.0), 0.0)),
+            (50.0, |t| (push(t, 200.0, 700.0) + push(t, 1200.0, 1500.0) + push(t, 2050.0, 2900.0), 0.0)),
+            (100.0, |t| (push(t, 200.0, 700.0) + push(t, 2100.0, 2900.0), 0.0)),
+            (150.0, |t| (push(t, 200.0, 700.0) + push(t, 2150.0, 2900.0), 0.0)),
+        ];
+        for (after, stick) in pushes {
+            let runs: Vec<_> = (1..=10).map(|seed| ByStick { others: (900.0, 2000.0), says: true, looks: 130.0, glances: 25.0, seed, ..ByStick::of(stick) }.run(3400, true)).collect();
+            let late: Vec<f64> = runs.iter().map(|r| r.iter().filter(|p| p.0 >= 2000 && p.0 < 2900 && p.1.hypot(p.2) > 60.0).count() as f64 * 1000.0 / 60.0).collect();
+            let mean = late.iter().sum::<f64>() / late.len() as f64;
+            println!("pushed {after} ms after it is back: over 60 px off for {mean:.0} ms ({late:.0?})");
+            assert!(mean < 110.0 && late.iter().all(|l| *l < 190.0), "{after}: {late:?}");
+            assert!(runs.iter().all(|r| worst_of(r, 2350, 2880) < 60.0), "{after}: then with it");
+        }
+        // (and read to say so though it moves the map: late once, and not believed from then on)
+        for seed in 1..=8 {
+            let stick = |t| (push(t, 200.0, 700.0) + push(t, 1200.0, 1900.0) - push(t, 2200.0, 2900.0) + push(t, 3200.0, 3900.0) - push(t, 4200.0, 4900.0), 0.0);
+            let game = ByStick { says: true, missed: 900.0, looks: 130.0, glances: 25.0, seed, ..ByStick::of(stick) };
+            let now = game.run(5200, true);
+            println!("the sign missed: first push {:.0}, then {:.0} px at worst", worst_of(&now, 1200, 2100), worst_of(&now, 2200, 5100));
+            assert!(worst_of(&now, 2200, 5100) < 75.0, "believed again: {}", shown(&now, 2200, 3000));
         }
     }
 
